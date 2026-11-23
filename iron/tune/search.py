@@ -2009,8 +2009,20 @@ def fit(
                     f"trying {', '.join(untried)} is not built yet: the build places "
                     f"only as {', '.join(BUILT_PLACERS)} do"
                 )
-            else:
+            elif len(refusals) == 1:
                 return Fit(False, "placer", refusals[0])
+            else:
+                # Each refusal whole: the sequential placer's names the
+                # annealing one as a way out, and it was tried too.
+                return Fit(
+                    False,
+                    "placer",
+                    "every placer tried refuses it:\n"
+                    + "".join(
+                        f"{BUILT_PLACERS[s]}: {r.rstrip()}\n"
+                        for s, r in zip(tried, refusals, strict=True)
+                    ),
+                )
         for group, at_once in together.items():
             refused = _independent(
                 [span for span, _ in at_once],
