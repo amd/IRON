@@ -68,6 +68,12 @@ class Step:
         """Return the buffer roots this step fills and those it drains, a root once per buffer naming it."""
         return SequenceStep(self.op, self.refs()).roots()
 
+    def conflicts(self, other: Step) -> bool:
+        """Whether one of the two steps writes bytes the other reads or writes (``SequenceStep.conflicts``)."""
+        return SequenceStep(self.op, self.refs()).conflicts(
+            SequenceStep(other.op, other.refs())
+        )
+
 
 @dataclasses.dataclass(frozen=True)
 class HostStep:
@@ -1883,15 +1889,16 @@ class Recording:
         return readers, writers
 
     def dependences(self) -> set[tuple[int, int]]:
-        """Index pairs ``(i, j)``, ``i < j``, whose steps are not independent: one writes a host buffer root the other reads or writes too."""
+        """Index pairs ``(i, j)``, ``i < j``, whose steps are not independent: one writes bytes of a buffer the other reads or writes (``Step.conflicts``)."""
         uses = [step.roots() for step in self.steps]
-        reads = [set(r) for r, _ in uses]
         writes = [set(w) for _, w in uses]
+        touched = [set(r) | set(w) for r, w in uses]
         return {
             (i, j)
             for i in range(len(self.steps))
             for j in range(i + 1, len(self.steps))
-            if writes[i] & (reads[j] | writes[j]) or writes[j] & reads[i]
+            if (writes[i] & touched[j] or writes[j] & touched[i])
+            and self.steps[i].conflicts(self.steps[j])
         }
 
     def gatherable(self, steps: Sequence[int]) -> bool:

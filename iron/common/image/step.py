@@ -321,3 +321,18 @@ class SequenceStep:
             if b.drains:
                 writes.append(ref.root)
         return reads, writes
+
+    def conflicts(self, other: SequenceStep) -> bool:
+        """Whether one of the two steps writes bytes the other reads or writes: two parts of one buffer meet only where their runs do."""
+        return any(
+            a.root == b.root
+            and (x.drains or y.drains)
+            and (
+                a.nbytes is None
+                or b.nbytes is None
+                or a.start < b.start + b.nbytes
+                and b.start < a.start + a.nbytes
+            )
+            for a, x in zip(self.buffers, self.op.buffers)
+            for b, y in zip(other.buffers, other.op.buffers)
+        )

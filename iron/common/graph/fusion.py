@@ -228,11 +228,11 @@ def memory_waits(
 ) -> tuple[tuple[int, int], ...]:
     """Each pair of a region's steps that depend through host memory with no edge between them.
 
-    Two steps depend where one writes a host buffer root the other reads or
-    writes too. With no edge of the region joining them, the later in
-    recorded order runs a phase after the earlier (``Fusion.waits``), so a
-    reader sees the write landed and a writer does not overwrite what is
-    still to be read.
+    Two steps depend where one writes bytes of a host buffer the other
+    reads or writes too (``Step.conflicts``). With no edge of the region
+    joining them, the later in recorded order runs a phase after the
+    earlier (``Fusion.waits``), so a reader sees the write landed and a
+    writer does not overwrite what is still to be read.
 
     Args:
         recording: The recording ``match`` is a match in.
@@ -243,15 +243,10 @@ def memory_waits(
         Each such pair ``(earlier, later)``, as indices into ``recording.steps``.
     """
     joined = {(match[e.producer], match[e.consumer]) for e in edges}
-    uses = {s: recording.steps[s].roots() for s in match}
     return tuple(
         (a, b)
         for a, b in itertools.combinations(sorted(match), 2)
-        if (a, b) not in joined
-        and (
-            set(uses[a][1]) & {*uses[b][0], *uses[b][1]}
-            or set(uses[b][1]) & set(uses[a][0])
-        )
+        if (a, b) not in joined and recording.steps[a].conflicts(recording.steps[b])
     )
 
 
