@@ -161,7 +161,6 @@ def test_a_merge_under_a_region_over_its_steps_waits(device):
         fit(profile, [Timed(recording)], device)
 
 
-@unbuilt
 @pytest.mark.supported_devices("npu1", "npu2")
 def test_a_merge_into_a_larger_shape_is_no_worse_where_it_reorders_a_reduction(device):
     """Two decode steps merged into one larger GEMV call (GEMV becoming GEMM-shaped) is no-worse against the reference.

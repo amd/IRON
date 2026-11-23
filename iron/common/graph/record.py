@@ -1369,14 +1369,31 @@ class Recording:
         steps = []
         for step in self.steps:
             if id(step.op) not in ops:
-                ops[id(step.op)] = step.op.merged(calls)
+                kept = frozenset(
+                    b.name
+                    for b, h in zip(step.op.buffers, step.slots)
+                    if h.buffer.name in weights
+                )
+                ops[id(step.op)] = step.op.merged(calls, kept)
+            op = ops[id(step.op)]
+            # Each stacked buffer in the merged operator's own shape.
+            shaped = {
+                id(h): (
+                    stacking.handle(h).reshape(tuple(b.shape))
+                    if h.buffer.name in buffers and tuple(b.shape) != h.shape
+                    else stacking.handle(h)
+                )
+                for b, h in zip(op.buffers, step.slots)
+            }
             steps.append(
                 dataclasses.replace(
                     step,
-                    op=ops[id(step.op)],
-                    slots=[stacking.handle(h) for h in step.slots],
-                    inputs=[stacking.handle(h) for h in step.inputs],
-                    outputs=[stacking.handle(h) for h in step.outputs],
+                    op=op,
+                    slots=[shaped[id(h)] for h in step.slots],
+                    inputs=[shaped.get(id(h), stacking.handle(h)) for h in step.inputs],
+                    outputs=[
+                        shaped.get(id(h), stacking.handle(h)) for h in step.outputs
+                    ],
                 )
             )
         return dataclasses.replace(

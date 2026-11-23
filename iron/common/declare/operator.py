@@ -213,11 +213,17 @@ class Operator(jit.Operator, library=True):
         """
         return None
 
-    def merged(self, calls: int) -> Self:
-        """Return this operator over ``calls`` calls' data at once, each operand the calls' stacked along its leading axis.
+    def merged(self, calls: int, kept: frozenset[str]) -> Self:
+        """Return this operator over ``calls`` calls' data at once, each operand the calls' stacked along its leading axis but those ``kept``.
+
+        Args:
+            calls: The calls merged.
+            kept: The operands, by name, every call reads as one (a weight),
+                which are not stacked.
 
         Raises:
-            NotImplementedError: It does not merge calls into one.
+            NotImplementedError: It does not merge calls into one, or not with
+                those operands kept.
         """
         raise NotImplementedError(
             f"{type(self).__name__}: {calls} calls merged into one call are not "

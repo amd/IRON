@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import math
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Self
 
 import aie.dialects.index as index
 import numpy as np
@@ -411,6 +411,18 @@ class GEMV(Finishing):
         for step in self.finish:
             # Its kernel runs on this GEMV's output tile; the factory refuses one it cannot.
             step.consumer_at(self.tile_size_output, self.dev).layout().kernel()
+
+    def merged(self, calls: int, kept: frozenset[str]) -> Self:
+        batches = calls * (self.num_batches or 1)
+        if "A" not in kept:
+            # Each call's matrices after the last call's, a batch of B each.
+            return self.replace(num_batches=batches)
+        if self.num_matrices not in (None, 1) or self.coded_a:
+            raise NotImplementedError(
+                f"GEMV: {calls} calls merged into one, each reading the one A, "
+                f"of {self.num_matrices} matrices or coded, are not built yet"
+            )
+        return self.replace(num_batches=batches, repeat=batches)
 
     def equivalents(self) -> dict[str, bool]:
         # Batches of one matrix are GEMM's rows of A against it as B; a coded A
