@@ -363,6 +363,64 @@ class Region:
             at += len(part.steps())
         return edges, inflows
 
+    def nested(self) -> tuple[tuple[Region, int], ...]:
+        """Return each region under it, itself first, depth-first, with the index of its first step in the whole tree."""
+        found = [(self, 0)]
+        at = 0
+        for part in self.parts:
+            if isinstance(part, Region):
+                found += [(r, at + first) for r, first in part.nested()]
+            at += len(part.steps())
+        return tuple(found)
+
+    def flattened(self, at: tuple[int, ...] | None = None) -> Region:
+        """Return this region as one of steps: its nested regions' steps, edges, inflows and workers its own.
+
+        Nested regions' parts run at once with their siblings, so the one
+        region runs what the tree runs.
+
+        Args:
+            at: The recorded step each of its steps is (a match, depth-first);
+                the flat region's steps follow it in recorded order. None
+                keeps them depth-first.
+
+        Raises:
+            NotImplementedError: A nested region chooses phases or a runtime
+                plan, or this one chooses phases over nested regions: one
+                region's phases and plan are its own.
+        """
+        if all(isinstance(p, Member) for p in self.parts):
+            return self
+        inner = [r for r, _ in self.nested()[1:]]
+        if self.phases is not None or any(
+            r.phases is not None or r.runtime is not None for r in inner
+        ):
+            raise NotImplementedError(
+                f"flattening {self} is not built yet: a nested region's chosen "
+                f"phases or runtime plan, or chosen phases over nested regions"
+            )
+        steps = self.steps()
+        order = sorted(range(len(steps)), key=lambda i: (i if at is None else at[i], i))
+        to = {old: new for new, old in enumerate(order)}
+        wired, fed = self.wiring()
+        groups = [
+            tuple(sorted(to[first + s] for s in group))
+            for r, first in self.nested()
+            for group in r.workers
+        ]
+        return Region(
+            tuple(steps[i] for i in order),
+            tuple(
+                sorted(
+                    (replace(e, producer=to[p], consumer=to[c]) for e, p, c in wired),
+                    key=lambda e: (e.producer, e.consumer, e.output, e.input),
+                )
+            ),
+            tuple(replace(i, consumer=to[c]) for i, c in fed),
+            workers=tuple(sorted(groups)),
+            runtime=self.runtime,
+        )
+
 
 @dataclass(frozen=True)
 class Configuration:

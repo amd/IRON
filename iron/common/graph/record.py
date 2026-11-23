@@ -219,6 +219,8 @@ def _take_views(cls, operands, kwargs, values):
 CALL_SUFFIX = "__call{}"
 # What call ``j`` of such a version carries into call ``j + 1``.
 CARRY_SUFFIX = "__carry{}"
+# What a step run again (``Recording.recomputed``) writes for its reader ``r``.
+AGAIN_SUFFIX = "__again{}"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -330,6 +332,31 @@ def _rematched(
     )
 
 
+def _in_recorded_order(
+    part: Configuration | Region | Member, first: int = 0
+) -> list[tuple[int, int]]:
+    """Return the pairs of ``part``'s steps, by depth-first index from ``first``, a match runs the first of before the second.
+
+    A configuration's steps all in recorded order. A region's parts in the
+    recorded order of their first steps, and a nested region's own steps in
+    recorded order: its parts run at once, so one sibling's steps may come
+    between another's.
+    """
+    if isinstance(part, Member):
+        return []
+    if isinstance(part, Configuration):
+        count = len(part.steps())
+        return [(s, s + 1) for s in range(first, first + count - 1)]
+    pairs: list[tuple[int, int]] = []
+    starts = []
+    at = first
+    for sub in part.parts:
+        pairs += _in_recorded_order(sub, at)
+        starts.append(at)
+        at += len(sub.steps())
+    return pairs + list(itertools.pairwise(starts))
+
+
 @dataclasses.dataclass
 class _Matcher:
     """Places an entry's steps on recorded steps, every way ``Recording.occurrences`` admits.
@@ -340,23 +367,39 @@ class _Matcher:
             step indices and operand names.
         inflows: Each inflow as ``(buffer, consumer, input)``.
         names: Each recorded step's buffer root by operand name.
+        before: Each pair of entry steps whose first runs before the second
+            in recorded order (``_in_recorded_order``).
     """
 
     fits: list[list[int]]
     edges: list[tuple[int, str, int, str]]
     inflows: list[tuple[str, int, str]]
     names: list[dict[str, str]]
+    before: list[tuple[int, int]]
     # Each entry step's fits by the root one of its operands names, built
     # as an edge first asks for it.
     _by_root: dict[tuple[int, str], dict[str, list[int]]] = dataclasses.field(
         default_factory=dict
     )
+    # The entry steps ``before`` runs each one after, and before, transitively.
+    _earlier: list[set[int]] = dataclasses.field(init=False)
+    _later: list[set[int]] = dataclasses.field(init=False)
+
+    def __post_init__(self) -> None:
+        count = len(self.fits)
+        self._earlier = [set() for _ in range(count)]
+        self._later = [set() for _ in range(count)]
+        # Every pair runs from a lower depth-first index to a higher one.
+        for a, b in sorted(self.before, key=lambda pair: pair[1]):
+            self._earlier[b] |= self._earlier[a] | {a}
+        for a, b in sorted(self.before, key=lambda pair: -pair[0]):
+            self._later[a] |= self._later[b] | {b}
 
     def matches(self) -> list[tuple[int, ...]]:
         """Return every match, in ascending (lexicographic) order.
 
-        A match puts each entry step on one of its fits, in recorded order
-        (strictly ascending in entry order), each edge's producer writing
+        A match puts each entry step on one of its fits, a step apiece, in
+        the recorded order ``before`` names, each edge's producer writing
         through its output the root its consumer reads through its input,
         and each inflow's consumer reading its buffer. Steps are placed
         joined to one already placed where one is (each then looked up by
@@ -393,8 +436,9 @@ class _Matcher:
     def candidates(self, i: int, placed: Mapping[int, int]) -> list[int]:
         """Return the steps entry step ``i`` may take beside those ``placed``.
 
-        In recorded order with them, each edge to a placed step (or a
-        self-loop) joined, each of its inflows read.
+        In the recorded order ``before`` names with them and none of
+        theirs, each edge to a placed step (or a self-loop) joined, each of
+        its inflows read.
         """
         pool = self.fits[i]
         for p, output, c, input in self.edges:
@@ -406,12 +450,16 @@ class _Matcher:
                 root = self.names[placed[c]].get(input)
                 pool = [] if root is None else self._rooted(i, output).get(root, [])
                 break
-        lo = max((s for j, s in placed.items() if j < i), default=-1)
-        hi = min((s for j, s in placed.items() if j > i), default=len(self.names))
+        lo = max((s for j, s in placed.items() if j in self._earlier[i]), default=-1)
+        hi = min(
+            (s for j, s in placed.items() if j in self._later[i]),
+            default=len(self.names),
+        )
+        taken = set(placed.values())
         at = dict(placed)
         kept = []
         for s in pool:
-            if not lo < s < hi:
+            if not lo < s < hi or s in taken:
                 continue
             at[i] = s
             if all(
@@ -1175,27 +1223,208 @@ class Recording:
                 chosen.add(root.cls, **root.dims, **root.tunables)
         return recording, chosen
 
-    def ordered(self, profile: Profile) -> Recording:
-        """Return this recording reordered so each region the composer builds runs its steps together.
+    def recomputed(self, again: Sequence[int]) -> Recording:
+        """Return this recording with each step of ``again`` run again right before each step reading what it writes, instead of its output held until then.
 
-        The regions are the composer's matches of ``profile``'s region
+        Each copy writes buffers of its own (``AGAIN_SUFFIX``), which its
+        reader then reads; the step itself runs only where a buffer it writes
+        is held (an output, a state) or a host step reads it. A step run
+        again reads only what no step of the call writes, so each copy
+        computes what it did.
+
+        Raises:
+            ValueError: A step of ``again`` is not one of its steps, reads a
+                buffer a step of the call writes, writes one in part, or is
+                read in part.
+        """
+        readers, writers = self.users()
+        held = self.held
+        steps = list(self.steps)
+        copies: dict[int, list[Step]] = {}
+        dropped: set[int] = set()
+        for s in sorted(set(again)):
+            if not 0 <= s < len(steps):
+                raise ValueError(
+                    f"{self.name}: it runs step {s} again; it has {len(steps)} steps"
+                )
+            step = self.steps[s]
+            reads, writes = step.roots()
+            written = [r for r in reads if set(writers.get(r, [])) - {-1}]
+            if written:
+                raise ValueError(
+                    f"{self.name}: step {s} ({type(step.op).__name__}) reads "
+                    f"{written[0]}, which a step of the call writes, so run "
+                    f"again it may compute something else"
+                )
+            if any(h.ref().nbytes is not None for h in step.outputs):
+                raise ValueError(
+                    f"{self.name}: step {s} ({type(step.op).__name__}) writes "
+                    f"part of a buffer; a step run again writes whole buffers "
+                    f"of its own"
+                )
+            for r in sorted({r for root in writes for r in readers.get(root, [])}):
+                if r <= s:
+                    continue
+                reader = steps[r]
+                own = {
+                    h.ref().root: Buffer(
+                        h.ref().root + AGAIN_SUFFIX.format(r),
+                        "intermediate",
+                        h.buffer.shape,
+                        h.buffer.dtype,
+                    )
+                    for h in step.outputs
+                }
+                if any(
+                    h.ref().root in own and h.ref().nbytes is not None
+                    for h in reader.slots
+                ):
+                    raise ValueError(
+                        f"{self.name}: step {r} ({type(reader.op).__name__}) "
+                        f"reads part of what step {s} writes; a step run again "
+                        f"is read whole"
+                    )
+                # Each handle on a buffer the copy writes, on the copy's own.
+                copies.setdefault(r, []).append(
+                    dataclasses.replace(
+                        step,
+                        slots=[
+                            (
+                                dataclasses.replace(h, buffer=own[h.ref().root])
+                                if h.ref().root in own
+                                else h
+                            )
+                            for h in step.slots
+                        ],
+                        outputs=[
+                            dataclasses.replace(h, buffer=own[h.ref().root])
+                            for h in step.outputs
+                        ],
+                    )
+                )
+                steps[r] = dataclasses.replace(
+                    reader,
+                    slots=[
+                        (
+                            dataclasses.replace(h, buffer=own[h.ref().root])
+                            if h.ref().root in own
+                            else h
+                        )
+                        for h in reader.slots
+                    ],
+                    inputs=[
+                        (
+                            dataclasses.replace(h, buffer=own[h.ref().root])
+                            if h.ref().root in own
+                            else h
+                        )
+                        for h in reader.inputs
+                    ],
+                )
+            if not set(writes) & held and not any(
+                -1 in readers.get(root, []) for root in writes
+            ):
+                dropped.add(s)
+        return dataclasses.replace(
+            self,
+            steps=[
+                t
+                for r, step in enumerate(steps)
+                for t in (*copies.get(r, ()), *(() if r in dropped else (step,)))
+            ],
+        )
+
+    def parts(self, profile: Profile) -> list[tuple[tuple[int, ...], tuple[int, ...]]]:
+        """Return each top-level part ``profile``'s entries run here, the parts a schedule's order names: the steps of the match it is a part of, and its own.
+
+        Each entry in turn, at each match no entry before it took a step of,
+        as the composer builds them: an entry of one step one part, each
+        other one each of its root's parts, depth-first.
+        """
+        found: list[tuple[tuple[int, ...], tuple[int, ...]]] = []
+        taken: set[int] = set()
+        for entry in profile.entries():
+            root = entry.root
+            for match in self.occurrences(entry):
+                if taken & set(match):
+                    continue
+                taken.update(match)
+                at = 0
+                for part in (root,) if isinstance(root, Member) else root.parts:
+                    found.append((match, match[at : at + len(part.steps())]))
+                    at += len(part.steps())
+        return found
+
+    def ordered(self, profile: Profile) -> Recording:
+        """Return this recording as ``profile``'s schedule orders it, each region the composer builds running its steps together.
+
+        First each step its schedule recomputes is run again where it is
+        read (``recomputed``). The regions are then the composer's matches
+        of ``profile``'s region
         entries: each entry's in turn, each but those overlapping one before
         it, those an order can gather (``gatherable``); and the steps of the
         configurations run at once under each id, the composer's one pack.
-        Each is contracted to one node of the steps' dependences, the nodes
+        Each is contracted to one node of the steps' dependences, and each
+        pair of top-level parts the schedule orders (``parts``) one before
+        the other, unless one region runs both at once. The nodes
         run in topological order, earliest recorded first, and each region's
-        steps in recorded order: so steps move only where a region needs
-        them to. A match no order gathers stays as it is, for ``fit`` to
-        refuse or the composer to wait on.
+        steps in recorded order: so steps move only where a region or the
+        schedule needs them to. A match no order gathers stays as it is,
+        for ``fit`` to refuse or the composer to wait on.
 
         Raises:
             ValueError: Two regions each depend on the other through their
                 steps, so their contraction is cyclic and no order runs each
-                one's steps together.
+                one's steps together; or so do two parts of a region (a
+                region's parts, contracted, are a partial order); the
+                schedule runs a part before one whose output it reads, or
+                names a part the entries do not; or ``recomputed`` refuses
+                a step it runs again.
         """
+        schedules = [s for s in profile.schedules() if s.version == self.version]
+        again = sorted({s for schedule in schedules for s in schedule.recompute})
+        recording = self.recomputed(again) if again else self
+        return recording._gathered(
+            profile, [pair for schedule in schedules for pair in schedule.order]
+        )
+
+    def _gathered(
+        self, profile: Profile, before: Sequence[tuple[int, int]]
+    ) -> Recording:
+        """Return this recording reordered as ``ordered`` says, ``before`` the pairs of parts its schedule orders.
+
+        Raises:
+            ValueError: As ``ordered`` says.
+        """
+        parts = [steps for _, steps in self.parts(profile)] if before else []
+        for a, b in before:
+            if not 0 <= min(a, b) <= max(a, b) < len(parts):
+                raise ValueError(
+                    f"{self.name}: its schedule orders part {max(a, b)}; its "
+                    f"entries name {len(parts)} parts"
+                )
+        if before:
+            succeeding: dict[int, set[int]] = {}
+            for i, j in self.dependences():
+                succeeding.setdefault(i, set()).add(j)
+            for a, b in before:
+                reached, frontier = set(parts[b]), list(parts[b])
+                while frontier:
+                    for j in succeeding.get(frontier.pop(), ()):
+                        if j not in reached:
+                            reached.add(j)
+                            frontier.append(j)
+                reads = sorted(reached & set(parts[a]))
+                if reads:
+                    raise ValueError(
+                        f"{self.name}: its schedule runs part {a} (step "
+                        f"{reads[0]}, {type(self.steps[reads[0]].op).__name__}) "
+                        f"before part {b}, whose output it reads"
+                    )
         regions: list[tuple[int, ...]] = []
         taken: set[int] = set()
         at_once: dict[int, set[int]] = {}
+        dependences: set[tuple[int, int]] | None = None
         for entry in profile.entries():
             root = entry.root
             if isinstance(root, Configuration) and root.concurrent is not None:
@@ -1207,6 +1436,43 @@ class Recording:
                 if taken & set(match):
                     continue
                 taken.update(match)
+                for region, first in root.nested():
+                    if len(region.parts) < 2 or all(
+                        isinstance(p, Member) for p in region.parts
+                    ):
+                        continue
+                    if dependences is None:
+                        dependences = self.dependences()
+                    part_of: dict[int, int] = {}
+                    at = first
+                    for k, part in enumerate(region.parts):
+                        part_of.update(
+                            (match[at + i], k) for i in range(len(part.steps()))
+                        )
+                        at += len(part.steps())
+                    after = {
+                        (part_of[i], part_of[j])
+                        for i, j in dependences
+                        if i in part_of and j in part_of and part_of[i] != part_of[j]
+                    }
+                    # Kahn's order over the parts: what it cannot place is on a cycle.
+                    stuck = set(range(len(region.parts)))
+                    while free := [
+                        k for k in stuck if not any((o, k) in after for o in stuck)
+                    ]:
+                        stuck -= set(free)
+                    if stuck:
+                        spans = [
+                            tuple(sorted(s for s, k in part_of.items() if k == n))
+                            for n in sorted(stuck)[:2]
+                        ]
+                        raise ValueError(
+                            f"{self.name}: the regions over steps {spans[0]} and "
+                            f"{spans[1]} each depend on the other: their "
+                            f"contraction is cyclic, so no order runs each one's "
+                            f"steps together"
+                        )
+                match = tuple(sorted(match))
                 if len(match) > 1 and self.gatherable(match):
                     regions.append(match)
         # Configurations run at once are the composer's one pack.
@@ -1214,7 +1480,7 @@ class Recording:
             steps = tuple(sorted(together))
             if len(steps) > 1 and not taken & together and self.gatherable(steps):
                 regions.append(steps)
-        if all(r == tuple(range(r[0], r[-1] + 1)) for r in regions):
+        if not before and all(r == tuple(range(r[0], r[-1] + 1)) for r in regions):
             return self
         node = list(range(len(self.steps)))
         members: dict[int, tuple[int, ...]] = {s: (s,) for s in node}
@@ -1226,7 +1492,8 @@ class Recording:
                 del members[s]
         after: dict[int, set[int]] = {n: set() for n in members}
         needs = {n: 0 for n in members}
-        for i, j in self.dependences():
+        ordering = [(i, j) for a, b in before for i in parts[a] for j in parts[b]]
+        for i, j in [*self.dependences(), *ordering]:
             a, b = node[i], node[j]
             if a != b and b not in after[a]:
                 after[a].add(b)
@@ -1398,8 +1665,9 @@ class Recording:
     def occurrences(self, entry: Entry) -> tuple[tuple[int, ...], ...]:
         """Return each match of ``entry`` in this recording: the step each of its steps is, depth-first.
 
-        A match puts the entry's steps, in recorded order, on steps of their
-        classes whose dims they name (their tunables are what the entry sets,
+        A match puts the entry's steps, in recorded order (a region's
+        nested regions each in it, siblings by their first steps), on steps
+        of their classes whose dims they name (their tunables are what the entry sets,
         not what it matches); each edge's producer writes, through its output,
         the buffer its consumer reads through its input; and each inflow's
         consumer reads the inflow's buffer. Overlapping matches are each
@@ -1446,7 +1714,9 @@ class Recording:
                     raise ValueError(
                         f"{members[i].cls.__name__} has no operand {name!r}"
                     )
-        found = _Matcher(fits, edges, inflows, names).matches()
+        found = _Matcher(
+            fits, edges, inflows, names, _in_recorded_order(entry.root)
+        ).matches()
         if entry.scope.occurrences is None:
             return tuple(found)
         return tuple(found[k] for k in entry.scope.occurrences if k < len(found))

@@ -45,7 +45,6 @@ from iron.operators import (
     Softmax,
     Tanh,
 )
-from iron.operators.copy import Copy
 from iron.tests.support import fusable, sequences
 from iron.tests.support.toys_edges import member
 
@@ -681,15 +680,6 @@ def qkv_among_rope_recording(name: str, M: int = 64) -> Recording:
     return Recording.of_steps(name, steps, ["Wq", "Wk", "Wv", "x", "angles"], ["out"])
 
 
-def acyclic_contraction_recording(name: str) -> Recording:
-    """Return ``a, b, c, d`` with ``a -> d`` and ``b -> c``: ``R1 = {a, c}``, ``R2 = {b, d}`` are each convex, their contraction a cycle."""
-    a, b, c, d = (Copy(dtype=np.float32, input_buffer_size=64) for _ in range(4))
-    steps = sequences.steps(
-        (a, "x0", "o_a"), (b, "x1", "o_b"), (c, "o_b", "o_c"), (d, "o_a", "o_d")
-    )
-    return Recording.of_steps(name, steps, ["x0", "x1"], ["o_c", "o_d"])
-
-
 def crossed_pairs(M: int = 64) -> tuple[SiLU, Tanh, ReLU, Sigmoid]:
     """Return ``a, b, c, d`` for ``crossed_pairs_recording``, each its own class so a region names them apart."""
     return (
@@ -706,6 +696,15 @@ def crossed_pairs_recording(name: str, a, b, c, d) -> Recording:
         (a, "x0", "o_a"), (b, "x1", "o_b"), (c, "o_b", "o_c"), (d, "o_a", "o_d")
     )
     return Recording.of_steps(name, steps, ["x0", "x1"], ["o_c", "o_d"])
+
+
+def shared_read_recording(name: str, M: int = 64) -> Recording:
+    """Return a SiLU of the input read by a Tanh and a ReLU: a step two later steps read, which a schedule may run again for each."""
+    silu = SiLU(size=M, tile_size=32)
+    tanh = Tanh(size=M, tile_size=32)
+    relu = ReLU(size=M, tile_size=32)
+    steps = sequences.steps((silu, "x", "s"), (tanh, "s", "t"), (relu, "s", "r"))
+    return Recording.of_steps(name, steps, ["x"], ["t", "r"])
 
 
 def independent_regions_recording(name: str, M: int = 64) -> Recording:

@@ -427,29 +427,24 @@ def in_turn(
 
     Raises:
         NotImplementedError: Its parts run at once, it takes a partial
-            width, or a part nests regions, takes inflows or chooses phases.
+            width, or a part takes inflows or chooses phases.
     """
-    parts = [p.parts if isinstance(p, Region) else (p,) for p in configuration.parts]
+    # A part nesting regions is the one region of its steps.
+    flat = [p.flattened() if isinstance(p, Region) else p for p in configuration.parts]
+    parts = [p.parts if isinstance(p, Region) else (p,) for p in flat]
     if (
         configuration.concurrent is not None
         or configuration.columns is not None
         or any(
-            isinstance(p, Region)
-            and (
-                p.inflows
-                or p.phases is not None
-                or not all(isinstance(m, Member) for m in p.parts)
-            )
-            for p in configuration.parts
+            isinstance(p, Region) and (p.inflows or p.phases is not None) for p in flat
         )
     ):
         raise NotImplementedError(
             f"building {configuration} is not built yet: regions among its parts "
-            f"run at once, at a partial width, nested, with inflows or chosen "
-            f"phases"
+            f"run at once, at a partial width, with inflows or chosen phases"
         )
     edges, workers, turns, at = [], [], [], 0
-    for part, members in zip(configuration.parts, parts):
+    for part, members in zip(flat, parts):
         if isinstance(part, Region):
             edges += [
                 dataclasses.replace(
@@ -488,7 +483,9 @@ def composed(
     cascade (``Operand.cascade_to``). Chosen phases run each step in its in-edges'
     phase (``Fusion.phases``). An edge across calls (``Edge.across_calls``)
     held in DDR is the recording's own carry of the buffer it names, read by
-    the next call from host memory, so it adds nothing to the fusion.
+    the next call from host memory, so it adds nothing to the fusion. A
+    region nesting regions runs as the one region of its steps
+    (``Region.flattened``), in recorded order.
 
     A configuration of steps gives each its member's tunables; which
     designs it loads together is the packing's (``packing.configured``). The
@@ -497,7 +494,8 @@ def composed(
 
     Raises:
         NotImplementedError: What the composer does not build yet: a
-            profile's schedules beyond their packaging, calls a command
+            profile's schedules beyond their order and recomputed steps
+            (``Recording.ordered``), packaging, calls a command
             (``Recording.repeated``), merged calls (``Recording.merged``) and
             commands in flight (the host's, ``CarriedLoop``), variants,
             bindings or
@@ -507,7 +505,8 @@ def composed(
             declares no column count (``narrowed``), a runtime plan other than one task
             group, chosen phases a fusion's demands do not meet
             (``compose.phases``, at build), or an entry rooted at a step,
-            with nested regions, inflows, shared workers, fission, an edge
+            with inflows, shared workers, fission, nested regions choosing
+            phases or a runtime plan (``Region.flattened``), an edge
             across calls held on chip (the carry resident between calls),
             cascades beside staged or DDR edges, a DDR
             edge's chosen depth, matching steps that are not consecutive, or
@@ -519,13 +518,15 @@ def composed(
     """
     for kind, kept in (
         (
-            "schedules beyond their packaging, calls a command, merged calls "
-            "and commands in flight",
+            "schedules beyond their order, recomputed steps, packaging, calls "
+            "a command, merged calls and commands in flight",
             [
                 s
                 for s in profile.schedules()
                 if dataclasses.replace(
                     s,
+                    order=(),
+                    recompute=(),
                     packaging=None,
                     commands_in_flight=1,
                     calls_per_command=1,
@@ -579,7 +580,6 @@ def composed(
             turns = ()
         if (
             not isinstance(root, Region)
-            or not all(isinstance(part, Member) for part in root.parts)
             or root.inflows
             or any(m.part is not None for m in root.steps())
         ):
@@ -596,12 +596,14 @@ def composed(
             root, matches = spanned[0], (spanned[1],)
         else:
             matches = recording.occurrences(entry)
-        across = [e for e in root.edges if e.across_calls]
-        within = [e for e in root.edges if not e.across_calls]
+        # Nested regions run at once beside their siblings: one region of
+        # steps, in recorded order at each match.
+        nested = not all(isinstance(part, Member) for part in root.parts)
+        flat = root.flattened()
+        within = [e for e in flat.edges if not e.across_calls]
         kinds = {e.kind for e in within}
-        chosen = root.step_phases()
-        phased = any(e.kind is EdgeKind.DDR for e in within) or chosen is not None
-        plan = root.runtime or RuntimePlan()
+        phased = any(e.kind is EdgeKind.DDR for e in within) or flat.phases is not None
+        plan = flat.runtime or RuntimePlan()
         # One task group: every task issued at once, then each awaited. In one
         # phase a barrier and per-channel awaits are the same awaits.
         unbuilt = [
@@ -625,7 +627,7 @@ def composed(
                 f"building {entry} is not built yet: a runtime plan with "
                 f"{unbuilt[0]}"
             )
-        if root.workers and kinds - {
+        if flat.workers and kinds - {
             EdgeKind.STREAM,
             EdgeKind.CASCADE,
             EdgeKind.STAGED,
@@ -639,19 +641,29 @@ def composed(
                 f"building {entry} is not built yet: cascades beside staged or "
                 f"DDR edges"
             )
-        if any(e.kind is EdgeKind.DDR and e.depth is not None for e in root.edges):
+        if any(e.kind is EdgeKind.DDR and e.depth is not None for e in flat.edges):
             raise NotImplementedError(
                 f"building {entry} is not built yet: a DDR edge's chosen depth"
             )
-        on_chip = [e for e in within if e.kind is not EdgeKind.DDR]
-        through_memory = [e for e in within if e.kind is EdgeKind.DDR]
         carried = set(recording.feedback) | {
             h.ref().root for _, h in recording.states.values()
         }
-        given = root.step_tunables()
         for match in matches:
             if taken & set(match):
                 continue
+            region = root.flattened(match) if nested else root
+            match = tuple(sorted(match)) if nested else match
+            across = [e for e in region.edges if e.across_calls]
+            on_chip = [
+                e
+                for e in region.edges
+                if not e.across_calls and e.kind is not EdgeKind.DDR
+            ]
+            through_memory = [
+                e for e in region.edges if not e.across_calls and e.kind is EdgeKind.DDR
+            ]
+            given = region.step_tunables()
+            chosen = region.step_phases()
             if len(match) > 1 and match != tuple(range(match[0], match[-1] + 1)):
                 raise NotImplementedError(
                     f"building a region of steps {match}, which are not "
@@ -679,7 +691,7 @@ def composed(
                         f"the recording carries, read where it was written"
                     )
             ordered = (
-                *memory_waits(recording, match, root.edges),
+                *memory_waits(recording, match, region.edges),
                 *((match[a], match[b]) for a, b in turns),
             )
             kept: list[tuple[int, str]] = []
@@ -718,7 +730,7 @@ def composed(
                 # Steps on one core meet lane by lane, or the consumer runs
                 # spliced into the producer's cores, and a cascade into or out
                 # of such a core runs core to core: the composer's to say.
-                grouped = {s for group in root.workers for s in group}
+                grouped = {s for group in region.workers for s in group}
                 if (read_ref.start, read_ref.nbytes) != (
                     made_ref.start,
                     made_ref.nbytes,
@@ -729,7 +741,8 @@ def composed(
                     # A slice is read off a memtile, or in place on its
                     # producer's core where the two share a worker.
                     held = e.kind is EdgeKind.STREAM and any(
-                        {e.producer, e.consumer} <= set(group) for group in root.workers
+                        {e.producer, e.consumer} <= set(group)
+                        for group in region.workers
                     )
                     if e.kind is not EdgeKind.STAGED and not held:
                         raise NotImplementedError(
@@ -746,7 +759,8 @@ def composed(
                 if (
                     e.kind is EdgeKind.STREAM
                     and any(
-                        {e.producer, e.consumer} <= set(group) for group in root.workers
+                        {e.producer, e.consumer} <= set(group)
+                        for group in region.workers
                     )
                 ) or (
                     e.kind is EdgeKind.CASCADE
@@ -834,7 +848,7 @@ def composed(
                             *ordered,
                         ),
                         workers=tuple(
-                            tuple(match[i] for i in group) for group in root.workers
+                            tuple(match[i] for i in group) for group in region.workers
                         ),
                         phases=chosen,
                         slices=tuple(slices),

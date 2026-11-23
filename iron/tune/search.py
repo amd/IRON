@@ -296,13 +296,11 @@ NO_WORSE_QUANTILE = 0.999
 _NOT_GENERATED = (
     "inflows",
     "a runtime plan's DDR burst lengths and transfer sizes",
-    "nested regions",
     "a configuration's concurrency, partial width, residency, switch and teardown",
     "widths differing between a region's members",
     "fission",
     "substitution",
     "scopes",
-    "a schedule's order and recomputed steps",
     "variants over several values at once, or by any but a power of two",
     "bindings",
     "state layouts",
@@ -861,6 +859,74 @@ def candidates(
             if entry not in proposed:
                 proposed.append(entry)
                 yield AddEntry(entry, touches)
+        # ---------------------------------------------------------- region shape
+        # Independent regions run at once, each a region nested in one
+        # (#18's partial order): two steps no path joins, as many steps apart
+        # as the array has cores, and each window's parts no path joins.
+        succeeding: dict[int, set[int]] = {}
+        for i, j in dependences:
+            succeeding.setdefault(i, set()).add(j)
+        reach: list[set[int]] = [set() for _ in steps]
+        for i in reversed(range(len(steps))):
+            for j in succeeding.get(i, ()):
+                reach[i] |= reach[j] | {j}
+        nests: list[tuple[list[list[int]], frozenset[int]]] = []
+        for lo in range(len(steps)):
+            for hi in range(lo + 1, min(lo + cores, len(steps))):
+                if recording.crosses_host(lo, hi):
+                    break
+                if hi not in reach[lo]:
+                    nests.append(([[lo], [hi]], frozenset((lo, hi))))
+        for lo in range(len(steps)):
+            parts: list[list[int]] = [[lo]]
+            for hi in range(lo + 1, min(lo + cores, len(steps))):
+                if recording.crosses_host(lo, hi):
+                    break
+                joined = [p for p in parts if any(hi in reach[s] for s in p)]
+                parts = [p for p in parts if p not in joined]
+                parts.append(sorted({hi, *(s for p in joined for s in p)}))
+                parts.sort()
+                if len(parts) > 1 and any(len(p) > 1 for p in parts):
+                    nests.append(
+                        ([list(p) for p in parts], frozenset(range(lo, hi + 1)))
+                    )
+        for parts, touches in nests:
+            entry = Entry(
+                Region(
+                    tuple(
+                        Region(
+                            tuple(members[s] for s in part),
+                            tuple(
+                                sorted(
+                                    (
+                                        Edge(
+                                            part.index(p),
+                                            out,
+                                            part.index(c),
+                                            into,
+                                            kind=kind,
+                                        )
+                                        for (p, out, c, into), kind in kinds.items()
+                                        if kind is not None
+                                        and p < c
+                                        and {p, c} <= set(part)
+                                    ),
+                                    key=lambda e: (
+                                        e.producer,
+                                        e.consumer,
+                                        e.output,
+                                        e.input,
+                                    ),
+                                )
+                            ),
+                        )
+                        for part in parts
+                    )
+                )
+            )
+            if entry not in proposed:
+                proposed.append(entry)
+                yield AddEntry(entry, touches)
     varied = {n for v in profile.variants() for n in v.values}
     split: set[tuple[Version, str, int]] = set()
     proposed_splits = 0
@@ -935,6 +1001,61 @@ def candidates(
                 yield ScheduleVersion(
                     version, name, value, frozenset(range(len(timed.recording.steps)))
                 )
+    # ---------------------------------------------------------- region shape
+    # A schedule's recomputed steps and its order (#18): each step that reads
+    # only what no step writes, read whole by a later step, run again where it
+    # is read; and each two parts of different entries no path joins, the
+    # later run first.
+    for timed in calls:
+        recording = timed.recording
+        version = recording.version
+        held = [s for s in profile.schedules() if s.version == version]
+        schedule = held[0] if held else Schedule(version)
+        every = frozenset(range(len(recording.steps)))
+        readers, writers = recording.users()
+        for s, step in enumerate(recording.steps):
+            reads, writes = step.roots()
+            later = {r for root in writes for r in readers.get(root, []) if r > s}
+            if (
+                s in schedule.recompute
+                or not later
+                or set(writes) & recording.held
+                or any(set(writers.get(root, [])) - {-1} for root in reads)
+                or any(h.ref().nbytes is not None for h in step.outputs)
+                or any(
+                    h.ref().root in writes and h.ref().nbytes is not None
+                    for r in later
+                    for h in recording.steps[r].slots
+                )
+            ):
+                continue
+            value = tuple(sorted((*schedule.recompute, s)))
+            if (version, "recompute", value) not in planned:
+                planned.append((version, "recompute", value))
+                yield ScheduleVersion(version, "recompute", value, every)
+        parts = recording.parts(profile)
+        if len(parts) < 2:
+            continue
+        succeeding: dict[int, set[int]] = {}
+        for i, j in recording.dependences():
+            succeeding.setdefault(i, set()).add(j)
+        reach: list[set[int]] = [set() for _ in recording.steps]
+        for i in reversed(range(len(recording.steps))):
+            for j in succeeding.get(i, ()):
+                reach[i] |= reach[j] | {j}
+        for a, (k, first) in enumerate(parts):
+            for b, (n, second) in enumerate(parts):
+                if (
+                    k == n
+                    or min(first) >= min(second)
+                    or any(set(second) & reach[i] for i in first)
+                    or any(set(first) & reach[j] for j in second)
+                ):
+                    continue
+                value = (*schedule.order, (b, a))
+                if (version, "order", value) not in planned:
+                    planned.append((version, "order", value))
+                    yield ScheduleVersion(version, "order", value, every)
     raise NotImplementedError(
         "candidates does not generate yet: " + ", ".join(_NOT_GENERATED)
     )
@@ -990,7 +1111,10 @@ def fit(
     be independent of each other, their chosen columns disjoint, and are
     placed as one pack. A plan's per-channel awaits must not reuse a channel
     the host fills in more tasks than it keeps in flight: a fill reports
-    done before its data leaves the shim. A version's schedule must not run a part before one it reads, nor
+    done before its data leaves the shim. A version's schedule must not run a
+    part before one it reads, nor name a part its entries do not run
+    (``Recording.ordered``), nor run again a step reading what a step of the
+    call writes (``Recording.recomputed``), nor
     overlap or merge calls where a step writes a buffer that outlasts the
     call, and on an xclbin per step it takes no phased region and no
     teardown; its calls a command (``Recording.repeated``) must write no
@@ -1040,8 +1164,7 @@ def fit(
 
     Raises:
         ValueError: An entry matches none of the calls' steps, a schedule
-            none of their versions, a schedule orders a part its entries do
-            not name, a region names other than a phase per edge, or a
+            none of their versions, a region names other than a phase per edge, or a
             binding or a set of variants names a value no call gives.
         NotImplementedError: What is not fitted yet, where nothing refuses:
             a schedule's choices past its packaging, a range's design at a
@@ -1407,7 +1530,6 @@ def fit(
         except ValueError as e:
             return Fit(False, "counts", f"{single.name} as its schedule builds it: {e}")
         readers, writers = recording.users()
-        spans: list[tuple[int, ...]] = []
         applied: list[Configuration | Region | Member] = []
         together: dict[int, list[tuple[tuple[int, ...], Entry]]] = {}
         after = [
@@ -1511,10 +1633,6 @@ def fit(
                                 f"value {read[0]!r} at run time, a dispatch parameter "
                                 f"on an xclbin per step, which a pack does not carry",
                             )
-            at = 0
-            for part in region.parts if not isinstance(region, Member) else (region,):
-                spans.append(found[0][at : at + len(part.steps())])
-                at += len(part.steps())
             frontier = [o for s in inside for o in after[s] if o not in inside]
             seen = set(frontier)
             # A configuration's parts run in turn, steps outside it between them.
@@ -1566,6 +1684,15 @@ def fit(
                     "IRON applies an entry to every run"
                 )
                 continue
+            # Nested regions run at once beside their siblings: placed as the
+            # one region of their steps, in recorded order, as built.
+            if not all(isinstance(part, Member) for part in region.parts):
+                try:
+                    region = region.flattened(found[0])
+                except NotImplementedError as e:
+                    waiting.append(str(e))
+                    continue
+                found = (tuple(sorted(found[0])), *found[1:])
             if region.workers:
                 alone = Profile()
                 alone.add_entry(entry)
@@ -1907,13 +2034,7 @@ def fit(
             unplaceable += [
                 f"placing a region with {what} is not built yet: the composer "
                 f"does not build it"
-                for what, named in (
-                    ("inflows", region.inflows),
-                    (
-                        "nested regions",
-                        not all(isinstance(part, Member) for part in region.parts),
-                    ),
-                )
+                for what, named in (("inflows", region.inflows),)
                 if named
             ]
             if "sequential" not in placements:
@@ -2062,21 +2183,6 @@ def fit(
             if schedule.version != recording.version:
                 continue
             scheduled.add(number)
-            for a, b in schedule.order:
-                if not 0 <= min(a, b) <= max(a, b) < len(spans):
-                    raise ValueError(
-                        f"{schedule} orders part {max(a, b)}; the entries in "
-                        f"{recording.name} name {len(spans)} parts"
-                    )
-                reads = sorted(_reached(spans[b], after) & set(spans[a]))
-                if reads:
-                    return Fit(
-                        False,
-                        "analysis",
-                        f"its schedule runs part {a} (step {reads[0]}, "
-                        f"{type(recording.steps[reads[0]].op).__name__}) before part "
-                        f"{b}, whose output it reads",
-                    )
             for what, kept in (
                 ("overlapping calls", schedule.calls_overlapped),
                 (f"a merge of calls into {schedule.size!r}", schedule.size),
@@ -2143,8 +2249,6 @@ def fit(
             waiting += [
                 f"building a schedule's {what} is not built yet"
                 for what, kept in (
-                    ("order beyond dependences", schedule.order),
-                    ("recomputed steps", schedule.recompute),
                     ("calls overlapped", schedule.calls_overlapped),
                     (
                         "several calls a command, merged calls or commands in "
@@ -3369,7 +3473,8 @@ def _no_worse(
     with set_current_device(device):
         before, after = Applied.of(old, base, device), Applied.of(call, profile, device)
         olds, news = before.fingerprint(device), after.fingerprint(device)
-    if old.recording is recording:
+    # A step split or run again builds more steps, none paired one to one.
+    if old.recording is recording and len(olds[0]) == len(news[0]):
         changed = {
             i for i, (a, b) in enumerate(zip(olds[0], news[0], strict=True)) if a != b
         } | {i for f in set(olds[1]) ^ set(news[1]) for i in f.steps}

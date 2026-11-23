@@ -5,10 +5,10 @@
 
 from __future__ import annotations
 
-import numpy as np
 import pytest
 
 from iron.common.declare.composition import (
+    Edge,
     Entry,
     Member,
     Refinement,
@@ -17,7 +17,6 @@ from iron.common.declare.composition import (
 )
 from iron.common.declare.profile import Profile
 from iron.operators import GEMV, ElementwiseAdd
-from iron.operators.copy import Copy
 from iron.tests.support import toys_composition as toys
 from iron.tests.support.llama_model import small
 from iron.tests.support.toys_edges import member
@@ -57,7 +56,6 @@ def test_a_convex_non_contiguous_set_round_trips_reordered(tmp_path, device):
     )
 
 
-@unbuilt
 def test_recomputation_round_trips_in_a_schedule(tmp_path, device):
     """A schedule running a step again inside a later part round-trips and is proposed."""
     recording = toys.qkv_among_rope_recording("qkv_recompute")
@@ -115,12 +113,11 @@ def test_fission_round_trips_as_an_entry(
     )
 
 
-@unbuilt
 def test_a_partial_order_of_independent_regions_round_trips(tmp_path, device):
     region = Region(
         parts=(
-            Region(parts=(Member(GEMV, dict(M=M, K=M)),)),
-            Region(parts=(Member(GEMV, dict(M=M, K=M)),)),
+            Region(parts=(member(GEMV(M=M, K=M)),)),
+            Region(parts=(member(GEMV(M=M, K=M)),)),
         ),
         edges=(),
     )
@@ -169,6 +166,65 @@ def test_a_reordered_region_is_bit_identical_to_the_recorded_order(device):
     recording = toys.qkv_among_rope_recording("qkv_b")
     profile, base = Profile(), Profile()
     profile.add_entry(Entry(root=_qkv_region()))
+    result = check(profile, base, [Timed(recording)], device, Refinement.EXACT)
+    assert result.ok, result.why
+
+
+@pytest.mark.supported_devices("npu1", "npu2")
+def test_independent_regions_run_at_once_are_bit_identical(device):
+    """Two GEMV -> SiLU windows no path joins, nested in one region and run at once: bit-identical to apart."""
+    recording = toys.independent_regions_recording("at_once")
+    ops = [step.op for step in recording.steps]
+    windows = tuple(
+        Region((member(gemv), member(silu)), (Edge(0, "C", 1, "x"),))
+        for gemv, silu in (ops[:2], ops[2:])
+    )
+    profile, base = Profile(), Profile()
+    profile.add_entry(Entry(root=Region(windows)))
+    result = check(profile, base, [Timed(recording)], device, Refinement.EXACT)
+    assert result.ok, result.why
+
+
+@pytest.mark.supported_devices("npu1", "npu2")
+def test_interleaved_regions_run_at_once_are_bit_identical(device):
+    """``R1 = {a, d}``, ``R2 = {b, c}``, each a chain, their steps interleaved in recorded order: run at once, bit-identical to apart."""
+    a, b, c, d = toys.crossed_pairs()
+    recording = toys.crossed_pairs_recording("interleaved", a, b, c, d)
+    r1 = Region((member(a), member(d)), (Edge(0, "y", 1, "x"),))
+    r2 = Region((member(b), member(c)), (Edge(0, "y", 1, "x"),))
+    profile, base = Profile(), Profile()
+    profile.add_entry(Entry(root=Region((r1, r2))))
+    result = check(profile, base, [Timed(recording)], device, Refinement.EXACT)
+    assert result.ok, result.why
+
+
+@pytest.mark.supported_devices("npu1", "npu2")
+def test_a_recomputed_step_is_bit_identical(device):
+    """A SiLU two steps read, run again right before each: bit-identical to the recorded order."""
+    recording = toys.shared_read_recording("recompute")
+    profile, base = Profile(), Profile()
+    profile.add_schedule(Schedule(version=recording.version, recompute=(0,)))
+    assert len(recording.ordered(profile).steps) == 4
+    result = check(profile, base, [Timed(recording)], device, Refinement.EXACT)
+    assert result.ok, result.why
+
+
+@pytest.mark.supported_devices("npu1", "npu2")
+def test_a_scheduled_order_of_independent_regions_is_bit_identical(device):
+    """One window entry's two matches, the second's GEMV (part 2) scheduled before the first's (part 0): bit-identical to the recorded order.
+
+    Two GEMV -> SiLU windows no path joins, so either may run first.
+    """
+    recording = toys.independent_regions_recording("order")
+    ops = [step.op for step in recording.steps]
+    gemv, silu = ops[:2]
+    profile, base = Profile(), Profile()
+    profile.add_entry(
+        Entry(Region((member(gemv), member(silu)), (Edge(0, "C", 1, "x"),)))
+    )
+    profile.add_schedule(Schedule(version=recording.version, order=((2, 0),)))
+    ordered = recording.ordered(profile)
+    assert [id(s.op) for s in ordered.steps] == [id(op) for op in ops[2:] + ops[:2]]
     result = check(profile, base, [Timed(recording)], device, Refinement.EXACT)
     assert result.ok, result.why
 
@@ -239,16 +295,18 @@ def test_two_regions_each_depending_on_the_other_are_refused(device):
     assert "cyclic" in (verdict.why or "")
 
 
-@unbuilt
 @pytest.mark.supported_devices("npu1", "npu2")
 def test_a_cyclic_contraction_is_refused(device):
-    """``R1 = {a, c}``, ``R2 = {b, d}``: each convex alone, their contraction a cycle (``a -> d``, ``b -> c``)."""
-    copy_dims = dict(dtype=np.float32, input_buffer_size=64)
-    r1 = Region(parts=(Member(Copy, copy_dims), Member(Copy, copy_dims)))
-    r2 = Region(parts=(Member(Copy, copy_dims), Member(Copy, copy_dims)))
-    region = Region(parts=(r1, r2))
+    """``R1 = {a, c}``, ``R2 = {b, d}`` nested in one region: each convex alone, their contraction a cycle (``a -> d``, ``b -> c``).
+
+    Each step its own class, so the nested regions name these steps apart.
+    """
+    a, b, c, d = toys.crossed_pairs()
+    recording = toys.crossed_pairs_recording("cyclic", a, b, c, d)
+    r1 = Region(parts=(member(a), member(c)))
+    r2 = Region(parts=(member(b), member(d)))
     profile = Profile()
-    profile.add_entry(Entry(root=region))
-    recording = toys.acyclic_contraction_recording("cyclic")
+    profile.add_entry(Entry(root=Region(parts=(r1, r2))))
     verdict = fit(profile, [Timed(recording)], device)
     assert not verdict.ok and verdict.stage == "analysis"
+    assert "cyclic" in (verdict.why or "")
