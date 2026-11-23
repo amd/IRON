@@ -43,7 +43,7 @@ from ..design import BuiltArray, OperatorDesign, configuration
 from ..elementwise import Elementwise
 from ..image import compose
 from ..image.compose import Spliced, cascade_cores, splice
-from ..image.step import BufferRef, Edge, EdgeKind, HandOff
+from ..image.step import BufferRef, Edge, EdgeKind, HandOff, dissolved
 from .clock import kernel_cycles
 from .fusion import composed
 from .record import Recording
@@ -613,6 +613,20 @@ class Derivation:
         self.rates = dict(rates) if rates else None
         self.wired, _ = region.wiring()
         groups = [set(group) for group in region.workers]
+        # A step that passes through, held in L1 beside one that computes, is
+        # that step's DMA: it has no actors, and its edge is the neighbour's
+        # host stream.
+        self.dissolved = dissolved(
+            [e for e, _, _ in self.wired],
+            region.workers,
+            {i: recording.steps[s].op for i, s in enumerate(self.match)},
+        )
+        for e, j in self.dissolved.items():
+            if any(d != e and j in (d.producer, d.consumer) for d, _, _ in self.wired):
+                raise NotImplementedError(
+                    f"{e}: a step dissolved into its neighbour's DMA with another "
+                    f"edge of its own is not modelled yet"
+                )
         # A carry across calls is no splice within the call: its initial
         # objects model it.
         one_core = [
@@ -620,6 +634,7 @@ class Derivation:
             for e, p, c in self.wired
             if e.kind is EdgeKind.STREAM
             and not e.across_calls
+            and e not in self.dissolved
             and any({p, c} <= g for g in groups)
         ]
         # Built as the composer builds them: an output leaving on the cascade,
@@ -803,6 +818,11 @@ class Derivation:
                 step = fifo_step.get(transfer.fifo, steps[0])
                 self.recorded[step][1].transfers.append(transfer)
             self.recorded[steps[0]][1].links.extend(resolved.links)
+        for j in self.dissolved.values():
+            recorded = self.recorded[j][1]
+            recorded.cores.clear()
+            recorded.links.clear()
+            recorded.transfers.clear()
         self.carried = set(recording.feedback) | {
             h.ref().root for _, h in recording.states.values()
         }
@@ -1568,11 +1588,13 @@ class Derivation:
                 lead[actor_of[id(stage)]] = actor_of[id(writing)]
         for group in self.region.workers:
             for edge, p, c in self.wired:
-                # A carry across calls joins no actors within the call.
+                # A carry across calls joins no actors within the call, nor
+                # does a step dissolved into its neighbour's DMA.
                 if (
                     p not in group
                     or c not in group
                     or edge in self.spliced
+                    or edge in self.dissolved
                     or edge.across_calls
                 ):
                     continue
@@ -1671,6 +1693,40 @@ class Derivation:
         ]
         for n, (edge, p, c) in enumerate(self.wired):
             phase = grouped[c] if grouped is not None else phases[n] if phases else 0
+            if edge in self.dissolved:
+                # The neighbour's lanes run to or from the host, at the edge's
+                # depth: a host actor at the far end of each, in its phase.
+                out = self.dissolved[edge] == c
+                near = p if out else c
+                if grouped is not None:
+                    phase = grouped[near]
+                for fifo in self.lanes[near][edge.output if out else edge.input]:
+                    # A lane no core writes this call moves nothing to the host.
+                    if out and fifo not in writer:
+                        continue
+                    host = len(programs)
+                    programs.append(
+                        [
+                            (fifo, not out, acquire, 1)
+                            for _ in range(self.objects[fifo])
+                            for acquire in (True, False)
+                        ]
+                    )
+                    hosted[host] = fifo
+                    if out:
+                        ends = [(writer[fifo], host)]
+                        readers[fifo] = [host]
+                    else:
+                        ends = [(host, actor) for actor in readers.get(fifo, [])]
+                        writer[fifo] = host
+                    for writing, reading in ends:
+                        channels.append(Channel(writing, reading, phase=phase))
+                        e = len(channels) - 1
+                        writes.setdefault(fifo, []).append(e)
+                        reads[(fifo, reading)] = e
+                        edge_channels.setdefault(edge, []).append(e)
+                hand_off[edge] = HandOff.EQUAL
+                continue
             # Spliced, a core's tile stays on the core: its stage reads it.
             # A cascade into or out of such cores runs core to core.
             if edge in self.spliced or (

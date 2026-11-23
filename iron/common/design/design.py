@@ -174,6 +174,9 @@ class BuiltArray:
             memtile (``Operand.drain_join``).
         delivers: Output name -> the object type its first on-chip reader
             takes, either a whole number of the other (``Operand.delivers``).
+        drain_depths: Output name -> the depth its lanes' fifos take where
+            the host drains them at a dissolved edge's chosen depth
+            (``Operand.drain_depth``).
 
     Raises:
         ValueError: A full ELF is asked to carry a ``DispatchTime`` value, an
@@ -198,6 +201,7 @@ class BuiltArray:
         splices: Collection[str] = (),
         joined_drains: Mapping[str, int] | None = None,
         delivers: Mapping[str, Any] | None = None,
+        drain_depths: Mapping[str, int] | None = None,
     ):
         words = words or {}
         dispatch = dispatch or {}
@@ -239,6 +243,7 @@ class BuiltArray:
             built.splices = mine.name in splices
             mine.drain_join = built.drain_join = (joined_drains or {}).get(mine.name, 1)
             mine.delivers = built.delivers = (delivers or {}).get(mine.name)
+            built.drain_depth = (drain_depths or {}).get(mine.name)
         self.built = view.build()
         for mine, built in zip(op.buffers, view.buffers):
             chosen = built.chosen_depth
@@ -431,6 +436,39 @@ class SplicedArray(BuiltArray):
             self.built,
             [OperatorRuntime(s.op, s.built) for s in self.stages],
             name=name,
+        )
+
+
+class DissolvedArray(BuiltArray):
+    """A step that passes through, dissolved into its neighbour's DMA (``Fusion.dissolved``).
+
+    It builds nothing and runs no sequence: each of its operands is
+    ``dissolved``, the neighbour's transfer moving the step's other buffer.
+
+    Args:
+        design: The step's design.
+    """
+
+    def __init__(self, design: OperatorDesign):
+        self._words, self._dispatch = {}, {}
+        op = design.op.copy()
+        for b in op.buffers:
+            b.dissolved = True
+        self.built = Built([])
+        self.design = design
+        self.op = op
+        self.workers = []
+        self.traced = []
+
+    def runtime(self, other: BuiltArray, name: str | None) -> OperatorRuntime:
+        """Raise: a dissolved step runs no sequence of its own.
+
+        Raises:
+            ValueError: Always; its neighbour's sequence moves its buffer.
+        """
+        raise ValueError(
+            f"a {type(self.op).__name__} dissolved into its neighbour's DMA runs no "
+            f"sequence of its own"
         )
 
 

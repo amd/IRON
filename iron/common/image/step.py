@@ -261,14 +261,43 @@ class Fusion:
             yield i, fusion
             i = i + 1 if fusion is None else fusion.steps[-1] + 1
 
+    def dissolved(self, ops: Sequence[Operator]) -> dict[Edge, int]:
+        """Return each edge whose member at one end passes through, dissolved into the other's DMA, and that member (``dissolved``).
+
+        Args:
+            ops: The members' operators, in ``steps``' order.
+        """
+        return dissolved(
+            self.edges, self.workers, dict(zip(self.steps, ops, strict=True))
+        )
+
     def host_refs(self, steps: Sequence[SequenceStep]) -> tuple[BufferRef, ...]:
-        """Its members' buffers in ``steps`` the host sees, in member order: all but those an edge feeds on-chip, a kept output included."""
-        elided = {(e.producer, e.output) for e in self.edges} - set(self.kept) | {
-            (e.consumer, e.input) for e in self.edges
-        }
+        """Its members' buffers in ``steps`` the host sees, in member order: all but those an edge feeds on-chip, a kept output included.
+
+        A member dissolved into its neighbour's DMA (``dissolved``) shows the
+        host nothing: its neighbour's operand moves its other buffer instead.
+        """
+        through = self.dissolved([steps[j].op for j in self.steps])
+        elided = {(e.producer, e.output) for e in self.edges if e not in through} - set(
+            self.kept
+        ) | {(e.consumer, e.input) for e in self.edges if e not in through}
+        moved: dict[tuple[int, str], BufferRef] = {}
+        for e, j in through.items():
+            near, neighbour = (
+                (e.input, (e.producer, e.output))
+                if j == e.consumer
+                else (e.output, (e.consumer, e.input))
+            )
+            (far,) = [
+                ref
+                for ref, b in zip(steps[j].buffers, steps[j].op.buffers)
+                if b.name != near
+            ]
+            moved[neighbour] = far
         return tuple(
-            ref
+            moved.get((j, b.name), ref)
             for j in self.steps
+            if j not in through.values()
             for ref, b in zip(steps[j].buffers, steps[j].op.buffers)
             if (j, b.name) not in elided
         )
@@ -302,6 +331,36 @@ class Fusion:
             f"{kind}[{'|'.join(designs)}]({wiring})".encode()
         ).hexdigest()[:8]
         return f"fusion{len(designs)}_{digest}"
+
+
+def dissolved(
+    edges: Sequence[Edge],
+    workers: Sequence[Sequence[int]],
+    ops: Mapping[int, Operator],
+) -> dict[Edge, int]:
+    """Return each stream edge held in L1 (its two steps in one of ``workers``) whose step at one end passes through, and that step.
+
+    Such a step (``Operator.passes_through``) builds no core: its neighbour's
+    DMA moves the neighbour's operand straight to or from the step's other
+    buffer, element for element.
+
+    Args:
+        edges: The edges, their steps keys of ``ops``.
+        workers: The groups of steps sharing cores.
+        ops: Each step's operator.
+    """
+    found: dict[Edge, int] = {}
+    for e in edges:
+        if (
+            e.kind is not EdgeKind.STREAM
+            or e.across_calls
+            or not any({e.producer, e.consumer} <= set(group) for group in workers)
+        ):
+            continue
+        through = [s for s in (e.producer, e.consumer) if ops[s].passes_through()]
+        if len(through) == 1:
+            found[e] = through[0]
+    return found
 
 
 @dataclass(frozen=True)

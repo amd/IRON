@@ -12,14 +12,31 @@ composition contract before any compile, build or device use; a test is ``@unbui
 from __future__ import annotations
 
 import pytest
+from aie import ir
 
 from iron.common.declare import Profile
-from iron.common.declare.composition import Configuration, Entry, Refinement, Region
+from iron.common.declare.composition import (
+    Configuration,
+    Entry,
+    Hold,
+    Refinement,
+    Region,
+)
+from iron.common.graph.fusion import composed
+from iron.common.image.compose import Composition, places
+from iron.common.image.link import FullELF
+from iron.common.image.sequence import Image
+from iron.common.image.step import HandOff
 from iron.tests.support.tools import DEVICES
-from iron.tests.support.toys_edges import interleaved_kv_write, kv_write_then_read
+from iron.tests.support.toys_edges import (
+    combination_toy,
+    interleaved_kv_write,
+    kv_write_then_read,
+    realize_helds,
+)
 from iron.tests.support.tuning import unbuilt
 from iron.tune.autotune import Timed
-from iron.tune.search import candidates, check, fit, search
+from iron.tune.search import HoldEdge, candidates, check, fit, search
 
 TABLE_ROWS = 8
 POSITIONS = {
@@ -152,3 +169,71 @@ def test_two_configurations_sharing_a_memory_dependence_at_once_is_refused(devic
     assert not result.ok
     assert result.stage == "analysis"
     assert "independent" in (result.why or "") or "shared" in (result.why or "")
+
+
+def _cached(device, shape: HandOff, helds: dict[int, str]):
+    """Return the through-memory toy (a SiLU, a cache write and read, a SiLU) of ``shape``'s lanes, each named edge held as ``helds`` says."""
+    _, recording, region, _ = combination_toy(
+        device, shape, "through_memory", "memtile", "min", "same", "recorded"
+    )
+    edges, workers, phases = realize_helds(region.edges, helds)
+    return recording, Region(region.parts, edges, workers=workers, phases=phases)
+
+
+def test_a_cache_write_held_in_l1_dissolves_into_its_producer_s_drain(device):
+    """The cache write held in L1 beside the SiLU writing it builds nothing: the SiLU's lanes drain straight into the cache.
+
+    The write is a ``Copy`` of the whole buffer, so its producer's lanes land
+    in the cache where they would in the buffer it copies; the read still
+    reads the cache through a memtile, a phase later.
+    """
+    recording, region = _cached(device, HandOff.LAYOUT, {0: "l1", 1: "memtile"})
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    _, (fusion,) = composed(recording, profile)
+    image = Image(recording, FullELF(), fusions=(fusion,))
+    steps = image.steps
+    assert fusion.dissolved([steps[j].op for j in fusion.steps]) == {fusion.edges[0]: 1}
+    (cache,) = [ref.root for ref in steps[1].buffers[1:]]
+    assert [ref.root for ref in fusion.host_refs(steps)] == [
+        steps[0].buffers[0].root,
+        cache,
+        cache,
+        steps[3].buffers[1].root,
+    ]
+    image._prepare()
+    text = Composition(image).text()
+    assert text.count("aie.objectfifo.link") == 1
+    with ir.Context(), ir.Location.unknown():
+        assert places(ir.Module.parse(text)) is None
+    assert fit(profile, [Timed(recording)], device).ok
+
+
+def test_candidates_hold_the_cache_write_in_l1_beside_its_producer(device):
+    """From the cache write through a memtile, ``candidates`` proposes holding it in L1 beside the SiLU writing it.
+
+    It fits: the write dissolves into the SiLU's drain.
+    """
+    recording, region = _cached(device, HandOff.LAYOUT, {0: "memtile", 1: "memtile"})
+    start = Profile()
+    start.add_entry(Entry(region))
+    calls = [Timed(recording)]
+    held = next(
+        edit
+        for edit in candidates(calls, start, device)
+        if isinstance(edit, HoldEdge) and edit.index == 0 and edit.place is Hold.L1
+    )
+    assert fit(held.apply(start), calls, device).ok
+
+
+@pytest.mark.parametrize("shape", [HandOff.LAYOUT, HandOff.EQUAL], ids=str)
+@pytest.mark.supported_devices("npu2")
+def test_a_cache_written_and_read_by_steps_holding_it_in_l1_is_bit_identical(
+    shape, device
+):
+    """The cache write and read each held in L1 beside the SiLU computing it, both dissolved into its DMA: bit-identical to the steps run apart."""
+    recording, region = _cached(device, shape, {0: "l1", 1: "l1"})
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    result = check(profile, Profile(), [Timed(recording)], device, Refinement.EXACT)
+    assert result.ok, result.why

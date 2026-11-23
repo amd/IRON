@@ -1878,6 +1878,7 @@ def fit(
                     or taken is None
                     or made == taken
                     or edge in [e for e, _, _ in on_cores]
+                    or edge in derivation.dissolved
                 ):
                     continue
                 # One fifo delivers the producer's objects as the reader's
@@ -2696,7 +2697,13 @@ def _bds_past(
     on_chip: set[ObjectFifo] = set()
     read_at: dict[ObjectFifo, int] = {}
     for edge, p, c in derivation.wired:
-        if edge.across_calls or edge.kind not in (EdgeKind.STREAM, EdgeKind.CASCADE):
+        # A step dissolved into its neighbour's DMA leaves that DMA's ends off
+        # the array.
+        if (
+            edge.across_calls
+            or edge.kind not in (EdgeKind.STREAM, EdgeKind.CASCADE)
+            or edge in derivation.dissolved
+        ):
             continue
         made = derivation.lanes[p].get(edge.output, [])
         taken = derivation.lanes[c].get(edge.input, [])

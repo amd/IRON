@@ -85,7 +85,11 @@ class Operand:
     on-chip reader takes other objects than its own, either a whole number
     of the other, ``delivers`` that reader's object type: each lane's fifo
     sends its own objects and its reader receives its own (the dialect's
-    asymmetric fifo).
+    asymmetric fifo). An operand of a step that passes through, held in L1
+    beside a neighbour that computes, is ``dissolved``: the neighbour's DMA
+    moves its buffer, and it moves nothing itself (``Fusion.dissolved``); an
+    output the host drains at a dissolved edge's chosen depth builds its
+    lanes' fifos ``drain_depth`` deep.
     """
 
     def __init__(self, member: Any, op: Operator) -> None:
@@ -101,6 +105,8 @@ class Operand:
         # held restage's pieces into a join share the joining core's.
         self.packeted = False
         self.chosen_depth: int | None = None
+        self.dissolved = False
+        self.drain_depth: int | None = None
         self.cascade: Operand | None = None
         self.join: Join | None = None
         self.core_fifos: list[list[ObjectFifo]] = []
@@ -296,6 +302,8 @@ class Operand:
             )
         if self.chosen_depth is not None and self.fills:
             depth = self.chosen_depth
+        if self.drain_depth is not None and self.drains:
+            depth = self.drain_depth
         depth = self.l1_depth if depth is None else depth
         obj_type = self.obj_type if obj_type is None else obj_type
         lane_tiles = [None] * self.lanes if tiles is None else tiles
@@ -613,10 +621,18 @@ class Operand:
 
     @property
     def on_chip(self) -> bool:
-        """Whether this operand's stream stays on-chip, fed to or from another operator, on the cascade or spliced into a stage, with no host transfer."""
+        """Whether this operand's stream stays on-chip, with no host transfer of its own.
+
+        Fed to or from another operator, on the cascade, spliced into a stage,
+        or dissolved into a neighbour's DMA.
+        """
         if self.fills and self.cascade is not None:
             return True
-        if (self.splices and self.join is not None) or self.into is not None:
+        if (
+            (self.splices and self.join is not None)
+            or self.into is not None
+            or self.dissolved
+        ):
             return True
         return self.fed_from is not None or (
             (bool(self.feeds) or self.cascade is not None) and not self.keeps_host

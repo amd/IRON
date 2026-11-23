@@ -42,6 +42,7 @@ from aie.utils.compile.jit.compilabledesign import compile_context
 from ..declare.operand import Operand, Slicing, in_place
 from ..design import (
     BuiltArray,
+    DissolvedArray,
     OperatorDesign,
     SplicedArray,
     configuration,
@@ -265,8 +266,41 @@ def fused_configuration(
     xclbin, ``dispatch`` is each member's dispatch-time scalars. Given ``independent``,
     each of its arrays takes its own sequence beside the fusion's, in the same
     configuration: a packing group's other members, where one of its members is a
-    fusion (``Composition``, ``common.graph.packing``).
+    fusion (``Composition``, ``common.graph.packing``). A member dissolved into its
+    neighbour's DMA (``Fusion.dissolved``) builds nothing and runs no sequence:
+    its neighbour's operand moves the member's other buffer, its lanes' fifos at
+    the edge's chosen depth.
+
+    Raises:
+        NotImplementedError: A dissolved member's buffers another edge or the
+            host also reads.
     """
+    through = fusion.dissolved([d.op for d in designs])
+    for e, j in through.items():
+        neighbour = (e.producer, e.output) if j == e.consumer else (e.consumer, e.input)
+        if (e.producer, e.output) in fusion.kept or any(
+            d != e
+            and (
+                j in (d.producer, d.consumer)
+                or neighbour in ((d.producer, d.output), (d.consumer, d.input))
+            )
+            for d in fusion.edges
+        ):
+            raise NotImplementedError(
+                f"{e}: a step dissolved into its neighbour's DMA, its buffers "
+                f"read elsewhere too, is not built yet"
+            )
+    # The phases are the whole fusion's; the rest builds without the dissolved.
+    whole = fusion
+    fusion = dataclasses.replace(
+        fusion,
+        edges=tuple(e for e in fusion.edges if e not in through),
+        workers=tuple(
+            rest
+            for group in fusion.workers
+            if len(rest := tuple(s for s in group if s not in through.values())) > 1
+        ),
+    )
     incoming: dict[int, list[Edge]] = {}
     for e in fusion.edges:
         incoming.setdefault(e.consumer, []).append(e)
@@ -347,6 +381,9 @@ def fused_configuration(
     sliced: dict[tuple[int, str], Any] = {}
     slicings: dict[tuple[int, str], Slicing] = {}
     for design, j, own in zip(designs, fusion.steps, scalars, strict=True):
+        if j in through.values():
+            arrays[j] = DissolvedArray(design)
+            continue
         into = [
             e
             for e in incoming.get(j, ())
@@ -443,6 +480,12 @@ def fused_configuration(
                     for (p, _), e in first_reader.items()
                     if p == j and e in chosen and (p, e.output) not in kept
                 },
+                # A dissolved read's chosen depth is its reader's fill's.
+                **{
+                    e.input: e.depth
+                    for e in through
+                    if e.consumer == j and e.depth is not None
+                },
                 # A delivered stream's depth counts the producer's objects;
                 # its reader takes its own, at its own depth.
                 **{
@@ -475,6 +518,11 @@ def fused_configuration(
                 else None
             ),
             delivers={o: t for (p, o), t in delivered.items() if p == j},
+            drain_depths={
+                e.output: e.depth
+                for e in through
+                if e.producer == j and e.depth is not None
+            },
         )
         # A slice read in place pairs its core with its producer's, and links
         # once share() makes them one (``Slicing.wire``).
@@ -605,14 +653,16 @@ def fused_configuration(
         )
     for send, receive in relays:
         CascadeFlow(joined[id(send)], joined[id(receive)])
+    running = [j for j in fusion.steps if j not in through.values()]
     grouped: dict[int, list[str]] = {}
     if fusion.phased:
-        for j, p in phases(fusion, arrays).items():
-            grouped.setdefault(p, []).append(str(j))
+        for j, p in phases(whole, arrays).items():
+            if j in running:
+                grouped.setdefault(p, []).append(str(j))
     configured = configuration(
         name,
-        {str(j): arrays[j] for j in fusion.steps} | dict(independent or {}),
-        steps=[str(j) for j in fusion.steps],
+        {str(j): arrays[j] for j in running} | dict(independent or {}),
+        steps=[str(j) for j in running],
         # A merge's steps have no edge to keep alive across a shared task
         # group; run them back to back, each fully awaited.
         fuse=fusion.kind is not FusionKind.MERGE,

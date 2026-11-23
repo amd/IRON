@@ -769,6 +769,20 @@ class Copy(Operator):
                     f"counts whole 16-byte units"
                 )
 
+    def passes_through(self) -> bool:
+        """Return whether ``src`` and ``dst`` each walk their whole buffer in order, alike, at no per-call offset or repeat."""
+        return (
+            isinstance(self.src, TensorAccessPattern)
+            and isinstance(self.dst, TensorAccessPattern)
+            and self.src == TensorAccessPattern.full(self.src.tensor_dims)
+            and self.dst == TensorAccessPattern.full(self.dst.tensor_dims)
+            and prod(self.src.tensor_dims) == prod(self.dst.tensor_dims)
+            and self.src_bound == self.dst_bound
+            and not self.src_repeat
+            and not self.in_offset.per_call
+            and not self.out_offset.per_call
+        )
+
     def _row_shares(self) -> list[int]:
         """Per bounded pattern, the elements per channel one bounded row moves."""
         src, dst = self.walks()

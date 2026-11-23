@@ -213,6 +213,15 @@ class Operator(jit.Operator, library=True):
         """
         return None
 
+    def passes_through(self) -> bool:
+        """Return whether this operator's one output is its one input, element for element in order, and moving it is all it does.
+
+        Held in L1 beside a step that computes, such an operator builds no
+        core of its own: its neighbour's DMA moves the data straight to or
+        from its other buffer (``Fusion.dissolved``).
+        """
+        return False
+
     def merged(self, calls: int) -> Self:
         """Return this operator over ``calls`` calls' data at once, each operand the calls' stacked along its leading axis.
 

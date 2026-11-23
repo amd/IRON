@@ -50,6 +50,26 @@ _BUILT_COMBOS = {
         (HandOff.RATIO, "diamond", "ddr", "min_minus_one", "same", "recorded"),
         (HandOff.LAYOUT, "chain", "ddr", "min_minus_one", "same", "recorded"),
         (HandOff.SPLIT, "through_memory", "memtile", "min", "same", "recorded"),
+        # The cache write held in L1 dissolves into its producer's drain, the
+        # read into its consumer's fill.
+        *(
+            (shape, "through_memory", "l1", "min_minus_one", "same", "recorded")
+            for shape in (
+                HandOff.BROADCAST,
+                HandOff.JOIN,
+                HandOff.LAYOUT,
+                HandOff.RATIO,
+                HandOff.SLICES,
+            )
+        ),
+        (
+            HandOff.LAYOUT,
+            "through_memory",
+            "later_phase",
+            "min_minus_one",
+            "same",
+            "recorded",
+        ),
         (HandOff.LAYOUT, "feedback", "memtile", "min", "same", "recorded"),
         (HandOff.EQUAL, "chain", "l1", "min_minus_one", "same", "recorded"),
         (HandOff.EQUAL, "fan_in", "l1", "min_minus_one", "same", "recorded"),
