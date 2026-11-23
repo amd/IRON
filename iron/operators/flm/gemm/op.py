@@ -37,7 +37,14 @@ from aie.iron.device import Tile
 from aie.iron.kernels import fused_mm
 from aie.utils import bfp, set_current_device
 from aie.utils.compile.jit.context import compile_context
-from aie.utils.compile.jit.params import Select, divisors, param, per_call, tunable
+from aie.utils.compile.jit.params import (
+    Select,
+    divisors,
+    param,
+    per_call,
+    tunable,
+    widths,
+)
 from aie.utils.compile.utils import resolve_target_arch
 from aie.utils.verify import Tolerance
 from ml_dtypes import bfloat16
@@ -147,7 +154,7 @@ def _resident_drained(op) -> Any:
 
 
 class ProjectionGEMM(Operator):
-    """AIE-accelerated bf16 GEMM on a 4-row grid, as wide as the device.
+    """AIE-accelerated bf16 GEMM on a 4-row grid, as wide as the device or ``cols``.
 
     With a fused epilogue. M, K, N and the activation are values written to
     the cores, so every shape on one ``config_name`` shares an xclbin. Used
@@ -240,11 +247,12 @@ class ProjectionGEMM(Operator):
         repr=False,
         init=False,
     )
+    # The device's columns unless narrowed, to sit beside other steps.
+    cols: int = tunable(domain=widths, repr=False)
     # Filled by resolve, from the device: the macs, the grid, B's storage,
     # the L2 tiles.
     emulate_bf16_mmul_with_bfp16: bool = tunable(repr=False, init=False)
     rows: int = tunable(repr=False, init=False)
-    cols: int = tunable(repr=False, init=False)
     joins: int = tunable(repr=False, init=False)
     l1_b_depth: int = tunable(repr=False, init=False)
     a_l2: int = tunable(repr=False, init=False)
@@ -374,7 +382,11 @@ class ProjectionGEMM(Operator):
             raise Unresolvable(
                 "flm.ProjectionGEMM is sized from the device's L1 and grid"
             )
-        rows, cols = compute_rows(dev), dev.cols
+        rows, cols = compute_rows(dev), self.cols or dev.cols
+        if not 1 <= cols <= dev.cols:
+            raise Unresolvable(
+                f"flm.ProjectionGEMM: {cols} columns on a device of {dev.cols}"
+            )
         # AIE2 has no BFP types, so its mmul lowers onto four native bf16 macs.
         emulate = dev.arch == AIEArch.AIE2p and self.precision == Precision.MEDIUM
         bfp16_b = self.bfp16_b
@@ -425,6 +437,12 @@ class ProjectionGEMM(Operator):
         )
 
     def compatible(self) -> None:
+        # Each row's A forward is on its column's memtile; fewer columns pile two on one.
+        if self.cols < self.rows:
+            raise ValueError(
+                f"flm.ProjectionGEMM: {self.cols} columns hold the A forwards of "
+                f"{self.rows} rows on {self.cols} memtiles, more channels than one has"
+            )
         # B_ITERS = k_tile // ct_k counts the B chunks one k step consumes,
         # so a k tile the compute tile's slice does not divide is
         # inexpressible.
@@ -499,6 +517,7 @@ class ProjectionGEMM(Operator):
                 if dev.arch == AIEArch.AIE2p and not t.emulate_bf16_mmul_with_bfp16
                 else ""
             )
+            + ("" if t.cols == dev.cols else f"_c{t.cols}")
             + f"_{dev.name}"
         )
 
@@ -1483,6 +1502,7 @@ class ProjectionGEMM(Operator):
             ct_k=self.ct_k,
             tile_ma=self.tile_ma,
             m_chunk=self.m_chunk,
+            cols=self.cols,
             epilogue=Epilogue.NONE,
             epilogue_modes=self.compiled_modes,
             packed_blocks=None,
