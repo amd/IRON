@@ -10,7 +10,13 @@ import pytest
 from aie.utils.compile.jit.operator import Unresolvable
 
 from iron.common.declare import Profile
-from iron.common.declare.composition import Entry, Refinement, Region, refinement
+from iron.common.declare.composition import (
+    Entry,
+    Refinement,
+    Region,
+    Substitution,
+    refinement,
+)
 from iron.common.design import OperatorDesign
 from iron.common.graph.record import Recording
 from iron.common.image.step import BufferRef, SequenceStep
@@ -19,6 +25,7 @@ from iron.operators.gemv import GEMV
 from iron.operators.sample import Sample
 from iron.tests.support.declared import declared
 from iron.tests.support.tools import DEVICES
+from iron.tests.support.toys_composition import decode_attention_ops
 from iron.tests.support.toys_edges import member
 from iron.tests.support.tuning import unbuilt
 from iron.tune.autotune import Timed
@@ -116,6 +123,24 @@ def test_a_small_m_may_resolve_to_gemv_or_gemm(device):
         if {GEMV, GEMM} <= implementations:
             break
     assert {GEMV, GEMM} <= implementations
+
+
+@pytest.mark.supported_devices("npu1", "npu2")
+def test_a_gemv_run_as_gemm_is_held_to_its_reference(device):
+    """Decode attention's P.V, a GEMV over one matrix, run as GEMM fits and is held no worse against the GEMV's reference.
+
+    GEMM sums in float32 in another order, so where the GEMV's own sums
+    already round as its reference does, GEMM's may not: ``check`` takes it
+    or refuses it as worse, as it does a no-worse tunable's move.
+    """
+    _, _, gemv = decode_attention_ops()
+    recording = Recording.of_step(gemv)
+    profile = Profile()
+    profile.add_substitution(Substitution(member(gemv), "gemm"))
+    calls = [Timed(recording)]
+    assert fit(profile, calls, device).ok
+    result = check(profile, Profile(), calls, device, refinement=Refinement.NO_WORSE)
+    assert result.ok or "worse" in (result.why or ""), result.why
 
 
 def test_a_tunable_is_exact_unless_declared_otherwise():
