@@ -3496,7 +3496,8 @@ def _no_worse(
     with set_current_device(device):
         before, after = Applied.of(old, base, device), Applied.of(call, profile, device)
         olds, news = before.fingerprint(device), after.fingerprint(device)
-    if old.recording is recording:
+    # A substitution changes the steps themselves: every one is changed then.
+    if old.recording is recording and len(olds[0]) == len(news[0]):
         changed = {
             i for i, (a, b) in enumerate(zip(olds[0], news[0], strict=True)) if a != b
         } | {i for f in set(olds[1]) ^ set(news[1]) for i in f.steps}

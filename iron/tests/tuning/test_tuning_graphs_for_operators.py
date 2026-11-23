@@ -18,6 +18,7 @@ from iron.common.declare.composition import (
     Member,
     Refinement,
     Region,
+    Substitution,
 )
 from iron.common.declare.profile import Profile
 from iron.common.graph.sdf import analyze
@@ -28,7 +29,7 @@ from iron.tests.support.tools import DEVICES
 from iron.tests.support.toys_edges import member
 from iron.tests.support.tuning import unbuilt, waits_on_a_kernel
 from iron.tune.autotune import Timed
-from iron.tune.search import candidates, check, fit, measure, search
+from iron.tune.search import Substitute, candidates, check, fit, measure, search
 
 pytestmark = pytest.mark.usefixtures("device")
 
@@ -195,6 +196,52 @@ def test_every_known_mha_mapping_composes_as_the_graph(device):
         prefill_entry in edit.apply(Profile()).entries()
         for edit in candidates([Timed(prefill_recording)], Profile(), device)
     )
+
+
+def _fused_attention(which: str):
+    """Return the fused ``MHA`` decode or prefill toy, its recording, and the classes of the graph it runs as."""
+    if which == "decode":
+        mha = toys.decode_attention_operator(KV_LEN, HEAD_DIM, ROWS)
+        recording = toys.decode_attention_operator_recording("decode_mha", mha)
+        return mha, recording, [ElementwiseMul, GEMV, Softmax, GEMM]
+    mha = toys.prefill_attention_operator(PREFILL_SEQ, KV_LEN, HEAD_DIM)
+    recording = toys.prefill_attention_operator_recording("prefill_mha", mha)
+    return mha, recording, [ElementwiseMul, GEMM, ElementwiseAdd, Softmax, GEMM]
+
+
+@pytest.mark.parametrize("which", ["decode", "prefill"])
+def test_the_fused_mha_is_proposed_as_its_graph(which, tmp_path, device):
+    """``candidates`` proposes the fused ``MHA`` run as its graph (a ``Substitution``), which round-trips.
+
+    The call then runs the graph's steps over the MHA's own buffers, and fits.
+    """
+    mha, recording, graph = _fused_attention(which)
+    substitution = Substitution(member(mha), "graph")
+    profile = Profile()
+    profile.add_substitution(substitution)
+    profile.save(tmp_path / "profile.json")
+    assert Profile.load(tmp_path / "profile.json").substitutions() == [substitution]
+    calls = [Timed(recording)]
+    assert any(
+        isinstance(edit, Substitute) and edit.substitution == substitution
+        for edit in candidates(calls, Profile(), device)
+    )
+    substituted = recording.substituted(profile)
+    assert [type(step.op) for step in substituted.steps] == graph
+    assert {h.name for h in substituted.inputs} == {"Q", "K", "V"}
+    assert fit(profile, calls, device).ok
+
+
+# npu1's waits on host 203.
+@pytest.mark.supported_devices("npu2")
+@pytest.mark.parametrize("which", ["decode", "prefill"])
+def test_the_fused_mha_run_as_its_graph_is_no_worse(which, device):
+    """The fused ``MHA`` run as its graph is no worse than the MHA itself against its reference: float32 scores, float32 sums."""
+    mha, recording, _ = _fused_attention(which)
+    profile = Profile()
+    profile.add_substitution(Substitution(member(mha), "graph"))
+    result = check(profile, Profile(), [Timed(recording)], device, Refinement.NO_WORSE)
+    assert result.ok, result.why
 
 
 def test_prefill_s_float32_scores_do_not_fit_the_bf16_mask_add(device):
