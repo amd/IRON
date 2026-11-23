@@ -49,7 +49,6 @@ _BUILT_COMBOS = {
         (HandOff.SLICES, "skip", "ddr", "min_minus_one", "same", "recorded"),
         (HandOff.RATIO, "diamond", "ddr", "min_minus_one", "same", "recorded"),
         (HandOff.LAYOUT, "chain", "ddr", "min_minus_one", "same", "recorded"),
-        (HandOff.RATIO, "fan_out", "later_phase", "min_minus_one", "same", "recorded"),
         (HandOff.SPLIT, "through_memory", "memtile", "min", "same", "recorded"),
         (HandOff.LAYOUT, "feedback", "memtile", "min", "same", "recorded"),
         (HandOff.EQUAL, "chain", "l1", "min_minus_one", "same", "recorded"),
@@ -59,7 +58,6 @@ _BUILT_COMBOS = {
             for shape in (HandOff.EQUAL, HandOff.JOIN, HandOff.SLICES, HandOff.SPLIT)
         ),
         (HandOff.SPLIT, "diamond", "l1", "min_minus_one", "different", "smaller"),
-        (HandOff.BROADCAST, "diamond", "l1", "min_minus_one", "same", "recorded"),
         (HandOff.BROADCAST, "fan_out", "l1", "min_minus_one", "same", "recorded"),
         (HandOff.JOIN, "fan_out", "l1", "min_minus_one", "same", "recorded"),
         (HandOff.SLICES, "fan_out", "l1", "more", "same", "recorded"),
@@ -76,26 +74,40 @@ _BUILT_COMBOS = {
             for shape, role in (
                 (HandOff.JOIN, "chain"),
                 (HandOff.SPLIT, "fan_in"),
-                (HandOff.SPLIT, "skip"),
-                (HandOff.SLICES, "diamond"),
                 (HandOff.LAYOUT, "fan_out"),
                 (HandOff.LAYOUT, "fan_in"),
-                (HandOff.LAYOUT, "skip"),
             )
         ),
     },
 }
 
+# The combos whose steps sharing a worker take more input channels on one
+# core than a core tile has, at every depth, on either device.
+_PAST_A_CORE = {
+    (HandOff.RATIO, "fan_out", "later_phase", "min_minus_one", "same", "recorded"),
+    *(
+        (shape, role, "l1", "min_minus_one", "same", "recorded")
+        for shape, role in (
+            (HandOff.BROADCAST, "diamond"),
+            (HandOff.SLICES, "diamond"),
+            (HandOff.SPLIT, "skip"),
+            (HandOff.LAYOUT, "skip"),
+        )
+    ),
+}
+
 # Each device's combos fit refuses at every depth before any build, however
-# placed: a restage held in L1 past a core tile's channels, even with its
-# pieces sharing one by packets.
+# placed: a core past a core tile's channels, a restage held in L1 even with
+# its pieces sharing one by packets.
 _REFUSED_COMBOS = {
-    "npu1": set(),
+    "npu1": _PAST_A_CORE,
     "npu2": {
+        *_PAST_A_CORE,
         (HandOff.RATIO, "skip", "l1", "min", "same", "smaller"),
         (HandOff.SPLIT, "skip", "l1", "min", "same", "recorded"),
         (HandOff.BROADCAST, "skip", "l1", "knee", "same", "recorded"),
         (HandOff.SPLIT, "chain", "later_phase", "more", "same", "recorded"),
+        (HandOff.BROADCAST, "feedback", "later_phase", "more", "same", "smaller"),
     },
 }
 
@@ -249,6 +261,14 @@ def test_each_toy_is_bit_identical_or_refused_below_the_minimum_depth(
         None if ceiling is None else ceiling.mixed,
     )
     edge = region.edges[index]
+    if refused:
+        profile = Profile()
+        profile.add_entry(Entry(region))
+        verdict = fit(profile, [call], device)
+        assert not verdict.ok
+        assert verdict.stage == "counts"
+        assert "input channels" in (verdict.why or "")
+        return
     if edge not in analysis.min_depth:
         # No depth the region runs at: refused at every one.
         profile = Profile()
@@ -267,11 +287,6 @@ def test_each_toy_is_bit_identical_or_refused_below_the_minimum_depth(
         assert not verdict.ok
         assert verdict.stage == "analysis"
         assert f"below its least depth, {least}" in (verdict.why or "")
-        return
-    if refused:
-        assert not verdict.ok
-        assert verdict.stage == "counts"
-        assert "restaged in L1" in (verdict.why or "")
         return
     assert verdict.ok, verdict.why
     base = Profile()

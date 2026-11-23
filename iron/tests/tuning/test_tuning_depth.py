@@ -31,8 +31,9 @@ def _held_where_it_can_be(device, role, shape, depth, rate):
     A stream edge's lanes meet as they are, so only an equal or broadcast
     hand-off can be held in L1; the analysis, not the toy's name, says which,
     read off the memtile-held toy (the hand-off is the operators' lanes', not
-    where the value waits). An L1 hold the analysis does not model, or the
-    composer does not build, yet stays in the memtile.
+    where the value waits). An L1 hold the analysis does not model, the
+    composer does not build, or the counts refuse (its core past a tile's
+    channels), stays in the memtile.
     """
     staged = toys_edges.combination_toy(
         device, shape, role, "memtile", depth, rate, "recorded"
@@ -53,12 +54,13 @@ def _held_where_it_can_be(device, role, shape, depth, rate):
                     )
                 )
             )
-            fit(profile, [Timed(held)], device)
+            verdict = fit(profile, [Timed(held)], device)
         except NotImplementedError:
             pass  # held in the memtile instead
         else:
-            recording, region, index = held, joined, at
-            analysis = held_analysis
+            if verdict.stage != "counts":
+                recording, region, index = held, joined, at
+                analysis = held_analysis
     return recording, region, index, analysis.min_depth[region.edges[index]]
 
 

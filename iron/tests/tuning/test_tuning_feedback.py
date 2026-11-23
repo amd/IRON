@@ -266,34 +266,35 @@ def test_a_carry_held_on_chip_is_bit_identical_to_the_calls_run_apart(
 
 
 def test_a_carry_kept_in_one_core_across_calls_takes_each_call_s_inputs_there(device):
-    """Two calls a command, the carry kept in one core's memory, put both calls' adds on that core: the placer refuses it before any build.
+    """Two calls a command, the carry kept in one core's memory, put both calls' adds on that core: the counts refuse it before any build.
 
     Each call's add brings its own input stream to the one core: three
-    streams into a core tile's two input channels, which neither the
-    sequential placer nor the annealing one places.
+    streams into a core tile's two input channels.
     """
     recording, region = _accumulator_into_mul()
     profile = Profile()
     profile.add_entry(Entry(region.held(0, Hold.L1)))
     profile.add_schedule(Schedule(version=recording.version, calls_per_command=2))
     verdict = fit(profile, [Timed(recording)], device, placements=tuple(BUILT_PLACERS))
-    assert not verdict.ok and verdict.stage == "placer"
-    assert "DMA budget" in (verdict.why or "")
+    assert not verdict.ok and verdict.stage == "counts"
+    assert "3 input channels" in (verdict.why or "")
 
 
 def test_a_carry_on_a_step_sharing_its_core_gets_a_verdict(device):
-    """The accumulator and its multiply on one core, the carry a self-loop: fit gives the placer's verdict, before any build.
+    """The accumulator and its multiply on one core, the carry a self-loop: fit gives a verdict, before any build.
 
     The analysis joins the two steps' actors within the call and leaves the
     carry across calls to its initial objects; it neither splices the carry
-    into its own step nor joins that step to itself.
+    into its own step nor joins that step to itself. The counts refuse the
+    core its three inputs (the carry, ``x`` and ``up``), a core tile taking
+    two.
     """
     recording, region = _accumulator_into_mul()
     profile = Profile()
     profile.add_entry(Entry(dataclasses.replace(region, workers=((0, 1),))))
     verdict = fit(profile, [Timed(recording)], device, placements=tuple(BUILT_PLACERS))
-    assert not verdict.ok and verdict.stage == "placer"
-    assert "DMA channels" in (verdict.why or "")
+    assert not verdict.ok and verdict.stage == "counts"
+    assert "3 input channels" in (verdict.why or "")
 
 
 @pytest.mark.parametrize("hold", [Hold.L1, Hold.MEMTILE])

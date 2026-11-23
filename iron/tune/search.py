@@ -964,7 +964,8 @@ def fit(
     any of them takes), each edge held at a chosen depth against one
     tile's memory, and through a memtile against its buffer descriptors, each
     core's fifo ends moved by DMA against its buffer descriptors, an object
-    each (``_bds_past``), each staged edge's rounds as ``Staging`` plans them
+    each, and its channels, an end each, a worker's steps summed
+    (``_bds_past``), each staged edge's rounds as ``Staging`` plans them
     against a memtile's memory, and its cascades: each from one core to another, at most one into and one
     out of a core, and a chain no longer than a path east and south across
     the array. The
@@ -1214,6 +1215,10 @@ def fit(
     }
     core_row = next(r for r in rows if model.is_core_tile(0, r))
     core_bds = model.get_num_bds(0, core_row)
+    core_channels = (
+        model.get_num_dest_switchbox_connections(0, core_row, WireBundle.DMA),
+        model.get_num_source_switchbox_connections(0, core_row, WireBundle.DMA),
+    )
     locks = model.get_max_lock_value()
     shim_row = next(r for r in rows if model.is_shim_noc_tile(0, r))
     queue = model.get_dma_task_queue_depth()
@@ -1703,7 +1708,10 @@ def fit(
                     return Fit(False, "counts", why)
             # An edge with no chosen depth is built at least one object deep.
             why = _bds_past(
-                derivation, {e: e.depth or 1 for e, _, _ in derivation.wired}, core_bds
+                derivation,
+                {e: e.depth or 1 for e, _, _ in derivation.wired},
+                core_bds,
+                core_channels,
             )
             if why is not None:
                 return Fit(False, "counts", why)
@@ -2636,26 +2644,32 @@ def _restaged_on_cores(
 
 
 def _bds_past(
-    derivation: Derivation, depths: Mapping[Edge, int], bds: int
+    derivation: Derivation,
+    depths: Mapping[Edge, int],
+    bds: int,
+    channels: tuple[int, int],
 ) -> str | None:
-    """Return why a core of ``derivation``'s fused region moves more objects by DMA than a core tile has buffer descriptors; else None.
+    """Return why a core of ``derivation``'s fused region moves more by DMA than a core tile can; else None.
 
     Each object of a fifo end a core moves by DMA is a buffer descriptor of
-    its tile. An end is counted where every other end of its fifo is off the
-    core array (a memtile link or the host): one meeting another core may
-    share its memory, free of the DMA, so it is not counted. A stream's
-    consumer reads its producer's lane fifo at the edge's depth in
-    ``depths``, counted where no core produces that fifo; a stream's
-    producer and a cascade's ends are on-chip. Steps sharing a worker are
-    one core a lane. A lower bound: what the placer adds it counts itself.
+    its tile, and each such end a channel, input or output. An end is
+    counted where every other end of its fifo is off the core array (a
+    memtile link or the host): one meeting another core may share its
+    memory, free of the DMA, so it is not counted. A stream's consumer
+    reads its producer's lane fifo at the edge's depth in ``depths``,
+    counted where no core produces that fifo; a stream's producer and a
+    cascade's ends are on-chip. Steps sharing a worker are one core a lane,
+    their ends summed. A lower bound: what the placer adds it counts itself.
 
     Args:
         derivation: The region's derivation, each step built alone.
         depths: Each edge's depth in the fused build.
         bds: The buffer descriptors a core tile has.
+        channels: The input and output DMA channels a core tile has.
 
     Returns:
-        The first core past ``bds``, named by its steps and lane, or None.
+        The first core past ``bds`` or ``channels``, named by its steps and
+        lane, or None.
     """
     region = derivation.region
     group = {s: min(worker) for worker in region.workers for s in worker}
@@ -2684,6 +2698,7 @@ def _bds_past(
         else:
             read_at |= {f: depths[edge] for f in taken}
     moved: dict[tuple[int, int], int] = {}
+    ends: dict[tuple[int, int], Counter[str]] = {}
     for s, (_, recorded) in enumerate(derivation.recorded):
         workers = list(
             dict.fromkeys(
@@ -2704,16 +2719,24 @@ def _bds_past(
                     if e is not worker
                 ):
                     moved[key] = moved.get(key, 0) + h.depth
+                else:
+                    continue
+                ends.setdefault(key, Counter())[h.handle_type] += 1
     for (s, k), n in moved.items():
+        steps = [t for t in range(len(derivation.ops)) if group.get(t, t) == s]
+        names = ", ".join(f"{t} ({type(derivation.ops[t]).__name__})" for t in steps)
         if n > bds:
-            steps = [t for t in range(len(derivation.ops)) if group.get(t, t) == s]
-            names = ", ".join(
-                f"{t} ({type(derivation.ops[t]).__name__})" for t in steps
-            )
             return (
                 f"step{'s' if len(steps) > 1 else ''} {names}'s core {k} moves {n} "
                 f"objects by DMA, a buffer descriptor each; a core tile has {bds}"
             )
+        for side, what, most in zip(("cons", "prod"), ("input", "output"), channels):
+            if ends[(s, k)][side] > most:
+                return (
+                    f"step{'s' if len(steps) > 1 else ''} {names}'s core {k} takes "
+                    f"{ends[(s, k)][side]} {what} channels by DMA, however it is "
+                    f"placed; a core tile has {most}"
+                )
     return None
 
 
