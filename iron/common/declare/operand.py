@@ -600,17 +600,13 @@ class Operand:
         free of that deadlock.
 
         An input's lane is read by its own cores already: another reader
-        (an inflow's) takes a new end of the lane's fifo, ``depth`` deep,
-        else the fifo's own: the two read one host stream, neither waiting on
-        what the other computes.
+        (an inflow's) is a later reader of the host's stream.
 
         Raises:
             ValueError: The lane has a reader already and its build bound the
                 lane without ``fifos()``, so it has no fifo to add one to.
         """
-        if not self.drains and self.lane_fifos:
-            return self.lane_fifos[lane].cons(depth)
-        if lane not in self.read_lanes:
+        if lane not in self.read_lanes and self.drains:
             self.read_lanes.add(lane)
             return self.handles[lane]
         if not self.lane_fifos:

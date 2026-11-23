@@ -146,9 +146,11 @@ class Fusion:
     chosen rather than derived (``compose.phases``). ``slices`` names each
     ``(consumer, input, at)`` of an edge whose consumer reads part of what its
     producer makes, from the producer's element ``at`` on (``Slicing``).
-    ``inflows`` names each ``(source, input, reader, input)`` of two members
-    reading one host buffer: the reader's input reads the stream the host
-    fills the source's with, so one read of the buffer feeds both.
+    ``inflows`` names each ``(source, input, reader, input, depth)`` of two
+    members reading one host buffer: the reader's input reads the stream the
+    host fills the source's with, so one read of the buffer feeds both, its
+    end ``depth`` objects deep (None: a call's objects, as an output's later
+    reader's, ``Operand.reader``).
     """
 
     kind: FusionKind
@@ -162,7 +164,7 @@ class Fusion:
     phases: tuple[int, ...] | None = None
     drains: int | None = None
     slices: tuple[tuple[int, str, int], ...] = ()
-    inflows: tuple[tuple[int, str, int, str], ...] = ()
+    inflows: tuple[tuple[int, str, int, str, int | None], ...] = ()
 
     def __post_init__(self) -> None:
         if len(self.steps) < 2:
@@ -204,7 +206,7 @@ class Fusion:
                     f"step {edge.consumer}'s input {edge.input!r} is fed twice"
                 )
             fed.add((edge.consumer, edge.input))
-        for source, _, reader, input in self.inflows:
+        for source, _, reader, input, _ in self.inflows:
             if source not in members or reader not in members or source >= reader:
                 raise ValueError(
                     f"inflow ({source}, {reader}) is no forward pair of {self.steps}"
@@ -278,7 +280,7 @@ class Fusion:
         elided = (
             {(e.producer, e.output) for e in self.edges} - set(self.kept)
             | {(e.consumer, e.input) for e in self.edges}
-            | {(reader, input) for _, _, reader, input in self.inflows}
+            | {(reader, input) for _, _, reader, input, _ in self.inflows}
         )
         return tuple(
             ref
@@ -313,7 +315,8 @@ class Fusion:
             wiring += "%" + ",".join(map(str, self.phases))
         wiring += "".join(
             f"&{self.steps.index(s)}:{a}>{self.steps.index(r)}:{b}"
-            for s, a, r, b in self.inflows
+            + ("" if d is None else f"={d}")
+            for s, a, r, b, d in self.inflows
         )
         kind = f"{self.kind.value}/phased" if self.phased else self.kind.value
         digest = hashlib.sha256(

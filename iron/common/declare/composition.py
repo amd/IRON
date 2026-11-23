@@ -225,19 +225,27 @@ class Region:
                     tunables[consumer].setdefault(flag, streams)
         return tuple(tunables)
 
-    def shared_reads(self) -> tuple[tuple[int, str, int, str], ...]:
-        """Return each inflow's step but its buffer's first, read from the first's host fill: ``(first, input, step, input)``.
+    def shared_reads(self) -> tuple[tuple[int, str, Inflow], ...]:
+        """Return each inflow but its buffer's first, read from the first's host fill: ``(first, its input, inflow)``.
 
         Its steps in recorded order, as a match and ``flattened`` place them.
         """
         readers: dict[str, list[Inflow]] = {}
         for inflow in self.inflows:
             readers.setdefault(inflow.buffer, []).append(inflow)
-        pairs: list[tuple[int, str, int, str]] = []
+        pairs: list[tuple[int, str, Inflow]] = []
         for group in readers.values():
             first, *rest = sorted(group, key=lambda i: i.consumer)
-            pairs += [(first.consumer, first.input, i.consumer, i.input) for i in rest]
+            pairs += [(first.consumer, first.input, i) for i in rest]
         return tuple(pairs)
+
+    def read_deepened(self, index: int, depth: int | None) -> Region:
+        """Return this region with inflow ``index`` read ``depth`` objects deep; None, as its reader's later end takes it."""
+        inflows = tuple(
+            replace(i, depth=depth) if k == index else i
+            for k, i in enumerate(self.inflows)
+        )
+        return replace(self, inflows=inflows)
 
     def deepened(self, index: int, depth: int | None) -> Region:
         """Return this region with edge ``index`` held ``depth`` objects deep; None, the analysis's minimum."""

@@ -502,8 +502,7 @@ def composed(
             declares no column count (``narrowed``), a runtime plan other than one task
             group, chosen phases a fusion's demands do not meet
             (``compose.phases``, at build), or an entry rooted at a step,
-            with an inflow other than a stream at its least depth, shared
-            workers, nested regions choosing
+            with shared workers, nested regions choosing
             phases or a runtime plan (``Region.flattened``), an edge
             across calls held on chip (the carry resident between calls),
             cascades beside staged or DDR edges, a DDR
@@ -512,7 +511,8 @@ def composed(
             the region, a DDR edge or the host also read keeps its drain to
             host (a tee, ``Fusion.kept``).
         ValueError: An edge across calls names a buffer the recording does
-            not carry, or one other than its consumer reads.
+            not carry, or one other than its consumer reads, or an inflow is
+            held other than on chip.
     """
     for kind, kept in (
         (
@@ -596,6 +596,10 @@ def composed(
         flat = root.flattened()
         within = [e for e in flat.edges if not e.across_calls]
         kinds = {e.kind for e in within}
+        # An inflow's reader whose lanes differ reads the host's stream restaged.
+        staged = EdgeKind.STAGED in kinds or any(
+            i.kind is EdgeKind.STAGED for i in flat.inflows
+        )
         phased = any(e.kind is EdgeKind.DDR for e in within) or flat.phases is not None
         plan = flat.runtime or RuntimePlan()
         # One task group: every task issued at once, then each awaited. In one
@@ -639,12 +643,14 @@ def composed(
             raise NotImplementedError(
                 f"building {entry} is not built yet: a DDR edge's chosen depth"
             )
-        if any(
-            i.kind is not EdgeKind.STREAM or i.depth is not None for i in flat.inflows
-        ):
-            raise NotImplementedError(
-                f"building {entry} is not built yet: an inflow other than a "
-                f"stream at its least depth"
+        read = [
+            i for i in flat.inflows if i.kind not in (EdgeKind.STREAM, EdgeKind.STAGED)
+        ]
+        if read:
+            raise ValueError(
+                f"{read[0]} is held in {read[0].kind.value}: an inflow is read on "
+                f"chip, as a stream or staged; a buffer read in host memory is "
+                f"each reader's own read, no inflow"
             )
         carried = set(recording.feedback) | {
             h.ref().root for _, h in recording.states.values()
@@ -666,8 +672,8 @@ def composed(
             given = region.step_tunables()
             chosen = region.step_phases()
             inflows = tuple(
-                (match[first], into, match[reader], input)
-                for first, into, reader, input in region.shared_reads()
+                (match[first], into, match[i.consumer], i.input, i.depth)
+                for first, into, i in region.shared_reads()
             )
             if len(match) > 1 and match != tuple(range(match[0], match[-1] + 1)):
                 raise NotImplementedError(
@@ -819,13 +825,13 @@ def composed(
                 fused.append(
                     Fusion(
                         (
-                            (
-                                FusionKind.STAGED
-                                if EdgeKind.STAGED in kinds
-                                else FusionKind.STREAM
+                            FusionKind.STAGED
+                            if staged
+                            else (
+                                FusionKind.STREAM
+                                if kinds or ordered
+                                else FusionKind.PACK
                             )
-                            if kinds or ordered
-                            else FusionKind.PACK
                         ),
                         match,
                         tuple(

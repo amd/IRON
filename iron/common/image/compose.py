@@ -333,7 +333,7 @@ def fused_configuration(
     on_chip = (
         {(e.consumer, e.input) for e in fusion.edges}
         | {(p, output) for (p, output) in first_reader if (p, output) not in kept}
-        | {(reader, input) for _, _, reader, input in fusion.inflows}
+        | {(reader, input) for _, _, reader, input, _ in fusion.inflows}
     )
     # A stream within one worker group whose producer joins its cores' fifos
     # in a memtile: its consumer's kernel is spliced into those cores.
@@ -433,7 +433,7 @@ def fused_configuration(
                 held.append(e.input)
             fed[e.input] = sliced.get((j, e.input), source)
         # An inflow's reader reads the stream the host fills its source's input with.
-        for source_step, source_input, reader, input in fusion.inflows:
+        for source_step, source_input, reader, input, _ in fusion.inflows:
             if reader == j:
                 fed[input] = next(
                     b for b in arrays[source_step].op.buffers if b.name == source_input
@@ -457,6 +457,11 @@ def fused_configuration(
                     e.input: chosen[e]
                     for e in incoming.get(j, ())
                     if e in chosen and (e.producer, e.output) not in delivered
+                },
+                **{
+                    input: depth
+                    for _, _, reader, input, depth in fusion.inflows
+                    if reader == j and depth is not None
                 },
             },
             packeted=(

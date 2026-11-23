@@ -183,6 +183,37 @@ class DepthEdge:
 
 
 @dataclass(frozen=True)
+class DepthInflow:
+    """An edit reading one inflow of a region the profile composes at another depth (``Region.read_deepened``).
+
+    Attributes:
+        entry: The entry, as the profile holds it.
+        index: The inflow, by its index in the entry's root region.
+        depth: The objects its reader's end holds.
+        touches: The steps the region composes, by index in the recording it
+            was found in.
+        refinement: How the edited build relates to the untuned build.
+    """
+
+    entry: Entry
+    index: int
+    depth: int
+    touches: frozenset[int]
+    refinement: Refinement = Refinement.EXACT
+
+    def apply(self, profile: Profile) -> Profile:
+        """Return a copy of ``profile`` with ``entry`` replaced by itself, the inflow read ``depth`` deep."""
+        edited = profile.copy()
+        root = self.entry.root
+        assert isinstance(root, Region), "candidates yields it for regions alone"
+        deepened = dataclasses.replace(
+            self.entry, root=root.read_deepened(self.index, self.depth)
+        )
+        edited.replace_entry(self.entry, deepened)
+        return edited
+
+
+@dataclass(frozen=True)
 class PlanRegion:
     """An edit setting one field of the runtime plan of a region the profile composes (``RuntimePlan``).
 
@@ -427,6 +458,22 @@ def candidates(
     cost model prices them (``CostModel``), every step of their designs
     run in them.
 
+    Then each call's region shapes (#18). Independent regions run at once,
+    each nested in one: two steps no path joins, as many steps apart as the
+    array has cores, and each window's parts no path joins. Each shape's
+    step split in halves by fission (``Member.part``): along a dimension
+    every buffer it sizes leads with, exact, or along one no output takes in
+    a contraction declaring ``output_dtype``, held no worse. Each buffer two
+    or more steps read whole read once (``Inflow``): its readers no path
+    joins as one region, and the window from its first reader to its last
+    where a path joins them; a reader whose lanes differ from the first's
+    reads it restaged. With the profile's regions' depths, each inflow but
+    its buffer's first at its least depth times 1 to 2**DEPTH_DOUBLINGS and
+    its knee (``DepthInflow``). After the schedules' other fields, each
+    step reading only what no step writes, read whole by a later step, run
+    again where it is read (a schedule's ``recompute``), and each two parts
+    of different matches no path joins, the later first (its ``order``).
+
     Args:
         calls: The graph's calls, every version.
         profile: The profile the edits are of.
@@ -502,6 +549,22 @@ def candidates(
                         continue
                     deepened.append((entry, index, depth))
                     yield DepthEdge(entry, index, depth, touches)
+            # Each inflow but its buffer's first, its reader's end as deep.
+            for index, inflow in enumerate(root.inflows):
+                least = analysis.min_depth.get(inflow)
+                if least is None:
+                    continue
+                depths = [least << k for k in range(DEPTH_DOUBLINGS + 1)]
+                try:
+                    depths.append(analysis.knee_depth[inflow])
+                except (NotImplementedError, KeyError):
+                    pass  # no knee yet: the doublings alone
+                for depth in sorted(set(depths)):
+                    key = (entry, -1 - index, depth)
+                    if depth == inflow.depth or key in deepened:
+                        continue
+                    deepened.append(key)
+                    yield DepthInflow(entry, index, depth, touches)
         steps = recording.steps
         _, writers = recording.users()
         held = recording.held
@@ -976,11 +1039,14 @@ def candidates(
                         Refinement.NO_WORSE if summed else Refinement.EXACT,
                     )
         # Inflows: each buffer two or more steps read whole through one
-        # input each, those no path joins and whose lanes there meet as they
-        # are, as many as the array has cores, as one region run at once that
-        # reads the buffer once (``Region.shared_reads``).
+        # input each, read once (``Region.shared_reads``): its readers no path
+        # joins, as many as the array has cores, as one region run at once;
+        # and the window from its first reader to its last, its edges with
+        # it, where no step of it writes the buffer. A reader whose lanes do
+        # not meet the first's as they are (lanes, objects, host order) reads
+        # it restaged.
         for root, reading in readers.items():
-            through: dict[int, tuple[str, tuple]] = {}
+            through: dict[int, tuple[str, tuple, tuple]] = {}
             for s in dict.fromkeys(r for r in reading if r >= 0):
                 named = [
                     (b.name, ref)
@@ -1002,6 +1068,7 @@ def candidates(
                         continue
                     through[s] = (
                         name,
+                        (b.elements, np.dtype(b.dtype).name),
                         (
                             b.lanes,
                             b.obj_type,
@@ -1018,19 +1085,73 @@ def candidates(
                 ):
                     continue
                 together.append(s)
-            if len(together) < 2 or not recording.gatherable(together):
-                continue
-            entry = Entry(
-                Region(
-                    tuple(members[s] for s in together),
-                    inflows=tuple(
-                        Inflow(root, k, through[s][0]) for k, s in enumerate(together)
-                    ),
+            spans: list[tuple[list[int], tuple[Edge, ...]]] = []
+            if len(together) > 1 and recording.gatherable(together):
+                spans.append((together, ()))
+            # Readers a path joins: the window from the first to the last,
+            # with its own edges, the buffer written nowhere in it.
+            first = min(through, default=0)
+            window = [
+                s
+                for s in through
+                if s - first < cores and through[s][1] == through[first][1]
+            ]
+            if (
+                len(window) > 1
+                and any(t in reach[r] for r in window for t in window)
+                and not recording.crosses_host(window[0], window[-1])
+                and not any(
+                    root in steps[t].roots()[1]
+                    for t in range(window[0], window[-1] + 1)
                 )
-            )
-            if entry not in proposed:
-                proposed.append(entry)
-                yield AddEntry(entry, frozenset(together))
+            ):
+                lo, hi = window[0], window[-1]
+                spans.append(
+                    (
+                        list(range(lo, hi + 1)),
+                        tuple(
+                            sorted(
+                                (
+                                    Edge(p - lo, out, c - lo, into, kind=kind)
+                                    for (p, out, c, into), kind in kinds.items()
+                                    if kind is not None and lo <= p < c <= hi
+                                ),
+                                key=lambda e: (
+                                    e.producer,
+                                    e.consumer,
+                                    e.output,
+                                    e.input,
+                                ),
+                            )
+                        ),
+                    )
+                )
+            for at, edges in spans:
+                read = [t for t in at if t in together or t in window]
+                lanes = through[read[0]][2]
+                entry = Entry(
+                    Region(
+                        tuple(members[t] for t in at),
+                        edges,
+                        tuple(
+                            Inflow(
+                                root,
+                                k,
+                                through[t][0],
+                                (
+                                    EdgeKind.STREAM
+                                    if through[t][2] == lanes
+                                    else EdgeKind.STAGED
+                                ),
+                            )
+                            for k, t in enumerate(at)
+                            if t in read
+                        ),
+                    )
+                )
+                if entry not in proposed:
+                    proposed.append(entry)
+                    yield AddEntry(entry, frozenset(at))
     varied = {n for v in profile.variants() for n in v.values}
     split: set[tuple[Version, str, int]] = set()
     proposed_splits = 0
@@ -1514,6 +1635,29 @@ def fit(
                     f"buffer descriptor each; a shim tile has "
                     f"{model.get_num_bds(0, shim_row)}",
                 )
+            held = [
+                i
+                for i in part.inflows
+                if i.kind not in (EdgeKind.STREAM, EdgeKind.STAGED)
+            ]
+            if held:
+                return Fit(
+                    False,
+                    "analysis",
+                    f"{held[0]} is held in {held[0].kind.value}: an inflow is read "
+                    f"on chip, as a stream or staged; a buffer read in host memory "
+                    f"is each reader's own read",
+                )
+            step_phase = part.step_phases()
+            for first, _, inflow in part.shared_reads() if step_phase else ():
+                if step_phase[first] != step_phase[inflow.consumer]:
+                    return Fit(
+                        False,
+                        "analysis",
+                        f"{inflow}: its readers run in phases {step_phase[first]} "
+                        f"and {step_phase[inflow.consumer]}; one read of its buffer "
+                        f"fills them in one",
+                    )
             if part.phases is None:
                 continue
             if len(part.phases) != len(part.edges):
@@ -1881,20 +2025,6 @@ def fit(
                         f"cores of {device.resolve()}'s {cascade_cols} columns and "
                         f"{cascade_rows} rows",
                     )
-            # Readers of one host stream advance together; the analysis takes
-            # each as its own stream, sound only where no path joins them.
-            joined = [
-                (found[0][first], found[0][reader])
-                for first, _, reader, _ in region.shared_reads()
-                if found[0][reader] in _reached([found[0][first]], after)
-            ]
-            if joined:
-                waiting.append(
-                    f"steps {joined[0]} read one buffer once and a path joins them: "
-                    f"the dataflow analysis of readers of one host stream waiting "
-                    f"on each other is not modelled yet"
-                )
-                continue
             if not looked:
                 ceiling, looked = Ceiling.stored(device.name), True
             try:
@@ -1989,8 +2119,9 @@ def fit(
                     continue
             # Restages held in L1, on the cores their two steps share.
             on_cores: list[tuple[Edge, int, int]] = []
-            # A region with no edge hands nothing on-chip: nothing to analyse.
-            if region.edges:
+            # A region with no edge or inflow hands nothing on-chip: nothing to
+            # analyse.
+            if region.edges or region.inflows:
                 try:
                     analysis = derivation.analysis()
                 except NotImplementedError as e:
@@ -2061,13 +2192,19 @@ def fit(
                         f"they are; its {shape.value} hand-off needs a restage",
                     )
                 # Below its least depth an edge deadlocks however deep the rest.
+                chosen = {
+                    e: e.depth
+                    for e in [
+                        *(e for e, _, _ in derivation.wired),
+                        *(i for i, _ in derivation.fed),
+                    ]
+                    if e.depth is not None and e in analysis.channels
+                }
                 below = [
-                    f"{e} is held {e.depth} deep, below its least depth, "
+                    f"{e} is held {depth} deep, below its least depth, "
                     f"{analysis.min_depth[e]}"
-                    for e, _, _ in derivation.wired
-                    if e.depth is not None
-                    and e in analysis.min_depth
-                    and e.depth < analysis.min_depth[e]
+                    for e, depth in chosen.items()
+                    if e in analysis.min_depth and depth < analysis.min_depth[e]
                 ]
                 if below:
                     return Fit(
@@ -2075,9 +2212,7 @@ def fit(
                         "analysis",
                         f"at its chosen depths, it deadlocks: {below[0]}",
                     )
-                why = analysis.deadlock(
-                    {e: e.depth for e, _, _ in derivation.wired if e.depth is not None}
-                )
+                why = analysis.deadlock(chosen)
                 if why is not None:
                     return Fit(False, "analysis", f"at its chosen depths, it {why}")
                 # An edge with no chosen depth is built at the analysis's least.
@@ -2186,20 +2321,21 @@ def fit(
             ] + list(turns)
             tried = [s for s in placements if s in BUILT_PLACERS]
             refusals: list[str] = []
+            # As the composer builds it: an inflow restaged makes it staged.
+            if EdgeKind.STAGED in kinds or any(
+                i.kind is EdgeKind.STAGED for i in region.inflows
+            ):
+                placed_as = FusionKind.STAGED
+            elif kinds or ordered:
+                placed_as = FusionKind.STREAM
+            else:
+                placed_as = FusionKind.PACK if region.inflows else None
             with set_current_device(device):
                 try:
                     for setting in tried:
                         refused = group_fit_verdict(
                             derivation.ops,
-                            kind=(
-                                (
-                                    FusionKind.STAGED
-                                    if EdgeKind.STAGED in kinds
-                                    else FusionKind.STREAM
-                                )
-                                if kinds or ordered
-                                else FusionKind.PACK if region.inflows else None
-                            ),
+                            kind=placed_as,
                             # A carry across calls is filled and drained
                             # around the call, as the composer builds it.
                             edges=[
@@ -2234,7 +2370,10 @@ def fit(
                             phases=region.step_phases(),
                             placer=BUILT_PLACERS[setting],
                             slices=derivation.slices,
-                            inflows=region.shared_reads(),
+                            inflows=[
+                                (first, into, i.consumer, i.input, i.depth)
+                                for first, into, i in region.shared_reads()
+                            ],
                         )
                         if refused is None:
                             break

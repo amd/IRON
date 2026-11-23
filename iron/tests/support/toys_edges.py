@@ -233,6 +233,38 @@ def shared_input_read_once(size=256):
     return recording, dataclasses.replace(region, inflows=inflows)
 
 
+def shared_input_read_once_joined(size=256, depth=None):
+    """One outside input read once by an add and by the multiply reading the add's sum: readers a path joins, its stream fed on chip to both.
+
+    ``depth`` holds the multiply's end of the stream that deep (``Inflow.depth``).
+    """
+    add = ElementwiseAdd(size=size, num_aie_columns=1, tile_size=size // 4)
+    mul = ElementwiseMul(size=size, num_aie_columns=1, tile_size=size // 4)
+    steps = sequences.steps((add, "x", "b", "h"), (mul, "x", "h", "y"))
+    recording = Recording.of_steps("toy_shared_input_joined", steps, ["x", "b"], ["y"])
+    region = Region(
+        (member(add), member(mul)),
+        (Edge(0, "y", 1, "b"),),
+        (Inflow("x", 0, "a"), Inflow("x", 1, "a", depth=depth)),
+    )
+    return recording, region
+
+
+def shared_input_read_once_restaged(size=512):
+    """One outside input read once by an add over two columns and a multiply over one: the multiply's lanes take the add's stream restaged through a memtile."""
+    add = ElementwiseAdd(size=size, num_aie_columns=2, tile_size=size // 2)
+    mul = ElementwiseMul(size=size, num_aie_columns=1, tile_size=size)
+    steps = sequences.steps((add, "x", "b1", "o1"), (mul, "x", "b2", "o2"))
+    recording = Recording.of_steps(
+        "toy_shared_input_restaged", steps, ["x", "b1", "b2"], ["o1", "o2"]
+    )
+    region = Region(
+        (member(add), member(mul)),
+        inflows=(Inflow("x", 0, "a"), Inflow("x", 1, "a", EdgeKind.STAGED)),
+    )
+    return recording, region
+
+
 def scan_with_state_output(heads=2, head_dim=16, state_size=16):
     """SelectiveScan, an operator with two outputs (``y`` and ``final``), into a downstream multiply on ``y``."""
     scan = SelectiveScan(rows=2, heads=heads, head_dim=head_dim, state_size=state_size)
