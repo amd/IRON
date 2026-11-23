@@ -15,6 +15,7 @@ from ml_dtypes import bfloat16
 
 import iron
 from iron.common import Operator, Precision
+from iron.common.declare import Profile
 from iron.common.declare.composition import Edge, Entry, Region
 from iron.common.graph.record import Recording
 from iron.common.image.step import EdgeKind
@@ -48,8 +49,9 @@ class Embedded(iron.Graph):
 class Projected(iron.Graph):
     """``x`` times a weight as a checkpoint stores it, into SiLU: a prompt projection and its activation."""
 
-    def __init__(self, weight: np.ndarray):
+    def __init__(self, weight: np.ndarray, profile: Profile):
         self.weight = iron.weight(weight)
+        self.profile = profile
 
     def body(self, x):
         y = ProjectionGEMM.step(
@@ -83,10 +85,13 @@ def embedded(rows: int = 64, table_rows: int = 1024, row: int = 256) -> Recordin
     )
 
 
-def projected(M: int = 256, K: int = 512, N: int = 512) -> Recording:
-    """Return ``Projected`` recorded for an ``(M, K)`` ``x`` and an ``(N, K)`` weight."""
+def projected(
+    M: int = 256, K: int = 512, N: int = 512, profile: Profile | None = None
+) -> Recording:
+    """Return ``Projected`` recorded for an ``(M, K)`` ``x`` and an ``(N, K)`` weight, under ``profile``."""
     weight = np.random.default_rng(1).standard_normal((N, K)).astype(bfloat16)
-    return Projected(weight).record(x=((M, K), bfloat16))
+    given = Profile() if profile is None else profile
+    return Projected(weight, given).record(x=((M, K), bfloat16))
 
 
 def pair(recording: Recording, output: str, input: str, kind: EdgeKind) -> Entry:
