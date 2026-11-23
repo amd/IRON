@@ -1184,21 +1184,24 @@ def _through_memory_combo(lanes, held, rate, bounded):
 
     The distinguished edge is the producer -> write edge; the write -> read
     dependence (through the shared cache buffer, no edge) is left for the
-    dataflow analysis to derive from the recording. ``lanes`` is realized as
-    a channel-count pair; ``rate`` as the producer's per-transfer tile (a
-    mover's own firing granularity), half as wide so it transfers twice.
+    dataflow analysis to derive from the recording. Producer and consumer
+    compute (SiLU), so an L1 hold has a core to hold on; the cache write and
+    read are Copies, which an L1 hold dissolves into their neighbour's DMA.
+    ``lanes`` is realized as a column-count pair; ``rate`` as the producer's
+    tile, half as wide so it fires twice.
     """
     p_cols, c_cols = lanes
     mult = 2 if rate == "different" else 1
-    producer = Copy(
-        input_buffer_size=_EDGE_SIZE,
-        dtype=np.int32,
-        num_channels=p_cols,
+    producer = SiLU(
+        size=_EDGE_SIZE,
+        num_aie_columns=p_cols,
         tile_size=_EDGE_SIZE // (p_cols * mult),
     )
-    write = Copy(input_buffer_size=_EDGE_SIZE, dtype=np.int32)
-    read = Copy(input_buffer_size=_EDGE_SIZE, dtype=np.int32)
-    consumer = Copy(input_buffer_size=_EDGE_SIZE, dtype=np.int32, num_channels=c_cols)
+    write = Copy(input_buffer_size=_EDGE_SIZE)
+    read = Copy(input_buffer_size=_EDGE_SIZE)
+    consumer = SiLU(
+        size=_EDGE_SIZE, num_aie_columns=c_cols, tile_size=_EDGE_SIZE // c_cols
+    )
     if bounded:
         recording = _through_memory_bounded_recording(producer, write, read, consumer)
     else:
@@ -1221,39 +1224,34 @@ def _through_memory_combo(lanes, held, rate, bounded):
 
 
 def _through_memory_bounded_recording(
-    producer: Copy, write: Copy, read: Copy, consumer: Copy
+    producer: SiLU, write: Copy, read: Copy, consumer: SiLU
 ) -> Recording:
-    """Return ``producer``, ``write``, ``read`` and ``consumer`` wired as ``_through_memory_combo`` does, the cache write bound per call to ``n``."""
+    """Return ``producer``, ``write``, ``read`` and ``consumer`` wired as ``_through_memory_combo`` does, the producer's input bound per call.
+
+    Bound to ``n`` rows of the producer's tile, which carry through the
+    copies to the consumer, reading a row a tile: every edge moves whole
+    tiles each call.
+    """
+    row = producer.tile_size
 
     class _ThroughMemory(iron.Graph):
         def body(self, src, *, n: Scratchpad[np.int32]):
-            pre = Copy.step(
-                src,
-                input_buffer_size=producer.input_buffer_size,
-                dtype=producer.dtype,
-                num_channels=producer.num_channels,
+            pre = SiLU.step(
+                src.reshape(producer.size // row, row)[:n],
+                size=producer.size,
+                num_aie_columns=producer.num_aie_columns,
+                tile_size=row,
             )
-            # The bound sits on the one-channel write, over rows of eight: a
-            # copy split over several channels cannot bound the axis it
-            # splits, and a per-call length counts whole 16-byte units.
-            cache = Copy.step(
-                pre.reshape(write.input_buffer_size // 8, 8)[:n],
-                input_buffer_size=write.input_buffer_size,
-                dtype=write.dtype,
-            )
-            post = Copy.step(
-                cache, input_buffer_size=read.input_buffer_size, dtype=read.dtype
-            )
-            return Copy.step(
+            cache = Copy.step(pre, input_buffer_size=write.input_buffer_size)
+            post = Copy.step(cache, input_buffer_size=read.input_buffer_size)
+            return SiLU.step(
                 post,
-                input_buffer_size=consumer.input_buffer_size,
-                dtype=consumer.dtype,
-                num_channels=consumer.num_channels,
+                size=consumer.size,
+                num_aie_columns=consumer.num_aie_columns,
+                tile_size=row,
             )
 
-    recording = _ThroughMemory().record(
-        src=((producer.input_buffer_size,), producer.dtype)
-    )
+    recording = _ThroughMemory().record(src=(producer.size,))
     return dataclasses.replace(recording, name="combo_through_memory_bounded")
 
 
