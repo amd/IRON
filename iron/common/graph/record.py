@@ -22,7 +22,7 @@ from aie.utils.compile.jit.params import OperatorParam
 
 from ..declare import Operator, Value
 from ..declare.composition import Configuration, Entry, Member, Region, Scope
-from ..declare.operand import concrete
+from ..declare.operand import axis_of, concrete
 from ..declare.operator import graph_recorder
 from ..declare.profile import Profile, Version
 from ..image.packaging import Kind, Plan
@@ -59,6 +59,10 @@ class Step:
     # gathers by them where the table is read, and skips the step that
     # writes the table's words.
     gather: Handle | None = None
+    # A part of a step split by fission (``Recording.fissioned``): the
+    # operator that step ran, and the part's share of its work.
+    whole: Operator | None = None
+    part: tuple[str, int, int] | None = None
 
     def refs(self) -> tuple[BufferRef, ...]:
         """Where each declared buffer of the step is."""
@@ -227,6 +231,10 @@ CALL_SUFFIX = "__call{}"
 CARRY_SUFFIX = "__carry{}"
 # What a step run again (``Recording.recomputed``) writes for its reader ``r``.
 AGAIN_SUFFIX = "__again{}"
+# What part ``k`` of step ``s`` split by fission (``Recording.fissioned``)
+# reads gathered or writes as a partial, and the running sum after it.
+PART_SUFFIX = "__part{}_{}"
+SUM_SUFFIX = "__sum{}_{}"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -335,6 +343,68 @@ def _rematched(
         )
     return dataclasses.replace(
         part, parts=tuple(_rematched(sub, ops) for sub in part.parts)
+    )
+
+
+def _unsplit(
+    part: Configuration | Region | Member,
+) -> tuple[Configuration | Region | Member, list[tuple[int, list[Member]]]]:
+    """Return ``part`` with each run of members splitting one step by fission one member naming the step whole, and each run's index in it and its members.
+
+    A run is sibling members of one class, dims and dimension, each part
+    starting where the one before ends (``Member.part``). An edge or an
+    inflow follows its steps, one between two parts of a run goes, and so do
+    workers and phases: the result is matched, not built.
+    """
+    if isinstance(part, Member):
+        return part, []
+    groups: list[list[Member | Region | Configuration]] = []
+    for sub in part.parts:
+        last = groups[-1][-1] if groups else None
+        if (
+            isinstance(sub, Member)
+            and sub.part is not None
+            and isinstance(last, Member)
+            and last.part is not None
+            and (last.cls, last.dims, last.part[0], last.part[2])
+            == (sub.cls, sub.dims, sub.part[0], sub.part[1])
+        ):
+            groups[-1].append(sub)
+        else:
+            groups.append([sub])
+    to: dict[int, int] = {}
+    runs: list[tuple[int, list[Member]]] = []
+    parts: list[Member | Region | Configuration] = []
+    old = new = 0
+    for group in groups:
+        first = group[0]
+        if isinstance(first, Member) and first.part is not None:
+            to.update((old + k, new) for k in range(len(group)))
+            runs.append((new, list(group)))
+            parts.append(dataclasses.replace(first, part=None))
+            old, new = old + len(group), new + 1
+            continue
+        inner, nested = _unsplit(first)
+        size = len(first.steps())
+        to.update((old + k, new + k) for k in range(size))
+        runs += [(new + at, members) for at, members in nested]
+        parts.append(inner)
+        old, new = old + size, new + len(inner.steps())
+    if isinstance(part, Configuration):
+        return dataclasses.replace(part, parts=tuple(parts)), runs
+    return (
+        Region(
+            tuple(parts),
+            tuple(
+                dataclasses.replace(e, producer=to[e.producer], consumer=to[e.consumer])
+                for e in part.edges
+                if e.producer == e.consumer or to[e.producer] != to[e.consumer]
+            ),
+            tuple(
+                dataclasses.replace(i, consumer=to[i.consumer]) for i in part.inflows
+            ),
+        ),
+        runs,
     )
 
 
@@ -1340,6 +1410,185 @@ class Recording:
             ],
         )
 
+    def fissioned(self, profile: Profile) -> Recording:
+        """Return this recording with each step an entry splits by fission run as its parts.
+
+        A run of an entry's sibling members of one step's shape, each a part
+        of its work along one dimension (``Member.part``), together all of
+        it in order, splits each step its entry matches with the run named
+        whole (``_unsplit``); the first entry naming a step wins. Each part
+        runs the step's operator over its share of the dimension and that
+        share of each buffer the dimension sizes: in place where the share
+        is a contiguous run, else an input gathered by a ``Copy`` into a
+        buffer of its own (``PART_SUFFIX``). Where the dimension sizes no
+        output, a sum, each part writes a partial of its own, in float32
+        where its operator declares an ``output_dtype``, and
+        ``ElementwiseAdd``s sum them in part order (``SUM_SUFFIX``), a
+        ``Convert`` rounding a float32 sum once into the output. A part
+        names the step it is a part of and its share (``Step.whole``,
+        ``Step.part``), which a member naming that part matches. A buffer
+        the parts name only in part is pinned at its whole size.
+
+        Raises:
+            ValueError: A run's parts do not reach its dimension's extent,
+                its operator has no such dimension, a part makes no
+                operator, or a part's share of an output is not a
+                contiguous run.
+            NotImplementedError: A split step gathers, or reads a bound per
+                call, which a part does not take yet.
+        """
+        split: dict[int, list[Member]] = {}
+        for entry in profile.entries():
+            root, runs = _unsplit(entry.root)
+            if not runs:
+                continue
+            for match in self.occurrences(Entry(root, entry.scope)):
+                for at, members in runs:
+                    split.setdefault(match[at], members)
+        if not split:
+            return self
+        # The operators import this module.
+        from ...operators import Convert, Copy, ElementwiseAdd
+
+        steps: list[Step] = []
+        # A buffer the parts name only in part is sized whole.
+        pinned = dict(self.pinned)
+        for s, step in enumerate(self.steps):
+            if s not in split:
+                steps.append(step)
+                continue
+            op = step.op
+            name = type(op).__name__
+            dimension = split[s][0].part[0]
+            if dimension not in op.declaration.params or (
+                op.declaration.params[dimension].tunable
+            ):
+                raise ValueError(
+                    f"{self.name}: step {s} ({name}) has no dimension "
+                    f"{dimension!r} to split"
+                )
+            shares = [m.part[1:] for m in split[s]]
+            extent = vars(op)[dimension]
+            if shares[0][0] != 0 or shares[-1][1] != extent:
+                raise ValueError(
+                    f"{self.name}: step {s} ({name})'s parts cover {dimension} "
+                    f"{shares[0][0]} to {shares[-1][1]} of its {extent}; fission "
+                    f"splits all of it"
+                )
+            if step.gather is not None or any(h.valid for h in step.slots):
+                raise NotImplementedError(
+                    f"{self.name}: splitting step {s} ({name}), which gathers or "
+                    f"reads a bound per call, by fission is not built yet"
+                )
+            summed = not any(
+                axis_of(b.dims, dimension, op) is not None
+                for b in op.buffers
+                if b.drains
+            )
+            partial = (
+                {"output_dtype": np.float32}
+                if summed and "output_dtype" in op.declaration.params
+                else {}
+            )
+            partials: dict[str, list[Handle]] = {}
+            for k, (lo, hi) in enumerate(shares):
+                try:
+                    part = op.replace(**{dimension: hi - lo}, **partial)
+                except ValueError as e:
+                    raise ValueError(
+                        f"{self.name}: step {s}'s part {dimension}[{lo}:{hi}] makes "
+                        f"no {name}: {e}"
+                    ) from e
+                slots: list[Handle] = []
+                for b, made, h in zip(op.buffers, part.buffers, step.slots):
+                    axis = axis_of(b.dims, dimension, op)
+                    if axis is None and b.drains:
+                        fresh = Handle.whole(
+                            made.shape,
+                            made.dtype,
+                            h.ref().root + PART_SUFFIX.format(s, k),
+                            "intermediate",
+                        )
+                        partials.setdefault(b.name, []).append(fresh)
+                        slots.append(fresh)
+                        continue
+                    if axis is None:
+                        slots.append(h)
+                        continue
+                    view = h[(slice(None),) * axis + (slice(lo, hi),)]
+                    if isinstance(view.layout, Dense):
+                        pinned.setdefault(view.name, view.buffer.nbytes)
+                        slots.append(view)
+                        continue
+                    if b.drains:
+                        raise ValueError(
+                            f"{self.name}: step {s} ({name})'s part "
+                            f"{dimension}[{lo}:{hi}] writes {b.name} other than as "
+                            f"a contiguous run, which a part does not write in place"
+                        )
+                    tap = view.layout.tap
+                    gathered = Handle.whole(
+                        view.shape,
+                        view.dtype,
+                        h.ref().root + PART_SUFFIX.format(s, k),
+                        "intermediate",
+                    )
+                    parent = Handle(h.buffer, concrete(tap.tensor_dims, tap), h.dtype)
+                    steps.append(
+                        Step(
+                            Copy(
+                                input_buffer_size=parent.elements,
+                                src=tap,
+                                dtype=view.dtype,
+                            ),
+                            [parent, gathered],
+                            [parent],
+                            [gathered],
+                        )
+                    )
+                    slots.append(gathered)
+                steps.append(
+                    Step(
+                        part,
+                        slots,
+                        [x for x, b in zip(slots, part.buffers) if b.fills],
+                        [x for x, b in zip(slots, part.buffers) if b.drains],
+                        whole=op,
+                        part=(dimension, lo, hi),
+                    )
+                )
+            for b, h in zip(op.buffers, step.slots):
+                if b.name not in partials:
+                    continue
+                running, *rest = partials[b.name]
+                for k, other in enumerate(rest, start=1):
+                    out = (
+                        h
+                        if k == len(rest) and running.dtype == h.dtype
+                        else Handle.whole(
+                            (running.elements,),
+                            running.dtype,
+                            h.ref().root + SUM_SUFFIX.format(s, k),
+                            "intermediate",
+                        )
+                    )
+                    flat = [x.reshape(x.elements) for x in (running, other, out)]
+                    steps.append(
+                        Step(
+                            ElementwiseAdd(size=running.elements, dtype=running.dtype),
+                            flat,
+                            flat[:2],
+                            flat[2:],
+                        )
+                    )
+                    running = out
+                if running is not h:
+                    flat = [x.reshape(x.elements) for x in (running, h)]
+                    steps.append(
+                        Step(Convert(size=running.elements), flat, flat[:1], flat[1:])
+                    )
+        return dataclasses.replace(self, steps=steps, pinned=pinned)
+
     def parts(self, profile: Profile) -> list[tuple[tuple[int, ...], tuple[int, ...]]]:
         """Return each top-level part ``profile``'s entries run here, the parts a schedule's order names: the steps of the match it is a part of, and its own.
 
@@ -1365,7 +1614,8 @@ class Recording:
         """Return this recording as ``profile``'s schedule orders it, each region the composer builds running its steps together.
 
         First each step its schedule recomputes is run again where it is
-        read (``recomputed``). The regions are then the composer's matches
+        read (``recomputed``), and each step an entry splits by fission run
+        as its parts (``fissioned``). The regions are then the composer's matches
         of ``profile``'s region
         entries: each entry's in turn, each but those overlapping one before
         it, those an order can gather (``gatherable``); and the steps of the
@@ -1385,11 +1635,12 @@ class Recording:
                 region's parts, contracted, are a partial order); the
                 schedule runs a part before one whose output it reads, or
                 names a part the entries do not; or ``recomputed`` refuses
-                a step it runs again.
+                a step it runs again, or ``fissioned`` a split.
+            NotImplementedError: ``fissioned`` does not build a split yet.
         """
         schedules = [s for s in profile.schedules() if s.version == self.version]
         again = sorted({s for schedule in schedules for s in schedule.recompute})
-        recording = self.recomputed(again) if again else self
+        recording = (self.recomputed(again) if again else self).fissioned(profile)
         return recording._gathered(
             profile, [pair for schedule in schedules for pair in schedule.order]
         )
@@ -1705,12 +1956,18 @@ class Recording:
             {b.name: ref.root for ref, b in zip(step.refs(), step.op.buffers)}
             for step in self.steps
         ]
+        # A part of a step split by fission is matched by the step it is a
+        # part of, and only by a member naming that part.
+        whole = [step.op if step.whole is None else step.whole for step in self.steps]
         fits = [
             [
                 s
                 for s, step in enumerate(self.steps)
-                if isinstance(step.op, m.cls)
-                and Profile.matches(m.dims, Profile.dims(type(step.op), vars(step.op)))
+                if step.part == m.part
+                and isinstance(whole[s], m.cls)
+                and Profile.matches(
+                    m.dims, Profile.dims(type(whole[s]), vars(whole[s]))
+                )
             ]
             for m in members
         ]

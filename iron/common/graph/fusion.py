@@ -500,7 +500,7 @@ def composed(
             declares no column count (``narrowed``), a runtime plan other than one task
             group, chosen phases a fusion's demands do not meet
             (``compose.phases``, at build), or an entry rooted at a step,
-            with inflows, shared workers, fission, nested regions choosing
+            with inflows, shared workers, nested regions choosing
             phases or a runtime plan (``Region.flattened``), an edge
             across calls held on chip (the carry resident between calls),
             cascades beside staged or DDR edges, a DDR
@@ -573,11 +573,7 @@ def composed(
             root, turns = in_turn(root)
         else:
             turns = ()
-        if (
-            not isinstance(root, Region)
-            or root.inflows
-            or any(m.part is not None for m in root.steps())
-        ):
+        if not isinstance(root, Region) or root.inflows:
             raise NotImplementedError(
                 f"building {entry} is not built yet: the composer builds a "
                 f"region of steps with no inflow"
@@ -842,8 +838,11 @@ def composed(
                             ),
                             *ordered,
                         ),
+                        # A step alone on a worker is a step on its own cores.
                         workers=tuple(
-                            tuple(match[i] for i in group) for group in region.workers
+                            tuple(match[i] for i in group)
+                            for group in region.workers
+                            if len(group) > 1
                         ),
                         phases=chosen,
                         slices=tuple(slices),

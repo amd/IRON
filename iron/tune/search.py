@@ -51,7 +51,7 @@ from ..common.declare.composition import (
     Version,
     refinement,
 )
-from ..common.declare.operand import PastMemtile, Staging
+from ..common.declare.operand import PastMemtile, Staging, axis_of
 from ..common.design import OperatorDesign
 from ..common.graph.carried import CarriedLoop
 from ..common.graph.coded import CodedWeight, encode_all
@@ -298,7 +298,6 @@ _NOT_GENERATED = (
     "a runtime plan's DDR burst lengths and transfer sizes",
     "a configuration's concurrency, partial width, residency, switch and teardown",
     "widths differing between a region's members",
-    "fission",
     "substitution",
     "scopes",
     "variants over several values at once, or by any but a power of two",
@@ -927,6 +926,55 @@ def candidates(
             if entry not in proposed:
                 proposed.append(entry)
                 yield AddEntry(entry, touches)
+        # Fission (#18): each shape's step split in halves run at once, along
+        # a dimension every buffer it sizes leads with (its rows), exact, or
+        # along one no output takes, a contraction's sum, held no worse.
+        for s, step in enumerate(steps):
+            op = step.op
+            if (
+                step.part is not None
+                or step.gather is not None
+                or any(h.valid for h in step.slots)
+            ):
+                continue
+            for name, p in op.declaration.params.items():
+                value = vars(op)[name]
+                if (
+                    p.tunable
+                    or not isinstance(value, int)
+                    or isinstance(value, bool)
+                    or value < 2
+                    or value % 2
+                ):
+                    continue
+                axes = {b.name: axis_of(b.dims, name, op) for b in op.buffers}
+                outputs = [b.name for b in op.buffers if b.drains]
+                rows = all(a in (None, 0) for a in axes.values()) and any(
+                    axes[b] == 0 for b in outputs
+                )
+                summed = (
+                    "output_dtype" in op.declaration.params
+                    and any(a is not None for a in axes.values())
+                    and all(axes[b] is None for b in outputs)
+                )
+                if not rows and not summed:
+                    continue
+                half = value // 2
+                entry = Entry(
+                    Region(
+                        tuple(
+                            dataclasses.replace(members[s], part=(name, lo, lo + half))
+                            for lo in (0, half)
+                        )
+                    )
+                )
+                if entry not in proposed:
+                    proposed.append(entry)
+                    yield AddEntry(
+                        entry,
+                        frozenset(i for i, m in enumerate(members) if m == members[s]),
+                        Refinement.NO_WORSE if summed else Refinement.EXACT,
+                    )
     varied = {n for v in profile.variants() for n in v.values}
     split: set[tuple[Version, str, int]] = set()
     proposed_splits = 0
@@ -1171,8 +1219,9 @@ def fit(
             capacity ``Recording.selected`` does not record, a value bound
             other than at run time, fusion or packing entries, a configuration
             the composer does not build, an entry rooted at a step, scoped
-            to some runs of its shape, splitting a step by
-            fission, a placer setting the build does not take
+            to some runs of its shape, a split by fission
+            ``Recording.fissioned`` does not build, a placer setting the
+            build does not take
             (``BUILT_PLACERS``), a region the composer does not build, and
             what the analysis does not model (``Derivation``).
     """
@@ -1545,13 +1594,6 @@ def fit(
         for index, entry in enumerate(profile.entries()):
             region = entry.root
             turns: tuple[tuple[int, int], ...] = ()
-            if any(m.part is not None for m in region.steps()):
-                matched.add(index)
-                waiting.append(
-                    "a step split by fission (Member.part) is not matched or "
-                    "built yet"
-                )
-                continue
             # A carry across a command's calls is fitted as the one region
             # over them the composer builds (``Recording.spanned``).
             try:
@@ -2102,7 +2144,8 @@ def fit(
                                 ),
                                 *ordered,
                             ],
-                            workers=region.workers,
+                            # A step alone on a worker is a step on its own cores.
+                            workers=tuple(g for g in region.workers if len(g) > 1),
                             phases=region.step_phases(),
                             placer=BUILT_PLACERS[setting],
                             slices=derivation.slices,

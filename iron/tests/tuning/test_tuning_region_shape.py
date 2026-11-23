@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import dataclasses
+
 import pytest
 
 from iron.common.declare.composition import (
@@ -75,25 +77,25 @@ def test_recomputation_round_trips_in_a_schedule(tmp_path, device):
     )
 
 
-@unbuilt
 @pytest.mark.parametrize(
     "parts, refinement, recording",
     [
         (
             (
-                Member(GEMV, dict(M=M, K=M), part=("M", 0, M // 2)),
-                Member(GEMV, dict(M=M, K=M), part=("M", M // 2, M)),
+                dataclasses.replace(member(GEMV(M=M, K=M)), part=("M", 0, M // 2)),
+                dataclasses.replace(member(GEMV(M=M, K=M)), part=("M", M // 2, M)),
             ),
             Refinement.EXACT,
             toys.independent_regions_recording("fission_rows"),
         ),
         (
             (
-                Member(GEMV, dict(M=M, K=M), part=("K", 0, M // 2)),
-                Member(GEMV, dict(M=M, K=M), part=("K", M // 2, M)),
+                dataclasses.replace(member(GEMV(M=M, K=M)), part=("K", 0, M // 2)),
+                dataclasses.replace(member(GEMV(M=M, K=M)), part=("K", M // 2, M)),
             ),
             Refinement.NO_WORSE,
-            toys.gemv_fan_in_recording("fission_reduction", M, M, 2),
+            # Partials over K = 2M: each a GEMV over K = M, split in two.
+            toys.gemv_fan_in_recording("fission_reduction", M, M * 2, 2),
         ),
     ],
     ids=["independent_rows", "reduction"],
@@ -108,7 +110,7 @@ def test_fission_round_trips_as_an_entry(
     profile.save(tmp_path / "profile.json")
     calls = [Timed(recording)]
     assert any(
-        entry in edit.apply(Profile()).entries()
+        entry in edit.apply(Profile()).entries() and edit.refinement is refinement
         for edit in candidates(calls, Profile(), device)
     )
 
@@ -229,7 +231,22 @@ def test_a_scheduled_order_of_independent_regions_is_bit_identical(device):
     assert result.ok, result.why
 
 
-@unbuilt
+@pytest.mark.supported_devices("npu1", "npu2")
+def test_fission_of_independent_rows_is_bit_identical(device):
+    """Each GEMV's rows split in halves run at once, each half its share of A and C in place: bit-identical to the GEMVs whole."""
+    region = Region(
+        tuple(
+            dataclasses.replace(member(GEMV(M=M, K=M)), part=("M", lo, lo + M // 2))
+            for lo in (0, M // 2)
+        )
+    )
+    recording = toys.independent_regions_recording("fission_rows_check")
+    profile, base = Profile(), Profile()
+    profile.add_entry(Entry(root=region))
+    result = check(profile, base, [Timed(recording)], device, Refinement.EXACT)
+    assert result.ok, result.why
+
+
 @pytest.mark.supported_devices("npu1", "npu2")
 def test_fission_of_a_reduction_is_no_worse(device):
     region = Region(
