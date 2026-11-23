@@ -480,7 +480,9 @@ def composed(
     held in DDR is the recording's own carry of the buffer it names, read by
     the next call from host memory, so it adds nothing to the fusion. A
     region nesting regions runs as the one region of its steps
-    (``Region.flattened``), in recorded order.
+    (``Region.flattened``), in recorded order. An inflow's buffer is read
+    once, by its first reader, and each other reader takes that stream on
+    chip (``Region.shared_reads``, ``Fusion.inflows``).
 
     A configuration of steps gives each its member's tunables; which
     designs it loads together is the packing's (``packing.configured``). The
@@ -500,7 +502,8 @@ def composed(
             declares no column count (``narrowed``), a runtime plan other than one task
             group, chosen phases a fusion's demands do not meet
             (``compose.phases``, at build), or an entry rooted at a step,
-            with inflows, shared workers, nested regions choosing
+            with an inflow other than a stream at its least depth, shared
+            workers, nested regions choosing
             phases or a runtime plan (``Region.flattened``), an edge
             across calls held on chip (the carry resident between calls),
             cascades beside staged or DDR edges, a DDR
@@ -573,10 +576,10 @@ def composed(
             root, turns = in_turn(root)
         else:
             turns = ()
-        if not isinstance(root, Region) or root.inflows:
+        if not isinstance(root, Region):
             raise NotImplementedError(
                 f"building {entry} is not built yet: the composer builds a "
-                f"region of steps with no inflow"
+                f"region of steps"
             )
         # Several calls a command carry from one to the next within it, as one
         # region over the command's calls; one call a command, a carry held
@@ -636,6 +639,13 @@ def composed(
             raise NotImplementedError(
                 f"building {entry} is not built yet: a DDR edge's chosen depth"
             )
+        if any(
+            i.kind is not EdgeKind.STREAM or i.depth is not None for i in flat.inflows
+        ):
+            raise NotImplementedError(
+                f"building {entry} is not built yet: an inflow other than a "
+                f"stream at its least depth"
+            )
         carried = set(recording.feedback) | {
             h.ref().root for _, h in recording.states.values()
         }
@@ -655,6 +665,10 @@ def composed(
             ]
             given = region.step_tunables()
             chosen = region.step_phases()
+            inflows = tuple(
+                (match[first], into, match[reader], input)
+                for first, into, reader, input in region.shared_reads()
+            )
             if len(match) > 1 and match != tuple(range(match[0], match[-1] + 1)):
                 raise NotImplementedError(
                     f"building a region of steps {match}, which are not "
@@ -846,6 +860,7 @@ def composed(
                         ),
                         phases=chosen,
                         slices=tuple(slices),
+                        inflows=inflows,
                     )
                 )
                 taken.update(match)

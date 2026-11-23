@@ -32,6 +32,7 @@ from iron.tests.support.toys_edges import (
     fan_out_norm_qkv,
     member,
     scan_with_state_output,
+    shared_input_read_once,
     shared_input_two_reads,
     skip_edge,
     wide_mlp_window,
@@ -56,6 +57,7 @@ WINDOWS = {
     "fan_in": fan_in_gate_up_mul,
     "fan_out": fan_out_norm_qkv,
     "shared_input_two_reads": shared_input_two_reads,
+    "shared_input_read_once": shared_input_read_once,
     "several_outputs": scan_with_state_output,
     "outside_reader_and_final_output": _outside_reader_window,
 }

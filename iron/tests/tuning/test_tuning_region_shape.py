@@ -12,6 +12,7 @@ import pytest
 from iron.common.declare.composition import (
     Edge,
     Entry,
+    Inflow,
     Member,
     Refinement,
     Region,
@@ -168,6 +169,19 @@ def test_a_reordered_region_is_bit_identical_to_the_recorded_order(device):
     recording = toys.qkv_among_rope_recording("qkv_b")
     profile, base = Profile(), Profile()
     profile.add_entry(Entry(root=_qkv_region()))
+    result = check(profile, base, [Timed(recording)], device, Refinement.EXACT)
+    assert result.ok, result.why
+
+
+@pytest.mark.supported_devices("npu1", "npu2")
+def test_qkv_reading_x_once_is_bit_identical(device):
+    """``{Q, K, V}`` run at once reading ``x`` once, its stream fed on chip to each (inflows): bit-identical to the recorded order."""
+    recording = toys.qkv_among_rope_recording("qkv_read_once")
+    region = dataclasses.replace(
+        _qkv_region(), inflows=tuple(Inflow("x", k, "B") for k in range(3))
+    )
+    profile, base = Profile(), Profile()
+    profile.add_entry(Entry(root=region))
     result = check(profile, base, [Timed(recording)], device, Refinement.EXACT)
     assert result.ok, result.why
 

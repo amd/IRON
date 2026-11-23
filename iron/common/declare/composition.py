@@ -189,15 +189,23 @@ class Region:
         an input rides another's from the host, which an input fed on chip
         does not carry. So a stream or staged edge into a step sets each such
         tunable of its inputs so: the fed input's own, and its riders' (a fed
-        A streams GEMV's B as a fed B does). A tunable the member names stays
-        as it names it.
+        A streams GEMV's B as a fed B does). So does an inflow into each step
+        reading its buffer, the host's fill as its readers on chip. A tunable
+        the member names stays as it names it.
         """
         steps = self.steps()
         tunables = [dict(m.tunables or {}) for m in steps]
-        for e in self.edges:
-            if e.kind not in (EdgeKind.STREAM, EdgeKind.STAGED) or e.across_calls:
-                continue
-            declaration = steps[e.consumer].cls.declaration
+        fed = [
+            e.consumer
+            for e in self.edges
+            if e.kind in (EdgeKind.STREAM, EdgeKind.STAGED) and not e.across_calls
+        ] + [
+            i.consumer
+            for i in self.inflows
+            if i.kind in (EdgeKind.STREAM, EdgeKind.STAGED)
+        ]
+        for consumer in fed:
+            declaration = steps[consumer].cls.declaration
             for operand in declaration.operands:
                 dims = operand.obj_dims
                 if (
@@ -214,8 +222,22 @@ class Region:
                     flag in declaration.tunables
                     and (shape.when_false is None) == streams
                 ):
-                    tunables[e.consumer].setdefault(flag, streams)
+                    tunables[consumer].setdefault(flag, streams)
         return tuple(tunables)
+
+    def shared_reads(self) -> tuple[tuple[int, str, int, str], ...]:
+        """Return each inflow's step but its buffer's first, read from the first's host fill: ``(first, input, step, input)``.
+
+        Its steps in recorded order, as a match and ``flattened`` place them.
+        """
+        readers: dict[str, list[Inflow]] = {}
+        for inflow in self.inflows:
+            readers.setdefault(inflow.buffer, []).append(inflow)
+        pairs: list[tuple[int, str, int, str]] = []
+        for group in readers.values():
+            first, *rest = sorted(group, key=lambda i: i.consumer)
+            pairs += [(first.consumer, first.input, i.consumer, i.input) for i in rest]
+        return tuple(pairs)
 
     def deepened(self, index: int, depth: int | None) -> Region:
         """Return this region with edge ``index`` held ``depth`` objects deep; None, the analysis's minimum."""

@@ -330,9 +330,11 @@ def fused_configuration(
     # A member's buffers on-chip edges carry stay circuits: fed inputs, and
     # outputs read on-chip whose drain the host does not keep. A restage held
     # in L1 joins its pieces out of order over packets instead.
-    on_chip = {(e.consumer, e.input) for e in fusion.edges} | {
-        (p, output) for (p, output) in first_reader if (p, output) not in kept
-    }
+    on_chip = (
+        {(e.consumer, e.input) for e in fusion.edges}
+        | {(p, output) for (p, output) in first_reader if (p, output) not in kept}
+        | {(reader, input) for _, _, reader, input in fusion.inflows}
+    )
     # A stream within one worker group whose producer joins its cores' fifos
     # in a memtile: its consumer's kernel is spliced into those cores.
     joined_in = {
@@ -430,6 +432,12 @@ def fused_configuration(
                     )
                 held.append(e.input)
             fed[e.input] = sliced.get((j, e.input), source)
+        # An inflow's reader reads the stream the host fills its source's input with.
+        for source_step, source_input, reader, input in fusion.inflows:
+            if reader == j:
+                fed[input] = next(
+                    b for b in arrays[source_step].op.buffers if b.name == source_input
+                )
         arrays[j] = BuiltArray(
             design,
             words,

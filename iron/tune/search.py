@@ -41,6 +41,7 @@ from ..common.declare.composition import (
     Configuration,
     Entry,
     Hold,
+    Inflow,
     Member,
     Refinement,
     Region,
@@ -294,7 +295,6 @@ NO_WORSE_QUANTILE = 0.999
 
 # What candidates does not propose yet, named where it stops.
 _NOT_GENERATED = (
-    "inflows",
     "a runtime plan's DDR burst lengths and transfer sizes",
     "a configuration's concurrency, partial width, residency, switch and teardown",
     "widths differing between a region's members",
@@ -975,6 +975,62 @@ def candidates(
                         frozenset(i for i, m in enumerate(members) if m == members[s]),
                         Refinement.NO_WORSE if summed else Refinement.EXACT,
                     )
+        # Inflows: each buffer two or more steps read whole through one
+        # input each, those no path joins and whose lanes there meet as they
+        # are, as many as the array has cores, as one region run at once that
+        # reads the buffer once (``Region.shared_reads``).
+        for root, reading in readers.items():
+            through: dict[int, tuple[str, tuple]] = {}
+            for s in dict.fromkeys(r for r in reading if r >= 0):
+                named = [
+                    (b.name, ref)
+                    for b, ref in zip(steps[s].op.buffers, steps[s].refs())
+                    if b.fills and ref.root == root
+                ]
+                if len(named) != 1 or named[0][1].nbytes is not None:
+                    continue
+                (name, _), member = named[0], members[s]
+                lone = Region((member,), inflows=(Inflow(root, 0, name),))
+                with set_current_device(device):
+                    op = steps[s].op._with_tunables(**lone.step_tunables()[0])
+                    (b,) = [
+                        b
+                        for b in OperatorDesign(op.resolved(device)).op.buffers
+                        if b.name == name
+                    ]
+                    if not b.streamed:
+                        continue
+                    through[s] = (
+                        name,
+                        (
+                            b.lanes,
+                            b.obj_type,
+                            tuple(str(tap) for _, tap, _, _ in b.transfers()),
+                        ),
+                    )
+            together: list[int] = []
+            for s in through:
+                if together and (
+                    len(together) == cores
+                    or s - together[0] >= cores
+                    or through[s][1] != through[together[0]][1]
+                    or any(s in reach[t] for t in together)
+                ):
+                    continue
+                together.append(s)
+            if len(together) < 2 or not recording.gatherable(together):
+                continue
+            entry = Entry(
+                Region(
+                    tuple(members[s] for s in together),
+                    inflows=tuple(
+                        Inflow(root, k, through[s][0]) for k, s in enumerate(together)
+                    ),
+                )
+            )
+            if entry not in proposed:
+                proposed.append(entry)
+                yield AddEntry(entry, frozenset(together))
     varied = {n for v in profile.variants() for n in v.values}
     split: set[tuple[Version, str, int]] = set()
     proposed_splits = 0
@@ -1805,6 +1861,20 @@ def fit(
                         f"cores of {device.resolve()}'s {cascade_cols} columns and "
                         f"{cascade_rows} rows",
                     )
+            # Readers of one host stream advance together; the analysis takes
+            # each as its own stream, sound only where no path joins them.
+            joined = [
+                (found[0][first], found[0][reader])
+                for first, _, reader, _ in region.shared_reads()
+                if found[0][reader] in _reached([found[0][first]], after)
+            ]
+            if joined:
+                waiting.append(
+                    f"steps {joined[0]} read one buffer once and a path joins them: "
+                    f"the dataflow analysis of readers of one host stream waiting "
+                    f"on each other is not modelled yet"
+                )
+                continue
             if not looked:
                 ceiling, looked = Ceiling.stored(device.name), True
             try:
@@ -2073,12 +2143,6 @@ def fit(
                         f"({made} elements and {taken}) is not built yet: {why}"
                     )
             kinds = {e.kind for e in region.edges if not e.across_calls}
-            unplaceable += [
-                f"placing a region with {what} is not built yet: the composer "
-                f"does not build it"
-                for what, named in (("inflows", region.inflows),)
-                if named
-            ]
             if "sequential" not in placements:
                 unplaceable.append(
                     "placing with anything but the sequential placer is not built yet"
@@ -2113,7 +2177,7 @@ def fit(
                                     else FusionKind.STREAM
                                 )
                                 if kinds or ordered
-                                else None
+                                else FusionKind.PACK if region.inflows else None
                             ),
                             # A carry across calls is filled and drained
                             # around the call, as the composer builds it.
@@ -2149,6 +2213,7 @@ def fit(
                             phases=region.step_phases(),
                             placer=BUILT_PLACERS[setting],
                             slices=derivation.slices,
+                            inflows=region.shared_reads(),
                         )
                         if refused is None:
                             break

@@ -18,7 +18,7 @@ from ml_dtypes import bfloat16
 import iron
 from iron import Precision, Scratchpad
 from iron.common.declare import Profile
-from iron.common.declare.composition import Hold, Member, Region
+from iron.common.declare.composition import Hold, Inflow, Member, Region
 from iron.common.graph.record import Recording
 from iron.common.image.step import BufferRef, Edge, EdgeKind, HandOff
 from iron.operators.copy import Copy
@@ -224,6 +224,13 @@ def shared_input_two_reads(size=256):
     )
     region = Region((member(add1), member(add2)), ())
     return recording, region
+
+
+def shared_input_read_once(size=256):
+    """``shared_input_two_reads``' outside input read once, its stream fed on chip to both members (``Inflow``)."""
+    recording, region = shared_input_two_reads(size)
+    inflows = (Inflow("x", 0, "a"), Inflow("x", 1, "a"))
+    return recording, dataclasses.replace(region, inflows=inflows)
 
 
 def scan_with_state_output(heads=2, head_dim=16, state_size=16):

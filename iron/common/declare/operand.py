@@ -416,9 +416,11 @@ class Operand:
         staged: bool = False,
         held: bool = False,
     ) -> None:
-        """Take this input's stream on-chip from ``source``, another operator's output or one fifo (a lane source).
+        """Take this input's stream on-chip from ``source``, another operator's output or input, or one fifo (a lane source).
 
-        Neither is a host transfer; several inputs may each be fed one source.
+        Neither is a host transfer, but an input source's own fill: another
+        input reads the stream the host fills it with (an inflow). Several
+        inputs may each be fed one source.
         A lane source feeds a one-lane input its objects as they come: whose
         elements they are is the composition's, which made the fifo.
 
@@ -434,7 +436,7 @@ class Operand:
 
         Raises:
             ValueError: This is not a streamed input, ``source`` not a bound
-                output, this is a held (``replicate``) input, ``source`` is
+                output or streamed input, this is a held (``replicate``) input, ``source`` is
                 pinned rather than streamed, a lane source feeds more than
                 one lane or objects of another type, or, unless ``staged``
                 or ``held`` and ``Staging`` takes them, their lanes or objects differ or
@@ -443,10 +445,16 @@ class Operand:
             NotImplementedError: Held in L1, what ``Staging`` does not hold
                 on cores (``Staging.held_fifos``).
         """
-        drains = source.drains if isinstance(source, Operand) else True
+        # Another streamed input: the stream the host fills it with (an inflow).
+        drains = (
+            source.drains or (source.fills and source.streamed)
+            if isinstance(source, Operand)
+            else True
+        )
         if not (self.streamed and self.fills) or not drains:
             raise ValueError(
-                f"{self.name} can be fed only as a streamed input, from an output"
+                f"{self.name} can be fed only as a streamed input, from an output "
+                f"or another streamed input"
             )
         if self.replicate:
             raise ValueError(
@@ -591,10 +599,17 @@ class Operand:
         it is: a composition's chosen depth, which the dataflow analysis has held
         free of that deadlock.
 
+        An input's lane is read by its own cores already: another reader
+        (an inflow's) takes a new end of the lane's fifo, ``depth`` deep,
+        else the fifo's own: the two read one host stream, neither waiting on
+        what the other computes.
+
         Raises:
             ValueError: The lane has a reader already and its build bound the
                 lane without ``fifos()``, so it has no fifo to add one to.
         """
+        if not self.drains and self.lane_fifos:
+            return self.lane_fifos[lane].cons(depth)
         if lane not in self.read_lanes:
             self.read_lanes.add(lane)
             return self.handles[lane]
@@ -618,8 +633,10 @@ class Operand:
             return True
         if (self.splices and self.join is not None) or self.into is not None:
             return True
+        # An input feeding another (an inflow) is still filled by the host.
         return self.fed_from is not None or (
-            (bool(self.feeds) or self.cascade is not None) and not self.keeps_host
+            (self.drains and bool(self.feeds) or self.cascade is not None)
+            and not self.keeps_host
         )
 
     def pin(self, endpoints: list[DmaEndpoint]) -> None:
