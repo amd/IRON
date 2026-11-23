@@ -45,6 +45,7 @@ from ml_dtypes import bfloat16
 from iron.common import Built, Operator, Precision, Rtp, Unresolvable
 from iron.common.declare import Operand
 from iron.common.declare.operator import LaneTransfers
+from iron.common.testing import Case, Testing
 from iron.operators.flm.gemm.design import (
     A_DEPTH,
     B_MAX_SLOTS,
@@ -153,6 +154,35 @@ class ProjectionGEMM(Operator):
     wherever ``iron.operators.GEMM`` doesn't apply (a weight operand,
     MEDIUM/HIGH, two or more rows).
     """
+
+    # B as stored, as iron.functional.linear runs it; test.py covers the rest.
+    test = Testing(
+        [
+            Case(
+                dict(
+                    M=256,
+                    K=512,
+                    N=512,
+                    b_col_maj=True,
+                    epilogue_modes=(Epilogue.NONE,),
+                    precision=Precision.MEDIUM,
+                ),
+                id="b_col_maj",
+            ),
+            Case(
+                dict(
+                    M=256,
+                    K=512,
+                    N=576,
+                    b_col_maj=True,
+                    epilogue_modes=(Epilogue.NONE,),
+                    precision=Precision.MEDIUM,
+                ),
+                id="trailing_column_block",
+            ),
+        ],
+        draw=lambda op: dict(normal=(op.A,)),
+    )
 
     M: int = param()
     K: int = param()
