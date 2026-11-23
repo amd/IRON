@@ -100,16 +100,19 @@ def _axpy_region() -> Region:
     )
 
 
-@unbuilt
 def test_the_decode_graph_round_trips_as_an_entry_and_is_proposed(tmp_path, device):
-    region = _decode_region()
-    entry = Entry(root=region)
+    qk, softmax, pv = toys.decode_attention_ops(KV_LEN, HEAD_DIM, ROWS)
+    entry = Entry(
+        root=Region(
+            parts=tuple(member(op) for op in (qk, softmax, pv)),
+            edges=_decode_region().edges,
+        )
+    )
     profile = Profile()
     profile.add_entry(entry)
     profile.save(tmp_path / "profile.json")
     loaded = Profile.load(tmp_path / "profile.json")
     assert loaded.entries() == profile.entries()
-    qk, softmax, pv = toys.decode_attention_ops(KV_LEN, HEAD_DIM, ROWS)
     recording = toys.decode_attention_recording("decode", qk, softmax, pv)
     calls = [Timed(recording)]
     assert any(
@@ -118,16 +121,19 @@ def test_the_decode_graph_round_trips_as_an_entry_and_is_proposed(tmp_path, devi
     )
 
 
-@unbuilt
 def test_the_prefill_graph_round_trips_as_an_entry_and_is_proposed(tmp_path, device):
-    region = _prefill_region()
-    entry = Entry(root=region)
+    qk, add_mask, softmax, pv = toys.prefill_attention_ops(SEQ, KV_LEN, HEAD_DIM)
+    entry = Entry(
+        root=Region(
+            parts=tuple(member(op) for op in (qk, add_mask, softmax, pv)),
+            edges=_prefill_region().edges,
+        )
+    )
     profile = Profile()
     profile.add_entry(entry)
     profile.save(tmp_path / "profile.json")
     loaded = Profile.load(tmp_path / "profile.json")
     assert loaded.entries() == profile.entries()
-    qk, add_mask, softmax, pv = toys.prefill_attention_ops(SEQ, KV_LEN, HEAD_DIM)
     recording = toys.prefill_attention_recording("prefill", qk, add_mask, softmax, pv)
     calls = [Timed(recording)]
     assert any(
@@ -136,16 +142,16 @@ def test_the_prefill_graph_round_trips_as_an_entry_and_is_proposed(tmp_path, dev
     )
 
 
-@unbuilt
 def test_the_axpy_graph_round_trips_as_an_entry_and_is_proposed(tmp_path, device):
-    region = _axpy_region()
-    entry = Entry(root=region)
+    mul, add = toys.axpy_ops()
+    entry = Entry(
+        root=Region(parts=(member(mul), member(add)), edges=_axpy_region().edges)
+    )
     profile = Profile()
     profile.add_entry(entry)
     profile.save(tmp_path / "profile.json")
     loaded = Profile.load(tmp_path / "profile.json")
     assert loaded.entries() == profile.entries()
-    mul, add = toys.axpy_ops()
     recording = toys.axpy_recording("axpy", mul, add)
     calls = [Timed(recording)]
     assert any(
@@ -154,18 +160,16 @@ def test_the_axpy_graph_round_trips_as_an_entry_and_is_proposed(tmp_path, device
     )
 
 
-@unbuilt
 def test_every_known_mha_mapping_composes_as_the_graph(device):
     """Replaces ``tests/applications/test_attention_shapes.py``: every known mapping composes, decode and prefill."""
-    decode_entry = Entry(
-        root=_decode_region(
-            LLAMA1B_DECODE["kv_len"],
-            LLAMA1B_DECODE["head_dim"],
-            LLAMA1B_DECODE["heads"],
-        )
-    )
     qk, softmax, pv = toys.decode_attention_ops(
         LLAMA1B_DECODE["kv_len"], LLAMA1B_DECODE["head_dim"], LLAMA1B_DECODE["heads"]
+    )
+    decode_entry = Entry(
+        root=Region(
+            parts=tuple(member(op) for op in (qk, softmax, pv)),
+            edges=_decode_region().edges,
+        )
     )
     decode_recording = toys.decode_attention_recording(
         "llama1b_decode", qk, softmax, pv
@@ -175,15 +179,14 @@ def test_every_known_mha_mapping_composes_as_the_graph(device):
         for edit in candidates([Timed(decode_recording)], Profile(), device)
     )
 
-    prefill_entry = Entry(
-        root=_prefill_region(
-            LLAMA1B_PREFILL["seq"],
-            LLAMA1B_PREFILL["kv_len"],
-            LLAMA1B_PREFILL["head_dim"],
-        )
-    )
     qk, add_mask, softmax, pv = toys.prefill_attention_ops(
         LLAMA1B_PREFILL["seq"], LLAMA1B_PREFILL["kv_len"], LLAMA1B_PREFILL["head_dim"]
+    )
+    prefill_entry = Entry(
+        root=Region(
+            parts=tuple(member(op) for op in (qk, add_mask, softmax, pv)),
+            edges=_prefill_region().edges,
+        )
     )
     prefill_recording = toys.prefill_attention_recording(
         "llama1b_prefill", qk, add_mask, softmax, pv

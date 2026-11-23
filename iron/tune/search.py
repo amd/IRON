@@ -34,7 +34,7 @@ from aie.iron import Worker
 from aie.iron.dataflow.objectfifo import ObjectFifo, ObjectFifoHandle
 from aie.iron.device import Device
 from aie.utils import bfp, set_current_device
-from aie.utils.compile.jit.params import OperatorParam
+from aie.utils.compile.jit.params import OperatorParam, Select
 
 from ..common.declare import Profile
 from ..common.declare.composition import (
@@ -566,9 +566,27 @@ def candidates(
                     break
                 edges: list[Edge] = []
                 for c in range(lo, hi + 1):
+                    declared = type(steps[c].op).declaration
                     for sink, read in zip(steps[c].op.buffers, steps[c].refs()):
                         made = writers.get(read.root, [])
-                        if not sink.fills or not sink.streamed or len(made) != 1:
+                        # An input streamed only under a tunable flag (GEMV's
+                        # feed_b) streams where an edge feeds it
+                        # (``Region.step_tunables``).
+                        flagged = any(
+                            o.name == sink.name
+                            and o.obj_dims is not None
+                            and len(o.obj_dims) == 1
+                            and isinstance(o.obj_dims[0], Select)
+                            and o.obj_dims[0].flag.name in declared.tunables
+                            and o.obj_dims[0].when_true is not None
+                            and o.obj_dims[0].when_false is None
+                            for o in declared.operands
+                        )
+                        if (
+                            not sink.fills
+                            or not (sink.streamed or flagged)
+                            or len(made) != 1
+                        ):
                             continue
                         p = made[0]
                         # State a step of the window writes is carried: read
