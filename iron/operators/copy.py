@@ -74,6 +74,24 @@ class Gather(Operator):
     ``pad_bytes`` instead, a descriptor's minimum 16-byte unit.
     """
 
+    test = Testing(
+        [
+            Case(dict(rows=64, table_rows=1024, row=256), id="four_pairs"),
+            Case(dict(rows=15, table_rows=1024, row=256), id="short_last_batch"),
+            Case(
+                dict(rows=16, table_rows=64, row=64, dtype=np.float32),
+                id="float32",
+                lower=True,
+            ),
+            # A table no larger than the rows, so its bytes are the ones moved.
+            Case(
+                dict(rows=2048, table_rows=2048, row=2048),
+                id="bench_prompt_chunk",
+                bench=True,
+            ),
+        ]
+    )
+
     chain: ClassVar[int] = 8
     # Measured: a fifth pair of shims would gain little over four.
     max_feeds: ClassVar[int] = 4
@@ -397,6 +415,28 @@ class Gather(Operator):
                 ids, addresses["table"], values.get("valid_rows")
             )
         }
+
+    def reference(self, table, control):
+        """Return the rows of ``table`` that ``control`` names, read with the table at address 0.
+
+        As ``addressed_inputs`` writes them at address 0.
+
+        Raises:
+            ValueError: An address is not a row of the table at address 0.
+        """
+        _, slots = self.template
+        words = np.asarray(control).astype(np.uint64)
+        at = (words[slots] | (words[slots + 2] << np.uint64(32))) - np.uint64(APERTURE)
+        rows, apart = np.divmod(at, np.uint64(self.row * np.dtype(self.dtype).itemsize))
+        if apart.any() or (rows >= self.table_rows).any():
+            raise ValueError(
+                f"Gather: control names addresses off the rows of a table at "
+                f"address 0, as addressed_inputs writes them there: "
+                f"{at[(apart != 0) | (rows >= self.table_rows)][:4]}"
+            )
+        return np.asarray(table).reshape(self.table_rows, self.row)[
+            rows.astype(np.int64)
+        ]
 
     def tolerance(self) -> Tolerance:
         return Tolerance.exact()
