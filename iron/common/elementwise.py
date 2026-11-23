@@ -666,10 +666,6 @@ class Elementwise(Finishing):
         """Return the ``ExternalFunction`` each core calls over one line."""
         raise NotImplementedError(f"{type(self).__qualname__} declares no kernel()")
 
-    def scalars(self) -> tuple:
-        """Return the kernel's scalar arguments its contract leaves unbound, in order."""
-        return ()
-
     def held_segments(self) -> int:
         """Return the lines each held input is cut into.
 

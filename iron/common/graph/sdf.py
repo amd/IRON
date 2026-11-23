@@ -40,7 +40,6 @@ from ..declare import Operator
 from ..declare.composition import Entry, Region
 from ..declare.profile import Profile
 from ..design import BuiltArray, OperatorDesign, configuration
-from ..elementwise import Elementwise
 from ..image import compose
 from ..image.compose import Spliced, cascade_cores, splice
 from ..image.step import BufferRef, Edge, EdgeKind, HandOff
@@ -1529,7 +1528,7 @@ class Derivation:
         solved = self._all_trips()
         actor_of: dict[int, int] = {}
         for i, (array, recorded) in enumerate(self.recorded):
-            given = array.op.scalars() if isinstance(array.op, Elementwise) else ()
+            given = array.op.scalars()
             for k, core in enumerate(recorded.cores):
                 trips = solved[id(core)]
                 actor_of[id(core.owner)] = len(programs)

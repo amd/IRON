@@ -201,6 +201,10 @@ class SelectiveScan(Operator):
         frame += dev.default_core_stack_bytes
         return 2 * (self.width + self.heads) + block + 4 * rows * SLICE + frame
 
+    def scalars(self) -> tuple:
+        """Return the scan's ``valid`` at a whole block, its rows: each block of a whole call's, which its core computes per block at run time."""
+        return (self.block // SLICE,)
+
     def kernel(self, rows: int):
         return kernels.ssm.selective_scan(
             rows=rows,
