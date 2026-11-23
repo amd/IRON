@@ -340,7 +340,11 @@ def test_a_fan_in_consumer_on_its_producer_s_core_rides_its_input_and_is_bit_ide
 
 @pytest.mark.supported_devices("npu1", "npu2")
 def test_a_consumer_on_a_repeating_gemv_s_cores_is_bit_identical(device):
-    """GEMV's ``repeat`` re-reads one matrix of A for each batch it serves, in batch order, so its lanes write C as a batched GEMV's do: a consumer on its cores is bit-identical to the two steps apart."""
+    """A consumer on a GEMV's cores under ``repeat`` is bit-identical to the two steps apart.
+
+    ``repeat`` re-reads one matrix of A for each batch it serves, in batch
+    order, so GEMV's lanes write C as a batched GEMV's do.
+    """
     region = _joined_region(
         Member(GEMV, dict(M=2048, K=2048, repeat=2)),
         Member(ElementwiseAdd, dict(size=2 * 2048)),
