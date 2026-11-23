@@ -280,11 +280,6 @@ class GEMV(Finishing):
                     "channels, leaving none for a finish step's other input "
                     "that does not ride A's"
                 )
-            if self.repeat > 1:
-                raise ValueError(
-                    f"GEMV: repeat ({self.repeat}) computes its batches out of "
-                    f"order, which a finish step's input does not follow"
-                )
 
     def _validate_coded(self):
         if self.K % 64:
@@ -449,9 +444,8 @@ class GEMV(Finishing):
         )
 
     def fold(self, consumer, at: int):
-        # repeat computes its batches out of order, which a finish input does
-        # not follow; finish steps run on bf16 tiles.
-        if self.repeat > 1 or np.dtype(self.output_dtype) == np.dtype(np.float32):
+        # Finish steps run on bf16 tiles.
+        if np.dtype(self.output_dtype) == np.dtype(np.float32):
             return None
         return super().fold(consumer, at)
 
