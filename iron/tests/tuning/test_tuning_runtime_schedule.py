@@ -13,6 +13,7 @@ from iron.common.declare.composition import (
 )
 from iron.common.declare.composition import (
     Entry,
+    Hold,
     Member,
     Refinement,
     Region,
@@ -21,7 +22,7 @@ from iron.common.declare.composition import (
 )
 from iron.common.declare.profile import Profile
 from iron.common.image.step import EdgeKind
-from iron.tests.support import toys_schedule
+from iron.tests.support import toys_dataflow, toys_schedule
 from iron.tests.support.fusable import gemv_silu_mul, gemv_silu_mul_recording
 from iron.tests.support.toys_edges import member
 from iron.tests.support.tuning import planned_by_candidates, unbuilt
@@ -176,6 +177,24 @@ def test_phase_boundaries_round_trip_and_are_proposed(tmp_path, device):
     assert planned_by_candidates(region, [Timed(recording)], device).entries() == [
         entry
     ]
+
+
+@pytest.mark.parametrize("ddr_first", [True, False])
+def test_an_edge_through_host_memory_is_a_phase_boundary_where_phases_are_chosen(
+    ddr_first,
+):
+    """``add -> SiLU`` through host memory, ``SiLU -> mul`` held a phase later, either first: the SiLU a phase after the add, the multiply after it.
+
+    The SiLU reads in host memory what the add wrote, which the composer
+    runs a phase later; chosen phases putting it in the add's it does not
+    build.
+    """
+    add, silu, mul = toys_dataflow.add_silu_mul()
+    region = toys_dataflow.add_silu_mul_region(add, silu, mul)
+    holds = [(0, Hold.DDR), (1, Hold.LATER_PHASE)]
+    for index, place in holds if ddr_first else holds[::-1]:
+        region = region.held(index, place)
+    assert region.phases == (1, 2)
 
 
 @pytest.mark.supported_devices("npu1", "npu2")

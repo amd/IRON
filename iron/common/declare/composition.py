@@ -283,8 +283,11 @@ class Region:
         cascade edge. ``LATER_PHASE``
         runs its consumer a phase after its producer, and every step
         downstream of it later with it: a step's phase is the largest of its
-        producers', one more across each edge held a phase later. ``MEMORY`` drops the edge (and its phase), so the
-        edges after it move down one index.
+        producers', one more across each edge held a phase later or through
+        host memory, whose reader waits on its writer's whole call (held
+        ``DDR`` where phases are chosen, the phases are taken again so).
+        ``MEMORY`` drops the edge (and its phase), so the edges after it move
+        down one index.
         """
         if place is Hold.MEMORY:
             return replace(
@@ -319,7 +322,7 @@ class Region:
                     apart.append(group)
             workers = tuple(sorted([*apart, tuple(sorted(joined))]))
         phases = self.phases
-        if place is Hold.LATER_PHASE:
+        if place is Hold.LATER_PHASE or (phases is not None and place is Hold.DDR):
             old = {e.consumer: p for e, p in zip(self.edges, self.phases or ())}
             # Each edge whose consumer runs a phase after its producer stays a
             # boundary as phases move; a self-loop's later read is its step's
@@ -329,7 +332,12 @@ class Region:
                 for i, (e, p) in enumerate(zip(self.edges, self.phases or ()))
                 if e.producer != e.consumer and p > old.get(e.producer, 0)
             }
-            if edge.producer != edge.consumer:
+            boundaries |= {
+                i
+                for i, e in enumerate(edges)
+                if e.kind is EdgeKind.DDR and e.producer != e.consumer
+            }
+            if place is Hold.LATER_PHASE and edge.producer != edge.consumer:
                 boundaries.add(index)
             step: dict[int, int] = {}
             for i, e in sorted(enumerate(edges), key=lambda ie: ie[1].consumer):
