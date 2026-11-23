@@ -616,7 +616,9 @@ class Graph:
         packing = Packing()
         if not check and profile is not None:
             recording, fused, packing = apply_profile(
-                recording.ordered(profile), profile, require_device()
+                recording.substituted(profile).ordered(profile),
+                profile,
+                require_device(),
             )
             elf, torn = packaged(recording, profile)
             full_elf = elf if full_elf is None else full_elf

@@ -1395,6 +1395,97 @@ class Recording:
             stacked=True,
         )
 
+    def substituted(self, profile: Profile) -> Recording:
+        """Return this recording with each step ``profile`` substitutes run as its graph, in its place (``Operator.equivalent``).
+
+        A step is substituted where its class is a ``Substitution``'s
+        member's and its dims are named there, by the first such. The graph
+        is recorded on the step's own handles and writes its results into the
+        step's outputs, so every buffer but the graph's own intermediates is
+        as recorded; its weights join the recording's, and its operators take
+        the per-call bounds its handles carry. Where no step is substituted,
+        this recording.
+
+        Raises:
+            ValueError: A step's operator declares no such graph, or refuses
+                to record it on the step's handles.
+            NotImplementedError: A substituted step reads a per-call value
+                its graph does not take, or the graph records it other than
+                through its operators' bounds.
+        """
+        chosen = profile.substitutions()
+        if not chosen:
+            return self
+        taken = {h.ref().root for step in self.steps for h in step.slots}
+        taken |= {h.name for h in (*self.inputs, *self.outputs, *self.returned)}
+        taken |= set(self.residents)
+        recorder = Recorder(self.name, inputs=taken)
+        steps: list[Step] = []
+        at: list[int] = []
+        running: dict[int, list[Operator]] = {}
+        with recorder:
+            for step in self.steps:
+                at.append(len(steps))
+                op = step.op
+                dims = Profile.dims(type(op), vars(op))
+                by = next(
+                    (
+                        s.by
+                        for s in chosen
+                        if isinstance(op, s.member.cls)
+                        and Profile.matches(s.member.dims, dims)
+                    ),
+                    None,
+                )
+                if by is None:
+                    steps.append(step)
+                    continue
+                first = len(recorder.steps)
+                try:
+                    op.equivalent(
+                        by, {b.name: h for b, h in zip(op.buffers, step.slots)}
+                    )
+                except TypeError as e:
+                    raise NotImplementedError(
+                        f"{self.name}: {type(op).__name__} as {by!r} on its "
+                        f"handles is not built yet: {e}"
+                    ) from e
+                made = recorder.steps[first:]
+                steps += made
+                running.setdefault(id(op), []).extend(s.op for s in made)
+        kept = [b for b in self.bindings if id(b.op) not in running]
+        for b in self.bindings:
+            taking = [
+                c
+                for c in recorder.bindings
+                if any(c.op is new for new in running.get(id(b.op), ()))
+            ]
+            if id(b.op) in running and not any(
+                c.expression == b.expression for c in taking
+            ):
+                raise NotImplementedError(
+                    f"{self.name}: {type(b.op).__name__} reads {b.member.name} = "
+                    f"{b.expression}, which the graph it runs as does not take: "
+                    f"substituting it is not built yet"
+                )
+        if recorder.states or recorder.encoders or recorder.addresses or recorder.host:
+            raise NotImplementedError(
+                f"{self.name}: a graph substituted for a step holding state, "
+                f"gathering by ids or running on the host is not built yet"
+            )
+        return dataclasses.replace(
+            self,
+            steps=steps,
+            weights={**self.weights, **recorder.weights},
+            bindings=kept + recorder.bindings,
+            limits=self.limits + recorder.limits,
+            host=[
+                dataclasses.replace(h, at=at[h.at] if h.at < len(at) else len(steps))
+                for h in self.host
+            ],
+            graph=None,
+        )
+
     def occurrences(self, entry: Entry) -> tuple[tuple[int, ...], ...]:
         """Return each match of ``entry`` in this recording: the step each of its steps is, depth-first.
 

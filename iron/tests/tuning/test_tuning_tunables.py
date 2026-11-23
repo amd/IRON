@@ -23,7 +23,7 @@ from iron.tests.support.toys_edges import member
 from iron.tests.support.tuning import unbuilt
 from iron.tune.autotune import Timed
 from iron.tune.packings import width_tunables
-from iron.tune.search import candidates, check, fit, measure, search
+from iron.tune.search import Substitute, candidates, check, fit, measure, search
 
 pytestmark = pytest.mark.usefixtures("device")
 
@@ -98,16 +98,23 @@ def test_declared_domains_are_resolvable_candidates(cls, case, tmp_path, device)
     assert not remaining, f"{len(remaining)} of {len(designs)} designs not proposed"
 
 
-@unbuilt
 def test_a_small_m_may_resolve_to_gemv_or_gemm(device):
-    """A step's implementation domain, at a small ``M``, holds both ``GEMV`` and ``GEMM``."""
-    gemv = GEMV(M=128, K=128).resolved(device)
+    """A step's implementation domain, at a small ``M``, holds both ``GEMV`` and ``GEMM``.
+
+    ``M`` rows of activations against one matrix are a ``GEMV``'s batches; a
+    substitution runs them as one ``GEMM`` instead. A single row has no GEMM
+    form: GEMM's rows fill its mac block.
+    """
+    gemv = GEMV(M=128, K=128, num_batches=16, repeat=16).resolved(device)
     recording = Recording.of_step(gemv)
     profile = Profile()
-    found = list(candidates([Timed(recording)], profile, device))
-    implementations = {
-        part.cls for e in found for part in e.apply(profile).entries()[-1].root.parts
-    }
+    implementations = {type(step.op) for step in recording.steps}
+    for edit in candidates([Timed(recording)], profile, device):
+        if isinstance(edit, Substitute):
+            substituted = recording.substituted(edit.apply(profile))
+            implementations |= {type(step.op) for step in substituted.steps}
+        if {GEMV, GEMM} <= implementations:
+            break
     assert {GEMV, GEMM} <= implementations
 
 

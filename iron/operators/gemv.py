@@ -23,7 +23,7 @@ from aie.utils.compile.jit.params import (
 from aie.utils.verify import Tolerance
 from ml_dtypes import bfloat16
 
-from iron.common import Built, Rtp
+from iron.common import Built, Precision, Rtp
 from iron.common.declare.operand import concrete
 from iron.common.elementwise import (
     Finish,
@@ -33,6 +33,7 @@ from iron.common.elementwise import (
     finish_reference,
 )
 from iron.common.testing import Case, Testing
+from iron.operators.gemm import GEMM
 
 # Bytes [at, at + n) of B from one head tile of a coded A stream: whole
 # 64-byte vectors, as a coded tile and B are.
@@ -410,6 +411,30 @@ class GEMV(Finishing):
         for step in self.finish:
             # Its kernel runs on this GEMV's output tile; the factory refuses one it cannot.
             step.consumer_at(self.tile_size_output, self.dev).layout().kernel()
+
+    def equivalents(self) -> dict[str, bool]:
+        # Batches of one matrix are GEMM's rows of A against it as B; a coded A
+        # or a finish step has no GEMM form.
+        if (
+            self.num_batches is None
+            or self.repeat != self.num_batches
+            or self.coded_a
+            or self.finish
+        ):
+            return {}
+        return {"gemm": False}
+
+    def equivalent(self, name, operands) -> None:
+        if name not in self.equivalents():
+            super().equivalent(name, operands)
+        GEMM.step(
+            operands["B"],
+            operands["A"].reshape(self.M, self.K),
+            operands["C"],
+            b_col_maj=True,
+            precision=Precision.HIGHEST,
+            output_dtype=self.output_dtype,
+        )
 
     def fold(self, consumer, at: int):
         # repeat computes its batches out of order, which a finish input does

@@ -224,6 +224,29 @@ class Operator(jit.Operator, library=True):
             f"built yet"
         )
 
+    def equivalents(self) -> dict[str, bool]:
+        """Return the graphs of other operators this operator may run as, by name.
+
+        Each is True where its results are bit-identical to this operator's,
+        False where it is held no worse against this operator's reference (a
+        sum regrouped). None is of lower precision. A graph its device cannot
+        build is the tuner's fit to refuse, not this.
+        """
+        return {}
+
+    def equivalent(self, name: str, operands: Mapping[str, Handle]) -> None:
+        """Record graph ``name`` of ``equivalents`` inside a graph's body, on this operator's operands.
+
+        Args:
+            name: The graph, as ``equivalents`` names it.
+            operands: This operator's buffers' handles by name, its outputs
+                among them: the graph writes its results there.
+
+        Raises:
+            ValueError: This operator declares no graph ``name``.
+        """
+        raise ValueError(f"{type(self).__name__} declares no equivalent graph {name!r}")
+
     def tolerance(self) -> Tolerance | None:
         """Return what each output of the resolved operator is judged by.
 

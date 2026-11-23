@@ -997,8 +997,10 @@ class Applied:
 
         The design its values select where ``profile`` has variants
         (``Recording.selected``), refused where a point it is timed at lies
-        in another range, the version its schedule builds
-        (``Recording.scheduled``), and the commands it keeps in flight.
+        in another range, its steps run as the graphs ``profile``
+        substitutes (``Recording.substituted``), the version its schedule
+        builds (``Recording.scheduled``), and the commands it keeps in
+        flight.
 
         Its weights coded as ``Graph.compile`` codes them (``Recording.code_weights``),
         in ``call``'s recording itself: how a weight is read is its recording's, the
@@ -1015,7 +1017,7 @@ class Applied:
             profile, call.values, [values for _, values in call.timed_points()]
         )
         recording, fused, packing = apply_profile(
-            selected.scheduled(profile), profile, dev
+            selected.substituted(profile).scheduled(profile), profile, dev
         )
         out = cls(
             recording,

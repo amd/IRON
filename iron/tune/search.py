@@ -46,6 +46,7 @@ from ..common.declare.composition import (
     Region,
     RuntimePlan,
     Schedule,
+    Substitution,
     Switch,
     Variants,
     Version,
@@ -268,6 +269,28 @@ class AddVariants:
         return edited
 
 
+@dataclass(frozen=True)
+class Substitute:
+    """An edit running the steps of one shape as an equivalent graph of other operators (``Substitution``).
+
+    Attributes:
+        substitution: The substitution added.
+        touches: The steps of that shape, by index in the recording it was
+            found in.
+        refinement: How the edited build relates to the untuned build.
+    """
+
+    substitution: Substitution
+    touches: frozenset[int]
+    refinement: Refinement = Refinement.NO_WORSE
+
+    def apply(self, profile: Profile) -> Profile:
+        """Return a copy of ``profile`` with ``substitution`` added."""
+        edited = profile.copy()
+        edited.add_substitution(self.substitution)
+        return edited
+
+
 # A chosen depth is an edge's minimum times a power of two up to this many
 # doublings, beside its knee; past what a core or memtile holds, fit refuses.
 DEPTH_DOUBLINGS = 4
@@ -300,7 +323,6 @@ _NOT_GENERATED = (
     "a configuration's concurrency, partial width, residency, switch and teardown",
     "widths differing between a region's members",
     "fission",
-    "substitution",
     "scopes",
     "a schedule's order and recomputed steps",
     "variants over several values at once, or by any but a power of two",
@@ -410,6 +432,15 @@ def candidates(
     interleaved, and its packaging; ``fit`` refuses one that breaks a
     dependence.
 
+    After each shape's tunables, each shape of a call as recorded (its
+    ``Profile.dims``) run as each graph its operator declares equivalent
+    (``Operator.equivalents``), where the profile substitutes that shape by
+    none yet: a ``Substitute`` a graph, touching every step of the shape,
+    exact where the graph is bit-identical and no-worse otherwise. Every
+    other edit is of the calls as the profile's substitutions record them
+    (``Recording.substituted``), so a later round composes a graph's steps
+    as any others.
+
     Before the schedules, after the configurations, each per-call value a
     call takes and ``profile`` does not vary yet, split in two ranges at each
     power of two inside its recorded range (``AddVariants``): each range's
@@ -440,6 +471,7 @@ def candidates(
             it does not generate yet.
     """
     proposed: list[Entry] = []
+    substitutions: list[Substitution] = []
     holds: list[tuple[Entry, int, Hold]] = []
     deepened: list[tuple[Entry, int, int]] = []
     planned: list[tuple[Entry | Version, str, object]] = []
@@ -449,7 +481,12 @@ def candidates(
     ceiling: Ceiling | None = None
     looked = False
     for timed in calls:
-        recording = timed.recording
+        # The steps the profile's substitutions record, which its entries name.
+        try:
+            with set_current_device(device):
+                recording = timed.recording.substituted(profile)
+        except (NotImplementedError, ValueError):
+            recording = timed.recording  # fit refuses it or waits
         for entry in profile.entries():
             root = entry.root
             if not isinstance(root, Region):
@@ -729,6 +766,29 @@ def candidates(
                             else Refinement.EXACT
                         ),
                     )
+        # ---- Substitutions: each shape of the call as recorded run as each
+        # graph its operator declares equivalent (``Operator.equivalents``),
+        # where the profile runs that shape as none yet.
+        replaced = [s.member for s in profile.substitutions()]
+        named = [
+            Member(type(step.op), Profile.dims(type(step.op), vars(step.op)))
+            for step in timed.recording.steps
+        ]
+        for i, m in enumerate(named):
+            if m in replaced or any(named[k] == m for k in range(i)):
+                continue
+            graphs = timed.recording.steps[i].op.equivalents()
+            for name, exact in graphs.items():
+                substitution = Substitution(m, name)
+                if substitution in substitutions:
+                    continue
+                substitutions.append(substitution)
+                yield Substitute(
+                    substitution,
+                    frozenset(k for k, n in enumerate(named) if n == m),
+                    Refinement.EXACT if exact else Refinement.NO_WORSE,
+                )
+        # ---- End of substitutions.
         piece_of: dict[int, tuple[Region, tuple[int, ...]]] = {}
         design_of: dict[int, tuple] = {}
         for k, entry in enumerate(profile.entries()):
@@ -949,8 +1009,11 @@ def fit(
 ) -> Fit:
     """Decide whether ``profile``'s compositions fit ``device``, before any build.
 
-    Each call's steps are first tuned as the profile's tunable entries name;
-    a setting its operator cannot resolve or validate is refused by the
+    Each step a substitution names first runs as its graph
+    (``Recording.substituted``): a graph its operator refuses to record is
+    refused by the counts, and each of its operators is resolved and placed
+    alone. Each call's steps are then tuned as the profile's tunable entries
+    name; a setting its operator cannot resolve or validate is refused by the
     counts, as is a region member's, and one that resolves is placed alone.
     The rest holds the version the call's schedule builds
     (``Recording.scheduled``): several calls a command, or calls merged into
@@ -1039,10 +1102,11 @@ def fit(
         max_images: The images the host may hold loaded at once; None for no limit.
 
     Raises:
-        ValueError: An entry matches none of the calls' steps, a schedule
-            none of their versions, a schedule orders a part its entries do
-            not name, a region names other than a phase per edge, or a
-            binding or a set of variants names a value no call gives.
+        ValueError: An entry or a substitution matches none of the calls'
+            steps, a schedule none of their versions, a schedule orders a
+            part its entries do not name, a region names other than a phase
+            per edge, or a binding or a set of variants names a value no
+            call gives.
         NotImplementedError: What is not fitted yet, where nothing refuses:
             a schedule's choices past its packaging, a range's design at a
             capacity ``Recording.selected`` does not record, a value bound
@@ -1309,7 +1373,49 @@ def fit(
             )
     matched: set[int] = set()
     scheduled: set[int] = set()
+    substituting: set[int] = set()
     for timed in calls:
+        # Each step a substitution names runs as its graph: the graph's
+        # operators each resolve and place alone, and the rest is fitted on
+        # the steps they record.
+        recorded = {id(step.op) for step in timed.recording.steps}
+        for n, substitution in enumerate(profile.substitutions()):
+            if any(
+                isinstance(step.op, substitution.member.cls)
+                and Profile.matches(
+                    substitution.member.dims,
+                    Profile.dims(type(step.op), vars(step.op)),
+                )
+                for step in timed.recording.steps
+            ):
+                substituting.add(n)
+        try:
+            with set_current_device(device):
+                substituted = timed.recording.substituted(profile)
+                for step in substituted.steps:
+                    if id(step.op) in recorded:
+                        continue
+                    refused = refusal(step.op.resolved(device))
+                    if refused is not None:
+                        return Fit(
+                            False,
+                            "placer",
+                            f"{timed.recording.name}: {type(step.op).__name__}, "
+                            f"of a graph it is substituted by: {refused}",
+                        )
+        except NotImplementedError as e:
+            # Unrecorded, the call's steps are unknown: nothing is unmatched.
+            waiting.append(str(e))
+            matched |= set(range(len(profile.entries())))
+            scheduled |= set(range(len(profile.schedules())))
+            continue
+        except ValueError as e:
+            return Fit(
+                False,
+                "counts",
+                f"{timed.recording.name}: as the graphs it is substituted by: {e}",
+            )
+        timed = dataclasses.replace(timed, recording=substituted)
         recording = timed.recording
         coded = {
             weight: recording.declared_coded(h)
@@ -2175,6 +2281,9 @@ def fit(
                 f"be disjoint",
             )
     unmatched = [e for n, e in enumerate(profile.entries()) if n not in matched]
+    unmatched += [
+        s for n, s in enumerate(profile.substitutions()) if n not in substituting
+    ]
     if unmatched:
         raise ValueError(f"{unmatched[0]} matches none of the calls' steps")
     unscheduled = [s for n, s in enumerate(profile.schedules()) if n not in scheduled]
