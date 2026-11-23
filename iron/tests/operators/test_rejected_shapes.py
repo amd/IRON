@@ -408,6 +408,15 @@ def test_a_streamed_softmax_core_with_more_rows_than_it_unrolls_is_refused(npu2)
     assert Softmax(rows=256, cols=8192, num_aie_columns=8).resolved(npu2).streamed
 
 
+def test_a_float32_softmax_row_past_a_core_is_refused(npu2):
+    """The float32 path holds each row whole, which does not stream: a deep cache's row is past a core's memory."""
+    with pytest.raises(ValueError, match="holds a row of 32704 cols whole"):
+        Softmax(rows=32, cols=32704, input_dtype=np.float32).resolved(npu2)
+    assert not Softmax(rows=32, cols=1024, input_dtype=np.float32).resolved(
+        npu2
+    ).streamed
+
+
 def test_a_float32_softmax_under_a_per_call_bound_is_refused(npu2):
     """The float32 kernel takes its row length at build time.
 

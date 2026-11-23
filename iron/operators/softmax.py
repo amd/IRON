@@ -198,7 +198,20 @@ class Softmax(Operator):
         if np.dtype(self.input_dtype) == np.dtype(np.float32):
             if self.streamed:
                 raise ValueError("Softmax: the float32 input path does not stream")
-            return self.replace(num_aie_columns=cols, block=self.cols, streamed=False)
+            new = self.replace(num_aie_columns=cols, block=self.cols, streamed=False)
+            held = (
+                new.x.depth * self.cols * 4
+                + new.y.depth * self.cols * np.dtype(ml_dtypes.bfloat16).itemsize
+                + (new.addend.depth * self.cols * 4 if self.has_addend else 0)
+                + dev.default_core_stack_bytes
+            )
+            if held > dev.core_memory_bytes:
+                raise ValueError(
+                    f"Softmax: the float32 input path holds a row of {self.cols} "
+                    f"cols whole: a core holds {held} bytes, past its "
+                    f"{dev.core_memory_bytes}"
+                )
+            return new
         block = self.block
         if block is None:
             bounded = "length" in self.bound_extents
