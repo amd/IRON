@@ -213,7 +213,9 @@ def _fused_attention(which: str):
 def test_the_fused_mha_is_proposed_as_its_graph(which, tmp_path, device):
     """``candidates`` proposes the fused ``MHA`` run as its graph (a ``Substitution``), which round-trips.
 
-    The call then runs the graph's steps over the MHA's own buffers, and fits.
+    Its graph is proposed composed, as one region over its steps: apart it
+    would pay a configuration switch a step more than the MHA. The call
+    runs the graph's steps over the MHA's own buffers, and fits.
     """
     mha, recording, graph = _fused_attention(which)
     substitution = Substitution(member(mha), "graph")
@@ -222,14 +224,33 @@ def test_the_fused_mha_is_proposed_as_its_graph(which, tmp_path, device):
     profile.save(tmp_path / "profile.json")
     assert Profile.load(tmp_path / "profile.json").substitutions() == [substitution]
     calls = [Timed(recording)]
-    assert any(
-        isinstance(edit, Substitute) and edit.substitution == substitution
+    composed = next(
+        edit
         for edit in candidates(calls, Profile(), device)
+        if isinstance(edit, Substitute) and edit.substitution == substitution
     )
+    (entry,) = composed.entries
+    assert [m.cls for m in entry.root.steps()] == graph
     substituted = recording.substituted(profile)
     assert [type(step.op) for step in substituted.steps] == graph
     assert {h.name for h in substituted.inputs} == {"Q", "K", "V"}
     assert fit(profile, calls, device).ok
+
+
+# npu1's waits on host 203.
+@pytest.mark.supported_devices("npu2")
+def test_the_fused_mha_run_as_its_composed_graph_is_no_worse(device):
+    """Decode's fused ``MHA`` run as its graph composed, the region ``candidates`` proposes first, is no worse than the MHA itself."""
+    _, recording, _ = _fused_attention("decode")
+    calls = [Timed(recording)]
+    composed = next(
+        edit
+        for edit in candidates(calls, Profile(), device)
+        if isinstance(edit, Substitute)
+    )
+    profile = composed.apply(Profile())
+    result = check(profile, Profile(), calls, device, Refinement.NO_WORSE)
+    assert result.ok, result.why
 
 
 # npu1's waits on host 203.

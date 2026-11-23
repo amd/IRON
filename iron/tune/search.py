@@ -271,23 +271,27 @@ class AddVariants:
 
 @dataclass(frozen=True)
 class Substitute:
-    """An edit running the steps of one shape as an equivalent graph of other operators (``Substitution``).
+    """An edit running the steps of one shape as an equivalent graph of other operators (``Substitution``), composed as ``entries`` name.
 
     Attributes:
         substitution: The substitution added.
         touches: The steps of that shape, by index in the recording it was
             found in.
         refinement: How the edited build relates to the untuned build.
+        entries: The entries composing the graph's steps, added with it.
     """
 
     substitution: Substitution
     touches: frozenset[int]
     refinement: Refinement = Refinement.NO_WORSE
+    entries: tuple[Entry, ...] = ()
 
     def apply(self, profile: Profile) -> Profile:
-        """Return a copy of ``profile`` with ``substitution`` added."""
+        """Return a copy of ``profile`` with ``substitution`` and ``entries`` added."""
         edited = profile.copy()
         edited.add_substitution(self.substitution)
+        for entry in self.entries:
+            edited.add_entry(entry)
         return edited
 
 
@@ -435,8 +439,12 @@ def candidates(
     After each shape's tunables, each shape of a call as recorded (its
     ``Profile.dims``) run as each graph its operator declares equivalent
     (``Operator.equivalents``), where the profile substitutes that shape by
-    none yet: a ``Substitute`` a graph, touching every step of the shape,
-    exact where the graph is bit-identical and no-worse otherwise. Every
+    none yet: a ``Substitute``, touching every step of the shape, exact where
+    the graph is bit-identical and no-worse otherwise. One operator for
+    another is proposed as it is. A graph of several steps run apart pays a
+    configuration switch a step more than its operator (``CostModel``), so it
+    is proposed only composed: one ``Substitute`` for each region these
+    edits propose over its steps at the shape's first match, whole. Every
     other edit is of the calls as the profile's substitutions record them
     (``Recording.substituted``), so a later round composes a graph's steps
     as any others.
@@ -792,20 +800,52 @@ def candidates(
             Member(type(step.op), Profile.dims(type(step.op), vars(step.op)))
             for step in timed.recording.steps
         ]
+        running = {id(step.op) for step in recording.steps}
         for i, m in enumerate(named):
             if m in replaced or any(named[k] == m for k in range(i)):
                 continue
-            graphs = timed.recording.steps[i].op.equivalents()
-            for name, exact in graphs.items():
+            at = frozenset(k for k, n in enumerate(named) if n == m)
+            for name, exact in timed.recording.steps[i].op.equivalents().items():
                 substitution = Substitution(m, name)
                 if substitution in substitutions:
                     continue
                 substitutions.append(substitution)
-                yield Substitute(
-                    substitution,
-                    frozenset(k for k, n in enumerate(named) if n == m),
-                    Refinement.EXACT if exact else Refinement.NO_WORSE,
+                refined = Refinement.EXACT if exact else Refinement.NO_WORSE
+                with_graph = profile.copy()
+                with_graph.add_substitution(substitution)
+                try:
+                    with set_current_device(device):
+                        graph = timed.recording.substituted(with_graph)
+                except (NotImplementedError, ValueError):
+                    yield Substitute(substitution, at, refined)  # for fit to say
+                    continue
+                made = [
+                    k
+                    for k, step in enumerate(graph.steps)
+                    if id(step.op) not in running
+                ]
+                span = made[: len(made) // len(at)]
+                if len(span) == 1:
+                    yield Substitute(substitution, at, refined)
+                    continue
+                # Run apart, a graph pays a configuration switch a step more
+                # than its operator (``CostModel``); composed as one region
+                # it pays none: it is proposed as each region over its steps.
+                inner = candidates(
+                    [dataclasses.replace(timed, recording=timed.recording)],
+                    with_graph,
+                    device,
                 )
+                for edit in inner:
+                    if not isinstance(edit, AddEntry) or not isinstance(
+                        edit.entry.root, Region
+                    ):
+                        continue
+                    if min(edit.touches) > span[0]:
+                        break
+                    if edit.touches == frozenset(span):
+                        yield Substitute(substitution, at, refined, (edit.entry,))
+                inner.close()
         # ---- End of substitutions.
         piece_of: dict[int, tuple[Region, tuple[int, ...]]] = {}
         design_of: dict[int, tuple] = {}
