@@ -11,7 +11,15 @@ import heapq
 import itertools
 import logging
 import math
-from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import (
+    Callable,
+    Collection,
+    Hashable,
+    Iterable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -2288,7 +2296,9 @@ class Recording:
             stacked=True,
         )
 
-    def substituted(self, profile: Profile) -> Recording:
+    def substituted(
+        self, profile: Profile, among: Collection[int] | None = None
+    ) -> Recording:
         """Return this recording with each step ``profile`` substitutes run as its graph, in its place (``Operator.equivalent``).
 
         A step is substituted where its class is a ``Substitution``'s
@@ -2299,6 +2309,12 @@ class Recording:
         the per-call bounds its handles carry, and its steps the step's place
         in recorded order (``places``), in their own order there. Where no
         step is substituted, this recording.
+
+        Args:
+            profile: The profile whose substitutions run.
+            among: The steps, by index, that may be substituted: those a
+                recording a profile substituted already kept as recorded;
+                None for every one.
 
         Raises:
             ValueError: A step's operator declares no such graph, or refuses
@@ -2322,7 +2338,9 @@ class Recording:
         running: dict[int, list[Operator]] = {}
         pinned = dict(self.pinned)
         with recorder:
-            for place, step in zip(self.places(range(len(self.steps))), self.steps):
+            for k, (place, step) in enumerate(
+                zip(self.places(range(len(self.steps))), self.steps)
+            ):
                 at.append(len(steps))
                 op = step.op
                 dims = Profile.dims(type(op), vars(op))
@@ -2335,6 +2353,8 @@ class Recording:
                     ),
                     None,
                 )
+                if among is not None and k not in among:
+                    by = None
                 if by is None:
                     steps.append(step)
                     places.append((place, 0))

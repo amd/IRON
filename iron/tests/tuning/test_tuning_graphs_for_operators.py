@@ -345,6 +345,30 @@ def test_a_later_shape_s_graph_is_proposed_beside_an_earlier_substitution(device
         ]
 
 
+def test_a_shape_an_earlier_graph_also_makes_is_proposed_as_its_own_graph(device):
+    """Beside decode's MHA run as its graph, a GEMV of the graph's scores GEMV's shape is proposed as GEMM, the graph's own left as it is."""
+    mha = toys.decode_attention_operator(KV_LEN, HEAD_DIM, ROWS)
+    alone = Profile()
+    alone.add_substitution(Substitution(member(mha), "graph"))
+    graph = toys.decode_attention_operator_recording("scores_of", mha).substituted(
+        alone
+    )
+    (scores,) = [s.op for s in graph.steps if isinstance(s.op, GEMV)]
+    twin = GEMV(**{n: vars(scores)[n] for n in scores.given})
+    recording = Recording.of_steps(
+        "mha_and_twin",
+        sequences.steps((mha, "Q", "K", "V", "out"), (twin, "A", "B", "C")),
+        ["Q", "K", "V", "A", "B"],
+        ["out", "C"],
+    )
+    proposed = [
+        edit
+        for edit in _proposed([Timed(recording)], alone, device)
+        if isinstance(edit, Substitute)
+    ]
+    assert Substitution(member(twin), "gemm") in [e.substitution for e in proposed]
+
+
 # npu1's waits on host 203.
 @pytest.mark.supported_devices("npu2")
 def test_the_graph_composed_is_no_worse_than_the_graph_alone(device):

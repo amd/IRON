@@ -974,6 +974,7 @@ def candidates(
             for step in timed.recording.steps
         ]
         running = {id(step.op) for step in recording.steps}
+        kept = {id(step.op) for step in timed.recording.steps}
         for i, m in enumerate(named):
             if (
                 not substitutes
@@ -995,12 +996,17 @@ def candidates(
                 with_graph = profile.copy()
                 with_graph.add_substitution(substitution)
                 # Onto the steps the profile's substitutions already record,
-                # so the graph's own are the steps it alone makes.
+                # so the graph's own are the steps it alone makes; as the real
+                # pass, it substitutes recorded steps only, never another
+                # graph's of the same shape.
                 alone = Profile()
                 alone.add_substitution(substitution)
+                recorded = [
+                    k for k, step in enumerate(recording.steps) if id(step.op) in kept
+                ]
                 try:
                     with set_current_device(device):
-                        graph = recording.substituted(alone)
+                        graph = recording.substituted(alone, recorded)
                 except (NotImplementedError, ValueError):
                     yield Substitute(substitution, at, refined)  # for fit to say
                     continue
