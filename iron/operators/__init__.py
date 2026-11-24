@@ -5,6 +5,7 @@
 
 from . import flm
 from .axpy import AXPY
+from .cast import Cast
 from .clamp import Clamp
 from .copy import Copy, Gather, GatherWords
 from .decode import Decode
@@ -34,6 +35,7 @@ from .tanh import Tanh
 
 __all__ = [
     "AXPY",
+    "Cast",
     "Clamp",
     "Copy",
     "Decode",
