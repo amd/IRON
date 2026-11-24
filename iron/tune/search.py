@@ -3528,12 +3528,13 @@ def _restaged_on_cores(
 
     Raises:
         NotImplementedError: What ``Staging.held_fifos`` or the composer
-            does not build: a slice, a restage ``Staging`` does not plan, a round
-            read in another order than it is joined, a slot of several
-            objects, an output also read elsewhere, or pieces past a core's
-            channels on circuits that share one only where packets are not
-            built yet (out of one core, or into a join of whole source lanes
-            or of a pool read through a DMA).
+            does not build: a slice, a restage ``Staging`` does not plan or
+            does not hold in L1 (``Staging.held_gap``), an output also read
+            elsewhere, pieces past a core's channels on circuits that share
+            one only where packets are not built yet (out of one core, or
+            into a join of whole source lanes or of a pool read through a
+            DMA), or the restage's flows past a core's channels that its
+            steps' own fifos leave room for, sharing one of theirs.
     """
     p, c = ends
     region = derivation.region
@@ -3571,28 +3572,36 @@ def _restaged_on_cores(
             )
         pairs, rounds, pieces, planned = [(0, 0)], [1], [], True
         item = bfp.itemsize(sink.dtype)
+        joined, taken_of, given_of, staging = False, {0: produce}, {0: consume}, None
     else:
+        # A joined output's cores are its lanes (Staging's cores).
+        joined = (p, edge.output) in derivation.per_core
         try:
             with set_current_device(derivation.device):
-                staging = Staging(source, sink, held=True)
+                staging = Staging(
+                    source, sink, held=True, cores=source.join if joined else None
+                )
         except ValueError as e:
             raise NotImplementedError(
                 f"{edge}: a restage held in L1 that Staging does not plan is not "
                 f"built yet: {e}"
             ) from e
-        planned = not (
-            any(walk is not None for walk in staging.walks)
-            or any(t != produce for _, taken, _, _ in staging.groups for t in taken)
-            or any(g != consume for _, _, _, given in staging.groups for g in given)
-        )
+        planned = staging.held_gap() is None
         pairs, rounds, item = staging.pairs, staging.rounds, staging.item
         # Unplanned, the steps' own fifos alone are counted.
         pieces = staging.pieces if planned else []
+        produce = staging.produce
+        taken_of = {k: t for ins, ts, _, _ in staging.groups for k, t in zip(ins, ts)}
+        given_of = {j: g for _, _, outs, gs in staging.groups for j, g in zip(outs, gs)}
     chosen = edge.depth
     if chosen is None:
-        chosen = max(-(-n // produce) for n in source.moved_per_lane().values())
+        whole = math.prod(source.obj_shape)
+        chosen = max(-(-n // whole) for n in source.moved_per_lane().values())
     deep = max([chosen, *rounds])
-    lanes = (derivation.lanes[p][edge.output], derivation.lanes[c][edge.input])
+    lanes = (
+        derivation.per_core.get((p, edge.output), derivation.lanes[p][edge.output]),
+        derivation.lanes[c][edge.input],
+    )
     # Source lane k on core k; a sink lane on its pair's core, else its own.
     paired = {j: k for k, j in pairs}
     core = [paired.get(j, len(lanes[0]) + j) for j in range(len(lanes[1]))]
@@ -3654,13 +3663,13 @@ def _restaged_on_cores(
     taking = Counter(j for _, j, *_ in pieces)
     for k in cut:
         if cut[k] > 1:
-            held[k] += deep * produce * item
+            held[k] += deep * taken_of[k] * item
             locks[k] += 2 * cut[k]
     # A sink lane joins its pieces, or forwards a whole source lane, into a
     # pool on its core; one distributed piece alone is the sink's fifo.
     joins = {j for k, j, *_ in pieces if taking[j] > 1 or cut[k] == 1}
     for j in joins:
-        held[core[j]] += deep * consume * item
+        held[core[j]] += deep * given_of[j] * item
         locks[core[j]] += 2 * taking[j]
     # Pieces moved by DMA take a channel each on circuits. Out of order over
     # packets, those into one core share one channel (and those out of one
@@ -3670,11 +3679,27 @@ def _restaged_on_cores(
     # A join shares its channel only into a pool its core reads in place, of
     # pieces a distribute sends: a whole source lane's fifo is its producer's.
     shares = [True] * len(on_core)
+    # A joined output's core walking its objects as its lane does, or
+    # delivering several a round, moves by DMA, as does a piece landing by
+    # a walk.
+    walked = (
+        {
+            k
+            for k in range(len(lanes[0]))
+            if source.lane_fifos[k // len(source.join.obj_types)].to_stream is not None
+            or taken_of[k] != produce
+        }
+        if joined
+        else set()
+    )
     for k, j, at, to, size in pieces:
         # In place at best: the leading piece of a distribute a sink lane
         # reads whole, or a whole source lane leading a join.
         whole = cut[k] == 1
-        if (not whole and at == 0 and taking[j] == 1) or (whole and to == 0):
+        moved = k in walked or (k, j) in staging.placed
+        if not moved and (
+            (not whole and at == 0 and taking[j] == 1) or (whole and to == 0)
+        ):
             continue
         sent[k] += 1
         taken[core[j]] += 1
@@ -3693,14 +3718,14 @@ def _restaged_on_cores(
     most_out = model.get_num_source_switchbox_connections(col, row, WireBundle.DMA)
     waits = []
     for k in range(len(on_core)):
-        for what, n, most in (
-            ("input channels", inputs[k] + min(taken[k], 1), most_in),
-            ("output channels", outputs[k] + min(sent[k], 1), most_out),
-            ("bytes", held[k], model.get_local_memory_size()),
-            ("buffer descriptors", bds[k], model.get_num_bds(col, row)),
-            ("locks", locks[k], model.get_num_locks(col, row)),
+        for what, n, own, most in (
+            ("input channels", inputs[k] + min(taken[k], 1), inputs[k], most_in),
+            ("output channels", outputs[k] + min(sent[k], 1), outputs[k], most_out),
+            ("bytes", held[k], held[k], model.get_local_memory_size()),
+            ("buffer descriptors", bds[k], bds[k], model.get_num_bds(col, row)),
+            ("locks", locks[k], locks[k], model.get_num_locks(col, row)),
         ):
-            if n > most:
+            if own > most:
                 shared = " even with its pieces sharing one by packets" * (
                     what.endswith("channels")
                 )
@@ -3708,6 +3733,13 @@ def _restaged_on_cores(
                     f"{edge}, restaged in L1, takes {n} {what}{shared} on core {k} "
                     f"of its steps' worker, however it is placed; a core tile has "
                     f"{most}"
+                )
+            # The steps' own fifos fit: the restage's flows share one of
+            # theirs, over packets or by turns, which is not counted yet.
+            if n > most:
+                waits.append(
+                    f"its flows on core {k} sharing one of the {own} {what} its "
+                    f"steps' own fifos take, of {most}, over packets or by turns"
                 )
         if inputs[k] + taken[k] > most_in and not shares[k]:
             waits.append(f"{taken[k]} pieces joined on core {k} into one input channel")
@@ -3718,11 +3750,12 @@ def _restaged_on_cores(
             f"{edge}: a restage held in L1 on packet-shared core channels "
             f"({'; '.join(waits)}) is not built yet"
         )
-    if not sliced and (unbuilt or not planned):
+    if staging is not None and not planned:
+        raise NotImplementedError(f"{edge}: {staging.held_gap()}")
+    if not sliced and unbuilt:
         raise NotImplementedError(
-            f"{edge}: a restage held in L1 of an output read elsewhere too, "
-            f"reading a round in another order, or a slot of several objects, "
-            f"is not built yet"
+            f"{edge}: a restage held in L1 of an output read elsewhere too is "
+            f"not built yet"
         )
 
 

@@ -881,6 +881,16 @@ def join_rows_after_rows(size=256):
     return recording, region
 
 
+def join_of_sums_into_one(size=256):
+    """Return an add's two lanes joined into one SiLU lane: the add's own two host inputs take both of the joining core's input channels."""
+    add = ElementwiseAdd(size=2 * size, num_aie_columns=2, tile_size=size)
+    silu = SiLU(size=2 * size, num_aie_columns=1, tile_size=2 * size)
+    steps = sequences.steps((add, "a", "b", "mid"), (silu, "mid", "out"))
+    recording = Recording.of_steps("toy_join_of_sums", steps, ["a", "b"], ["out"])
+    region = Region((member(add), member(silu)), (Edge(0, "y", 1, "x"),))
+    return recording, region
+
+
 def join_of_two_streams(size=256):
     """Two SiLUs streamed core to core into an add's two inputs, the add's two lanes joined into one SiLU lane: the add takes no input from off the array."""
     left = SiLU(size=2 * size, num_aie_columns=2, tile_size=size)

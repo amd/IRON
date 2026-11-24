@@ -33,6 +33,7 @@ from iron.tests.support.toys_edges import (
     halves_in_one_object,
     held_in_l1,
     join_in_pairs,
+    join_of_sums_into_one,
     join_of_two_streams,
     join_rows_after_rows,
     join_rows_into_one,
@@ -470,6 +471,30 @@ def test_gemm_cores_held_on_their_reader_s_core_are_the_restage_s_lanes(device):
     recording, region = held_in_l1(*layout_transpose())
     (edge,) = region.edges
     assert analyze(region, recording, device).hand_off[edge] is HandOff.JOIN
+
+
+def test_fit_waits_on_gemm_cores_walking_past_a_core_descriptor(device):
+    """Fit waits, by name, on what the composer does not build: GEMM's cores walking their tiles past a core tile's descriptor."""
+    recording, region = held_in_l1(*layout_transpose())
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    with pytest.raises(NotImplementedError, match="past a core tile's descriptor"):
+        fit(profile, [Timed(recording)], device)
+
+
+def test_a_join_held_in_l1_past_the_channels_its_core_s_own_inputs_leave_waits(
+    device,
+):
+    """An add's two lanes joined into one held in L1: the other lane's piece waits on sharing an input channel with the add's own two.
+
+    The add's own two inputs, filled from the host, take both of the joining
+    core's input channels.
+    """
+    recording, region = held_in_l1(*join_of_sums_into_one())
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    with pytest.raises(NotImplementedError, match="over packets or by turns"):
+        fit(profile, [Timed(recording)], device)
 
 
 def test_a_ratio_pool_takes_a_descriptor_for_each_end_in_and_out_a_round(device):
