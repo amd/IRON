@@ -238,12 +238,12 @@ class FusedDesign:
             [configured], entry=list(configured.runtimes)
         ).resolve_program()
 
-    @functools.cached_property
-    def phases(self) -> tuple[str, ...]:
-        """Its sequences, a phase each, in the order they run: each an entry of its xclbin.
+    def entries(self) -> tuple[str, ...]:
+        """Return its sequences, a phase each in the order they run, each an entry of its xclbin.
 
         Read from the fusion and its members' operators (``compose.phases``),
-        as a cache hit generates nothing.
+        as a cache hit generates nothing; nothing kept on this design, whose
+        state the cache key reads.
         """
         if not self.fusion.phased:
             return (phase_sequence(0),)
@@ -254,9 +254,10 @@ class FusedDesign:
 
     @functools.cached_property
     def identity(self) -> str:
-        """What ``module()`` is built from.
+        """The digest this design's compile is keyed on, beside its members' operators.
 
-        Each member's own identity and the wiring between them, distinct from any
+        Its kind, each member's own identity, its edges' ends and depths, its
+        kept outputs, and that it builds an xclbin: distinct from any
         standalone design's.
         """
         text = repr(
@@ -431,7 +432,7 @@ class PerStep:
                             compiled.entry_insts_path(phase),
                             kernel_name=label,
                         )
-                        for phase in design.phases[1:]
+                        for phase in design.entries()[1:]
                     )
                     if fusion.phased
                     else ()

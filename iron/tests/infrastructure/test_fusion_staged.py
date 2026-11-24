@@ -648,7 +648,7 @@ def test_a_phased_fusion_on_an_xclbin_is_an_entry_a_phase():
         Fusion(FusionKind.PACK, (0, 1), phased=True)
     mul, down = _mul_down()
     design = FusedDesign(_mul_down_fusion(True), [mul.resolved(), down.resolved()])
-    assert design.phases == ("sequence", "sequence_1")
+    assert design.entries() == ("sequence", "sequence_1")
     text = str(design.module())
     assert "iron.entries" in text
     signatures = re.findall(r"aie\.runtime_sequence(?: @\w+)?(\([^)]*\))", text)
@@ -1193,6 +1193,28 @@ def _phased_window(window: str):
         inputs = {"g": g, "u": u, "W": down.resolved().A.device_form(W)}
         ref = down.resolved().reference(W, mul.resolved().reference(g, u))
         return rec, fusion, inputs, np.asarray(ref).reshape(-1), down
+    if window == "held":
+        # The SiLU a phase after the GEMV, reading its output in several objects:
+        # the memtile holds the GEMV's call across the phase boundary.
+        gemv = GEMV(M=64, K=64, tile_size_input=4, tile_size_output=32)
+        silu = SiLU(size=64, tile_size=32)
+        rec = Recording.of_steps(
+            "phased_held",
+            sequences.steps((gemv, "A", "B", "mid"), (silu, "mid", "out")),
+            ["A", "B"],
+            ["out"],
+        )
+        fusion = Fusion(
+            FusionKind.STAGED,
+            (0, 1),
+            (Edge(0, "C", 1, "x"),),
+            phased=True,
+            phases=(0, 1),
+        )
+        A, B = vectors(gemv).inputs["A"], vectors(gemv, seed=7).inputs["B"]
+        inputs = {"A": gemv.resolved().A.device_form(A), "B": B}
+        ref = silu.resolved().reference(gemv.resolved().reference(A, B))
+        return rec, fusion, inputs, np.asarray(ref).reshape(-1), gemv
     if window == "skip":
         add, norm, proj, add2 = _skip()
         rec = _skip_recording("phased_skip", add, norm, proj, add2)
@@ -1236,14 +1258,16 @@ def _run_phased(window: str, packaging) -> list:
 
 @pytest.mark.supported_devices("npu2")
 @pytest.mark.parametrize("packaging", PACKAGINGS)
-@pytest.mark.parametrize("window", ["mul_down", "skip", "residual"])
+@pytest.mark.parametrize("window", ["mul_down", "skip", "residual", "held"])
 def test_a_phased_window_matches_reference_and_unfused(window, packaging):
     """Run a window a sequence a phase on the device, in a child a hang cannot outlive.
 
     The multiply into the down projection takes the shim's channels in turn; the skip
-    window's second add reads the first two phases on; the residual add runs with its
-    only reader, a phase after the multiply. Each matches numpy and the steps apart,
-    in a full ELF and as an xclbin's entries, a dispatch a phase.
+    window's second add reads the first phases on; the residual add runs with its
+    only reader, a phase after the multiply; the SiLU a phase after the GEMV reads
+    the call a memtile holds across the phase boundary, which as an xclbin's entries
+    spans two dispatches. Each matches numpy and the steps apart, in a full ELF and
+    as an xclbin's entries, a dispatch a phase.
     """
     fused, apart = hang.bounded(_MLP_TIMEOUT_S, _run_phased, window, packaging)
     _, _, _, ref, gemv = _phased_window(window)
