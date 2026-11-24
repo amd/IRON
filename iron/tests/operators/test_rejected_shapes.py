@@ -386,6 +386,21 @@ def test_mha_one_core_a_block_past_aie2p_is_refused(kwargs, why, npu2):
         ).resolved(npu2)
 
 
+def test_mha_with_lanes_its_resolve_does_not_set_is_an_error_not_a_refusal(npu2):
+    """KV lanes are resolve's to set (one for three cores a block): another count is an error in the code, which no fallback hides."""
+    op = MHA(
+        num_heads=8,
+        d=64,
+        seq_len=256,
+        heads_interleaved=True,
+        kv_paired=True,
+        cores_per_block=3,
+    ).resolved(npu2)
+    assert op.kv_lanes == 1
+    with pytest.raises(RuntimeError, match="resolve\\(\\) sets it"):
+        op.replace(kv_lanes=2)
+
+
 def test_sample_with_more_cores_than_a_memtile_joins_is_refused(npu2):
     """Each select core's summary is one input stream of the memtile they join in.
 

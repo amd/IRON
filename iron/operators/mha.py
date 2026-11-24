@@ -10,6 +10,7 @@ KV group's heads into a block instead.
 """
 
 import dataclasses
+import logging
 from operator import methodcaller
 from typing import ClassVar
 
@@ -39,6 +40,8 @@ from iron.common.declare import Operand, Value
 from iron.common.declare.operand import concrete
 from iron.common.declare.operator import LaneTransfers
 from iron.common.testing import Case, Testing
+
+logger = logging.getLogger(__name__)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -716,9 +719,12 @@ class MHA(Operator):
                     f"MHA: a lane's passes take {self.lane_heads} of the "
                     f"{self.num_KV_heads} KV heads each"
                 )
-            if lanes != self.column_cores * self.num_pipelines or self.kv_len % (
-                lanes * self.B_kv
-            ):
+            if lanes != self.column_cores * self.num_pipelines:
+                raise RuntimeError(
+                    f"MHA: kv_lanes ({lanes}) is not split_mapping's "
+                    f"{self.column_cores} a column for {self.num_pipelines} pipelines"
+                )
+            if self.kv_len % (lanes * self.B_kv):
                 raise Unresolvable(
                     f"MHA: one query split over keys takes {self.column_cores} KV "
                     f"lanes a column ({lanes} for {self.num_pipelines}), kv_len "
@@ -760,7 +766,7 @@ class MHA(Operator):
                 f"at least seq_pad ({self.seq_pad}): the queries are its last rows"
             )
         if self.kv_lanes != (self.num_pipelines if self.packed else 1):
-            raise Unresolvable(
+            raise RuntimeError(
                 f"MHA: kv_lanes ({self.kv_lanes}) is one per pipeline for one query, "
                 f"else one; resolve() sets it"
             )
@@ -815,8 +821,11 @@ class MHA(Operator):
         ):
             try:
                 return self.resolve_fused(dev)
-            except Unresolvable:
-                pass
+            except Unresolvable as e:
+                logger.info(
+                    "MHA: one core a query block does not resolve (%s); three a block",
+                    e,
+                )
         if (
             self.f32_scores
             or self.soft_cap is not None
