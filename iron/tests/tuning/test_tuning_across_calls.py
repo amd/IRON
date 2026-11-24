@@ -5,8 +5,11 @@
 
 from __future__ import annotations
 
+import numpy as np
 import pytest
+from ml_dtypes import bfloat16
 
+import iron
 from iron.common.declare.composition import (
     Configuration,
     Edge,
@@ -17,6 +20,7 @@ from iron.common.declare.composition import (
 )
 from iron.common.declare.profile import Profile
 from iron.common.image.step import EdgeKind
+from iron.operators import GEMV
 from iron.tests.support import toys_schedule
 from iron.tests.support.toys_edges import kv_write_then_read, member
 from iron.tests.support.toys_settings import shared_kv_state
@@ -165,6 +169,23 @@ def test_a_merge_under_a_region_over_its_steps_waits(device):
     profile.add_schedule(Schedule(version=recording.version, size="merged_2x"))
     with pytest.raises(NotImplementedError, match="merge changes"):
         fit(profile, [Timed(recording)], device)
+
+
+class _SharedVector(iron.Graph):
+    """A GEMV over each call's matrix and one vector every call reads (a weight)."""
+
+    def __init__(self, vector):
+        self.vector = iron.weight(vector)
+
+    def body(self, a):
+        return GEMV.step(a, self.vector, tile_size_input=4, tile_size_output=32)
+
+
+def test_calls_reading_one_gemv_vector_are_not_merged_yet(device):
+    """Calls of a GEMV whose vector is a weight wait to merge: only a matrix every call reads stays one."""
+    recording = _SharedVector(np.ones(256, dtype=bfloat16)).record(a=(256, 256))
+    with pytest.raises(NotImplementedError, match="each reading the one B"):
+        recording.merged(2)
 
 
 @pytest.mark.supported_devices("npu1", "npu2")

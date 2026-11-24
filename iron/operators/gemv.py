@@ -412,6 +412,11 @@ class GEMV(Finishing):
 
     def merged(self, calls: int, kept: frozenset[str]) -> Self:
         batches = calls * (self.num_batches or 1)
+        if kept - {"A"}:
+            raise NotImplementedError(
+                f"GEMV: {calls} calls merged into one, each reading the one "
+                f"{', '.join(sorted(kept - {'A'}))}, are not built yet"
+            )
         if "A" not in kept:
             # Each call's matrices after the last call's, a batch of B each.
             return self.replace(num_batches=batches)
