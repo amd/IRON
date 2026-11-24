@@ -707,6 +707,16 @@ def shared_read_recording(name: str, M: int = 64) -> Recording:
     return Recording.of_steps(name, steps, ["x"], ["t", "r"])
 
 
+def batched_gemv_recording(name: str, M: int = 64, batches: int = 2) -> Recording:
+    """Return a GEMV over ``batches`` matrices into a SiLU: its rows split in halves are no contiguous run of A or C, each batch's half apart."""
+    gemv = GEMV(
+        M=M, K=M, num_batches=batches, tile_size_input=4, tile_size_output=32
+    )
+    silu = SiLU(size=batches * M, tile_size=32)
+    steps = sequences.steps((gemv, "A", "B", "C"), (silu, "C", "y"))
+    return Recording.of_steps(name, steps, ["A", "B"], ["y"])
+
+
 def independent_regions_recording(name: str, M: int = 64) -> Recording:
     """Return two independent chains (no edge between them): a partial order lets them run at once."""
     gemv0 = GEMV(M=M, K=M, tile_size_input=4, tile_size_output=32)

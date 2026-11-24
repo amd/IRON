@@ -462,7 +462,8 @@ def candidates(
     each nested in one: two steps no path joins, as many steps apart as the
     array has cores, and each window's parts no path joins. Each shape's
     step split in halves by fission (``Member.part``): along a dimension
-    every buffer it sizes leads with, exact, or along one no output takes in
+    every buffer it sizes leads with past its batches, exact, or along one
+    no output takes in
     a contraction declaring ``output_dtype``, held no worse. Each buffer two
     or more steps read whole read once (``Inflow``): its readers no path
     joins as one region, and the window from its first reader to its last
@@ -1001,20 +1002,18 @@ def candidates(
                 proposed.append(entry)
                 yield AddEntry(entry, touches)
         # Fission (#18): each shape's step split in halves run at once, along
-        # a dimension every buffer it sizes leads with (its rows), exact, or
-        # along one no output takes, a contraction's sum, held no worse.
+        # a dimension every buffer it sizes leads with past its batches (its
+        # rows), exact, or along one no output takes, a contraction's sum,
+        # held no worse.
         for s, step in enumerate(steps):
             op = step.op
-            if (
-                step.part is not None
-                or step.gather is not None
-                or any(h.valid for h in step.slots)
-            ):
+            if step.part is not None or step.gather is not None:
                 continue
             for name, p in op.declaration.params.items():
                 value = vars(op)[name]
                 if (
                     p.tunable
+                    or p.derive is not None
                     or not isinstance(value, int)
                     or isinstance(value, bool)
                     or value < 2
@@ -1022,9 +1021,11 @@ def candidates(
                 ):
                     continue
                 axes = {b.name: axis_of(b.dims, name, op) for b in op.buffers}
+                # A buffer's rows lead it past its batches.
+                lead = {b.name: b.batch_axes for b in op.buffers}
                 outputs = [b.name for b in op.buffers if b.drains]
-                rows = all(a in (None, 0) for a in axes.values()) and any(
-                    axes[b] == 0 for b in outputs
+                rows = all(a is None or a == lead[n] for n, a in axes.items()) and any(
+                    axes[b] == lead[b] for b in outputs
                 )
                 summed = (
                     "output_dtype" in op.declaration.params

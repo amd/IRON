@@ -23,6 +23,7 @@ from iron.common.declare.composition import (
 from iron.common.declare.profile import Profile
 from iron.operators import GEMV, ElementwiseAdd
 from iron.tests.support import toys_composition as toys
+from iron.tests.support import toys_dataflow
 from iron.tests.support.llama_model import small
 from iron.tests.support.toys_edges import member
 from iron.tests.support.tuning import unbuilt
@@ -356,6 +357,82 @@ def test_fission_of_independent_rows_is_bit_identical(device):
     profile, base = Profile(), Profile()
     profile.add_entry(Entry(root=region))
     result = check(profile, base, [Timed(recording)], device, Refinement.EXACT)
+    assert result.ok, result.why
+
+
+def test_fission_of_rows_past_a_batch_round_trips_and_is_proposed(tmp_path, device):
+    """A batched GEMV's rows in halves round-trip and are proposed: each half no contiguous run of A or C, each batch's half apart."""
+    recording = toys.batched_gemv_recording("fission_batched")
+    gemv = member(recording.steps[0].op)
+    entry = Entry(
+        Region(
+            tuple(
+                dataclasses.replace(gemv, part=("M", lo, lo + M // 2))
+                for lo in (0, M // 2)
+            )
+        )
+    )
+    profile = Profile()
+    profile.add_entry(entry)
+    profile.save(tmp_path / "profile.json")
+    assert Profile.load(tmp_path / "profile.json").entries() == [entry]
+    assert any(
+        entry in edit.apply(Profile()).entries()
+        for edit in candidates([Timed(recording)], Profile(), device)
+    )
+
+
+@pytest.mark.supported_devices("npu1", "npu2")
+def test_fission_of_rows_past_a_batch_is_bit_identical(device):
+    """A batched GEMV's rows in halves, each half's A gathered and C scattered by a Copy: bit-identical to the GEMV whole."""
+    recording = toys.batched_gemv_recording("fission_batched_check")
+    gemv = member(recording.steps[0].op)
+    profile = Profile()
+    profile.add_entry(
+        Entry(
+            Region(
+                tuple(
+                    dataclasses.replace(gemv, part=("M", lo, lo + M // 2))
+                    for lo in (0, M // 2)
+                )
+            )
+        )
+    )
+    result = check(profile, Profile(), [Timed(recording)], device, Refinement.EXACT)
+    assert result.ok, result.why
+
+
+def _bounded_halves(recording) -> Region:
+    """Return ``BoundedChain``'s add split in halves of its size, each bounded by its share of ``n``."""
+    add = member(recording.steps[0].op)
+    return Region(
+        tuple(dataclasses.replace(add, part=("size", lo, lo + 512)) for lo in (0, 512))
+    )
+
+
+def test_fission_of_a_bounded_step_round_trips_and_is_proposed(tmp_path, device):
+    """An add over the first ``n`` of its elements, in halves, round-trips and is proposed."""
+    recording = toys_dataflow.BoundedChain().record(a=(1024,), b=(1024,), c=(1024,))
+    entry = Entry(_bounded_halves(recording))
+    profile = Profile()
+    profile.add_entry(entry)
+    profile.save(tmp_path / "profile.json")
+    assert Profile.load(tmp_path / "profile.json").entries() == [entry]
+    assert any(
+        entry in edit.apply(Profile()).entries()
+        for edit in candidates([Timed(recording)], Profile(), device)
+    )
+
+
+@pytest.mark.parametrize("n", [700, 300])
+@pytest.mark.supported_devices("npu1", "npu2")
+def test_fission_of_a_bounded_step_is_bit_identical(n, device):
+    """The add's halves each move their share of ``n`` (at 300, the second none): bit-identical to the add whole."""
+    recording = toys_dataflow.BoundedChain().record(a=(1024,), b=(1024,), c=(1024,))
+    profile = Profile()
+    profile.add_entry(Entry(_bounded_halves(recording)))
+    calls = [Timed(recording, values={"n": n})]
+    result = check(profile, Profile(), calls, device, Refinement.EXACT)
     assert result.ok, result.why
 
 

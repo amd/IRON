@@ -346,6 +346,17 @@ def _rematched(
     )
 
 
+def _binding(op: Operator, name: str, value: PerCall | Affine) -> Binding:
+    """Return ``op``'s per-call value ``name`` bound to ``value``, as the recorder binds it.
+
+    An offset may floor; an extent's derived words take a linear or clamped
+    expression (``_count``).
+    """
+    if isinstance(value, PerCall) or op.value(name).bounds is not None:
+        value = _count(value)
+    return Binding(op, op.value(name), value)
+
+
 def _unsplit(
     part: Configuration | Region | Member,
 ) -> tuple[Configuration | Region | Member, list[tuple[int, list[Member]]]]:
@@ -1420,22 +1431,26 @@ class Recording:
         runs the step's operator over its share of the dimension and that
         share of each buffer the dimension sizes: in place where the share
         is a contiguous run, else an input gathered by a ``Copy`` into a
-        buffer of its own (``PART_SUFFIX``). Where the dimension sizes no
+        buffer of its own (``PART_SUFFIX``) and an output written to one and
+        scattered by a ``Copy`` after the part. Where the dimension sizes no
         output, a sum, each part writes a partial of its own, in float32
         where its operator declares an ``output_dtype``, and
         ``ElementwiseAdd``s sum them in part order (``SUM_SUFFIX``), a
         ``Convert`` rounding a float32 sum once into the output. A part
         names the step it is a part of and its share (``Step.whole``,
         ``Step.part``), which a member naming that part matches. A buffer
-        the parts name only in part is pinned at its whole size.
+        the parts name only in part is pinned at its whole size. A step
+        bounded per call keeps its bounds in each part, one bounding the
+        split dimension clamped to the part's share (``Affine.clamp``), and
+        a sum of its bounded output adds the valid rows alone.
 
         Raises:
             ValueError: A run's parts do not reach its dimension's extent,
-                its operator has no such dimension, a part makes no
-                operator, or a part's share of an output is not a
-                contiguous run.
-            NotImplementedError: A split step gathers, or reads a bound per
-                call, which a part does not take yet.
+                its operator has no such dimension, or a part makes no
+                operator.
+            NotImplementedError: A split step gathers, a bounded output it
+                sums is bounded past its leading axis, or a part's share of a
+                bound is one count whatever the call.
         """
         split: dict[int, list[Member]] = {}
         for entry in profile.entries():
@@ -1451,6 +1466,7 @@ class Recording:
         from ...operators import Convert, Copy, ElementwiseAdd
 
         steps: list[Step] = []
+        bindings: list[Binding] = []
         # A buffer the parts name only in part is sized whole.
         pinned = dict(self.pinned)
         for s, step in enumerate(self.steps):
@@ -1475,11 +1491,12 @@ class Recording:
                     f"{shares[0][0]} to {shares[-1][1]} of its {extent}; fission "
                     f"splits all of it"
                 )
-            if step.gather is not None or any(h.valid for h in step.slots):
+            if step.gather is not None:
                 raise NotImplementedError(
-                    f"{self.name}: splitting step {s} ({name}), which gathers or "
-                    f"reads a bound per call, by fission is not built yet"
+                    f"{self.name}: splitting step {s} ({name}), which gathers, by "
+                    f"fission is not built yet"
                 )
+            bound = [b for b in self.bindings if b.op is op]
             summed = not any(
                 axis_of(b.dims, dimension, op) is not None
                 for b in op.buffers
@@ -1499,15 +1516,37 @@ class Recording:
                         f"{self.name}: step {s}'s part {dimension}[{lo}:{hi}] makes "
                         f"no {name}: {e}"
                     ) from e
+                # A per-call value bounding the split dimension counts the
+                # part's share of it; every other is the step's own.
+                for b in bound:
+                    expression = b.expression
+                    if (
+                        b.member.bounds is not None
+                        and b.member.bounds.name == dimension
+                    ):
+                        expression = (expression - lo).clamp(0, hi - lo)
+                    if not isinstance(expression, Affine):
+                        raise NotImplementedError(
+                            f"{self.name}: step {s}'s part {dimension}[{lo}:{hi}] "
+                            f"bound to {expression} whatever the call, a constant "
+                            f"count, is not built yet"
+                        )
+                    binding = _binding(part, b.member.name, expression)
+                    part.use_value(b.member.name, binding.expression)
+                    bindings.append(binding)
                 slots: list[Handle] = []
+                scatters: list[Step] = []
                 for b, made, h in zip(op.buffers, part.buffers, step.slots):
                     axis = axis_of(b.dims, dimension, op)
                     if axis is None and b.drains:
-                        fresh = Handle.whole(
-                            made.shape,
-                            made.dtype,
-                            h.ref().root + PART_SUFFIX.format(s, k),
-                            "intermediate",
+                        fresh = dataclasses.replace(
+                            Handle.whole(
+                                made.shape,
+                                made.dtype,
+                                h.ref().root + PART_SUFFIX.format(s, k),
+                                "intermediate",
+                            ),
+                            valid=dict(h.valid),
                         )
                         partials.setdefault(b.name, []).append(fresh)
                         slots.append(fresh)
@@ -1515,38 +1554,53 @@ class Recording:
                     if axis is None:
                         slots.append(h)
                         continue
-                    view = h[(slice(None),) * axis + (slice(lo, hi),)]
+                    # Bounded on the split axis, the part's share of the bound.
+                    valid = {
+                        a: (n - lo).clamp(0, hi - lo) if a == axis else n
+                        for a, n in h.valid.items()
+                    }
+                    view = dataclasses.replace(
+                        dataclasses.replace(h, valid={})[
+                            (slice(None),) * axis + (slice(lo, hi),)
+                        ],
+                        valid=valid,
+                    )
                     if isinstance(view.layout, Dense):
                         pinned.setdefault(view.name, view.buffer.nbytes)
                         slots.append(view)
                         continue
-                    if b.drains:
-                        raise ValueError(
-                            f"{self.name}: step {s} ({name})'s part "
-                            f"{dimension}[{lo}:{hi}] writes {b.name} other than as "
-                            f"a contiguous run, which a part does not write in place"
-                        )
-                    tap = view.layout.tap
-                    gathered = Handle.whole(
-                        view.shape,
-                        view.dtype,
-                        h.ref().root + PART_SUFFIX.format(s, k),
-                        "intermediate",
+                    # Its share is no contiguous run: an input gathered by a
+                    # Copy into a buffer of its own, an output written to one
+                    # and scattered by a Copy, as the recorder writes a view.
+                    own = dataclasses.replace(
+                        Handle.whole(
+                            view.shape,
+                            view.dtype,
+                            h.ref().root + PART_SUFFIX.format(s, k),
+                            "intermediate",
+                        ),
+                        valid=valid,
                     )
-                    parent = Handle(h.buffer, concrete(tap.tensor_dims, tap), h.dtype)
-                    steps.append(
-                        Step(
-                            Copy(
-                                input_buffer_size=parent.elements,
-                                src=tap,
-                                dtype=view.dtype,
+                    kwargs: dict[str, Any] = {}
+                    values: dict[str, Any] = {}
+                    moved = _take_views(
+                        Copy, [own, view] if b.drains else [view, own], kwargs, values
+                    )
+                    mover = Copy(
+                        **{
+                            **kwargs,
+                            **Copy.declaration.infer(
+                                {"x": moved[0].shape}, [moved[1].shape], **kwargs
                             ),
-                            [parent, gathered],
-                            [parent],
-                            [gathered],
-                        )
+                        }
                     )
-                    slots.append(gathered)
+                    for value, expression in values.items():
+                        binding = _binding(mover, value, expression)
+                        mover.use_value(value, binding.expression)
+                        bindings.append(binding)
+                    copy = Step(mover, moved, moved[:1], moved[1:])
+                    (scatters if b.drains else steps).append(copy)
+                    slots.append(own)
                 steps.append(
                     Step(
                         part,
@@ -1557,10 +1611,21 @@ class Recording:
                         part=(dimension, lo, hi),
                     )
                 )
+                steps += scatters
             for b, h in zip(op.buffers, step.slots):
                 if b.name not in partials:
                     continue
+                # A sum of a bound output adds its valid leading rows alone.
+                if len(h.valid) > 1 or any(a for a in h.valid):
+                    raise NotImplementedError(
+                        f"{self.name}: summing step {s}'s parts of {b.name}, "
+                        f"bounded but on its leading axis, is not built yet"
+                    )
+                count = next(
+                    (n * (h.elements // h.shape[0]) for n in h.valid.values()), None
+                )
                 running, *rest = partials[b.name]
+                adds: list[Operator] = []
                 for k, other in enumerate(rest, start=1):
                     out = (
                         h
@@ -1572,22 +1637,39 @@ class Recording:
                             "intermediate",
                         )
                     )
-                    flat = [x.reshape(x.elements) for x in (running, other, out)]
-                    steps.append(
-                        Step(
-                            ElementwiseAdd(size=running.elements, dtype=running.dtype),
-                            flat,
-                            flat[:2],
-                            flat[2:],
-                        )
+                    adds.append(
+                        ElementwiseAdd(size=running.elements, dtype=running.dtype)
                     )
+                    steps.append(Step(adds[-1], [running, other, out], [], []))
                     running = out
                 if running is not h:
-                    flat = [x.reshape(x.elements) for x in (running, h)]
-                    steps.append(
-                        Step(Convert(size=running.elements), flat, flat[:1], flat[1:])
+                    adds.append(Convert(size=running.elements))
+                    steps.append(Step(adds[-1], [running, h], [], []))
+                for at, adder in enumerate(adds, start=len(steps) - len(adds)):
+                    flat = [
+                        dataclasses.replace(
+                            dataclasses.replace(x, valid={}).reshape(x.elements),
+                            valid={} if count is None else {0: count},
+                        )
+                        for x in steps[at].slots
+                    ]
+                    steps[at] = Step(
+                        adder,
+                        flat,
+                        [x for x, c in zip(flat, adder.buffers) if c.fills],
+                        [x for x, c in zip(flat, adder.buffers) if c.drains],
                     )
-        return dataclasses.replace(self, steps=steps, pinned=pinned)
+                    if count is not None:
+                        binding = _binding(adder, "valid", count)
+                        adder.use_value("valid", binding.expression)
+                        bindings.append(binding)
+        running = {id(step.op) for step in steps}
+        return dataclasses.replace(
+            self,
+            steps=steps,
+            pinned=pinned,
+            bindings=[b for b in self.bindings if id(b.op) in running] + bindings,
+        )
 
     def parts(self, profile: Profile) -> list[tuple[tuple[int, ...], tuple[int, ...]]]:
         """Return each top-level part ``profile``'s entries run here, the parts a schedule's order names: the steps of the match it is a part of, and its own.
@@ -2895,22 +2977,19 @@ class Recorder:
                 f"{type(op).__name__}.{name} takes a per-call value handle (a "
                 f"keyword-only parameter of the graph's body), got {value!r}"
             )
-        # An offset may floor; an extent's derived words take a linear or
-        # clamped one.
-        if isinstance(value, PerCall) or op.value(name).bounds is not None:
-            value = _count(value)
+        binding = _binding(op, name, value)
         bound = self._bound.setdefault(id(op), {})
-        if name in bound and bound[name] != value:
+        if name in bound and bound[name] != binding.expression:
             raise ValueError(
                 f"{type(op).__name__}.{name} is bound to {bound[name]} at an "
-                f"earlier call site and to {value} here; one instance has one "
-                f"value, bind one expression at every site or use two instances"
+                f"earlier call site and to {binding.expression} here; one instance "
+                f"has one value, bind one expression at every site or use two "
+                f"instances"
             )
         if name not in bound:
-            op.use_value(name, value)
-            bound[name] = value
-            member = next(v for v in op.values if v.name == name)
-            self.bindings.append(Binding(op, member, value))
+            op.use_value(name, binding.expression)
+            bound[name] = binding.expression
+            self.bindings.append(binding)
 
     def _record(self, op, operands, called=None):
         """Record ``op`` on ``operands``.
