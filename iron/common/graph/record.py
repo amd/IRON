@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import hashlib
 import heapq
 import itertools
 import logging
@@ -728,12 +729,12 @@ def kept_on_chip(op: Operator, names: Mapping[str, str]) -> Operator:
                     )
                 )
             counts[lane] = counts.get(lane, 0) + math.prod(concrete(tap.sizes, tap))
+        # Its name spelled as a symbol may meet another's (a.b, a_b): the
+        # digest of the name itself keeps each buffer's apart.
+        spelled = re.sub(r"\W", "_", root)
+        digest = hashlib.sha256(root.encode()).hexdigest()[:8]
         resident.append(
-            (
-                name,
-                "kept_" + re.sub(r"\W", "_", root),
-                tuple(counts[k] for k in sorted(counts)),
-            )
+            (name, f"kept_{spelled}_{digest}", tuple(counts[k] for k in sorted(counts)))
         )
     return op.replace(resident=tuple(resident)).resolved()
 

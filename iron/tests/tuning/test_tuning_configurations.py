@@ -28,7 +28,7 @@ from iron.common.declare.composition import (
 from iron.common.declare.profile import Profile
 from iron.common.graph.compiled import apply_profile, packaged, unbuilt_image
 from iron.common.graph.fusion import composed
-from iron.common.graph.record import Recording
+from iron.common.graph.record import Recording, kept_on_chip
 from iron.common.image.compose import Composition
 from iron.common.image.link import FullELF
 from iron.common.image.packaging import Plan
@@ -742,10 +742,23 @@ def test_a_buffer_kept_on_chip_is_filled_before_its_reader_each_command(device):
         text = composition.text()
     reader = applied.steps[0].op
     assert reader.feed_b
-    assert reader.resident == (("A", "kept_A", (16384,) * 4),)
+    ((name, symbol, counts),) = reader.resident
+    assert (name, counts) == ("A", (16384,) * 4) and symbol.startswith("kept_A_")
     configured = re.findall(r"aiex\.configure @(\w+)", text)
     assert configured[:2] == [Composition.kept_device, composition.steps[0][0]]
-    assert "@kept_A_3" in text and "@A_0" not in text
+    assert f"@{symbol}_3" in text and "@A_0" not in text
+
+
+@_FULL_ELF
+def test_buffers_whose_names_spell_one_symbol_are_kept_apart(device):
+    """``a.b`` and ``a_b``, spelled alike as symbols, keep each its own resident data."""
+    gemv = GEMV(M=256, K=256, tile_size_input=4, tile_size_output=64, feed_b=True)
+    with aie_utils.set_current_device(device):
+        op = gemv.resolved(device)
+        dotted, underscored = (
+            kept_on_chip(op, {"A": root}).resident[0][1] for root in ("a.b", "a_b")
+        )
+    assert dotted != underscored
 
 
 @_FULL_ELF
