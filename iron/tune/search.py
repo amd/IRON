@@ -30,6 +30,7 @@ from typing import Literal, Protocol
 import numpy as np
 from aie import ir
 from aie.dialects.aie import (
+    ObjectFifoPort,
     WireBundle,
     core_turns_refusal,
     get_target_model,
@@ -3769,70 +3770,113 @@ def _restaged_on_cores(
         )
 
 
+# Past this many turn candidates on a core side, the count stage credits
+# them all one channel and leaves the grouping to the placer stage.
+TURN_CANDIDATES = 6
+
+
+def _acquirers(
+    modules: Sequence[ir.Module],
+) -> list[tuple[ir.Operation, ir.Operation, dict[tuple[str, int], int]]]:
+    """Return each core of ``modules``, its device, and the most objects it acquires at once of each fifo it acquires, by name and port, read once."""
+    found = []
+    for module in modules:
+        for device in module.body.operations:
+            if device.operation.name != "aie.device":
+                continue
+            for op in device.regions[0].blocks[0].operations:
+                if op.operation.name != "aie.core":
+                    continue
+                most: dict[tuple[str, int], int] = {}
+
+                def read(inner: ir.Operation) -> ir.WalkResult:
+                    if inner.name == "aie.objectfifo.acquire":
+                        key = (
+                            ir.FlatSymbolRefAttr(
+                                inner.attributes["objFifo_name"]
+                            ).value,
+                            ir.IntegerAttr(inner.attributes["port"]).value,
+                        )
+                        most[key] = max(most.get(key, 0), len(inner.results))
+                    return ir.WalkResult.ADVANCE
+
+                op.operation.walk(read)
+                found.append((device.operation, op.operation, most))
+    return found
+
+
 def _turn_blocks(
-    ends: Sequence[tuple[ObjectFifo, int]], drains: bool
+    ends: Sequence[tuple[ObjectFifo, int]],
+    drains: bool,
+    freeing: int,
+    acquirers: Sequence[tuple[ir.Operation, ir.Operation, dict[tuple[str, int], int]]],
 ) -> list[list[int]]:
-    """Return ``ends`` (by index) as the placer may give them turns, a block a channel: the blocks freeing the most channels.
+    """Return ``ends`` (by index) as the placer may give them turns, a block a channel: blocks freeing ``freeing`` channels, else the most.
 
     The placer gives a core's ends whose peer is one memtile turns on one
-    channel where the core moves them in an order that keeps up at their
-    depths (``core_turns_refusal``). Memtiles are placed later, so each
-    partition of ``ends`` is a choice of them. A block whose ends one
-    core's program moves is held to its order; one whose ends are in
-    programs resolved apart (steps sharing a core only once composed) is
-    taken as the placer may give it.
+    channel where the core moves them in an order that keeps up
+    (``_refuses_turns``). Memtiles are placed later, so each partition of
+    ``ends`` is a choice of them, the one block of all first. Past
+    ``TURN_CANDIDATES``, all are one block: a lower bound the placer stage
+    holds to the placer's own grouping.
 
     Args:
         ends: Each end's fifo, resolved, and its depth at the core.
         drains: The core drains them (its inputs), else fills them.
+        freeing: The channels that, freed, bring the side within its own.
+        acquirers: Each core of the region's programs (``_acquirers``).
     """
-    refused: dict[tuple[int, ...], bool] = {}
+    if len(ends) > TURN_CANDIDATES:
+        return [list(range(len(ends)))]
     partitions: list[list[list[int]]] = [[]]
     for k in range(len(ends)):
         partitions = [
             [*p[:i], [*p[i], k], *p[i + 1 :]] for p in partitions for i in range(len(p))
         ] + [[*p, [k]] for p in partitions]
+    refused: dict[tuple[int, ...], bool] = {}
     best: list[list[int]] = []
-    for partition in partitions:
+    for partition in sorted(partitions, key=len):
         blocks = [block for block in partition if len(block) > 1]
         for block in blocks:
             if tuple(block) not in refused:
-                refused[tuple(block)] = _refuses_turns([ends[k] for k in block], drains)
+                refused[tuple(block)] = _refuses_turns(
+                    [ends[k] for k in block], drains, acquirers
+                )
         taking = [block for block in blocks if not refused[tuple(block)]]
         if sum(len(b) - 1 for b in taking) > sum(len(b) - 1 for b in best):
             best = taking
+        if sum(len(b) - 1 for b in best) >= freeing:
+            break
     return best
 
 
-def _refuses_turns(block: Sequence[tuple[ObjectFifo, int]], drains: bool) -> bool:
-    """Whether the one core whose program moves every end of ``block`` refuses them turns (``core_turns_refusal``).
+def _refuses_turns(
+    block: Sequence[tuple[ObjectFifo, int]],
+    drains: bool,
+    acquirers: Sequence[tuple[ir.Operation, ir.Operation, dict[tuple[str, int], int]]],
+) -> bool:
+    """Whether the one core whose program moves every fifo of ``block`` refuses them turns (``core_turns_refusal``).
 
-    False where no one program moves them all.
+    At the depths the placer reads (``dmaDepth``: one more than the most the
+    core acquires at once), and only where those are the ends' own: a depth
+    the placer lowers otherwise never refuses. False where no one program
+    moves them all.
     """
     ops = [fifo.op.operation for fifo, _ in block]
     device = ops[0].parent
     if any(op.parent != device for op in ops):
         return False
-    names = [op.attributes["sym_name"].value for op in ops]
-    for op in device.regions[0].blocks[0].operations:
-        core = op.operation
-        if core.name != "aie.core":
+    port = int(ObjectFifoPort.Consume if drains else ObjectFifoPort.Produce)
+    keys = [(op.attributes["sym_name"].value, port) for op in ops]
+    for at, core, most in acquirers:
+        if at != device or any(key not in most for key in keys):
             continue
-        acquired: set[str] = set()
-
-        def read(inner: ir.Operation) -> ir.WalkResult:
-            if inner.name == "aie.objectfifo.acquire":
-                acquired.add(
-                    ir.FlatSymbolRefAttr(inner.attributes["objFifo_name"]).value
-                )
-            return ir.WalkResult.ADVANCE
-
-        core.walk(read)
-        if set(names) <= acquired:
-            return (
-                core_turns_refusal(core, names, drains, [depth for _, depth in block])
-                is not None
-            )
+        depths = [most[key] + 1 for key in keys]
+        if depths != [depth for _, depth in block]:
+            return False
+        return (
+            core_turns_refusal(core, [n for n, _ in keys], drains, depths) is not None
+        )
     return False
 
 
@@ -4079,16 +4123,23 @@ def _bds_past(
                 )
     shared_bytes: dict[tuple[int, int], int] = {}
     waits = []
+    acquirers = None
     for (key, side), taking in ends.items():
         most, what = (
             (channels[1], "output") if side == "prod" else (channels[0], "input")
         )
+        if len(steps[key]) < 2 or len(taking) <= most:
+            continue
+        if acquirers is None:
+            acquirers = _acquirers(derivation.modules)
         candidates = [t for t in taking if t[5] is not None]
-        blocks = _turn_blocks([t[5] for t in candidates], side == "cons")
+        blocks = _turn_blocks(
+            [t[5] for t in candidates], side == "cons", len(taking) - most, acquirers
+        )
         turning = {id(candidates[k]) for block in blocks for k in block}
         apart = [t for t in taking if id(t) not in turning]
         taken = len(apart) + len(blocks)
-        if len(steps[key]) < 2 or taken <= most:
+        if taken <= most:
             continue
         names = ", ".join(
             f"{t} ({type(derivation.ops[t]).__name__})" for t in sorted(steps[key])
