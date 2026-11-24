@@ -550,6 +550,8 @@ def fused_configuration(
         if j not in grouped_steps
         and any(id(w) in before or id(w) in after for w in arrays[j].workers)
     ]
+    # Each step's own cores, before splices and groups join them.
+    built = {j: list(arrays[j].workers) for j in fusion.steps}
     joined: dict[int, Worker] = {}
     for j, made in spliced.items():
         producer = arrays[spliced_from[j]]
@@ -623,6 +625,7 @@ def fused_configuration(
     if fusion.packets and shared is None:
         short = short_channels(
             {j: arrays[j] for j in fusion.steps},
+            {j: [joined.get(id(w), w) for w in cores] for j, cores in built.items()},
             {
                 (j, b.name)
                 for j in fusion.steps
@@ -1007,25 +1010,30 @@ def share(
 
 
 def short_channels(
-    arrays: Mapping[int, BuiltArray], drained: Collection[tuple[int, str]]
+    arrays: Mapping[int, BuiltArray],
+    cores_of: Mapping[int, Sequence[Worker]],
+    drained: Collection[tuple[int, str]],
 ) -> dict[int, set[str]]:
     """Return, by step, the operands whose ends share a channel on a core their circuits run short of DMA channels.
 
-    A core's fifo end takes a channel of its own where another end of its
-    fifo is the host or a link on another tile, a reader beside its writer
-    included. One meeting another core takes none: the two may share a
-    neighbour's memory, as the placer counts it. Ends a link on the core's
-    own tile reaches are counted at the link's far side, and those pinned
-    there to one channel out of order (a held join's pieces,
-    ``Staging.shared``) take that one. On a core past a core tile's input
-    or output channels, its host fills, and its outputs the host alone
-    reads (``drained``), each lane's fifo with no other end on a core,
-    share one channel, the fewest bytes a call first, as many as bring the
-    core within its channels (``Operand.shared_depths``). A core its host
-    ends cannot bring within them is left to the placer to refuse.
+    Only a core running several steps is counted; one step's own cores are
+    within a core tile's channels as its build has them. A core's fifo end
+    takes a channel of its own where another end of its fifo is the host
+    or a link on another tile, a reader beside its writer included. One
+    meeting another core takes none: the two may share a neighbour's
+    memory, as the placer counts it. Ends a link on the core's own tile
+    reaches are counted at the link's far side, and those pinned there to
+    one channel out of order (a held join's pieces, ``Staging.shared``)
+    take that one. On a core past a core tile's input or output channels,
+    its steps' host fills, and their outputs the host alone drains, each
+    lane's fifo with no other end on a core, share one channel, the fewest
+    bytes a call first, as many as bring the core within its channels
+    (``Operand.shared_depths``). A core its host ends cannot bring within
+    them is left to the placer to refuse.
 
     Args:
-        arrays: Each step's array, its cores joined (``share``).
+        arrays: Each step's array.
+        cores_of: Each step's cores, joined (``share``).
         drained: Each ``(step, output)`` the host alone reads.
 
     Returns:
@@ -1039,11 +1047,18 @@ def short_channels(
         "cons": model.get_num_dest_switchbox_connections(0, row, WireBundle.DMA),
         "prod": model.get_num_source_switchbox_connections(0, row, WireBundle.DMA),
     }
-    cores = [w for array in arrays.values() for w in array.workers]
+    joined = {
+        id(core): (
+            core,
+            [j for j, cores in cores_of.items() if any(core is w for w in cores)],
+        )
+        for cores in cores_of.values()
+        for core in cores
+    }
     on_cores = Counter(
         id(h.object_fifo)
-        for w in cores
-        for h in w.fifos
+        for core, _ in joined.values()
+        for h in core.fifos
         if isinstance(h, ObjectFifoHandle)
     )
     # Each lane fifo the host alone fills or drains: its step, operand and
@@ -1061,27 +1076,32 @@ def short_channels(
                 moved = b.moved_per_lane()
             except ValueError:  # a count only the sequence knows sizes no pool
                 continue
+            per_object = math.prod(b.obj_shape)
             for lane, fifo in enumerate(b.lane_fifos):
                 if on_cores[id(fifo)] != 1:
                     continue
-                per_object = math.prod(fifo.shape)
                 objects = -(-moved.get(lane, 0) // per_object)
                 hosted[id(fifo)] = (
                     j,
                     b.name,
-                    objects * per_object * bfp.itemsize(fifo.dtype),
+                    objects * per_object * bfp.itemsize(b.dtype),
                 )
     shared: dict[int, set[str]] = {}
-    for core in cores:
+    for core, steps in joined.values():
+        if len(steps) < 2:
+            continue
         tile = core.tile
-        ends: dict[str, list[ObjectFifoHandle | None]] = {"cons": [], "prod": []}
+        ends: dict[str, list[tuple[int, str, int] | None]] = {
+            "cons": [],
+            "prod": [],
+        }
         pinned = {"cons": False, "prod": False}
         for h in core.fifos:
             if not isinstance(h, ObjectFifoHandle):
                 continue
             side = h.handle_type
             if id(h.object_fifo) in hosted:
-                ends[side].append(h)
+                ends[side].append(hosted[id(h.object_fifo)])
                 continue
             # A fifo moving by DMA reaches its ends on this core by DMA too, a
             # reader beside its writer included.
@@ -1116,17 +1136,12 @@ def short_channels(
             if count <= most[side]:
                 continue
             need = count - most[side] + (not pinned[side])
-            shareable = sorted(
-                (hosted[id(h.object_fifo)][2], k)
-                for k, h in enumerate(listed)
-                if h is not None
+            cheapest = sorted(
+                (end for end in listed if end is not None), key=lambda end: end[2]
             )
-            if len(shareable) < need:
+            if len(cheapest) < need:
                 continue
-            for _, k in shareable[:need]:
-                end = listed[k]
-                assert end is not None, "only a host end is shareable"
-                j, name, _ = hosted[id(end.object_fifo)]
+            for j, name, _ in cheapest[:need]:
                 shared.setdefault(j, set()).add(name)
     return shared
 
