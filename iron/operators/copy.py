@@ -165,13 +165,13 @@ class Gather(Operator):
             "valid_rows" in self.bound_extents
             and self.row * np.dtype(self.dtype).itemsize % 16
         ):
-            raise ValueError(
+            raise Unresolvable(
                 f"Gather: a row of {self.row} {np.dtype(self.dtype).name} is not whole "
                 f"16-byte units, which a bounded drain's length counts"
             )
         pairs = -(-len(self.batches) // 2)
         if self.feeds > pairs:
-            raise ValueError(
+            raise Unresolvable(
                 f"Gather: {self.rows} rows are {pairs} pairs of batches of {self.chain}, "
                 f"and a feed streams whole pairs, so {self.feeds} feeds leave "
                 f"{self.feeds - pairs} idle"
@@ -740,7 +740,7 @@ class Copy(Operator):
             *(concrete(tap.sizes, tap)[-1] for walk in self.walks() for tap in walk)
         )
         if step % channels:
-            raise ValueError(
+            raise Unresolvable(
                 f"Copy: the innermost axes of {self.src} and {self.dst} have a common "
                 f"run of {step} elements, which num_channels ({channels}) must divide"
             )
@@ -749,7 +749,7 @@ class Copy(Operator):
                 sizes = concrete(tap.sizes, tap)
                 per_channel = prod(sizes) // channels
                 if per_channel % self.tile_size:
-                    raise ValueError(
+                    raise Unresolvable(
                         f"Copy: tile_size ({self.tile_size}) must divide the per-channel "
                         f"transfer {per_channel} (= {prod(sizes)} / {channels} "
                         f"channels)"
@@ -757,13 +757,13 @@ class Copy(Operator):
         item = np.dtype(self.dtype).itemsize
         for row in self._row_shares():
             if row % self.tile_size:
-                raise ValueError(
+                raise Unresolvable(
                     f"Copy: tile_size ({self.tile_size}) must divide the {row} elements "
                     f"per channel one row of the bounded axis moves: a call "
                     f"moves any number of rows"
                 )
             if row * item % 16:
-                raise ValueError(
+                raise Unresolvable(
                     f"Copy: one row of the bounded axis moves {row * item} bytes per "
                     f"channel over {self.num_channels} channels; a per-call length "
                     f"counts whole 16-byte units"

@@ -51,6 +51,7 @@ from ..common.declare.composition import (
     Schedule,
     Scope,
     Switch,
+    Unschedulable,
     Variants,
     Version,
     refinement,
@@ -2332,14 +2333,14 @@ def fit(
         single = recording
         try:
             single.ordered(profile)
-        except ValueError as e:
+        except Unschedulable as e:
             return Fit(False, "analysis", str(e))
         try:
             with set_current_device(device):
                 recording = single.scheduled(profile)
         except NotImplementedError as e:
             waiting.append(str(e))
-        except ValueError as e:
+        except (Unresolvable, Unschedulable) as e:
             return Fit(False, "counts", f"{single.name} as its schedule builds it: {e}")
         readers, writers = recording.users()
         applied: list[Configuration | Region | Member] = []
@@ -2525,7 +2526,7 @@ def fit(
                 places = recording.places(found[0])
                 try:
                     region = region.flattened(places)
-                except ValueError as e:
+                except Unschedulable as e:
                     return Fit(False, "analysis", str(e))
                 found = (tuple(s for _, s in sorted(zip(places, found[0]))), *found[1:])
             if region.workers:
@@ -2534,7 +2535,7 @@ def fit(
                 try:
                     with set_current_device(device):
                         folds = composed_folds(recording, alone)
-                except ValueError as e:  # IRON's fold, unresolvable here
+                except Unresolvable as e:  # IRON's fold, unresolvable here
                     return Fit(False, "counts", f"the fold of its steps: {e}")
                 # Not a fold: the composer joins its cores, counted below.
                 fold = folds[0] if folds else None

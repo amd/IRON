@@ -371,18 +371,18 @@ class GEMM(Operator):
 
     def compatible(self) -> None:
         if self.N % self.mem_tile_n != 0:
-            raise ValueError(
+            raise Unresolvable(
                 f"GEMM: N ({self.N}) must be a multiple of {self.mem_tile_n}: B is "
                 f"tiled into (k, n * num_aie_columns)-sized blocks"
             )
         if self.M % self.mem_tile_m_a != 0:
-            raise ValueError(
+            raise Unresolvable(
                 f"GEMM: M ({self.M}) must be a multiple of {self.mem_tile_m_a}: A is "
                 "tiled into (tile_m * n_a_tiles_per_shim, k)-sized blocks"
             )
         cols, rows = self.num_aie_columns, self.n_aie_rows
         if cols < rows and rows % cols:
-            raise ValueError(
+            raise Unresolvable(
                 f"GEMM: {cols} columns do not divide the {rows} rows of cores "
                 f"among them, each shim carrying A to as many"
             )

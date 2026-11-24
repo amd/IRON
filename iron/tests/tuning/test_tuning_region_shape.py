@@ -12,6 +12,7 @@ import pytest
 from ml_dtypes import bfloat16
 
 import iron
+from iron.common.declare import Unresolvable
 from iron.common.declare.composition import (
     Edge,
     Entry,
@@ -28,6 +29,7 @@ from iron.common.elementwise import FinishStep
 from iron.common.graph.compiled import apply_profile
 from iron.common.graph.fusion import composed
 from iron.common.graph.record import HostStep, Recording, rows_apart
+from iron.common.graph.sdf import Derivation
 from iron.common.image.link import FullELF
 from iron.common.image.sequence import Image
 from iron.common.image.step import BufferRef, SequenceStep
@@ -1014,11 +1016,10 @@ def test_a_half_that_does_not_resolve_on_the_device_is_neither_proposed_nor_fitt
     assert "a core holds" in (verdict.why or "")
 
 
-def test_a_derivations_other_value_error_raises_out_of_fit(device):
-    """A hand-written split whose halves take a GEMV's pinned 64-row tile at 32 rows: no operator resolves, but not for want of the device.
+def test_a_half_its_operator_refuses_is_a_refusal_naming_its_steps(device):
+    """A hand-written split whose halves take a GEMV's pinned 64-row tile at 32 rows: each half's GEMV refuses it.
 
-    The derivation's ValueError is no ``Unresolvable``, so it raises out of
-    fit rather than reading as a refusal (as an error in the analysis would).
+    Fit refuses the region over them, naming its steps.
     """
     gemv = GEMV(
         M=M,
@@ -1031,5 +1032,17 @@ def test_a_derivations_other_value_error_raises_out_of_fit(device):
     recording = Recording.of_steps(
         "pinned_tile", sequences.steps((gemv, "A", "B", "C")), ["A", "B"], ["C"]
     )
-    with pytest.raises(ValueError, match="exceeds M/lanes"):
-        fit(_halves(gemv, "M", M), [Timed(recording)], device)
+    verdict = fit(_halves(gemv, "M", M), [Timed(recording)], device)
+    assert not verdict.ok and verdict.stage == "analysis"
+    assert "over steps [0, 1]" in (verdict.why or "")
+    assert "exceeds M/lanes" in (verdict.why or "")
+
+
+def test_a_region_matching_no_step_raises_out_of_its_derivation(device):
+    """A region of another recording's steps matches none of this one's: an error in the analysis, which raises rather than reading as a refusal."""
+    recording = toys.independent_regions_recording("matches_none")
+    a, b, _, _ = toys.crossed_pairs()
+    region = Region((member(a), member(b)), (Edge(0, "y", 1, "x"),))
+    with pytest.raises(ValueError, match="matches none of the recording") as raised:
+        Derivation(region, recording, device)
+    assert not isinstance(raised.value, Unresolvable)

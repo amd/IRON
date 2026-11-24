@@ -9,7 +9,7 @@ from aie.utils.compile.jit.params import divisors, param, per_call, tunable, wid
 from aie.utils.verify import Tolerance
 from ml_dtypes import bfloat16
 
-from iron.common import Built, Operator, Rtp
+from iron.common import Built, Operator, Rtp, Unresolvable
 from iron.common.testing import Case, Testing
 
 
@@ -86,13 +86,13 @@ class Decode(Operator):
     def compatible(self) -> None:
         share = self.num_aie_columns * self.rows
         if self.M % share:
-            raise ValueError(
+            raise Unresolvable(
                 f"Decode: M ({self.M}) must divide into {self.num_aie_columns} "
                 f"columns of {self.rows}-row tiles"
             )
         dev = self.dev
         if dev is not None and self.held(dev, self.rows) > dev.core_memory_bytes:
-            raise ValueError(
+            raise Unresolvable(
                 f"Decode: {self.rows} rows of K ({self.K}) need "
                 f"{self.held(dev, self.rows)} bytes of a core's "
                 f"{dev.core_memory_bytes}"

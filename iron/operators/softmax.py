@@ -16,7 +16,7 @@ from aie.utils.compile.jit.params import divisors, param, per_call, tunable, wid
 from aie.utils.compile.utils import resolve_target_arch
 from aie.utils.verify import Tolerance
 
-from iron.common import Built, Operator, Rtp
+from iron.common import Built, Operator, Rtp, Unresolvable
 from iron.common.declare import Operand
 from iron.common.declare.operator import LaneTransfers
 from iron.common.testing import Case, Testing
@@ -228,27 +228,27 @@ class Softmax(Operator):
         if np.dtype(self.input_dtype) == np.dtype(np.float32) and (
             "length" in self.bound_extents
         ):
-            raise ValueError(
+            raise Unresolvable(
                 f"Softmax: the float32 input path reads each row's {self.cols} "
                 "cols whole; it takes no per-call bound on them"
             )
         if self.rows % self.cores:
-            raise ValueError(
+            raise Unresolvable(
                 f"Softmax: rows ({self.rows}) must be a multiple of the {self.cores} cores"
             )
         if self.block % _VECTOR_STEP or self.cols % self.block:
-            raise ValueError(
+            raise Unresolvable(
                 f"Softmax: block ({self.block}) must be a multiple of {_VECTOR_STEP} "
                 f"dividing cols ({self.cols})"
             )
         if not self.streamed and self.block != self.cols:
-            raise ValueError(
+            raise Unresolvable(
                 f"Softmax: a row a core holds whole is one block: block ({self.block}) "
                 f"must be cols ({self.cols}) unless streamed"
             )
         most = _STREAMED_ROWS[resolve_target_arch(self.dev)]
         if self.streamed and self.rows // self.cores > most:
-            raise ValueError(
+            raise Unresolvable(
                 f"Softmax: a streamed core holds at most {most} rows on "
                 f"{resolve_target_arch(self.dev)}, not {self.rows // self.cores}"
             )

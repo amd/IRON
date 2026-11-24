@@ -411,18 +411,26 @@ class GEMV(Finishing):
         lanes = self.num_aie_columns * self.num_channels
         rows = self.M // lanes
         if self.M % lanes:
-            raise ValueError(f"GEMV: M ({self.M}) must divide across {lanes} lanes")
+            raise Unresolvable(f"GEMV: M ({self.M}) must divide across {lanes} lanes")
         for name, tile in (
             ("tile_size_output", self.tile_size_output),
             ("tile_size_input", self.tile_size_input),
         ):
             if tile > rows:
-                raise ValueError(f"GEMV: {name} ({tile}) exceeds M/lanes ({rows})")
+                raise Unresolvable(f"GEMV: {name} ({tile}) exceeds M/lanes ({rows})")
             if rows % tile:
-                raise ValueError(f"GEMV: {name} ({tile}) must divide M/lanes ({rows})")
+                raise Unresolvable(
+                    f"GEMV: {name} ({tile}) must divide M/lanes ({rows})"
+                )
         for step in self.finish:
             # Its kernel runs on this GEMV's output tile; the factory refuses one it cannot.
-            step.consumer_at(self.tile_size_output, self.dev).layout().kernel()
+            try:
+                step.consumer_at(self.tile_size_output, self.dev).layout().kernel()
+            except ValueError as e:
+                raise Unresolvable(
+                    f"GEMV: its finish {step.consumer.__name__} on "
+                    f"{self.tile_size_output}-row tiles: {e}"
+                ) from e
 
     def fold(self, consumer, at: int):
         # repeat computes its batches out of order, which a finish input does

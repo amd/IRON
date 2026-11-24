@@ -23,7 +23,14 @@ from aie.utils.verify import Tolerance, compare
 from ml_dtypes import bfloat16
 
 from ..declare import Operator, Value
-from ..declare.composition import Configuration, Entry, Member, Region, Scope
+from ..declare.composition import (
+    Configuration,
+    Entry,
+    Member,
+    Region,
+    Scope,
+    Unschedulable,
+)
 from ..declare.operand import axis_of, concrete
 from ..declare.operator import graph_recorder
 from ..declare.profile import Profile, Version
@@ -951,6 +958,7 @@ class Recording:
         (``split``).
 
         Raises:
+            Unschedulable: ``ordered`` or ``split`` refuses it.
             NotImplementedError: A schedule names a derived version other than
                 calls merged into one or split, both merges or splits calls
                 and runs several a command, or merges or splits calls under
@@ -1169,12 +1177,12 @@ class Recording:
         split bit-identical to its base.
 
         Raises:
-            ValueError: An input's leading rows do not divide into ``calls``.
+            Unschedulable: An input's leading rows do not divide into ``calls``.
             NotImplementedError: ``_over`` does not build it.
         """
         uneven = [h.name for h in self.inputs if not h.shape or h.shape[0] % calls]
         if uneven:
-            raise ValueError(
+            raise Unschedulable(
                 f"{self.name}: {uneven[0]}'s leading rows do not divide into "
                 f"{calls} calls"
             )
@@ -1438,7 +1446,7 @@ class Recording:
         before.
 
         Raises:
-            ValueError: A step of ``again`` is not one of its steps, reads a
+            Unschedulable: A step of ``again`` is not one of its steps, reads a
                 buffer a step of the call or a host step after it writes,
                 writes one in part, or is read in part.
         """
@@ -1449,7 +1457,7 @@ class Recording:
         dropped: set[int] = set()
         for s in sorted(set(again)):
             if not 0 <= s < len(steps):
-                raise ValueError(
+                raise Unschedulable(
                     f"{self.name}: it runs step {s} again; it has {len(steps)} steps"
                 )
             step = self.steps[s]
@@ -1458,13 +1466,13 @@ class Recording:
             after = {w.ref().root for h in self.host if h.at > s for w in h.writes}
             written = [r for r in reads if set(writers.get(r, [])) - {-1} or r in after]
             if written:
-                raise ValueError(
+                raise Unschedulable(
                     f"{self.name}: step {s} ({type(step.op).__name__}) reads "
                     f"{written[0]}, which a step of the call or a host step after "
                     f"it writes, so run again it may compute something else"
                 )
             if any(h.ref().nbytes is not None for h in step.outputs):
-                raise ValueError(
+                raise Unschedulable(
                     f"{self.name}: step {s} ({type(step.op).__name__}) writes "
                     f"part of a buffer; a step run again writes whole buffers "
                     f"of its own"
@@ -1486,7 +1494,7 @@ class Recording:
                     h.ref().root in own and h.ref().nbytes is not None
                     for h in reader.slots
                 ):
-                    raise ValueError(
+                    raise Unschedulable(
                         f"{self.name}: step {r} ({type(reader.op).__name__}) "
                         f"reads part of what step {s} writes; a step run again "
                         f"is read whole"
@@ -1570,7 +1578,7 @@ class Recording:
         a sum of its bounded output adds the valid rows alone.
 
         Raises:
-            ValueError: A run's parts do not reach its dimension's extent,
+            Unschedulable: A run's parts do not reach its dimension's extent,
                 its operator has no such dimension or it sizes none of its
                 buffers, a part makes no operator or takes another share of a
                 buffer than its operator declares, one output takes a share of
@@ -1612,25 +1620,25 @@ class Recording:
             if dimension not in op.declaration.params or (
                 op.declaration.params[dimension].tunable
             ):
-                raise ValueError(
+                raise Unschedulable(
                     f"{self.name}: step {s} ({name}) has no dimension "
                     f"{dimension!r} to split"
                 )
             shares = [m.part[1:] for m in split[s]]
             extent = vars(op)[dimension]
             if shares[0][0] != 0 or shares[-1][1] != extent:
-                raise ValueError(
+                raise Unschedulable(
                     f"{self.name}: step {s} ({name})'s parts cover {dimension} "
                     f"{shares[0][0]} to {shares[-1][1]} of its {extent}; fission "
                     f"splits all of it"
                 )
             if step.gather is not None:
-                raise ValueError(
+                raise Unschedulable(
                     f"{self.name}: step {s} ({name}) gathers, all DMA, which its "
                     f"feeds already spread over shim pairs: split, it gains nothing"
                 )
             if all(axis_of(b.dims, dimension, op) is None for b in op.buffers):
-                raise ValueError(
+                raise Unschedulable(
                     f"{self.name}: step {s} ({name})'s {dimension} sizes none of its "
                     f"buffers: no part takes a share of its work"
                 )
@@ -1640,14 +1648,14 @@ class Recording:
                 b.name for b in outputs if axis_of(b.dims, dimension, op) is None
             ]
             if unsized and len(unsized) < len(outputs):
-                raise ValueError(
+                raise Unschedulable(
                     f"{self.name}: step {s} ({name})'s {unsized[0]} takes no share of "
                     f"{dimension}, which its other outputs do: each part would write "
                     f"all of it"
                 )
             summed = bool(unsized)
             if summed and "finish" in op.declaration.params and vars(op)["finish"]:
-                raise ValueError(
+                raise Unschedulable(
                     f"{self.name}: step {s} ({name}) finishes each output it writes; "
                     f"a sum of its parts, each finished, is not it finished"
                 )
@@ -1664,7 +1672,7 @@ class Recording:
                 )
             apart = None if summed else rows_apart(op, dimension, shares)
             if apart is not None:
-                raise ValueError(f"{self.name}: step {s} ({name})'s {apart}")
+                raise Unschedulable(f"{self.name}: step {s} ({name})'s {apart}")
             partial = (
                 {"output_dtype": np.float32}
                 if summed and "output_dtype" in op.declaration.params
@@ -1675,7 +1683,7 @@ class Recording:
                 try:
                     part = op.replace(**{dimension: hi - lo}, **partial)
                 except ValueError as e:
-                    raise ValueError(
+                    raise Unschedulable(
                         f"{self.name}: step {s}'s part {dimension}[{lo}:{hi}] makes "
                         f"no {name}: {e}"
                     ) from e
@@ -1737,7 +1745,7 @@ class Recording:
                         whole[(slice(None),) * axis + (slice(lo, hi),)], valid=valid
                     )
                     if view.elements != made.elements:
-                        raise ValueError(
+                        raise Unschedulable(
                             f"{self.name}: step {s}'s part {dimension}[{lo}:{hi}] "
                             f"takes {view.elements} elements of {b.name}; its "
                             f"{type(part).__name__} declares {made.elements}"
@@ -1894,7 +1902,7 @@ class Recording:
         here.
 
         Raises:
-            ValueError: Two regions each depend on the other through their
+            Unschedulable: Two regions each depend on the other through their
                 steps, so their contraction is cyclic and no order runs each
                 one's steps together; or so do two parts of a region (a
                 region's parts, contracted, are a partial order); the
@@ -1916,12 +1924,12 @@ class Recording:
         """Return this recording reordered as ``ordered`` says, ``before`` the pairs of parts its schedule orders.
 
         Raises:
-            ValueError: As ``ordered`` says.
+            Unschedulable: As ``ordered`` says.
         """
         parts = [steps for _, steps in self.parts(profile)] if before else []
         for a, b in before:
             if not 0 <= min(a, b) <= max(a, b) < len(parts):
-                raise ValueError(
+                raise Unschedulable(
                     f"{self.name}: its schedule orders part {max(a, b)}; its "
                     f"entries name {len(parts)} parts"
                 )
@@ -1938,7 +1946,7 @@ class Recording:
                             frontier.append(j)
                 reads = sorted(reached & set(parts[a]))
                 if reads:
-                    raise ValueError(
+                    raise Unschedulable(
                         f"{self.name}: its schedule runs part {a} (step "
                         f"{reads[0]}, {type(self.steps[reads[0]].op).__name__}) "
                         f"before part {b}, whose output it reads"
@@ -1990,7 +1998,7 @@ class Recording:
                             tuple(sorted(s for s, k in part_of.items() if k == n))
                             for n in sorted(stuck)[:2]
                         ]
-                        raise ValueError(
+                        raise Unschedulable(
                             f"{self.name}: the regions over steps {spans[0]} and "
                             f"{spans[1]} each depend on the other: their "
                             f"contraction is cyclic, so no order runs each one's "
@@ -2081,13 +2089,13 @@ class Recording:
                         heapq.heappush(ready, m)
             if len(order) < len(self.steps) and edges is contraction:
                 stuck = [nodes[n] for n, k in needs.items() if k and len(nodes[n]) > 1]
-                raise ValueError(
+                raise Unschedulable(
                     f"{self.name}: the regions over steps {stuck[0]} and "
                     f"{stuck[-1]} each depend on the other: their contraction is "
                     f"cyclic, so no order runs each one's steps together"
                 )
             if len(order) < len(self.steps):
-                raise ValueError(
+                raise Unschedulable(
                     f"{self.name}: its schedule runs a part past a host step, "
                     f"which no step moves past"
                 )
