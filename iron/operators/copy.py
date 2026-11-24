@@ -11,7 +11,7 @@ from typing import Any, ClassVar
 
 import numpy as np
 from aie.dialects.aie import DMAChannelDir, WireBundle
-from aie.dialects.aiex import shim_dims
+from aie.dialects.aiex import reserve_bd_ids, shim_dims
 from aie.helpers.taplib import TensorAccessPattern
 from aie.iron import (
     DmaEndpoint,
@@ -233,6 +233,10 @@ class Gather(Operator):
         words = rt.data(self.control)
         controls, pushes = rt.built.controls, rt.built.pushes
         chain, batches, runs = self.chain, self.batches, self.runs
+        # The descriptors the packets write, two sets of a chain on each feed
+        # shim, kept from every other task a configuration it shares issues.
+        for push in pushes:
+            reserve_bd_ids(push.tile.op, list(range(2 * chain)))
         bounded = "valid_rows" in self.bound_extents
         unit = 16 // np.dtype(self.dtype).itemsize
         drained, pending = [], []

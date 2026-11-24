@@ -112,7 +112,7 @@ class Operator(jit.Operator, library=True):
     # True when sequence() calls rt.preamble() itself, behind its first fills.
     own_preamble: ClassVar[bool] = False
     # True when sequence() writes its shims' buffer descriptors itself, by
-    # control packets, which a configuration it shares does not see.
+    # control packets, reserving their ids (aiex.reserve_bd_ids).
     programs_shims: ClassVar[bool] = False
     # A full ELF lowers every operator's sequence under the union.
     aiecc_flags: ClassVar[tuple[str, ...]] = ()
