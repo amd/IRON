@@ -14,17 +14,23 @@ import aie.utils as aie_utils
 import numpy as np
 import pytest
 from aie import ir
+from aie.passmanager import PassManager
 from aie.utils.verify import Tolerance, compare
 from ml_dtypes import bfloat16
 
 import iron
 from iron import Profile, Scratchpad
 from iron.common.declare.operand import Staging
-from iron.common.design import BuiltArray, OperatorDesign
+from iron.common.design import BuiltArray, OperatorDesign, configuration
 from iron.common.graph.fusion import candidates
 from iron.common.graph.fusion import fusions as graph_fusions
 from iron.common.graph.record import Recording
-from iron.common.image.compose import Composition, phases, places
+from iron.common.image.compose import (
+    Composition,
+    fused_configuration,
+    phases,
+    places,
+)
 from iron.common.image.link import FullELF, FusedDesign, PerStep
 from iron.common.image.sequence import Image
 from iron.common.image.step import BufferRef, Edge, Fusion, FusionKind
@@ -35,7 +41,7 @@ from iron.operators.elementwise_mul import ElementwiseMul
 from iron.operators.gemv import GEMV
 from iron.operators.rms_norm import RMSNorm
 from iron.operators.silu import SiLU
-from iron.tests.support import hang, sequences, toys_composition, toys_edges
+from iron.tests.support import fusable, hang, sequences, toys_composition, toys_edges
 from iron.tests.support.llama_model import llama_1b
 from iron.tune.measure import Timing, time_interleaved
 
@@ -533,8 +539,8 @@ def test_a_reader_of_a_whole_object_starts_a_phase():
     rec = _mul_down_recording("phases_of", mul, down)
     image = Image(rec, FullELF(), fusions=(_mul_down_fusion(True),))
     image._prepare()
-    arrays = {j: BuiltArray(OperatorDesign(rec.steps[j].op.resolved())) for j in (0, 1)}
-    assert phases(_mul_down_fusion(True), arrays) == {0: 0, 1: 1}
+    ops = {j: rec.steps[j].op.resolved() for j in (0, 1)}
+    assert phases(_mul_down_fusion(True), ops) == {0: 0, 1: 1}
 
 
 def test_a_first_reader_of_several_objects_runs_in_its_producers_phase():
@@ -549,25 +555,28 @@ def test_a_first_reader_of_several_objects_runs_in_its_producers_phase():
     for mul_first, want in ((True, {0: 0, 1: 1, 2: 1, 3: 1}), (False, None)):
         ops, steps, order = _residual(mul_first)
         rec = _residual_recording("residual_phases", order, steps)
-        arrays = {
-            j: BuiltArray(OperatorDesign(rec.steps[j].op.resolved())) for j in range(4)
-        }
+        resolved = {j: rec.steps[j].op.resolved() for j in range(4)}
         if want is None:
             with pytest.raises(ValueError, match="do not follow step order"):
-                phases(_residual_fusion(order), arrays)
+                phases(_residual_fusion(order), resolved)
         else:
-            assert phases(_residual_fusion(order), arrays) == want
+            assert phases(_residual_fusion(order), resolved) == want
 
 
 def test_a_later_reader_may_run_phases_after_its_producer():
-    """Run the skip window's second add, a later reader of the first, two phases on."""
+    """Run the skip window's second add, a later reader of the first, phases on: the norm takes the add's row whole, the GEMV the norm's.
+
+    The norm's phase moves nothing to or from the host (its input and output are
+    edges'), so it runs in the add's: two sequences, as the build groups them.
+    """
     rec = _skip_recording("skip_phases", *_skip())
-    arrays = {
-        j: BuiltArray(OperatorDesign(rec.steps[j].op.resolved())) for j in range(4)
-    }
+    ops = {j: rec.steps[j].op.resolved() for j in range(4)}
     fusion = Fusion(FusionKind.STAGED, (0, 1, 2, 3), _skip_fusion().edges, phased=True)
-    # The norm takes the add's row whole, the GEMV the norm's: three phases.
-    assert phases(fusion, arrays) == {0: 0, 1: 1, 2: 2, 3: 2}
+    assert phases(fusion, ops) == {0: 0, 1: 0, 2: 1, 3: 1}
+    configured, _ = fused_configuration(
+        "skip_phases", fusion, [OperatorDesign(op) for op in ops.values()]
+    )
+    assert len(configured.runtimes) == 2
 
 
 def test_a_phased_fusion_takes_the_shims_channels_a_phase_at_a_time():
@@ -616,17 +625,83 @@ def test_a_phase_awaits_its_fills_before_the_next_phase_takes_its_channels():
     ), first
 
 
-def test_a_phased_fusion_is_refused_on_an_xclbin():
-    """Refuse a phased fusion an xclbin per step would build, before any cache lookup.
+def test_a_phased_fusions_sequences_take_one_argument_list():
+    """Run each phase's steps in a sequence of its own, each taking every step's host buffers: the phases take one argument list, as an xclbin's entries do."""
+    mul, down = _mul_down()
+    arrays = {
+        str(j): BuiltArray(OperatorDesign(op.resolved()))
+        for j, op in enumerate((mul, down))
+    }
+    configured = configuration(
+        "phases", arrays, steps=["0", "1"], fuse=True, phases=[["0"], ["1"]]
+    )
+    first, second = configured.runtimes
+    assert (first.name, second.name) == ("sequence", "sequence_1")
+    assert first.arg_types == second.arg_types
+    assert [r.op for r in first.runtimes] == [arrays["0"].op]
+    assert [r.op for r in second.runtimes] == [arrays["1"].op]
+
+
+@pytest.mark.parametrize("packaging", [FullELF, PerStep], ids=["full_elf", "per_step"])
+@pytest.mark.parametrize("window", ["held", "skip", "residual"])
+def test_a_phased_fusion_s_phase_ends_with_its_transfers_done(window, packaging):
+    """Each phase's sequence but the last awaits every transfer it pushes.
+
+    On an xclbin the next phase is its own entry and dispatch, numbering its
+    buffer descriptors from 0; in a full ELF a sequence ``aiex.run`` calls
+    must finish using its channels. "held"'s first phase, the GEMV alone, its
+    output held on chip, has no drain whose await proves its fills done, so
+    it awaits them itself.
+    """
+    rec, fusion, _, _, _ = _phased_window(window)
+    image = Image(rec, packaging(), fusions=(fusion,))
+    image.compile()
+    design = (
+        image.packaging.step_links[fusion.steps[0]].design
+        if packaging is PerStep
+        else image.packaging.design
+    )
+    built = Path(design.get_cache_entry().directory) / "input_with_addresses.mlir"
+    with ir.Context():
+        module = ir.Module.parse(built.read_text())
+        PassManager.parse(
+            "builtin.module(aie-materialize-runtime-sequences,"
+            "aie.device(aie-substitute-shim-dma-allocations),"
+            "aie-assign-runtime-sequence-bd-ids,aie.device(aie-dma-tasks-to-npu))"
+        ).run(module.operation)
+        devices = re.split(r"(?=aie\.device\()", str(module))[1:]
+    (phased,) = [d for d in devices if d.count("aie.runtime_sequence") > 1]
+    sequences = re.split(r"(?=aie\.runtime_sequence)", phased)[1:]
+    for sequence in sequences[:-1]:
+        pushes = re.findall(r"aiex\.npu\.push_queue.*issue_token = (\w+)", sequence)
+        assert pushes and set(pushes) == {"true"}, pushes
+        assert sequence.count("aiex.npu.sync") == len(pushes)
+
+
+def test_a_phased_fusion_on_an_xclbin_is_an_entry_a_phase():
+    """Build a phased fusion an xclbin per step builds as the xclbin's entries, a phase each, taking one argument list.
 
     A pack has no phases at all.
     """
     with pytest.raises(ValueError, match="no phases to run apart"):
         Fusion(FusionKind.PACK, (0, 1), phased=True)
     mul, down = _mul_down()
-    with pytest.raises(ValueError, match="an xclbin's one kernel cannot"):
-        FusedDesign(_mul_down_fusion(True), [mul.resolved(), down.resolved()])
-    FusedDesign(_mul_down_fusion(False), [mul.resolved(), down.resolved()])
+    design = FusedDesign(_mul_down_fusion(True), [mul.resolved(), down.resolved()])
+    assert design.entries() == ("sequence", "sequence_1")
+    text = str(design.module())
+    assert "iron.entries" in text
+    signatures = re.findall(r"aie\.runtime_sequence(?: @\w+)?(\([^)]*\))", text)
+    assert len(signatures) == 2 and signatures[0] == signatures[1], signatures
+
+
+def test_a_phased_fusion_reading_a_per_call_value_on_an_xclbin_is_not_built_yet():
+    """Wait on a phased fusion on an xclbin whose member reads a per-call value: its entries take no dispatch-time scalars yet."""
+    silu, mul = fusable.silu_mul(
+        2048, 1024, num_aie_columns=1, bound_values={"valid": None}
+    )
+    phased = Fusion(FusionKind.STREAM, (0, 1), (Edge(0, "y", 1, "a"),), phased=True)
+    with pytest.raises(NotImplementedError, match="reads per-call values is not built"):
+        FusedDesign(phased, [silu.resolved(), mul.resolved()])
 
 
 def test_a_phased_fusion_is_its_own_build():
@@ -1157,6 +1232,28 @@ def _phased_window(window: str):
         inputs = {"g": g, "u": u, "W": down.resolved().A.device_form(W)}
         ref = down.resolved().reference(W, mul.resolved().reference(g, u))
         return rec, fusion, inputs, np.asarray(ref).reshape(-1), down
+    if window == "held":
+        # The SiLU a phase after the GEMV, reading its output in several objects:
+        # the memtile holds the GEMV's call across the phase boundary.
+        gemv = GEMV(M=64, K=64, tile_size_input=4, tile_size_output=32)
+        silu = SiLU(size=64, tile_size=32)
+        rec = Recording.of_steps(
+            "phased_held",
+            sequences.steps((gemv, "A", "B", "mid"), (silu, "mid", "out")),
+            ["A", "B"],
+            ["out"],
+        )
+        fusion = Fusion(
+            FusionKind.STAGED,
+            (0, 1),
+            (Edge(0, "C", 1, "x"),),
+            phased=True,
+            phases=(0, 1),
+        )
+        A, B = vectors(gemv).inputs["A"], vectors(gemv, seed=7).inputs["B"]
+        inputs = {"A": gemv.resolved().A.device_form(A), "B": B}
+        ref = silu.resolved().reference(gemv.resolved().reference(A, B))
+        return rec, fusion, inputs, np.asarray(ref).reshape(-1), gemv
     if window == "skip":
         add, norm, proj, add2 = _skip()
         rec = _skip_recording("phased_skip", add, norm, proj, add2)
@@ -1187,27 +1284,31 @@ def _phased_window(window: str):
     return rec, _residual_fusion(order), inputs, np.asarray(ref).reshape(-1), proj
 
 
-def _run_phased(window: str) -> list:
-    """Return the window's output run phased, then apart, in a full ELF."""
+def _run_phased(window: str, packaging) -> list:
+    """Return the window's output run phased, then apart, built by ``packaging``."""
     outs = []
     for fused in (True, False):
         rec, fusion, inputs, ref, _ = _phased_window(window)
-        image = Image(rec, FullELF(), fusions=(fusion,) if fused else ())
+        image = Image(rec, packaging(), fusions=(fusion,) if fused else ())
         image.compile()
         outs.append(_dispatch(image.get_callable(), inputs, {"out": ref.size})["out"])
     return outs
 
 
 @pytest.mark.supported_devices("npu2")
-@pytest.mark.parametrize("window", ["mul_down", "skip", "residual"])
-def test_a_phased_window_matches_reference_and_unfused(window):
+@pytest.mark.parametrize("packaging", PACKAGINGS)
+@pytest.mark.parametrize("window", ["mul_down", "skip", "residual", "held"])
+def test_a_phased_window_matches_reference_and_unfused(window, packaging):
     """Run a window a sequence a phase on the device, in a child a hang cannot outlive.
 
     The multiply into the down projection takes the shim's channels in turn; the skip
-    window's second add reads the first two phases on; the residual add runs with its
-    only reader, a phase after the multiply. Each matches numpy and the steps apart.
+    window's second add reads the first phases on; the residual add runs with its
+    only reader, a phase after the multiply; the SiLU a phase after the GEMV reads
+    the call a memtile holds across the phase boundary, which as an xclbin's entries
+    spans two dispatches. Each matches numpy and the steps apart, in a full ELF and
+    as an xclbin's entries, a dispatch a phase.
     """
-    fused, apart = hang.bounded(_MLP_TIMEOUT_S, _run_phased, window)
+    fused, apart = hang.bounded(_MLP_TIMEOUT_S, _run_phased, window, packaging)
     _, _, _, ref, gemv = _phased_window(window)
     verdict = compare(fused, ref, gemv.resolved().tolerance())
     assert verdict, verdict.detail
