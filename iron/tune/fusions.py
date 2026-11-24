@@ -1143,9 +1143,7 @@ class Applied:
         selected, profile = call.recording.selected(
             profile, call.values, [values for _, values in call.timed_points()]
         )
-        recording, fused, packing = apply_profile(
-            selected.substituted(profile).scheduled(profile), profile, dev
-        )
+        recording, fused, packing = apply_profile(selected, profile, dev, batched=True)
         out = cls(
             recording,
             fused,

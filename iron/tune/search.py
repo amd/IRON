@@ -61,14 +61,14 @@ from ..common.declare.operand import PastMemtile, Staging, axis_of
 from ..common.design import OperatorDesign
 from ..common.graph.carried import CarriedLoop
 from ..common.graph.coded import CodedWeight, encode_all
-from ..common.graph.compiled import CompiledGraph, _words
+from ..common.graph.compiled import CompiledGraph, _words, image_recording
 from ..common.graph.fold import apply_folds, composed_folds, fold_candidates
 from ..common.graph.fusion import composed, in_turn, narrowed
 from ..common.graph.record import Limit, NotLegalAtCapacity, Recording, rows_apart
 from ..common.graph.sdf import BALANCED_POINTS, Derivation
 from ..common.image.compose import ANNEALED, SEQUENTIAL
 from ..common.image.packaging import SCRATCHPAD_WORDS, attached_part
-from ..common.image.step import Edge, EdgeKind, FusionKind, HandOff
+from ..common.image.step import Edge, EdgeKind, Fusion, FusionKind, HandOff
 from .autotune import Point, Timed, refusal, settings
 from .cli import WATCHDOG_HEADROOM, watchdog_s
 from .costmodel import CostModel
@@ -450,12 +450,15 @@ class Fit:
             or the placer.
         why: The refusal, naming what does not fit.
         breakdown: The placer's penalty components, where it refused.
+        fused: Each region it placed, as the composer builds it
+            (``composed``), where everything fits.
     """
 
     ok: bool
     stage: Literal["counts", "analysis", "placer"] | None = None
     why: str | None = None
     breakdown: dict[str, int] = field(default_factory=dict)
+    fused: tuple[Fusion, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -2402,6 +2405,7 @@ def fit(
     matched: set[int] = set()
     scheduled: set[int] = set()
     substituting: set[int] = set()
+    placed: list[Fusion] = []
     for timed in calls:
         # Each step a substitution names runs as its graph: the graph's
         # operators each resolve and place alone, and the rest is fitted on
@@ -2443,7 +2447,7 @@ def fit(
                 "counts",
                 f"{timed.recording.name}: as the graphs it is substituted by: {e}",
             )
-        timed = dataclasses.replace(timed, recording=substituted)
+        raw, timed = timed.recording, dataclasses.replace(timed, recording=substituted)
         recording = timed.recording
         coded = {
             weight: recording.declared_coded(h)
@@ -2526,20 +2530,30 @@ def fit(
                     f"coding the weight step {i} reads but not step {plain[0]}'s "
                     f"splits it",
                 )
-        # The rest is fitted as built: its version as its schedule runs it,
-        # its regions' steps gathered (``Recording.ordered``).
+        # The rest is fitted on the recording its image is composed from
+        # (``image_recording``): its version as its schedule runs it, its
+        # regions' steps gathered (``Recording.ordered``), its folds applied,
+        # its tunable entries set. A fold or a split is found in it as
+        # scheduled, before folding.
         single = recording
         try:
             single.ordered(profile)
         except ValueError as e:
             return Fit(False, "analysis", str(e))
+        batched = True
         try:
             with set_current_device(device):
-                recording = single.scheduled(profile)
+                prefold = single.scheduled(profile)
         except NotImplementedError as e:
             waiting.append(str(e))
+            prefold, batched = single, False
         except ValueError as e:
             return Fit(False, "counts", f"{single.name} as its schedule builds it: {e}")
+        try:
+            with set_current_device(device):
+                _, recording, _ = image_recording(raw, profile, device, batched)
+        except ValueError as e:
+            return Fit(False, "counts", f"{single.name} as its image is built: {e}")
         readers, writers = recording.users()
         applied: list[Configuration | Region | Member] = []
         together: dict[int, list[tuple[tuple[tuple[int, ...], ...], Entry]]] = {}
@@ -2571,6 +2585,31 @@ def fit(
                     f"inlined, and the placer gives its other members' tasks those ids"
                 )
                 continue
+            # A region its image folds is fitted as the fold.
+            if isinstance(region, Region) and region.workers:
+                alone = Profile()
+                alone.add_entry(entry)
+                try:
+                    with set_current_device(device):
+                        folds = composed_folds(prefold, alone)
+                except ValueError as e:  # IRON's fold, unresolvable here
+                    return Fit(False, "counts", f"the fold of its steps: {e}")
+                # Not a fold: the composer joins its cores, counted below.
+                if folds:
+                    matched.add(index)
+                    with set_current_device(device):
+                        folded = apply_folds(prefold, folds[:1]).steps[
+                            folds[0].steps[0]
+                        ]
+                        refused = refusal(folded.op)
+                    if refused is not None and set(placements) != {"sequential"}:
+                        waiting.append(
+                            f"the sequential placer refuses the fold ({refused}); "
+                            f"trying the others is not built yet"
+                        )
+                    elif refused is not None:
+                        return Fit(False, "placer", refused)
+                    continue
             # A carry across a command's calls is fitted as the one region
             # over them the composer builds (``Recording.spanned``).
             try:
@@ -2589,7 +2628,7 @@ def fit(
                 # Named whole where another entry splits its steps by fission:
                 # it gives way.
                 split = {
-                    id(step.whole) for step in recording.steps if step.whole is not None
+                    id(step.whole) for step in prefold.steps if step.whole is not None
                 }
                 as_recorded = single.occurrences(entry)
                 if as_recorded and all(
@@ -2740,28 +2779,6 @@ def fit(
                 except ValueError as e:
                     return Fit(False, "analysis", str(e))
                 found = (tuple(s for _, s in sorted(zip(places, found[0]))), *found[1:])
-            if region.workers:
-                alone = Profile()
-                alone.add_entry(entry)
-                try:
-                    with set_current_device(device):
-                        folds = composed_folds(recording, alone)
-                except ValueError as e:  # IRON's fold, unresolvable here
-                    return Fit(False, "counts", f"the fold of its steps: {e}")
-                # Not a fold: the composer joins its cores, counted below.
-                fold = folds[0] if folds else None
-                if fold is not None:
-                    with set_current_device(device):
-                        folded = apply_folds(recording, [fold]).steps[fold.steps[0]].op
-                        refused = refusal(folded)
-                    if refused is not None and set(placements) != {"sequential"}:
-                        waiting.append(
-                            f"the sequential placer refuses the fold ({refused}); "
-                            f"trying the others is not built yet"
-                        )
-                    elif refused is not None:
-                        return Fit(False, "placer", refused)
-                    continue
             for s, m, given in zip(found[0], region.steps(), region.step_tunables()):
                 if not given:
                     continue
@@ -3251,6 +3268,7 @@ def fit(
                         _, fused = composed(recording, alone, device)
                     for f in fused:
                         if set(f.steps) == set(found[0]):
+                            placed.append(f)
                             phases, filled = f.phases, f.filled
                             least = {
                                 (
@@ -3533,7 +3551,7 @@ def fit(
         raise ValueError(f"{unscheduled[0]} schedules none of the calls' versions")
     if waiting:
         raise NotImplementedError(waiting[0])
-    return Fit(True)
+    return Fit(True, fused=tuple(placed))
 
 
 def _reached(steps: Sequence[int], after: Sequence[set[int]]) -> set[int]:

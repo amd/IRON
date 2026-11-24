@@ -464,6 +464,23 @@ def test_a_least_depth_reads_the_steps_as_tunable_entries_set_them(device):
     assert analyze(region, recording, device).min_depth[region.edges[1]] == 1
 
 
+def test_fit_the_tuner_s_build_and_compile_carry_one_least_per_edge(device):
+    """Fit, the tuner's build (``Applied.of``) and ``Graph.compile`` compose a bounded ``add -> mul`` from one recording: each places its edge at one least."""
+    recording = toys.BoundedChain().record(a=(1024,), b=(1024,), c=(1024,))
+    profile = Profile()
+    profile.add_entry(Entry(toys.bounded_chain_region(recording)))
+    result = fit(profile, [Timed(recording, {"n": 512})], device)
+    assert result.ok, result.why
+    (fitted,) = result.fused
+    (applied,) = Applied.of(Timed(recording, {"n": 512}), profile, device).fused
+    graph = toys.BoundedChain()
+    graph.profile = profile
+    with set_current_device(device):
+        compiled = graph.compile(a=(1024,), b=(1024,), c=(1024,))
+    (built,) = compiled.sequence.fusions
+    assert fitted.least == applied.least == built.least != (None,)
+
+
 class _UnboundedValid(iron.Graph):
     """An add whose per-call valid length is given it whole, no slice bounding it, into a multiply."""
 

@@ -617,9 +617,7 @@ class Graph:
         if not check and profile is not None:
             profile = profile.for_part(attached_part())
             recording, fused, packing = apply_profile(
-                recording.substituted(profile).ordered(profile),
-                profile,
-                require_device(),
+                recording, profile, require_device()
             )
             elf, torn = packaged(recording, profile)
             full_elf = elf if full_elf is None else full_elf
@@ -809,21 +807,29 @@ class Graph:
         return profile
 
 
-def apply_profile(
-    recording: Recording, profile: Profile, dev
-) -> tuple[Recording, tuple[Fusion, ...], Packing]:
-    """Return ``recording`` as ``profile`` compiles it on ``dev``.
+def image_recording(
+    recording: Recording, profile: Profile, dev, batched: bool = False
+) -> tuple[Recording, Recording, dict[int, dict[str, Any]]]:
+    """Return the recording ``profile``'s image of ``recording`` is composed from: what ``fit`` analyses and every build composes.
 
-    Its folds applied, its tunable entries' settings (``Profile.tunables_for``,
-    each one its step's caller did not pin and that moves it), its
-    composition entries' tunables and regions (``composed``, analysed with
-    the tunable entries applied), which win over a tunable entry's, its
-    fusions and their steps' tunables, and its packings and configurations
-    (``configured``). A fusion entry's fusion overlapping a
-    composed region gives way to it. An entry scoped to a device part
-    applies only on that part (``attached_part``).
+    Its steps run as the graphs ``profile`` substitutes
+    (``Recording.substituted``), its version as its schedule builds it
+    (``Recording.scheduled``) where ``batched``, else a call at a time in
+    the order its regions take (``Recording.ordered``), and its folds
+    applied. Returned with the same steps at its tunable entries' settings
+    (``Profile.tunables_for``, each one its step's caller did not pin and
+    that moves it), over which its regions are composed (``composed``), and
+    those settings by step.
+
+    Raises:
+        NotImplementedError: Substituting, scheduling or ordering does not
+            build it yet.
+        ValueError: A substitution, its schedule, its order or a fold
+            refuses it, or a step does not resolve at its settings.
     """
     profile = profile.for_part(attached_part())
+    recording = recording.substituted(profile)
+    recording = recording.scheduled(profile) if batched else recording.ordered(profile)
     folds = chosen_folds(recording, profile)
     folded = {s for f in folds for s in f.steps}
     folds += tuple(
@@ -842,9 +848,29 @@ def apply_profile(
         }
         if moved:
             entries[i] = moved
-    # Its regions' least depths read the steps as the tunable entries set them.
     tuned = rebuild(recording, entries, dev) if entries else recording
+    return recording, tuned, entries
+
+
+def apply_profile(
+    recording: Recording, profile: Profile, dev, batched: bool = False
+) -> tuple[Recording, tuple[Fusion, ...], Packing]:
+    """Return ``recording`` as ``profile`` compiles it on ``dev``.
+
+    The recording its image is composed from (``image_recording``, its calls
+    batched where ``batched``), its composition entries' tunables and
+    regions (``composed``, over its steps as the tunable entries set them),
+    which win over a tunable entry's, its fusions and their steps'
+    tunables, and its packings and configurations (``configured``). A
+    fusion entry's fusion overlapping a composed region gives way to it. An
+    entry scoped to a device part applies only on that part
+    (``attached_part``).
+    """
+    profile = profile.for_part(attached_part())
+    recording, tuned, entries = image_recording(recording, profile, dev, batched)
     tunables, regions = composed(tuned, profile, dev)
+    # From the folded steps as recorded, each at its entries' and its
+    # region's settings at once (``rebuild``).
     recording = rebuild(
         recording,
         {
