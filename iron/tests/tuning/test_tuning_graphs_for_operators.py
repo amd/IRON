@@ -33,7 +33,7 @@ from iron.tests.support import sequences
 from iron.tests.support import toys_composition as toys
 from iron.tests.support.tools import DEVICES
 from iron.tests.support.toys_edges import member
-from iron.tests.support.tuning import unbuilt, waits_on_a_kernel
+from iron.tests.support.tuning import unbuilt
 from iron.tune.autotune import Timed
 from iron.tune.search import (
     AddEntry,
@@ -474,9 +474,11 @@ def test_decode_graph_is_no_worse_than_its_own_untuned_build(rows, kv_len, devic
         pytest.param(
             1023, id="position_1023", marks=pytest.mark.supported_devices("npu2")
         ),
-        # A whole 32704-key float32 row fits no core: Softmax's float32 path
-        # streaming its row (softmax_{max,sum,scale}_f32, not yet installed).
-        pytest.param(32703, id="position_32703", marks=waits_on_a_kernel),
+        # A 32704-key float32 row, past a core, streams its blocks
+        # (softmax_{max,sum,scale}_f32). npu1's waits on host 203.
+        pytest.param(
+            32703, id="position_32703", marks=pytest.mark.supported_devices("npu2")
+        ),
     ],
 )
 def test_decode_graph_holds_deep_cache_accuracy(position, device):
