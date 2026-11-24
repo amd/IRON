@@ -57,7 +57,7 @@ from ..common.declare.composition import (
     streamed_flags,
 )
 from ..common.declare.operand import PastMemtile, Staging, axis_of
-from ..common.design import OperatorDesign
+from ..common.design import BuiltArray, OperatorDesign
 from ..common.graph.carried import CarriedLoop
 from ..common.graph.coded import CodedWeight, encode_all
 from ..common.graph.compiled import CompiledGraph, _words
@@ -2572,12 +2572,16 @@ def fit(
                     elif refused is not None:
                         return Fit(False, "placer", refused)
                     continue
+            ops = []
             for s, m, given in zip(found[0], region.steps(), region.step_tunables()):
-                if not given:
-                    continue
+                op = recording.steps[s].op
                 try:
                     with set_current_device(device):
-                        recording.steps[s].op._with_tunables(**given).resolved(device)
+                        ops.append(
+                            (op._with_tunables(**given) if given else op).resolved(
+                                device
+                            )
+                        )
                 except ValueError as e:  # unresolvable or incompatible here
                     return Fit(False, "counts", f"{m.cls.__name__} at {given}: {e}")
             core = {s: min(worker) for worker in region.workers for s in worker}
@@ -2620,24 +2624,28 @@ def fit(
                         f"cores of {device.resolve()}'s {cascade_cols} columns and "
                         f"{cascade_rows} rows",
                     )
-            if not looked:
-                ceiling, looked = Ceiling.stored(device.name), True
-            try:
-                derivation = Derivation(
-                    region,
-                    recording,
-                    device,
-                    timed.values,
-                    None if ceiling is None else ceiling.mixed,
-                )
-            except NotImplementedError as e:
-                waiting.append(str(e))
-                continue
-            cores = [len(recorded.cores) for _, recorded in derivation.recorded]
-            shared = {s for worker in region.workers for s in worker}
-            needed = sum(k for s, k in enumerate(cores) if s not in shared) + sum(
-                max(cores[s] for s in worker) for worker in region.workers
-            )
+            # A step no other is spliced or cascaded into builds as it does
+            # alone (``Derivation``), so its cores count before the analysis.
+            alone = None
+            if not region.workers and not links:
+                with set_current_device(device):
+                    alone = [len(BuiltArray(OperatorDesign(op)).workers) for op in ops]
+            if alone is None or region.cores(alone) <= cores_on_array:
+                if not looked:
+                    ceiling, looked = Ceiling.stored(device.name), True
+                try:
+                    derivation = Derivation(
+                        region,
+                        recording,
+                        device,
+                        timed.values,
+                        None if ceiling is None else ceiling.mixed,
+                    )
+                except NotImplementedError as e:
+                    waiting.append(str(e))
+                    continue
+                alone = [len(recorded.cores) for _, recorded in derivation.recorded]
+            needed = region.cores(alone)
             if needed > cores_on_array:
                 return Fit(
                     False,
@@ -3977,10 +3985,11 @@ def _configuration_fit(
             key = derivation.ops[steps[0]].array_key()
             arrays[key] = max(arrays.get(key, 0), cores[steps[0]])
             continue
-        workers = part.workers if isinstance(part, Region) else ()
-        shared = {s for worker in workers for s in worker}
-        own += sum(cores[s] for k, s in enumerate(steps) if k not in shared)
-        own += sum(max(cores[steps[k]] for k in worker) for worker in workers)
+        own += (
+            part.cores(cores[steps.start : steps.stop])
+            if isinstance(part, Region)
+            else cores[steps[0]]
+        )
     needed = own + sum(arrays.values())
     width = device.cols if configuration.columns is None else configuration.columns
     wider = [
