@@ -9,7 +9,8 @@ import numpy as np
 import pytest
 from ml_dtypes import bfloat16
 
-from iron import Precision
+import iron
+from iron import Precision, Scratchpad
 from iron.common.declare.composition import (
     Edge as CompositionEdge,
 )
@@ -24,7 +25,7 @@ from iron.common.declare.profile import Profile
 from iron.common.graph.record import Recording
 from iron.common.graph.sdf import analyze
 from iron.common.image.step import EdgeKind
-from iron.operators import GEMM, GEMV, ElementwiseAdd, ElementwiseMul, Softmax
+from iron.operators import GEMM, GEMV, MHA, ElementwiseAdd, ElementwiseMul, Softmax
 from iron.tests.support import sequences
 from iron.tests.support import toys_composition as toys
 from iron.tests.support.tools import DEVICES
@@ -256,6 +257,28 @@ def _proposed(calls, profile, device) -> list:
     except NotImplementedError:
         pass  # raised after every edit it does generate
     return found
+
+
+class _BoundedDecode(iron.Graph):
+    """Decode's fused MHA over the keys a per-call bound ``n`` keeps."""
+
+    def body(self, q, k, v, *, n: Scratchpad[np.int32]):
+        return MHA.step(
+            q, K=k[:, :n], V=v[:, :n], heads_interleaved=True, kv_interleaved=False
+        )
+
+
+def test_an_mha_its_call_bounds_is_not_run_as_its_graph(device):
+    """A decode MHA whose keys a per-call bound cuts is proposed as no graph, whose mask and ``Softmax`` span every key."""
+    recording = _BoundedDecode().record(
+        q=(1, ROWS, HEAD_DIM), k=(1, KV_LEN, HEAD_DIM), v=(1, KV_LEN, HEAD_DIM)
+    )
+    calls = [Timed(recording, values={"n": KV_LEN // 2})]
+    assert not [
+        edit
+        for edit in _proposed(calls, Profile(), device)
+        if isinstance(edit, Substitute)
+    ]
 
 
 def test_a_region_and_a_substitution_of_its_step_are_refused_together(device):

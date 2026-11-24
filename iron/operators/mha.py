@@ -2088,11 +2088,14 @@ class MHA(Operator):
         unpadded. Its scores keep float32 whatever this MHA's keep (bf16
         scores into the mask and softmax measure worse on npu2), and both
         matmuls sum in float32, so it is held no worse. Pre-scaling Q in bf16
-        is exact only for a power-of-two scale.
+        is exact only for a power-of-two scale. A call whose own bounds cut
+        its queries or keys (``valid``, ``kv_valid``) has none: the graph's
+        mask and ``Softmax`` span every key.
         """
         mantissa, _ = np.frexp(self.scale)
         if (
-            self.num_KV_heads != 1
+            self.bound_extents
+            or self.num_KV_heads != 1
             or self.kv_paired
             or self.kv_interleaved
             or self.window is not None
