@@ -678,6 +678,24 @@ def composed(
                 *memory_waits(recording, match, root.edges),
                 *((match[a], match[b]) for a, b in turns),
             )
+            # Chosen phases carry what the region names no edge for: a step
+            # ordered after another runs a phase later, and each edge from it
+            # keeps the gap the region chose.
+            lifted = None if chosen is None else list(chosen)
+            region_step = {s: k for k, s in enumerate(match)}
+            while lifted is not None:
+                before = list(lifted)
+                for a, b in ordered:
+                    first, then = region_step[a], region_step[b]
+                    lifted[then] = max(lifted[then], lifted[first] + 1)
+                for e in within:
+                    gap = chosen[e.consumer] - chosen[e.producer]
+                    if e.producer != e.consumer and gap >= 0:
+                        lifted[e.consumer] = max(
+                            lifted[e.consumer], lifted[e.producer] + gap
+                        )
+                if lifted == before:
+                    break
             kept: list[tuple[int, str]] = []
             slices: list[tuple[int, str, int]] = []
             sliced: dict[tuple[int, str, bool], list[tuple[Operator, str, int]]] = {}
@@ -832,7 +850,7 @@ def composed(
                         workers=tuple(
                             tuple(match[i] for i in group) for group in root.workers
                         ),
-                        phases=chosen,
+                        phases=None if lifted is None else tuple(lifted),
                         slices=tuple(slices),
                         filled=tuple(
                             (match[e.consumer], e.input, e.depth)

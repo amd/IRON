@@ -1947,12 +1947,19 @@ def fit(
                 unplaceable.append(
                     "placing with anything but the sequential placer is not built yet"
                 )
+            # The composer's own phases, chosen ones lifted past what the
+            # region names no edge for, and its DDR edges' fills; a region it
+            # composes as no fusion (one step) keeps its chosen phases.
+            phases, filled = region.step_phases(), ()
             if not unplaceable:
                 alone = Profile()
                 alone.add_entry(entry)
                 try:
                     with set_current_device(device):
-                        composed(recording, alone)
+                        _, fused = composed(recording, alone)
+                    for f in fused:
+                        if set(f.steps) == set(found[0]):
+                            phases, filled = f.phases, f.filled
                 except NotImplementedError as e:
                     unplaceable.append(str(e))
             if unplaceable:
@@ -2009,9 +2016,12 @@ def fit(
                                 *ordered,
                             ],
                             workers=region.workers,
-                            phases=region.step_phases(),
+                            phases=phases,
                             placer=BUILT_PLACERS[setting],
                             slices=derivation.slices,
+                            filled=[
+                                (position[s], name, depth) for s, name, depth in filled
+                            ],
                         )
                         if refused is None:
                             break

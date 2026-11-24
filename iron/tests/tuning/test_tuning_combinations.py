@@ -50,6 +50,7 @@ _BUILT_COMBOS = {
         (HandOff.BROADCAST, "chain", "ddr", "min", "same", "recorded"),
         (HandOff.SPLIT, "fan_out", "ddr", "knee", "same", "recorded"),
         (HandOff.RATIO, "feedback", "ddr", "knee", "different", "recorded"),
+        (HandOff.EQUAL, "through_memory", "ddr", "more", "same", "recorded"),
         (HandOff.RATIO, "diamond", "ddr", "min_minus_one", "same", "recorded"),
         (HandOff.LAYOUT, "chain", "ddr", "min_minus_one", "same", "recorded"),
         (HandOff.RATIO, "fan_out", "later_phase", "min_minus_one", "same", "recorded"),
