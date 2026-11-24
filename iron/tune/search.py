@@ -3127,11 +3127,13 @@ def fit(
                     ),
                 )
         for group, at_once in together.items():
+            packed = {s for matches, _ in at_once for m in matches for s in m}
             # Their one pack gives way to a region over any of its steps.
-            if gathered & {s for matches, _ in at_once for m in matches for s in m}:
+            if gathered & packed:
                 continue
+            # Every step of every match runs at once in it.
             refused = _independent(
-                [matches[0] for matches, _ in at_once],
+                [(s,) for s in sorted(packed)],
                 after,
                 recording,
                 f"configurations concurrent as {group}",
