@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+from typing import Any
+
 import numpy as np
 from aie.iron import In, Out
 from aie.iron.kernels import eltwise
@@ -36,6 +38,11 @@ class Magnitude(Rowwise):
 
     width: int = param()
     tile_size: int = param(derive=lambda op: op.width // 2)
+    # Its magnitudes' float32, or what a step folded into its cores writes.
+    y_dtype: Any = param(
+        derive=lambda op: op.finish[-1].written if op.finish else np.float32,
+        repr=False,
+    )
 
     x = In(
         Rowwise.rows,
@@ -47,7 +54,7 @@ class Magnitude(Rowwise):
     y = Out(
         Rowwise.rows,
         tile_size,
-        dtype=np.float32,
+        dtype=y_dtype,
         obj_shape=(tile_size,),
         per=CORES,
     )

@@ -63,7 +63,7 @@ from ..common.graph.coded import CodedWeight, encode_all
 from ..common.graph.compiled import CompiledGraph, _words
 from ..common.graph.fold import apply_folds, composed_folds, fold_candidates
 from ..common.graph.fusion import composed, in_turn, memory_waits, narrowed
-from ..common.graph.record import Limit, NotLegalAtCapacity, Recording
+from ..common.graph.record import Limit, NotLegalAtCapacity, Recording, rows_apart
 from ..common.graph.sdf import Derivation
 from ..common.image.compose import ANNEALED, SEQUENTIAL
 from ..common.image.packaging import SCRATCHPAD_WORDS, attached_part
@@ -1105,11 +1105,13 @@ def candidates(
                 yield AddEntry(entry, touches)
         # Fission (#18): each shape's step split in halves run at once, along
         # a dimension every buffer it sizes leads with past its batches, every
-        # output among them (its rows), exact, or along one no output takes in
-        # a contraction finishing nothing (a sum), held no worse; no coded
+        # output among them, its reference computing the halves apart as
+        # together (its rows), exact, or along one no output takes in a
+        # contraction finishing nothing (a sum), held no worse; no coded
         # operand split.
         for s, step in enumerate(steps):
             op = step.op
+            # A gather is all DMA, its feeds already spread over shim pairs.
             if step.part is not None or step.gather is not None:
                 continue
             for name, p in op.declaration.params.items():
@@ -1142,6 +1144,11 @@ def candidates(
                 if not rows and not summed or coded:
                     continue
                 half = value // 2
+                if not summed:
+                    with set_current_device(device):
+                        apart = rows_apart(op, name, [(0, half), (half, value)])
+                    if apart is not None:
+                        continue
                 entry = Entry(
                     Region(
                         tuple(
@@ -1188,14 +1195,15 @@ def candidates(
                     ]
                     if not b.streamed:
                         continue
+                    # One its own sequence moves, in no declared order, waits.
+                    try:
+                        taps = tuple(str(tap) for _, tap, _, _ in b.transfers())
+                    except ValueError:
+                        continue
                     through[s] = (
                         name,
                         (b.elements, np.dtype(b.dtype).name),
-                        (
-                            b.lanes,
-                            b.obj_type,
-                            tuple(str(tap) for _, tap, _, _ in b.transfers()),
-                        ),
+                        (b.lanes, b.obj_type, taps),
                     )
             together: list[int] = []
             for s in through:
