@@ -284,6 +284,13 @@ def fused_configuration(
     # a call's objects a lane, since the producer's body runs through before
     # its reader's (``share``), as it does before its cascade relay's.
     chosen = {e: e.depth for e in fusion.edges if e.depth is not None}
+    # Where none is chosen, each is read at least as deep as the analysis's
+    # least (``Fusion.least``).
+    least = {
+        e: d
+        for e, d in zip(fusion.edges, fusion.least)
+        if d is not None and e.depth is None
+    }
     # Spliced into its cores, a stage holds the same call's objects in the
     # cores' own (``Operand.pass_objects``).
     passes: dict[tuple[int, str], int] = {}
@@ -298,7 +305,7 @@ def fused_configuration(
         per_object = math.prod(source.obj_shape)
         objects = max(-(-n // per_object) for n in source.moved_per_lane().values())
         passes[(e.producer, e.output)] = objects
-        chosen.setdefault(e, objects)
+        chosen.setdefault(e, max(objects, least.get(e, 0)))
     # A stream whose ends' objects are each a whole number of the other's:
     # one fifo, each end at its own object size.
     delivered: dict[tuple[int, str], Any] = {}
@@ -470,6 +477,21 @@ def fused_configuration(
                     input: depth
                     for _, _, reader, input, depth in fusion.inflows
                     if reader == j and depth is not None
+                },
+            },
+            leasts={
+                **{
+                    e.output: least[e]
+                    for (p, _), e in first_reader.items()
+                    if p == j
+                    and e in least
+                    and e not in chosen
+                    and (p, e.output) not in kept
+                },
+                **{
+                    e.input: least[e]
+                    for e in incoming.get(j, ())
+                    if e in least and e not in chosen
                 },
             },
             packeted=(

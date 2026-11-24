@@ -153,6 +153,11 @@ class Fusion:
     reader's, ``Operand.reader``).
     ``burst`` is the shim DMA burst length, in bytes, every host transfer of
     its members takes; None leaves it to mlir-aie (the longest).
+    ``least`` names, in ``edges``' order, each edge's least depth as the
+    dataflow analysis derives it, None where it does not model the edge: an
+    edge with no chosen depth is read that deep at least, and no deeper
+    than the composer's own depths ask, in place of a call's objects
+    (``Operand.least_depth``); empty where the fusion was not analysed.
     """
 
     kind: FusionKind
@@ -168,10 +173,16 @@ class Fusion:
     slices: tuple[tuple[int, str, int], ...] = ()
     inflows: tuple[tuple[int, str, int, str, int | None], ...] = ()
     burst: int | None = None
+    least: tuple[int | None, ...] = ()
 
     def __post_init__(self) -> None:
         if len(self.steps) < 2:
             raise ValueError("a fusion needs at least two steps")
+        if self.least and len(self.least) != len(self.edges):
+            raise ValueError(
+                f"fusion {self.steps}: {len(self.least)} least depths for "
+                f"{len(self.edges)} edges"
+            )
         if self.phases is not None and (
             not self.phased or len(self.phases) != len(self.steps)
         ):

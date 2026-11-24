@@ -841,7 +841,7 @@ def apply_profile(
         }
         if moved:
             entries[i] = moved
-    tunables, regions = composed(recording, profile)
+    tunables, regions = composed(recording, profile, dev)
     recording = rebuild(
         recording,
         {

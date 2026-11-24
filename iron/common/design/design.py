@@ -167,6 +167,8 @@ class BuiltArray:
             reading end (``Operand.chosen_depth``): a fed input's own end,
             the end an output's lanes bind for their first on-chip reader, or
             an unfed input's fifos (the cascade fills it).
+        leasts: Operand name -> the least depth the analysis derives for an
+            edge's reading end where none is chosen (``Operand.least_depth``).
         packeted: Operand names whose host fills, or a held restage's
             pieces, ride packet flows (``Operand.packeted``).
         splices: Output names a composition splices a stage into, where
@@ -199,6 +201,7 @@ class BuiltArray:
         staged: bool = False,
         held: Collection[str] = (),
         depths: Mapping[str, int] | None = None,
+        leasts: Mapping[str, int] | None = None,
         packeted: Collection[str] = (),
         splices: Collection[str] = (),
         joined_drains: Mapping[str, int] | None = None,
@@ -237,11 +240,13 @@ class BuiltArray:
         for name, source in fed.items():
             # A restage held in L1 holds its rounds at the edge's chosen depth.
             operands[name].chosen_depth = (depths or {}).get(name)
+            operands[name].least_depth = (leasts or {}).get(name)
             operands[name].packeted = name in packeted
             operands[name].feed(source, staged=staged, held=name in held)
         for mine, built in zip(op.buffers, view.buffers):
             built.fed_from, built.staged = mine.fed_from, mine.staged
             built.chosen_depth = (depths or {}).get(mine.name)
+            built.least_depth = (leasts or {}).get(mine.name)
             built.packeted = mine.name in packeted
             built.splices = mine.name in splices
             mine.drain_join = built.drain_join = (joined_drains or {}).get(mine.name, 1)

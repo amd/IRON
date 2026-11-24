@@ -2873,6 +2873,9 @@ def fit(
                     continue
             # Restages held in L1, on the cores their two steps share.
             on_cores: list[tuple[Edge, int, int]] = []
+            # Each edge with no chosen depth, read at its least, as the composer
+            # builds it.
+            leasts: dict[tuple[int, str, int, str], int] = {}
             # A region with no edge or inflow hands nothing on-chip: nothing to
             # analyse.
             if region.edges or region.inflows:
@@ -2883,6 +2886,11 @@ def fit(
                     continue
                 if analysis.why is not None:
                     return Fit(False, "analysis", analysis.why)
+                leasts = {
+                    (e.producer, e.output, e.consumer, e.input): analysis.min_depth[e]
+                    for e in region.edges
+                    if e.depth is None and e in analysis.min_depth
+                }
                 # One image serves every call: its edges balance at each value
                 # the recording admits, not the call's alone.
                 unbalanced = waits = None
@@ -3128,6 +3136,7 @@ def fit(
                                 (first, into, i.consumer, i.input, i.depth)
                                 for first, into, i in region.shared_reads(ordered)
                             ],
+                            least=leasts,
                         )
                         if refused is None:
                             break

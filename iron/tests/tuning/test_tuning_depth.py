@@ -359,6 +359,29 @@ def test_rate_skip_runs_bit_identical_at_its_minimum(device):
     assert result.ok, result.why
 
 
+def test_a_rate_skip_with_no_chosen_depth_is_built_at_its_least(device):
+    """The skip with no chosen depth fits and is read at the analysis's least, four, not a call's objects, which the placer refuses."""
+    region, recording = toys.rate_skip()
+    least = analyze(region, recording, device).min_depth[region.edges[1]]
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    calls = [Timed(recording)]
+    fitted = fit(profile, calls, device)
+    assert fitted.ok, fitted.why
+    (fusion,) = Applied.of(calls[0], profile, device).fused
+    assert dict(zip(fusion.edges, fusion.least))[fusion.edges[1]] == least == 4
+
+
+@pytest.mark.supported_devices("npu1", "npu2")
+def test_a_rate_skip_with_no_chosen_depth_runs_bit_identical(device):
+    """The skip read at its least where none is chosen runs, bit-identical; at two it hangs."""
+    region, recording = toys.rate_skip()
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    result = check(profile, Profile(), [Timed(recording)], device, Refinement.EXACT)
+    assert result.ok, result.why
+
+
 @pytest.mark.xfail(
     strict=True,
     raises=AssertionError,

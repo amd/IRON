@@ -79,7 +79,10 @@ class Operand:
     end, ``chosen_depth`` holds it: on a fed input, the depth of the end it
     reads through; on an output, that of the end its lanes bind for their
     first on-chip reader (spliced, each core's fifo); on an input the
-    cascade fills, its fifos' own.
+    cascade fills, its fifos' own. Where none is chosen, ``least_depth``
+    holds the dataflow analysis's least for the same end: it is read no
+    shallower, nor, as a later reader, deeper than the lane's own depth
+    asks (``reader``).
     An output and the input it carries to over the cascade each hold the
     other as ``cascade`` (``cascade_to``). An output whose lanes are each
     joined in a memtile from its cores' fifos holds the ``join``, and each
@@ -113,6 +116,7 @@ class Operand:
         # held restage's pieces into a join share the joining core's.
         self.packeted = False
         self.chosen_depth: int | None = None
+        self.least_depth: int | None = None
         self.cascade: Operand | None = None
         self.join: Join | None = None
         self.core_fifos: list[list[ObjectFifo]] = []
@@ -291,12 +295,19 @@ class Operand:
             ends = [
                 (
                     [
-                        source.reader(lane, reading, exact=exact)
+                        source.reader(
+                            lane, reading, exact=exact, least=self.least_depth
+                        )
                         for _ in range(readers or 1)
                     ]
                     if staged is None
                     else [
-                        staged[lane].cons(self.l1_depth if depth is None else depth)
+                        staged[lane].cons(
+                            max(
+                                self.l1_depth if depth is None else depth,
+                                self.least_depth or 0,
+                            )
+                        )
                         for _ in range(readers or 1)
                     ]
                 )
@@ -366,6 +377,8 @@ class Operand:
             spliced = self.splices and join is not None
             # Spliced, the first on-chip reader is each core's stage.
             reading = None if spliced else depth if delivered else self.chosen_depth
+            if reading is None and not spliced and self.least_depth is not None:
+                reading = max(self.least_depth, depth)
             self.bind([f.cons(reading, tile=t) for f, t in zip(made, lane_tiles)])
             if join is not None:
                 self.join = join
@@ -618,7 +631,13 @@ class Operand:
             moved[lane] = moved.get(lane, 0) + int(n)
         return moved
 
-    def reader(self, lane: int, depth: int | None = None, exact: bool = False) -> Any:
+    def reader(
+        self,
+        lane: int,
+        depth: int | None = None,
+        exact: bool = False,
+        least: int | None = None,
+    ) -> Any:
         """Return a consumer end of output lane ``lane`` for an on-chip reader.
 
         The first call returns the end bound for the lane's drain; later calls return
@@ -629,7 +648,9 @@ class Operand:
         its slowest reader: with fewer buffers the writer stalls before the earlier
         reader has its input, and the array deadlocks. ``exact`` takes ``depth`` as
         it is: a composition's chosen depth, which the dataflow analysis has held
-        free of that deadlock.
+        free of that deadlock. ``least``, the analysis's least for this end where
+        none is chosen, stands for the call's objects: the end is as deep as the
+        deeper of it and ``depth``.
 
         An input's lane is read by its own cores already: another reader
         (an inflow's) is a later reader of the host's stream.
@@ -647,11 +668,13 @@ class Operand:
                 f"no fifo to add another reader to"
             )
         fifo = self.lane_fifos[lane]
-        moved = self.moved_per_lane().get(lane, 0)
-        whole = -(-moved // math.prod(self.obj_shape))
         if exact:
             return fifo.cons(depth)
         own = fifo.depth if depth is None else depth
+        if least is not None:
+            return fifo.cons(max(least, own or 1))
+        moved = self.moved_per_lane().get(lane, 0)
+        whole = -(-moved // math.prod(self.obj_shape))
         return fifo.cons(max(whole, own or 1))
 
     @property
@@ -1345,7 +1368,7 @@ class Staging:
         source, sink = self.source, self.sink
         fifos: list[Any] = [None] * sink.lanes
         for (ins, taken, outs, given), walk in zip(self.groups, self.walks):
-            ends = [source.reader(k) for k in ins]
+            ends = [source.reader(k, least=sink.least_depth) for k in ins]
             if len(outs) == 1:
                 fifos[outs[0]] = self.joined(ends, taken, sink.obj_type, walk)
                 continue
@@ -1731,7 +1754,10 @@ class Slicing(Staging):
         if source.keeps_host:
             # The host's drain keeps each lane's bound end.
             source.read_lanes.update(range(source.lanes))
-        whole = self.joined([source.reader(k) for k in self.lanes], self.slots, None)
+        least = max((s.least_depth or 0 for s, _ in self.sinks), default=0) or None
+        whole = self.joined(
+            [source.reader(k, least=least) for k in self.lanes], self.slots, None
+        )
         fifos = whole.cons().split(
             [at for _, at in self.sinks],
             obj_types=[s.obj_type for s, _ in self.sinks],
