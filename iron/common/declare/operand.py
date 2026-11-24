@@ -11,12 +11,14 @@ from __future__ import annotations
 import dataclasses
 import itertools
 import math
+from collections import Counter
 from collections.abc import Sequence
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
 from aie.dialects.aie import DMAChannelDir, WireBundle, get_target_model
+from aie.helpers.npdtypes import np_ndarray_type_get_shape
 from aie.helpers.taplib import TensorAccessPattern
 from aie.iron import DmaEndpoint, ObjectFifo, Packet, Port, TaskGroup, Transport
 from aie.iron.dataflow.objectfifo import ObjectFifoLink
@@ -53,12 +55,41 @@ class Join:
         obj_types: Each core's object type.
         depths: Each core fifo's depth.
         tiles: Each lane's memtile.
+        walk: How the lane's fifo walks each core's slot (its ``to_stream``),
+            which ``Operand.fifos`` fills in.
     """
 
     offsets: list[int]
     obj_types: list[Any]
     depths: list[int]
     tiles: list[Any]
+    walk: TensorAccessPattern | None = None
+
+    def core_streams(self, streams: Sequence[np.ndarray], obj: int) -> list[np.ndarray]:
+        """Return the elements each core moves, in order, given each lane's (``streams``) in objects of ``obj``.
+
+        A lane's fifo walks each core's slot of its object in turn, by its
+        ``walk``, so a core fifo walking its objects so moves its slot of
+        each of the lane's objects. Cores are numbered lane by lane, as an
+        output's ``core_fifos``.
+
+        Raises:
+            NotImplementedError: The slots do not follow one another, in the
+                cores' order, from the start of an object.
+        """
+        sizes = [math.prod(np_ndarray_type_get_shape(t)) for t in self.obj_types]
+        starts = list(itertools.accumulate(sizes, initial=0))
+        if self.offsets != starts[:-1] or starts[-1] != obj:
+            raise NotImplementedError(
+                f"a join at offsets {self.offsets} of slots {sizes} in objects of "
+                f"{obj}: a restage held in L1 of cores whose slots do not follow "
+                f"one another is not built yet"
+            )
+        return [
+            stream.reshape(-1, obj)[:, at : at + size].reshape(-1)
+            for stream in streams
+            for at, size in zip(self.offsets, sizes, strict=True)
+        ]
 
 
 class Operand:
@@ -84,7 +115,12 @@ class Operand:
     composition ``splices`` a stage into it, those are fifos of the cores'
     own, and the stage's outputs write the join (``join_from``), each
     holding the output ``into`` which it writes; the stage's host operands
-    move ``along`` that output's lanes, in its host order. An output drained
+    move ``along`` that output's lanes, in its host order. Where a restage
+    held in L1 reads them instead (``restaged_by``, its reader), each walks
+    its objects as the lane does (``Join.core_streams``) and its reader
+    takes its slot of a round whole (``Staging``'s ``cores``), as planned
+    off the output as the host sees it (``as_host``: this one is its cores'
+    view, ``Operator.layout``). An output drained
     only to the host whose ``drain_join`` is above one joins each run of that
     many lanes in a memtile into one host lane (``joined_drains``), so it
     takes fewer of the shim's receiving channels. An output whose first
@@ -111,6 +147,8 @@ class Operand:
         self.join: Join | None = None
         self.core_fifos: list[list[ObjectFifo]] = []
         self.splices = False
+        self.restaged_by: Operand | None = None
+        self.as_host: Operand | None = None
         self.along: Operand | None = None
         self.into: Operand | None = None
         self.read_lanes: set[int] = set()
@@ -360,12 +398,34 @@ class Operand:
             reading = None if spliced else depth if delivered else self.chosen_depth
             self.bind([f.cons(reading, tile=t) for f, t in zip(made, lane_tiles)])
             if join is not None:
+                join = dataclasses.replace(
+                    join, walk=objectfifo_kwargs.get("to_stream")
+                )
                 self.join = join
+                cores = len(join.obj_types)
+                walked = spliced and self.restaged_by is not None
+                # Read by a restage held in L1, a core's reader takes its
+                # slot of a round whole.
+                reads: list[Any] = [None] * (self.lanes * cores)
+                if walked:
+                    assert self.as_host is not None, "a view's host twin plans it"
+                    plan = Staging(self.as_host, self.restaged_by, True, cores=join)
+                    for ins, taken, _, _ in plan.groups:
+                        for k, t in zip(ins, taken, strict=True):
+                            if t != plan.produce:
+                                reads[k] = np.ndarray[(t,), np.dtype[self.dtype]]
                 self.core_fifos = [
                     (
                         [
-                            ObjectFifo(t, depth=max(d, self.chosen_depth or 0))
-                            for t, d in zip(join.obj_types, join.depths)
+                            ObjectFifo(
+                                t,
+                                depth=max(d, self.chosen_depth or 0),
+                                to_stream=join.walk if walked else None,
+                                consumer_obj_type=reads[lane * cores + c],
+                            )
+                            for c, (t, d) in enumerate(
+                                zip(join.obj_types, join.depths, strict=True)
+                            )
                         ]
                         if spliced
                         else f.prod().join(
@@ -492,8 +552,11 @@ class Operand:
         if source.keeps_host:
             # The host's drain keeps each lane's bound end.
             source.read_lanes.update(range(source.lanes))
-        if mismatch is not None:
-            self.restage = Staging(source, self, held, later)
+        # Held on its readers' cores, a joined output's cores are restaged
+        # however its lanes meet.
+        cores = source.join if held and source.splices else None
+        if mismatch is not None or cores is not None:
+            self.restage = Staging(source, self, held, later, cores)
             self.staged = self.restage.build()
         self.fed_from = source
         source.feeds.append(self)
@@ -1083,18 +1146,29 @@ class Staging:
     memtile pool holds a call's rounds: the producer's phase finishes without
     the reader taking any.
 
+    ``cores``, held on its readers' cores, a joined output's cores are its
+    lanes instead, each its own fifo (``source_fifos``) moving its slot of
+    each of a lane's objects (``Join.core_streams``): its join is not built.
+
     Raises:
         ValueError: The two are not one buffer, a side's lanes do not visit
             each element once or in whole objects, a bound is not honored as
             above, or no round holds ``sink``'s elements in an order one
             memtile walk reads. A join of more lanes than a memtile takes is
             a join of joins, a split to more than it sends a split of splits.
+        NotImplementedError: ``cores`` whose slots differ in size or do not
+            follow one another, or a bound on their output.
         PastMemtile: The most rounds the lanes' order allows leave a round
             past a memtile's memory.
     """
 
     def __init__(
-        self, source: Operand, sink: Operand, held: bool = False, later: bool = False
+        self,
+        source: Operand,
+        sink: Operand,
+        held: bool = False,
+        later: bool = False,
+        cores: Join | None = None,
     ) -> None:
         self.source, self.sink, self.held, self.later = source, sink, held, later
         edge = (
@@ -1151,6 +1225,22 @@ class Staging:
             streams.append(stream)
         produced, consumed = streams
         produce, consume = math.prod(source.obj_shape), math.prod(sink.obj_shape)
+        self.cores = cores
+        if cores is not None:
+            if bounds[0] is not None:
+                raise NotImplementedError(
+                    f"{edge}: a restage held in L1 of a joined output's cores, "
+                    f"bounded per call, is not built yet"
+                )
+            produced = cores.core_streams(produced, produce)
+            sizes = {math.prod(np_ndarray_type_get_shape(t)) for t in cores.obj_types}
+            if len(sizes) != 1:
+                raise NotImplementedError(
+                    f"{edge}: a restage held in L1 of cores writing slots of "
+                    f"{sorted(sizes)} elements is not built yet"
+                )
+            (produce,) = sizes
+        self.produce = produce
         # A memtile's rounds are fixed at build: a short round would stall it,
         # so both sides must move whole rounds.
         if (bounds[0] is None) != (bounds[1] is None):
@@ -1211,18 +1301,19 @@ class Staging:
         for lane, stream in enumerate(consumed):
             reader[stream] = lane
         # Lanes sharing an element are one group: source lanes first, then sink's.
-        label = list(range(source.lanes + sink.lanes))
+        sources = len(produced)
+        label = list(range(sources + sink.lanes))
         for p, c in np.unique(np.stack([owner, reader], axis=1), axis=0).tolist():
-            a, b = label[p], label[source.lanes + c]
+            a, b = label[p], label[sources + c]
             label = [a if x == b else x for x in label]
-        for group in dict.fromkeys(label[source.lanes :]):
-            outs = [j for j in range(sink.lanes) if label[source.lanes + j] == group]
+        for group in dict.fromkeys(label[sources:]):
+            outs = [j for j in range(sink.lanes) if label[sources + j] == group]
             if len(outs) == 1:
                 lanes, first = np.unique(owner[consumed[outs[0]]], return_index=True)
                 ins = [int(k) for k in lanes[np.argsort(first)]]
             else:
                 ins = sorted(
-                    (k for k in range(source.lanes) if label[k] == group),
+                    (k for k in range(sources) if label[k] == group),
                     key=lambda k: int(produced[k].min()),
                 )
                 lanes, first = np.unique(
@@ -1300,16 +1391,49 @@ class Staging:
             self.walks.append(walk)
             self.rounds.append(k)
         # Per piece: its source lane, sink lane, offsets in each one's slot
-        # of a round, and elements.
+        # of a round, and elements. A round read in another order lands each
+        # piece in a run of its sink lane's slot by a walk of a core tile's
+        # (``placed``), None where none lands it or the piece is no run of
+        # its source lane's slot.
         self.pieces: list[tuple[int, int, int, int, int]] = []
-        for ins, taken, outs, given in self.groups:
+        self.placed: dict[tuple[int, int], TensorAccessPattern | None] = {}
+        self.core = core = next(r for r in range(tm.rows()) if tm.is_core_tile(0, r))
+        for (ins, taken, outs, given), walk in zip(
+            self.groups, self.walks, strict=True
+        ):
             starts = list(itertools.accumulate(taken[:-1], initial=0))
             ends = list(itertools.accumulate(given[:-1], initial=0))
+            # Each element of a round, by its place as joined: its place as read.
+            lands = np.arange(sum(taken))
+            if walk is not None:
+                lands[walk.gather(np.arange(sum(taken)))] = np.arange(sum(taken))
             for k, at, slot in zip(ins, starts, taken):
+                mine = lands[at : at + slot]
                 for j, to, size in zip(outs, ends, given):
-                    lo, hi = max(at, to), min(at + slot, to + size)
-                    if lo < hi:
-                        self.pieces.append((k, j, lo - at, lo - to, hi - lo))
+                    inside = np.flatnonzero((mine >= to) & (mine < to + size))
+                    if not len(inside):
+                        continue
+                    lo, hi = int(inside[0]), int(inside[-1]) + 1
+                    where = mine[lo:hi] - to
+                    first = int(where.min())
+                    self.pieces.append((k, j, lo, first, hi - lo))
+                    run = first + np.arange(hi - lo)
+                    if np.array_equal(where, run):
+                        continue
+                    found = _walk(where - first)
+                    tap = (
+                        None
+                        if found is None or found[0] != 0
+                        else TensorAccessPattern((hi - lo,), 0, found[1], found[2])
+                    )
+                    self.placed[(k, j)] = (
+                        tap
+                        if tap is not None
+                        and len(inside) == hi - lo
+                        and np.array_equal(np.sort(where), run)
+                        and dev.dma_bd_fits(0, core, tap, sink.dtype, iteration=False)
+                        else None
+                    )
         self.pairs = [(k, j) for k, j, p, c, _ in self.pieces if p == 0 and c == 0]
         self.links: list[tuple[Any, ...]] = []
 
@@ -1372,9 +1496,15 @@ class Staging:
 
         A source lane cut into several pieces is distributed on its core, a
         piece a fifo; a sink lane taking one piece reads that fifo, and one
-        taking several joins them on its core into a fifo of its own. Every
-        fifo is ``sink``'s ``chosen_depth`` rounds deep, and a call's at
-        least: a core runs its producer's whole call before its consumer's.
+        taking several joins them on its core into a fifo of its own. A round
+        read in another order lands each piece in its run of the sink lane's
+        slot by a walk of its own (``placed``). A joined output's cores
+        (``cores``) each deliver their slot of a round whole, their fifos
+        taking it as one object (``Operand.fifos``); a sink lane whose slot
+        is several of its objects reads them off its pool by DMA (the
+        dialect's asymmetric fifo). Every fifo is ``sink``'s
+        ``chosen_depth`` rounds deep, and a call's at least: a core runs its
+        producer's whole call before its consumer's.
         A ``packeted`` sink's distributed pieces into a join ride packet
         flows out of order, sharing the joining core's one input channel
         (``shared`` names those sink lanes): as each pool holds a call, no
@@ -1385,31 +1515,29 @@ class Staging:
             ``obj_type`` at its consumers.
 
         Raises:
-            NotImplementedError: A round is read in another order than it
-                is joined, or a lane's slot of a round is not one of its
-                objects.
+            NotImplementedError: A lane's slot of a round is several of its
+                objects, or a round read in another order lands a piece by
+                no walk of a core tile's, or lands a lane's whole slot.
         """
-        source, sink = self.source, self.sink
-        produce, consume = math.prod(source.obj_shape), math.prod(sink.obj_shape)
-        if (
-            any(w is not None for w in self.walks)
-            or any(t != produce for _, taken, _, _ in self.groups for t in taken)
-            or any(g != consume for _, _, _, given in self.groups for g in given)
-        ):
-            raise NotImplementedError(
-                f"{source.name} -> {sink.name}: a restage held in L1 reading a "
-                f"round in another order, or a slot of several objects, is not "
-                f"built yet"
-            )
-        depth = max([sink.chosen_depth or 0, *self.rounds])
-        elements = np.dtype[sink.dtype]
+        gap = self.held_gap()
+        if gap is not None:
+            raise NotImplementedError(gap)
+        sink = self.sink
+        consume = math.prod(sink.obj_shape)
         cut: dict[int, list[tuple[int, int, int, int, int]]] = {}
         taking: dict[int, list[tuple[int, int, int, int, int]]] = {}
         for piece in self.pieces:
             cut.setdefault(piece[0], []).append(piece)
             taking.setdefault(piece[1], []).append(piece)
-        # A sink object not of rank 1 is read as its own type, by DMA.
-        read_as = None if len(sink.obj_shape) == 1 else sink.obj_type
+        self.depth = depth = max([sink.chosen_depth or 0, *self.rounds])
+        elements = np.dtype[sink.dtype]
+        slot = {j: g for _, _, outs, given in self.groups for j, g in zip(outs, given)}
+        # A sink object not of rank 1, or several a slot, is read as its own
+        # type, by DMA.
+        read_as = {
+            j: None if len(sink.obj_shape) == 1 and g == consume else sink.obj_type
+            for j, g in slot.items()
+        }
         parts: dict[tuple[int, int], ObjectFifo] = {}
         # A whole source lane's fifo is its producer's, so a join taking one
         # by DMA stays on circuits.
@@ -1428,7 +1556,10 @@ class Staging:
                 ObjectFifo(
                     np.ndarray[(size,), elements],
                     depth=depth,
-                    consumer_obj_type=read_as if len(taking[j]) == 1 else None,
+                    from_stream_per_cons=(
+                        self.placed.get((k, j)) if len(taking[j]) == 1 else None
+                    ),
+                    consumer_obj_type=read_as[j] if len(taking[j]) == 1 else None,
                     transport=packets if j in self.shared else None,
                 )
                 for _, j, _, _, size in pieces
@@ -1442,14 +1573,66 @@ class Staging:
                 fifos[j] = parts[(pieces[0][0], j)]
                 continue
             fifo = ObjectFifo(
-                np.ndarray[(consume,), elements],
+                np.ndarray[(slot[j],), elements],
                 depth=depth,
-                consumer_obj_type=read_as,
+                consumer_obj_type=read_as[j],
             )
             self.links.append(("join", j, pieces, fifo))
             fifos[j] = fifo
         self.parts = parts
         return fifos
+
+    def held_gap(self) -> str | None:
+        """Return what of this restage ``held_fifos`` does not build yet, or None.
+
+        A joined output's cores walking their objects past a core tile's
+        descriptor, a sink lane reading several of its objects a round off
+        its pool (draining it in pieces in place), a source lane's slot of a
+        round of several of its objects (a joined output's cores deliver
+        theirs whole), or a round read in another order where a piece lands
+        in its run of the sink lane's slot by no walk of a core tile's, or a
+        lane's whole slot lands by one.
+        """
+        walk = None if self.cores is None else self.cores.walk
+        if walk is not None and not self.sink.op.dev.dma_bd_fits(
+            0, self.core, walk, self.source.dtype, iteration=False
+        ):
+            return (
+                f"{self.source.name} -> {self.sink.name}: a restage held in L1 "
+                f"of cores walking each object in {len(walk.sizes)} dimensions "
+                f"({walk}), past a core tile's descriptor, is not built yet: "
+                f"the dialect walks a core's object in one descriptor, not a "
+                f"chain of them"
+            )
+        consume = math.prod(self.sink.obj_shape)
+        if any(g != consume for _, _, _, given in self.groups for g in given):
+            return (
+                f"{self.source.name} -> {self.sink.name}: a restage held in L1 "
+                f"whose reader takes several of its objects a round off its "
+                f"pool, draining it in pieces in place, is not built yet"
+            )
+        cut = Counter(k for k, *_ in self.pieces)
+        if (
+            self.cores is None
+            and (
+                any(t != self.produce for _, taken, _, _ in self.groups for t in taken)
+                or any(cut[k] == 1 for k, _ in self.placed)
+            )
+        ) or any(walk is None for walk in self.placed.values()):
+            return (
+                f"{self.source.name} -> {self.sink.name}: a restage held in L1 of "
+                f"a lane's slot of several objects, or reading a round in another "
+                f"order but a piece cut from it at a time, each landing in a run "
+                f"of its reader's slot by a core tile's walk, is not built yet"
+            )
+        return None
+
+    @property
+    def source_fifos(self) -> list[ObjectFifo]:
+        """Each source lane's fifo, by index: a joined output's cores' own (``cores``), else its lanes'."""
+        if self.cores is not None:
+            return [f for fifos in self.source.core_fifos for f in fifos]
+        return self.source.lane_fifos
 
     def wire(self, source_tiles: Sequence[Any], sink_tiles: Sequence[Any]) -> None:
         """Link what ``held_fifos`` planned: a distribute on its source lane's core, a join on its sink lane's.
@@ -1458,16 +1641,22 @@ class Staging:
         or its slot, rank 1 and moved by nothing that forces a DMA, keeps
         them in the pool (``ObjectFifo.delegate_tile``): in place where its
         core is the link's or a neighbour reaching its memory, else by DMA;
-        a core reaches any other slot only as a strided view.
+        a core reaches any other slot only as a strided view. A joined
+        output's core is read through an end of its own fifo, landing as
+        ``placed``.
 
         Args:
-            source_tiles: Each lane of ``source``'s core tile.
+            source_tiles: Each of ``source_fifos``' core tile.
             sink_tiles: Each lane of ``sink``'s core tile.
         """
         for kind, lane, pieces, made in self.links:
             if kind == "distribute":
                 tile = source_tiles[lane]
-                end = self.source.reader(lane)
+                end = (
+                    self.source_fifos[lane].cons(self.depth)
+                    if self.cores is not None
+                    else self.source.reader(lane)
+                )
                 self._shares(end, tile)
                 for piece, fifo in zip(pieces, made):
                     # The leading piece a sink lane reads alone, of a rank-1
@@ -1476,6 +1665,8 @@ class Staging:
                         piece[2] == 0
                         and sum(q[1] == piece[1] for q in self.pieces) == 1
                         and len(end.object_fifo.shape) == 1
+                        and fifo.from_stream_per_cons is None
+                        and (len(self.sink.obj_shape) > 1 or in_place(fifo))
                     ):
                         fifo.delegate_tile = tile
                 ObjectFifoLink(
@@ -1487,14 +1678,24 @@ class Staging:
             # Packets out of order share one channel only where they pin it.
             port = Port.dma(0) if lane in self.shared else None
             for k, j, _, at, _ in pieces:
+                placed = self.placed.get((k, j))
                 if (k, j) in self.parts:
-                    ends.append(self.parts[(k, j)].cons(port=port))
+                    ends.append(self.parts[(k, j)].cons(port=port, from_stream=placed))
                     continue
-                end = self.source.reader(k)
+                end = (
+                    self.source_fifos[k].cons(self.depth, from_stream=placed)
+                    if self.cores is not None
+                    else self.source.reader(k)
+                )
                 if at == 0:
                     self._shares(end, tile)
                 ends.append(end)
-            if made.consumer_obj_type == made.obj_type:
+            # A link's pool holds one object type: a lone end delivered in
+            # objects of its own moves into it by DMA.
+            if made.consumer_obj_type == made.obj_type and (
+                len(ends) > 1
+                or ends[0].object_fifo.consumer_obj_type == ends[0].object_fifo.obj_type
+            ):
                 made.delegate_tile = tile
             ObjectFifoLink(
                 ends,
