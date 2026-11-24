@@ -680,8 +680,11 @@ class _Matcher:
         return self._by_root[key]
 
 
-class NotLegalAtCapacity(ValueError):
-    """A variant's entry matches no step of the call recorded at its range's capacity (``Recording.selected``)."""
+class NotLegalAtCapacity(Unschedulable):
+    """The graph recorded at another capacity refuses it, or a variant's entry matches none of its steps there.
+
+    Raised by ``Recording.recorded_at`` and ``Recording.selected``.
+    """
 
 
 def version_key(inputs: Mapping[str, tuple[tuple[int, ...], Any]]) -> Version:
@@ -1031,16 +1034,17 @@ class Recording:
         contents for one its body makes) and the same states.
 
         Raises:
-            ValueError: It was built of steps rather than recorded from a
-                graph, is a derived version, or its graph has changed since
-                (its profile, a param, a coded weight).
+            Unschedulable: It was built of steps rather than recorded from a
+                graph, or is a derived version: nothing records it again.
+            ValueError: Its graph has changed since (its profile, a param, a
+                coded weight).
             NotLegalAtCapacity: The graph refuses ``shapes`` as it records
                 them (a body or an operator refusing the size).
             NotImplementedError: It reads a coded weight, or one coding
                 refused, which coding rewrites the recording for.
         """
         if self.graph is None or self.derived_from is not None:
-            raise ValueError(
+            raise Unschedulable(
                 f"{self.name}: only a graph's own recording is recorded again at "
                 f"other shapes; this one is "
                 + ("built of steps" if self.graph is None else "a derived version")
@@ -1177,7 +1181,8 @@ class Recording:
         split bit-identical to its base.
 
         Raises:
-            Unschedulable: An input's leading rows do not divide into ``calls``.
+            Unschedulable: An input's leading rows do not divide into
+                ``calls``, or ``recorded_at`` refuses the part.
             NotImplementedError: ``_over`` does not build it.
         """
         uneven = [h.name for h in self.inputs if not h.shape or h.shape[0] % calls]

@@ -35,7 +35,8 @@ class Unschedulable(ValueError):
     """The profile asks for what no build of its steps runs.
 
     A step run again, split or gathered where that breaks a dependence or
-    changes what it computes, or one region of steps on two runtime plans.
+    changes what it computes, a call split where its graph does not record
+    the part, or one region of steps on two runtime plans.
     """
 
 
