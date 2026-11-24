@@ -6,6 +6,7 @@
 import math
 
 import pytest
+from aie.dialects._aie_enum_gen import ObjectFifoPort
 from aie.iron.trace import Scope
 
 from iron.common.declare import Profile
@@ -21,7 +22,7 @@ from iron.operators.gemm import GEMM
 from iron.operators.limbs import Limbs
 from iron.tests.support import sequences, toys_edges
 from iron.tests.support import toys_dataflow as toys
-from iron.tests.support.declare import Coded, Triangle
+from iron.tests.support.declare import Coded, Ramp, Triangle
 from iron.tests.support.tools import DEVICES
 from iron.tests.support.tuning import unbuilt
 from iron.tune.autotune import Timed
@@ -180,6 +181,44 @@ def test_a_loop_count_decoded_by_selects_and_shifts_is_read_at_each_entry(device
     analysis = analyze(region, recording, device)
     assert analysis.consistent and analysis.why is None
     assert analysis.repetition == {0: len(rows)}
+
+
+def _ramp(hidden: bool) -> tuple[Recording, Region]:
+    """Return ``Ramp`` over 3 runs, alone, and its region."""
+    op = Ramp(runs=3, hidden=hidden)
+    recording = Recording.of_steps(
+        "ramp", sequences.steps((op, "x", "w", "y")), ["x", "w"], ["y"]
+    )
+    return recording, Region((toys_edges.member(op),))
+
+
+def test_a_loop_read_at_each_entry_unrolls_its_entries_in_order(device):
+    """``Ramp``'s run ``r`` takes a ``w`` tile, ``r + 1`` tiles of ``x``, then two more: the unrolled program follows each entry's own count, in order."""
+    recording, region = _ramp(hidden=False)
+    derivation = Derivation(region, recording, device)
+    (core,) = derivation.recorded[0][1].cores
+    events = derivation._events(core.body, derivation._trips(core))
+    w = derivation.recorded[0][0].op.w.lane_handles[0].object_fifo
+    taken = [
+        "w" if a.fifo is w else "x"
+        for a in events
+        if a.kind == "acquire" and a.port == ObjectFifoPort.Consume
+    ]
+    assert "".join(taken) == "wxxx" + "wxxxx" + "wxxxxx"
+    assert analyze(region, recording, device).consistent
+
+
+def test_a_loop_reading_an_index_the_program_does_not_fix_waits(device):
+    """``Ramp``'s run count read from a buffer its core writes: the analysis waits.
+
+    Its runs' counts are not fixed, and one count for every run would
+    settle the fifos wrongly (2 a run).
+    """
+    recording, region = _ramp(hidden=True)
+    with pytest.raises(
+        NotImplementedError, match="reads the index of a loop around it"
+    ):
+        Derivation(region, recording, device)
 
 
 def _bounded_rows_region(columns: int, kind: EdgeKind) -> tuple[Recording, Region]:

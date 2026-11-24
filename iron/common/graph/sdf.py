@@ -1056,44 +1056,66 @@ class Derivation:
                     )
                 )
             # Each loop's entries in program order, by the indices of the loops
-            # around it: its bounds read at each, one count an entry.
-            entries: list[list[tuple[tuple[ir.Value, int], ...]] | None] = []
+            # around it: built only for a loop whose bound reads an index, and
+            # for the loops around it.
+            entries: dict[int, list[tuple[tuple[ir.Value, int], ...]] | None] = {}
             for k, (scope, loop) in enumerate(zip(scopes, loops)):
-                outer = enclosing[k]
-                if outer is None:
-                    at: list[tuple[tuple[ir.Value, int], ...]] | None = [()]
-                elif entries[outer] is None:
-                    at = None
-                else:
-                    index = loops[outer].regions[0].blocks[0].arguments[0]
-                    at = []
-                    for env in entries[outer]:
-                        bounds = [
-                            self._word(v, written, words, env)
-                            for v in loops[outer].operands[:3]
-                        ]
-                        if None in bounds:
-                            at = None
-                            break
-                        at += [(*env, (index, i)) for i in range(*bounds)]
                 # A bound no loop index moves is read once.
                 bounds = [self._word(v, written, words) for v in loop.operands[:3]]
                 if None not in bounds:
                     self.read[id(scope)] = len(range(*bounds))
-                    entries.append(at)
                     continue
+                around = []
+                outer = enclosing[k]
+                while outer is not None:
+                    around.append(outer)
+                    outer = enclosing[outer]
+                indices = [loops[o].regions[0].blocks[0].arguments[0] for o in around]
+                reads, stack = False, list(loop.operands[:3])
+                while stack and not reads:
+                    value = stack.pop()
+                    reads = any(ir.Value.__eq__(i, value) is True for i in indices)
+                    if isinstance(value.owner, ir.OpView):
+                        stack += list(value.owner.operation.operands)
+                # One no index moves is solved from the objects it moves.
+                if not reads:
+                    continue
+                for o in [*reversed(around), k]:
+                    if o in entries:
+                        continue
+                    outer = enclosing[o]
+                    at: list[tuple[tuple[ir.Value, int], ...]] | None = [()]
+                    if outer is not None and entries[outer] is None:
+                        at = None
+                    elif outer is not None:
+                        index = loops[outer].regions[0].blocks[0].arguments[0]
+                        at = []
+                        for env in entries[outer]:
+                            spans = [
+                                self._word(v, written, words, env)
+                                for v in loops[outer].operands[:3]
+                            ]
+                            if None in spans:
+                                at = None
+                                break
+                            at += [(*env, (index, i)) for i in range(*spans)]
+                    entries[o] = at
                 trips = []
-                for env in at or ():
+                for env in entries[k] or ():
                     bounds = [
                         self._word(v, written, words, env) for v in loop.operands[:3]
                     ]
                     if None in bounds:
                         break
                     trips.append(len(range(*bounds)))
-                if at is None or len(trips) < len(at):
-                    entries.append(None)
-                    continue
-                entries.append(at)
+                # Solved as one count for every entry, it could settle wrongly.
+                if entries[k] is None or len(trips) < len(entries[k]):
+                    raise NotImplementedError(
+                        f"the loop at {scope.site.filename}:{scope.site.line} "
+                        f"reads the index of a loop around it, at entries whose "
+                        f"counts the program does not fix: analysing it is not "
+                        f"modelled yet"
+                    )
                 # One count where every entry runs alike, else one an entry.
                 self.read[id(scope)] = (
                     trips[0] if len(set(trips)) == 1 else tuple(trips)
@@ -1398,36 +1420,40 @@ class Derivation:
         body: Sequence[Access | Scope],
         trips: Mapping[int, int | tuple[int, ...]],
         entered: dict[int, int] | None = None,
+        alike: dict[int, bool] | None = None,
     ) -> list[Access]:
         """Return ``body``'s accesses in program order, each loop unrolled ``trips`` times.
 
         A loop read an entry at a time (``_read_trips``) runs its next
         entry's count each time it is entered (``entered``, by ``id`` of its
-        scope).
+        scope); a loop every loop in which runs alike (``alike``, by ``id``
+        of its scope, found once) repeats its body's accesses.
         """
         entered = {} if entered is None else entered
+        alike = {} if alike is None else alike
         out: list[Access] = []
         for node in body:
             if not isinstance(node, Scope):
                 out.append(node)
                 continue
             t = trips[id(node)]
-            nested = [n for n in node.body if isinstance(n, Scope)]
-            alike = True
-            while nested and alike:
-                inner = nested.pop()
-                alike = not isinstance(trips[id(inner)], tuple)
-                nested += [n for n in inner.body if isinstance(n, Scope)]
-            if isinstance(t, int) and alike:
-                # Every loop in it runs alike: once, repeated.
-                out += self._events(node.body, trips, entered) * t
+            if id(node) not in alike:
+                nested = [n for n in node.body if isinstance(n, Scope)]
+                same = True
+                while nested and same:
+                    inner = nested.pop()
+                    same = not isinstance(trips[id(inner)], tuple)
+                    nested += [n for n in inner.body if isinstance(n, Scope)]
+                alike[id(node)] = same
+            if isinstance(t, int) and alike[id(node)]:
+                out += self._events(node.body, trips, entered, alike) * t
                 continue
             if isinstance(t, tuple):
                 k = entered.get(id(node), 0)
                 entered[id(node)] = k + 1
                 t = t[k]
             for _ in range(t):
-                out += self._events(node.body, trips, entered)
+                out += self._events(node.body, trips, entered, alike)
         return out
 
     def _link_events(

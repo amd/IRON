@@ -6,7 +6,7 @@
 import numpy as np
 from aie.extras.dialects import arith
 from aie.helpers.util import np_dtype_to_mlir_type
-from aie.iron import In, Out, Worker
+from aie.iron import Buffer, In, Out, Worker
 from aie.iron.controlflow import range_
 from aie.iron.kernels import datamovement
 from aie.utils.compile.jit.params import param, per_call, tunable, widths
@@ -112,3 +112,63 @@ class Coded(Operator):
 
     def reference(self, x):
         return np.asarray(x, np.float32).astype(bfloat16)
+
+
+class Ramp(Operator):
+    """Float32 tiles rounded to bf16 in ``runs`` runs: run ``r`` a ``w`` tile, then ``r + 1`` tiles of ``x``, then two more.
+
+    A loop whose trips follow its run's index beside one that runs alike,
+    each run opened by a tile of another fifo: its order shows each entry's
+    count.
+    """
+
+    runs: int = param(array=True)
+    tile: int = param(default=64, array=True)
+    # The run count read from a buffer the core writes itself: one the
+    # program does not fix.
+    hidden: bool = param(default=False, array=True)
+    tiles: int = param(
+        derive=lambda op: op.runs * (op.runs + 1) // 2 + 2 * op.runs, repr=False
+    )
+    written: int = param(derive=lambda op: op.tiles + op.runs, repr=False)
+    x = In(tiles, tile, dtype=np.float32, obj_shape=(tile,))
+    w = In(runs, tile, dtype=np.float32, obj_shape=(tile,))
+    y = Out(written, tile, dtype=bfloat16, obj_shape=(tile,))
+
+    def build(self) -> Built:
+        (x_end,) = self.x.fifos(2)
+        (w_end,) = self.w.fifos(2)
+        (y_end,) = self.y.fifos(2)
+
+        def core_fn(of_x, of_w, of_y, convert, count):
+            runs = self.runs
+            if count is not None:
+                count[0] = self.runs
+                runs = count[0]
+            for run in range_(runs):
+                a, o = of_w.acquire(1), of_y.acquire(1)
+                convert(a, o, self.tile)
+                of_w.release(1)
+                of_y.release(1)
+                for _ in range_(run + 1):
+                    a, o = of_x.acquire(1), of_y.acquire(1)
+                    convert(a, o, self.tile)
+                    of_x.release(1)
+                    of_y.release(1)
+                for _ in range_(2):
+                    a, o = of_x.acquire(1), of_y.acquire(1)
+                    convert(a, o, self.tile)
+                    of_x.release(1)
+                    of_y.release(1)
+
+        kernel = datamovement.convert_copy(self.tile)
+        count = Buffer(np.ndarray[(1,), np.dtype[np.int32]]) if self.hidden else None
+        return Built([Worker(core_fn, [x_end, w_end, y_end, kernel, count])])
+
+    def reference(self, x, w):
+        x, w = np.asarray(x, np.float32), np.asarray(w, np.float32)
+        rows, at = [], 0
+        for run in range(self.runs):
+            rows += [w[run : run + 1], x[at : at + run + 3]]
+            at += run + 3
+        return np.concatenate(rows).astype(bfloat16)
