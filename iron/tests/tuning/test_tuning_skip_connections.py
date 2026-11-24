@@ -79,13 +79,12 @@ def test_a_reconvergent_diamond_round_trips(device):
     )
 
 
-# Each device's ways of holding the skip the composer builds bit-identical
-# there: held in L1, the first add and the last share a core, two of its
-# three inputs sharing one channel by packets (npu1's waits on host 203); a
-# DDR edge waits.
+# Each device's holds the composer builds bit-identical: held in L1, the
+# first add and the last share a core, two of its three inputs sharing one
+# channel by packets; npu1's wait on host 203.
 _BUILT_HOLDS = {
     "npu1": {"memtile", "later_phase"},
-    "npu2": {"memtile", "later_phase", "l1"},
+    "npu2": {"memtile", "later_phase", "l1", "ddr"},
 }
 
 
@@ -95,7 +94,7 @@ _BUILT_HOLDS = {
         pytest.param(
             name,
             h,
-            id=f"device_{name}-{h}",
+            id=f"device_{name}-held_{h}",
             marks=() if h in _BUILT_HOLDS[name] else unbuilt,
         )
         for name in sorted(DEVICES)

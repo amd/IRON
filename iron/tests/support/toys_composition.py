@@ -35,6 +35,7 @@ from iron.operators import (
     GEMV,
     MHA,
     Clamp,
+    Convert,
     Decode,
     ElementwiseAdd,
     ElementwiseMul,
@@ -431,6 +432,21 @@ def magnitude_log_recording(name: str, magnitude: Magnitude, log: Log) -> Record
     return Recording.of_steps(name, steps, ["x"], ["out"])
 
 
+def add_f32_convert_pair(size: int = 2048) -> tuple[ElementwiseAdd, Convert]:
+    """Return a float32 sum and its rounding to bf16, as fission sums a contraction's partials."""
+    add = ElementwiseAdd(size=size, tile_size=256, num_aie_columns=1, dtype=np.float32)
+    convert = Convert(size=size, tile_size=256, num_aie_columns=1)
+    return add, convert
+
+
+def add_f32_convert_recording(
+    name: str, add: ElementwiseAdd, convert: Convert
+) -> Recording:
+    """Return the recording of ``add``'s float32 ``y`` feeding ``convert``'s ``x``."""
+    steps = sequences.steps((add, "a", "b", "mid"), (convert, "mid", "out"))
+    return Recording.of_steps(name, steps, ["a", "b"], ["out"])
+
+
 PAIR_TOYS = {
     "gemv_silu": (gemv_silu_pair, gemv_silu_recording, "C", "x"),
     "decode_gemv": (decode_gemv_pair, decode_gemv_recording, "out", "A"),
@@ -438,6 +454,7 @@ PAIR_TOYS = {
     "rmsnorm_mul": (rmsnorm_mul_pair, rmsnorm_mul_recording, "y", "a"),
     "add_clamp": (add_clamp_pair, add_clamp_recording, "y", "x"),
     "magnitude_log": (magnitude_log_pair, magnitude_log_recording, "y", "x"),
+    "add_f32_convert": (add_f32_convert_pair, add_f32_convert_recording, "y", "x"),
 }
 
 

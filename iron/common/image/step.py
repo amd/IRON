@@ -129,7 +129,9 @@ class Fusion:
     its on-chip readers (a tee). ``waits`` names each ``(producer, consumer)``
     of members where the consumer reads, in host memory, what the producer
     writes there (a DDR edge): a phased fusion runs the consumer a phase or
-    more after the producer. ``workers`` names each group of members whose
+    more after the producer; ``filled`` names each such consumer's
+    ``(consumer, input, depth)`` where the edge's depth is chosen, its own
+    fill from host memory that many objects deep. ``workers`` names each group of members whose
     cores are one, in firing order: each lane's core runs the group's
     members' bodies in turn, the edges among them fifos within its tile.
     ``packets`` True sends its members' host fills as packet flows, sharing
@@ -167,6 +169,7 @@ class Fusion:
     phases: tuple[int, ...] | None = None
     drains: int | None = None
     slices: tuple[tuple[int, str, int], ...] = ()
+    filled: tuple[tuple[int, str, int], ...] = ()
     inflows: tuple[tuple[int, str, int, str, int | None], ...] = ()
     burst: int | None = None
 
@@ -324,6 +327,7 @@ class Fusion:
         )
         if self.burst is not None:
             wiring += f"^{self.burst}"
+        wiring += "".join(f"<{self.steps.index(c)}:{i}={d}" for c, i, d in self.filled)
         kind = f"{self.kind.value}/phased" if self.phased else self.kind.value
         digest = hashlib.sha256(
             f"{kind}[{'|'.join(designs)}]({wiring})".encode()
