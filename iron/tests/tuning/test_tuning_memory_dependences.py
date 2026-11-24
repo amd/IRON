@@ -42,6 +42,7 @@ from iron.operators.silu import SiLU
 from iron.tests.support import sequences
 from iron.tests.support.tools import DEVICES
 from iron.tests.support.toys_edges import (
+    cache_row_into_gemv,
     combination_toy,
     copies_through_memory,
     gemv_v_into_cache,
@@ -454,6 +455,44 @@ def test_a_gemv_v_written_into_the_cache_dissolves_into_its_own_sequence_s_drain
 def test_a_gemv_v_written_into_the_cache_dissolved_is_bit_identical(position, device):
     """The GEMV's v row written into the cache at each position, the write dissolved into the GEMV's own drains: bit-identical to the steps run apart."""
     recording, region = gemv_v_into_cache()
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    call = Timed(recording, values={"position": POSITIONS[position]})
+    result = check(profile, Profile(), [call], device, Refinement.EXACT)
+    assert result.ok, result.why
+
+
+def test_a_cache_row_dissolved_into_a_gemv_s_ridden_input_lands_through_its_view(
+    device,
+):
+    """A cache row read into a GEMV, the read held in L1 beside it: the GEMV's sequence reads B, riding A's lanes, through the view.
+
+    Each ridden fill walks each head's values, a head's 128 elements apart,
+    at the offset word the read would have taken: the call's position.
+    """
+    recording, region = cache_row_into_gemv()
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    _, (fusion,) = composed(recording, profile)
+    assert fusion.dissolved([recording.steps[j].op for j in fusion.steps])
+    image = Image(recording, FullELF(), fusions=(fusion,))
+    image._prepare()
+    ridden = [
+        line
+        for line in Composition(image).text().splitlines()
+        if "dma_bd" in line and "in_offset_position" in line
+    ]
+    assert ridden
+    assert all("strides = [0, 0, 128, 1]" in line for line in ridden)
+
+
+@pytest.mark.parametrize("position", sorted(POSITIONS))
+@pytest.mark.supported_devices("npu2")
+def test_a_cache_row_dissolved_into_a_gemv_s_ridden_input_is_bit_identical(
+    position, device
+):
+    """The cache row read into the GEMV at each position, the read dissolved into the GEMV's ridden fills: bit-identical to the steps run apart."""
+    recording, region = cache_row_into_gemv()
     profile = Profile()
     profile.add_entry(Entry(region))
     call = Timed(recording, values={"position": POSITIONS[position]})

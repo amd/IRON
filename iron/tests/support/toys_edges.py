@@ -574,6 +574,34 @@ def gemv_v_into_cache(
     return recording, region
 
 
+def cache_row_into_gemv(table_rows: int = 8, groups: int = 4, head_dim: int = 64):
+    """Return a row written into a cache's values at a per-call position, read back and projected by a GEMV.
+
+    The read is a ``Copy`` of ``cache[position, :, 1]``; the region holds it
+    and the GEMV, the edge between them in L1. The GEMV's own sequence moves
+    its ``B`` riding its ``A`` lanes (``fill(source=B)``).
+    """
+    cache = iron.state((table_rows, groups, 2, head_dim), bfloat16, name="cache")
+    width = groups * head_dim
+    weight = np.random.default_rng(0).standard_normal((width, width)).astype(bfloat16)
+
+    class _RowIntoGemv(iron.Graph):
+        def __init__(self):
+            self.w = iron.param(weight)
+
+        def body(self, x, *, position: Scratchpad[np.int32]):
+            cache[position, :, 1] = x.reshape(groups, head_dim)
+            return GEMV.step(self.w, Copy.step(cache[position, :, 1]).reshape(width))
+
+    recording = dataclasses.replace(
+        _RowIntoGemv().record(x=(width,)), name="toy_cache_row_into_gemv"
+    )
+    region = Region(
+        tuple(member(s.op) for s in recording.steps[1:3]), (Edge(0, "y", 1, "B"),)
+    ).held(0, Hold.L1)
+    return recording, region
+
+
 def interleaved_kv_write(position: int, table_rows: int = 8, row: int = 8):
     """Two writers (K and V) of one cache at interleaved elements: each writes every other row."""
     k_write = Copy(
