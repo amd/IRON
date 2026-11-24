@@ -1189,6 +1189,17 @@ class Staging:
     lanes instead, each its own fifo (``source_fifos``) moving its slot of
     each of a lane's objects (``Join.core_streams``): its join is not built.
 
+    Held, each walk is a core tile objectfifo end's, which the dialect
+    moves as a chain of descriptors where one does not hold it
+    (``walk_bds``, ``Device.objectfifo_walk_bds``); what the dialect leaves
+    its callers is held here. Each walk covers its object, so a chain moves
+    all of it and no one-descriptor walk runs its outer dimension on: a
+    core's walk is a permutation of each of its objects
+    (``Join.core_streams``), and a piece's landing walk of its run of the
+    sink lane's slot (``placed``).
+    Each end's descriptors, its pieces times its pool's depth (one copy, one
+    pass, a held restage making no other), are fit's to count.
+
     Raises:
         ValueError: The two are not one buffer, a side's lanes do not visit
             each element once or in whole objects, a bound is not honored as
@@ -1403,7 +1414,15 @@ class Staging:
                 ):
                     continue
                 walk = TensorAccessPattern((joined.shape[1],), 0, found[1], found[2])
-                if dev.dma_bd_fits(0, row, walk, sink.dtype, iteration=False):
+                # The memtile sends a round by one descriptor, as its pools'
+                # descriptors are counted (descriptors): a chain is not.
+                try:
+                    one = dev.objectfifo_walk_bds(
+                        0, row, walk, sink.dtype, length=joined.shape[1]
+                    )
+                except ValueError:
+                    continue
+                if one == 1:
                     break
             else:
                 raise ValueError(
@@ -1436,8 +1455,8 @@ class Staging:
         # its source lane's slot.
         self.pieces: list[tuple[int, int, int, int, int]] = []
         self.placed: dict[tuple[int, int], TensorAccessPattern | None] = {}
-        # Each walk's descriptors an object on a core tile, a chain where it
-        # is deeper than one (Device.objectfifo_walk_bds); a walk no chain
+        # Each walk's descriptors an object on a core tile, a chain where one
+        # does not hold it (Device.objectfifo_walk_bds); a walk no chain
         # takes, why not.
         self.walk_bds: dict[tuple[int, int] | None, int] = {}
         self.unwalked: str | None = None
@@ -1446,7 +1465,7 @@ class Staging:
         if walk is not None:
             try:
                 self.walk_bds[None] = dev.objectfifo_walk_bds(
-                    0, core, walk, source.dtype
+                    0, core, walk, source.dtype, length=produce
                 )
             except ValueError as e:
                 self.unwalked = str(e)
@@ -1484,7 +1503,7 @@ class Staging:
                     tap = TensorAccessPattern((hi - lo,), 0, found[1], found[2])
                     try:
                         self.walk_bds[(k, j)] = dev.objectfifo_walk_bds(
-                            0, core, tap, sink.dtype
+                            0, core, tap, sink.dtype, length=hi - lo
                         )
                     except ValueError:
                         continue
