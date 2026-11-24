@@ -14,6 +14,7 @@ import aie.utils as aie_utils
 import numpy as np
 import pytest
 from aie import ir
+from aie.passmanager import PassManager
 from aie.utils.verify import Tolerance, compare
 from ml_dtypes import bfloat16
 
@@ -637,6 +638,42 @@ def test_a_phased_fusions_sequences_take_one_argument_list():
     assert first.arg_types == second.arg_types
     assert [r.op for r in first.runtimes] == [arrays["0"].op]
     assert [r.op for r in second.runtimes] == [arrays["1"].op]
+
+
+@pytest.mark.parametrize("packaging", [FullELF, PerStep], ids=["full_elf", "per_step"])
+@pytest.mark.parametrize("window", ["held", "skip", "residual"])
+def test_a_phased_fusion_s_phase_ends_with_its_transfers_done(window, packaging):
+    """Each phase's sequence but the last awaits every transfer it pushes.
+
+    On an xclbin the next phase is its own entry and dispatch, numbering its
+    buffer descriptors from 0; in a full ELF a sequence ``aiex.run`` calls
+    must finish using its channels. "held"'s first phase, the GEMV alone, its
+    output held on chip, has no drain whose await proves its fills done, so
+    it awaits them itself.
+    """
+    rec, fusion, _, _, _ = _phased_window(window)
+    image = Image(rec, packaging(), fusions=(fusion,))
+    image.compile()
+    design = (
+        image.packaging.step_links[fusion.steps[0]].design
+        if packaging is PerStep
+        else image.packaging.design
+    )
+    built = Path(design.get_cache_entry().directory) / "input_with_addresses.mlir"
+    with ir.Context():
+        module = ir.Module.parse(built.read_text())
+        PassManager.parse(
+            "builtin.module(aie-materialize-runtime-sequences,"
+            "aie.device(aie-substitute-shim-dma-allocations),"
+            "aie-assign-runtime-sequence-bd-ids,aie.device(aie-dma-tasks-to-npu))"
+        ).run(module.operation)
+        devices = re.split(r"(?=aie\.device\()", str(module))[1:]
+    (phased,) = [d for d in devices if d.count("aie.runtime_sequence") > 1]
+    sequences = re.split(r"(?=aie\.runtime_sequence)", phased)[1:]
+    for sequence in sequences[:-1]:
+        pushes = re.findall(r"aiex\.npu\.push_queue.*issue_token = (\w+)", sequence)
+        assert pushes and set(pushes) == {"true"}, pushes
+        assert sequence.count("aiex.npu.sync") == len(pushes)
 
 
 def test_a_phased_fusion_on_an_xclbin_is_an_entry_a_phase():

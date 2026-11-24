@@ -308,6 +308,14 @@ class OperatorRuntime(Runtime):
                     + (" below the iteration, outermost" if patched else "")
                 )
         data = self._tensors[buffer.name]
+        # Invariant: every host drain is awaited and each input is consumed before the last output leaves, so that await proves the fills done.
+        settled = (
+            self.await_fills
+            and not managed
+            and verb == "fill"
+            and not wait
+            and not any(b.drains and not b.on_chip for b in self.op.buffers)
+        )
         common: dict[str, Any]
         if pinned and managed:
             # The image's memtiles hold depth objects: past that, wait for the oldest.
@@ -321,7 +329,7 @@ class OperatorRuntime(Runtime):
         else:
             if group is not None:
                 raise ValueError("an unmanaged transfer joins no group")
-            common = dict(wait=wait, managed=False)
+            common = dict(wait=wait or settled, managed=False)
         common["burst_length"] = self.burst_length
         listening = sized_transfers.get()
         if listening is not None and length_parameter is not None and not pinned:
@@ -356,6 +364,8 @@ class OperatorRuntime(Runtime):
             )
             if pinned and managed:
                 queue.append(task)
+            if settled:
+                self.await_tasks([task])
             return task
         if dim is not None:
             # dim is set only inside the length_parameter is not None branch above.
@@ -392,6 +402,8 @@ class OperatorRuntime(Runtime):
         )
         if pinned and managed:
             queue.append(task)
+        if settled:
+            self.await_tasks([task])
         return task
 
     def data(self, buffer: Operand):
@@ -529,9 +541,14 @@ class MergedRuntime(Runtime):
         which may take the same shim channels and descriptors, runs once they are done.
         Every transfer takes ``burst_length`` bytes a burst (0: the longest).
         An unmanaged fill (a sequence an operator writes itself, GEMV's) is never freed,
-        so its descriptors are never reused; its channel's next tasks queue behind it,
-        and ``compose.phases`` keeps every member a phase feeds able to finish without
-        the next phase.
+        so its descriptors are never reused within the sequence; its channel's next
+        tasks queue behind it, and ``compose.phases`` keeps every member a phase feeds
+        able to finish without the next phase. So a phase's member none of whose
+        outputs reaches the host, whose awaited drains would otherwise prove its
+        unmanaged fills done, awaits them too (``OperatorRuntime.transfer``): on an
+        xclbin the next phase is its own entry and dispatch, numbering descriptors from
+        0, and in a full ELF a sequence ``aiex.run`` calls must finish using its
+        channels before it returns.
         """
 
         def run(calls) -> None:
