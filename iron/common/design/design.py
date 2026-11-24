@@ -171,8 +171,10 @@ class BuiltArray:
         packeted: Operand names whose host fills, or a held restage's
             pieces, ride packet flows (``Operand.packeted``).
         shared: Operand names whose ends on their cores share a channel
-            there with other fifos', each lane's pool a call's objects deep
-            (``Operand.shared_depths``).
+            there with other fifos': a host fill's or drain's, each lane's
+            pool a call's objects deep (``Operand.shared_depths``); a
+            restage held in L1's, the pieces leaving their source lanes'
+            cores (``Operand.shared_pieces``).
         splices: Output names a composition splices a stage into, where
             their build joins their cores' fifos (``Operand.splices``).
         joined_drains: Output name -> the lanes each host lane joins in a
@@ -237,12 +239,13 @@ class BuiltArray:
             # A restage held in L1 holds its rounds at the edge's chosen depth.
             operands[name].chosen_depth = (depths or {}).get(name)
             operands[name].packeted = name in packeted
+            operands[name].shared_pieces = name in shared and name in held
             operands[name].feed(source, staged=staged, held=name in held)
         for mine, built in zip(op.buffers, view.buffers):
             built.fed_from, built.staged = mine.fed_from, mine.staged
             built.chosen_depth = (depths or {}).get(mine.name)
             built.packeted = mine.name in packeted
-            if mine.name in shared:
+            if mine.name in shared and mine.name not in held:
                 moved = mine.moved_per_lane()
                 per_object = math.prod(mine.obj_shape)
                 mine.shared_depths = built.shared_depths = [

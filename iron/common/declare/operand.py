@@ -98,6 +98,9 @@ class Operand:
     forwards it out of order (a fill names no receiving slot itself) onto
     the core's input channel 0, and a host drain leaves the core's output
     channel 0 as a packet flow, each object pushed as the core releases it.
+    An input restaged in L1 with ``shared_pieces`` sends the pieces leaving
+    each source lane's core on that core's one output channel
+    (``Staging.sent``).
     """
 
     def __init__(self, member: Any, op: Operator) -> None:
@@ -113,6 +116,7 @@ class Operand:
         # held restage's pieces into a join share the joining core's.
         self.packeted = False
         self.shared_depths: list[int] | None = None
+        self.shared_pieces = False
         self.chosen_depth: int | None = None
         self.cascade: Operand | None = None
         self.join: Join | None = None
@@ -1382,11 +1386,11 @@ class Staging:
         least: a core runs its producer's whole call before its consumer's.
         A ``packeted`` sink's distributed pieces into a join ride packet
         flows out of order, sharing the joining core's one input channel
-        (``shared`` names those sink lanes), and a source lane whose pieces
-        two or more other cores read sends them as packet flows from its
-        core's one output channel, each pushed as the core releases the
-        lane's object (``sent`` names those source lanes): as each pool
-        holds a call, no packet waits on a full pool and stalls the others.
+        (``shared`` names those sink lanes), and a ``shared_pieces`` sink's
+        pieces leaving their source lane's core ride packet flows from its
+        one output channel, each pushed as the core releases the lane's
+        object (``sent`` names those source lanes): as each pool holds a
+        call, no packet waits on a full pool and stalls the others.
 
         Returns:
             Per lane of ``sink``, the fifo it reads, of ``sink``'s
@@ -1433,7 +1437,7 @@ class Staging:
         self.sent = {
             k
             for k, pieces in cut.items()
-            if sink.packeted and sum((k, p[1]) not in self.pairs for p in pieces) > 1
+            if sink.shared_pieces and any((k, p[1]) not in self.pairs for p in pieces)
         }
         packets = Transport.dma(packet=Packet(), out_of_order=True)
         for k, pieces in cut.items():

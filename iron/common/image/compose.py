@@ -1075,11 +1075,13 @@ def short_channels(
     reaches are counted at the link's far side, and those pinned there to
     one channel out of order (a held join's pieces, ``Staging.shared``)
     take that one. On a core past a core tile's input or output channels,
-    its steps' host fills, and their outputs the host alone drains, each
-    lane's fifo with no other end on a core, share one channel, the fewest
-    bytes a call first, as many as bring the core within its channels
-    (``Operand.shared_depths``). A core its host ends cannot bring within
-    them is left to the placer to refuse.
+    its steps' host fills, their outputs the host alone drains, each lane's
+    fifo with no other end on a core, and the pieces a restage held in L1
+    sends off it share one channel, the pieces first (their pools hold a
+    call already), then the fewest bytes a call, as many as bring the core
+    within its channels (``Operand.shared_depths``,
+    ``Operand.shared_pieces``). A core those cannot bring within them is
+    left to the placer to refuse.
 
     Args:
         arrays: Each step's array.
@@ -1136,6 +1138,19 @@ def short_channels(
                     b.name,
                     objects * per_object * bfp.itemsize(b.dtype),
                 )
+    # Each piece a restage held in L1 sends off its source lane's core: the
+    # step and input whose restage it is. Its pool holds a call already.
+    pieced: dict[int, tuple[int, str, int]] = {}
+    for j, array in arrays.items():
+        for b in array.op.buffers:
+            if b.restage is None or not b.restage.held:
+                continue
+            for kind, lane, pieces, made in b.restage.links:
+                if kind != "distribute":
+                    continue
+                for piece, fifo in zip(pieces, made):
+                    if (lane, piece[1]) not in b.restage.pairs:
+                        pieced[id(fifo)] = (j, b.name, 0)
     shared: dict[int, set[str]] = {}
     for core, steps in joined.values():
         if len(steps) < 2:
@@ -1180,7 +1195,7 @@ def short_channels(
                     if far.port is not None:
                         pinned[side] = True
                     else:
-                        ends[side].append(None)
+                        ends[side].append(pieced.get(id(far.object_fifo)))
         for side, listed in ends.items():
             count = len(listed) + pinned[side]
             if count <= most[side]:
