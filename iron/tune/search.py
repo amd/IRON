@@ -689,101 +689,90 @@ def candidates(
                 domains = unpinned._domains(device)
                 recorded.append(vars(step.op.resolved(device)).get("num_aie_columns"))
             columns.append(set(domains.get("num_aie_columns", ())))
+
+        def edges_among(group: list[int]) -> list[Edge]:
+            """Return the edges among ``group``'s steps (ascending), by their places in it, ordered by producer, then consumer."""
+            edges: list[Edge] = []
+            for c in group:
+                for sink, read in zip(steps[c].op.buffers, steps[c].refs()):
+                    made = writers.get(read.root, [])
+                    # An input streamed under a flag streams fed on chip
+                    # (``Region.step_tunables``).
+                    if (
+                        not sink.fills
+                        or len(made) != 1
+                        or not sink.streamed
+                        and sink.name not in streamed_flags(type(steps[c].op))
+                    ):
+                        continue
+                    p = made[0]
+                    # State a step of the group writes is carried: read
+                    # from its writer earlier this call, or (the writer
+                    # itself or later) from the call before.
+                    if p not in group or read.root not in held and p >= c:
+                        continue
+                    for source, wrote in zip(steps[p].op.buffers, steps[p].refs()):
+                        if not (
+                            source.drains
+                            and source.streamed
+                            and wrote.root == read.root
+                            and wrote.nbytes is None
+                        ):
+                            continue
+                        pair = (p, source.name, c, sink.name)
+                        if pair not in kinds:
+                            loop = p == c
+                            edge = Edge(0, source.name, int(not loop), sink.name)
+                            try:
+                                pair_of = Derivation(
+                                    Region(
+                                        (
+                                            (members[p],)
+                                            if loop
+                                            else (members[p], members[c])
+                                        ),
+                                        (edge,),
+                                    ),
+                                    recording,
+                                    device,
+                                    timed.values,
+                                )
+                                shape = pair_of.analysis().hand_off[edge]
+                            except NotImplementedError:
+                                kinds[pair] = EdgeKind.STAGED
+                            except ValueError:
+                                kinds[pair] = None
+                            else:
+                                sizes = (
+                                    pair_of.obj_elements[0].get(source.name),
+                                    pair_of.obj_elements[int(not loop)].get(sink.name),
+                                )
+                                kinds[pair] = (
+                                    EdgeKind.STREAM
+                                    if shape in (HandOff.EQUAL, HandOff.BROADCAST)
+                                    and sizes[0] == sizes[1]
+                                    else EdgeKind.STAGED
+                                )
+                        if kinds[pair] is not None:
+                            edges.append(
+                                Edge(
+                                    group.index(p),
+                                    source.name,
+                                    group.index(c),
+                                    sink.name,
+                                    kind=kinds[pair],
+                                )
+                            )
+            return sorted(
+                edges, key=lambda e: (e.producer, e.consumer, e.output, e.input)
+            )
+
         for lo in range(len(steps)):
             for hi in range(lo + 1, min(lo + cores, len(steps))):
                 if recording.crosses_host(lo, hi):
                     break
-                edges: list[Edge] = []
-                for c in range(lo, hi + 1):
-                    for sink, read in zip(steps[c].op.buffers, steps[c].refs()):
-                        made = writers.get(read.root, [])
-                        # An input streamed under a flag streams fed on chip
-                        # (``Region.step_tunables``).
-                        if (
-                            not sink.fills
-                            or len(made) != 1
-                            or not sink.streamed
-                            and sink.name not in streamed_flags(type(steps[c].op))
-                        ):
-                            continue
-                        p = made[0]
-                        # State a step of the window writes is carried: read
-                        # from its writer earlier this call, or (the writer
-                        # itself or later) from the call before.
-                        if not (
-                            lo <= p < c if read.root not in held else lo <= p <= hi
-                        ):
-                            continue
-                        for source, wrote in zip(steps[p].op.buffers, steps[p].refs()):
-                            if not (
-                                source.drains
-                                and source.streamed
-                                and wrote.root == read.root
-                                and wrote.nbytes is None
-                            ):
-                                continue
-                            pair = (p, source.name, c, sink.name)
-                            if pair not in kinds:
-                                loop = p == c
-                                edge = Edge(0, source.name, int(not loop), sink.name)
-                                try:
-                                    pair_of = Derivation(
-                                        Region(
-                                            (
-                                                (members[p],)
-                                                if loop
-                                                else (members[p], members[c])
-                                            ),
-                                            (edge,),
-                                        ),
-                                        recording,
-                                        device,
-                                        timed.values,
-                                    )
-                                    shape = pair_of.analysis().hand_off[edge]
-                                except NotImplementedError:
-                                    kinds[pair] = EdgeKind.STAGED
-                                except ValueError:
-                                    kinds[pair] = None
-                                else:
-                                    sizes = (
-                                        pair_of.obj_elements[0].get(source.name),
-                                        pair_of.obj_elements[int(not loop)].get(
-                                            sink.name
-                                        ),
-                                    )
-                                    kinds[pair] = (
-                                        EdgeKind.STREAM
-                                        if shape in (HandOff.EQUAL, HandOff.BROADCAST)
-                                        and sizes[0] == sizes[1]
-                                        else EdgeKind.STAGED
-                                    )
-                            if kinds[pair] is not None:
-                                edges.append(
-                                    Edge(
-                                        p - lo,
-                                        source.name,
-                                        c - lo,
-                                        sink.name,
-                                        kind=kinds[pair],
-                                    )
-                                )
-                entry = Entry(
-                    Region(
-                        tuple(members[lo : hi + 1]),
-                        tuple(
-                            sorted(
-                                edges,
-                                key=lambda e: (
-                                    e.producer,
-                                    e.consumer,
-                                    e.output,
-                                    e.input,
-                                ),
-                            )
-                        ),
-                    )
-                )
+                edges = edges_among(list(range(lo, hi + 1)))
+                entry = Entry(Region(tuple(members[lo : hi + 1]), tuple(edges)))
                 # The steps the window's edges join to both its ends, the
                 # others between moved out of the way where an order keeps
                 # every dependence.
