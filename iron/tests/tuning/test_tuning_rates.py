@@ -176,6 +176,23 @@ def test_a_bound_through_an_op_the_analysis_does_not_evaluate_waits_naming_it(
         Derivation(Region((toys_edges.member(op),)), recording, device)
 
 
+@pytest.mark.parametrize(
+    "count, cause",
+    [
+        ("carried_floated", "through arith.sitofp, which the analysis does not"),
+        ("shifted", "through arith.shrsi, a shift past its width"),
+    ],
+)
+def test_a_wait_names_what_its_entries_read_through(count, cause, device):
+    """``Triangle``'s inner count carried through float32, or ``64 >> (run - 1)``, poison at run 0: the analysis waits, naming the op or the poison."""
+    op = Triangle(runs=4, count=count)
+    recording = Recording.of_steps(
+        "triangle", sequences.steps((op, "x", "y")), ["x"], ["y"]
+    )
+    with pytest.raises(NotImplementedError, match=cause):
+        Derivation(Region((toys_edges.member(op),)), recording, device)
+
+
 # Each word read at its type's width: an i1's true sign-extends to -1, an
 # unsigned compare reads -1 as the largest word, a host word of 2^31 reads
 # negative as the i32 it is, a shift past the width (or by a negative

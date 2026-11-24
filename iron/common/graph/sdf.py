@@ -1109,6 +1109,9 @@ class Derivation:
             # for a loop whose bound reads one, and for the loops around it.
             entries: dict[int, list[tuple[tuple[ir.Value, int | None], ...]] | None]
             entries = {}
+            # Per loop, what reading its entries' spans and carried values
+            # did not evaluate (``_word``'s ``missing``).
+            missed: dict[int, list[str]] = {}
             for k, (scope, loop) in enumerate(zip(scopes, loops)):
                 # A bound no loop index moves is read once.
                 bounds = [self._word(v, written, words) for v in loop.operands[:3]]
@@ -1136,6 +1139,7 @@ class Derivation:
                     if o in entries:
                         continue
                     outer = enclosing[o]
+                    noted: list[str] = []
                     at: list[tuple[tuple[ir.Value, int | None], ...]] | None = [()]
                     if outer is not None and entries[outer] is None:
                         at = None
@@ -1146,7 +1150,7 @@ class Derivation:
                         at = []
                         for env in entries[outer]:
                             spans = [
-                                self._word(v, written, words, env)
+                                self._word(v, written, words, env, noted)
                                 for v in loops[outer].operands[:3]
                             ]
                             if None in spans:
@@ -1155,18 +1159,20 @@ class Derivation:
                             # Each trip's carried values: the loop's own at the
                             # first, then what the trip before yields.
                             held = [
-                                self._word(v, written, words, env)
+                                self._word(v, written, words, env, noted)
                                 for v in loops[outer].operands[3:]
                             ]
                             for i in range(*spans):
                                 trip = (*env, (index, i), *zip(args, held))
                                 at.append(trip)
                                 held = [
-                                    self._word(v, written, words, trip)
+                                    self._word(v, written, words, trip, noted)
                                     for v in step.operation.operands
                                 ]
                     entries[o] = at
-                trips, missing = [], []
+                    missed[o] = noted
+                trips: list[int] = []
+                missing = [m for o in [*reversed(around), k] for m in missed[o]]
                 for env in entries[k] or ():
                     bounds = [
                         self._word(v, written, words, env, missing)
@@ -1178,8 +1184,7 @@ class Derivation:
                 # Solved as one count for every entry, it could settle wrongly.
                 if entries[k] is None or len(trips) < len(entries[k]):
                     why = (
-                        f"through {missing[0]}, which the analysis does not "
-                        f"evaluate"
+                        f"through {'; '.join(dict.fromkeys(missing))}"
                         if missing
                         else "at entries whose counts the program does not fix"
                     )
@@ -1298,7 +1303,8 @@ class Derivation:
             words: The scratchpad parameters' words, by symbol.
             env: The loops' indices and carried values it may read: each and
                 its value at this entry, None where not known.
-            missing: Where each op the analysis does not evaluate is noted.
+            missing: Where each op the analysis does not evaluate, or whose
+                result is poison, is noted with why.
         """
         # The values' own identity: an arith value's == builds a comparison.
         given = [i for index, i in env if ir.Value.__eq__(index, value) is True]
@@ -1373,6 +1379,13 @@ class Derivation:
             and args[1] == -1
             and args[0] == -(1 << (widths[0] - 1))
         ):
+            if missing is not None:
+                why = (
+                    "a division by zero"
+                    if args[1] == 0
+                    else "a signed division overflow"
+                )
+                missing.append(f"{name}, {why}")
             return None
         elif name == "arith.divsi":
             quotient = abs(args[0]) // abs(args[1])
@@ -1396,6 +1409,8 @@ class Derivation:
             result = (min if name.startswith("arith.min") else max)(bits)
         elif name in ("arith.shli", "arith.shrsi", "arith.shrui"):
             if bits[1] >= widths[0]:
+                if missing is not None:
+                    missing.append(f"{name}, a shift past its width")
                 return None
             result = (
                 args[0] << bits[1]
@@ -1422,7 +1437,7 @@ class Derivation:
             result = -1 if held else 0
         else:
             if missing is not None:
-                missing.append(name)
+                missing.append(f"{name}, which the analysis does not evaluate")
             return None
         return _wrapped(result, out)
 

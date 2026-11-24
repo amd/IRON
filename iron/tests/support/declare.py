@@ -38,8 +38,11 @@ class Triangle(Operator):
     """Float32 tiles rounded to bf16 in ``runs`` runs, run ``r`` of ``r + 1`` tiles.
 
     A loop whose trips follow the loop around it: its index (``count``
-    ``"index"``), a value it carries from run to run (``"carried"``), or its
-    index through float32 and back (``"floated"``).
+    ``"index"``), a value it carries from run to run (``"carried"``), its
+    index through float32 and back (``"floated"``), or a carried value it
+    steps through float32 (``"carried_floated"``). ``"shifted"`` runs
+    ``64 >> (r - 1)`` tiles instead, a shift by -1 at the first run: poison,
+    its program broken.
     """
 
     runs: int = param(array=True)
@@ -61,19 +64,26 @@ class Triangle(Operator):
                 of_out.release(1)
 
         def core_fn(of_in, of_out, convert):
-            if self.count == "carried":
+            i32 = np_dtype_to_mlir_type(np.int32)
+            f32 = np_dtype_to_mlir_type(np.float32)
+            if self.count in ("carried", "carried_floated"):
                 first = arith.constant(1, index=True)
                 for _, (n,), _ in range_(self.runs, iter_args=[first]):
                     converted(of_in, of_out, convert, n)
-                    yield_([n + 1])
+                    if self.count == "carried":
+                        yield_([n + 1])
+                    else:
+                        whole = arith.sitofp(f32, arith.index_cast(n, to=i32))
+                        stepped = arith.addf(whole, arith.constant(1.0, f32))
+                        yield_([arith.index_cast(arith.fptosi(i32, stepped))])
                 return
             for run in range_(self.runs):
                 n = run + 1
                 if self.count == "floated":
-                    i32 = np_dtype_to_mlir_type(np.int32)
-                    f32 = np_dtype_to_mlir_type(np.float32)
                     whole = arith.index_cast(n, to=i32)
                     n = arith.fptosi(i32, arith.sitofp(f32, whole))
+                elif self.count == "shifted":
+                    n = arith.shrsi(arith.constant(64, index=True), run - 1)
                 converted(of_in, of_out, convert, n)
 
         kernel = datamovement.convert_copy(self.tile)
