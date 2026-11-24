@@ -250,6 +250,27 @@ def test_a_place_moved_within_a_position_waits(device):
         fit(profile, [Timed(recording, values={"at": 32})], device)
 
 
+def test_a_walk_sized_per_call_in_units_inside_a_run_waits(device):
+    """A read of a cache laid out in runs of 32, sized per call in rows of 8 (inside a run), waits in fit, as the build would.
+
+    No dimension of the walk so laid out moves whole rows of 8 outermost.
+    """
+    cache = iron.state((8, 64), name="cache")
+
+    class Rows8(iron.Graph):
+        def body(self, x, *, pos: Scratchpad[np.int32], n: Scratchpad[np.int32]):
+            cache[pos] = x
+            return Copy.step(cache.reshape(64, 8)[:n])
+
+    recording = Rows8().record(x=(64,))
+    profile = Profile()
+    profile.add_state_layout(
+        StateLayout(buffer="cache", order=("position", "element"), tile=(32,))
+    )
+    with pytest.raises(NotImplementedError, match="keeps no dimension of them"):
+        fit(profile, [Timed(recording, values={"pos": 0, "n": 8})], device)
+
+
 def test_a_layout_of_runs_short_of_a_word_is_refused(device):
     """``kv`` transposed, each element alone between positions: runs of 2 bytes, where the shim's DMA moves whole 4-byte words, refused by the counts."""
     graph = shared_kv_state(tile=32, positions=4)

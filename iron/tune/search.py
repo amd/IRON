@@ -59,6 +59,7 @@ from ..common.declare.composition import (
 )
 from ..common.declare.operand import PastMemtile, Staging, axis_of
 from ..common.design import OperatorDesign
+from ..common.design.design import BuiltArray
 from ..common.graph.carried import CarriedLoop
 from ..common.graph.coded import CodedWeight, encode_all
 from ..common.graph.compiled import CompiledGraph, _words
@@ -1577,6 +1578,28 @@ def _host_lanes(
     return lanes
 
 
+def _laid_waits(
+    recording: Recording, layout: StateLayout, device: Device
+) -> str | None:
+    """Return why ``recording`` laid out so does not build yet, or None.
+
+    Applied (``Recording.laid``), each design walking the state composed
+    alone, its sequence issued as the build issues it.
+    """
+    try:
+        with set_current_device(device):
+            laid = recording.laid([layout])
+            composed_designs = {}
+            for step in laid.steps:
+                if step.op.relaid:
+                    composed_designs.setdefault(step.op.design_key(), step.op)
+            for op in composed_designs.values():
+                BuiltArray(OperatorDesign(op)).program().resolve_program()
+    except NotImplementedError as e:
+        return str(e)
+    return None
+
+
 def _chosen(calls: Sequence[Timed], profile: Profile, device: Device) -> Iterator[Edit]:
     """Yield the edits of what ``profile`` holds beyond its regions' edges and plans, and of its choices beside its entries, as ``candidates`` orders them last.
 
@@ -1936,10 +1959,7 @@ def _chosen(calls: Sequence[Timed], profile: Profile, device: Device) -> Iterato
                         or ("layout", layout) in offered
                     ):
                         continue
-                    try:
-                        with set_current_device(device):
-                            recording.laid([layout])
-                    except NotImplementedError:
+                    if _laid_waits(recording, layout, device) is not None:
                         continue  # a step walks it as it does not build yet
                     offered.append(("layout", layout))
                     yield LayOutState(layout, frozenset(touching))
@@ -2175,11 +2195,9 @@ def fit(
                 f"is a pattern",
             )
         for timed in calls:
-            try:
-                with set_current_device(device):
-                    timed.recording.laid([layout])
-            except NotImplementedError as e:
-                waiting.append(str(e))
+            why = _laid_waits(timed.recording, layout, device)
+            if why is not None:
+                waiting.append(why)
     images = 0
     versions: set[Version] = set()
     ranged: list[tuple[Timed, Variants]] = []
