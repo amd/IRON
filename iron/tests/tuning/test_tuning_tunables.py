@@ -15,6 +15,7 @@ from ml_dtypes import bfloat16
 
 from iron.common.declare import Profile
 from iron.common.declare.composition import (
+    Edge,
     Entry,
     Refinement,
     Region,
@@ -23,7 +24,8 @@ from iron.common.declare.composition import (
 )
 from iron.common.design import OperatorDesign
 from iron.common.graph.record import Recording
-from iron.common.image.step import BufferRef, SequenceStep
+from iron.common.image.step import BufferRef, EdgeKind, SequenceStep
+from iron.operators.elementwise_add import ElementwiseAdd
 from iron.operators.gemm import GEMM, Precision
 from iron.operators.gemv import GEMV
 from iron.operators.sample import Sample
@@ -187,6 +189,36 @@ def test_a_k_split_reads_its_windows_as_views_within_the_gemv_s_tolerance():
     (got,), _ = split.reference({"A": A, "B": B}, {})
     verdict = compare(np.asarray(got), held.reference(A, B), held.tolerance())
     assert verdict, verdict.detail
+
+
+def test_a_step_substituted_in_an_ordered_recording_keeps_its_place():
+    """Ordered around a region over the adds, a GEMV run as its K split: its graph's steps take its place in recorded order, in turn."""
+    add = ElementwiseAdd(size=2048, num_aie_columns=1, tile_size=256)
+    held = GEMV(M=256, K=32768)
+    again = ElementwiseAdd(size=2048, num_aie_columns=1, tile_size=256)
+    recording = Recording.of_steps(
+        "ordered_split",
+        sequences.steps(
+            (add, "x", "r", "h"), (held, "A", "B", "C"), (again, "h", "z", "out")
+        ),
+        ["x", "r", "A", "B", "z"],
+        ["C", "out"],
+    )
+    profile = Profile()
+    profile.add_entry(
+        Entry(
+            Region(
+                (member(add), member(again)),
+                (Edge(0, "y", 1, "a", kind=EdgeKind.STREAM),),
+            )
+        )
+    )
+    profile.add_substitution(Substitution(member(held), "k_split_4"))
+    with aie_utils.set_current_device(DEVICES["npu2"]()):
+        ordered = recording.ordered(profile)
+        split = ordered.substituted(profile)
+    assert ordered.recorded_order == (0, 2, 1)
+    assert split.recorded_order == (0, 9, *range(1, 9))
 
 
 def _substitutes_until_configurations(recording: Recording) -> list[Substitute]:

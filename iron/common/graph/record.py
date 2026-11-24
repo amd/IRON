@@ -2295,9 +2295,10 @@ class Recording:
         member's and its dims are named there, by the first such. The graph
         is recorded on the step's own handles and writes its results into the
         step's outputs, so every buffer but the graph's own intermediates is
-        as recorded; its weights join the recording's, and its operators take
-        the per-call bounds its handles carry. Where no step is substituted,
-        this recording.
+        as recorded; its weights join the recording's, its operators take
+        the per-call bounds its handles carry, and its steps the step's place
+        in recorded order (``places``), in their own order there. Where no
+        step is substituted, this recording.
 
         Raises:
             ValueError: A step's operator declares no such graph, or refuses
@@ -2315,10 +2316,13 @@ class Recording:
         recorder = Recorder(self.name, inputs=taken)
         steps: list[Step] = []
         at: list[int] = []
+        # Each step's place in recorded order: a graph's steps the place of
+        # the step they replace, in their own order there.
+        places: list[tuple[int, int]] = []
         running: dict[int, list[Operator]] = {}
         pinned = dict(self.pinned)
         with recorder:
-            for step in self.steps:
+            for place, step in zip(self.places(range(len(self.steps))), self.steps):
                 at.append(len(steps))
                 op = step.op
                 dims = Profile.dims(type(op), vars(op))
@@ -2333,6 +2337,7 @@ class Recording:
                 )
                 if by is None:
                     steps.append(step)
+                    places.append((place, 0))
                     continue
                 first = len(recorder.steps)
                 try:
@@ -2346,6 +2351,7 @@ class Recording:
                     ) from e
                 made = recorder.steps[first:]
                 steps += made
+                places += [(place, k) for k in range(len(made))]
                 running.setdefault(id(op), []).extend(s.op for s in made)
                 # A buffer the step named whole that its graph names only in
                 # part (a window of it) takes its size from here.
@@ -2378,6 +2384,7 @@ class Recording:
                 f"{self.name}: a graph substituted for a step holding state, "
                 f"gathering by ids or running on the host is not built yet"
             )
+        rank = {p: k for k, p in enumerate(sorted(places))}
         return dataclasses.replace(
             self,
             steps=steps,
@@ -2389,6 +2396,9 @@ class Recording:
                 dataclasses.replace(h, at=at[h.at] if h.at < len(at) else len(steps))
                 for h in self.host
             ],
+            recorded_order=(
+                tuple(rank[p] for p in places) if self.recorded_order else ()
+            ),
             graph=None,
         )
 
