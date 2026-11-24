@@ -1094,7 +1094,7 @@ class PastMemtile(ValueError):
     """A round ``Staging`` plans is past a memtile's memory."""
 
 
-class DescriptorRefused(ValueError):
+class DescriptorRefused(Unresolvable):
     """A transfer's walk no shim buffer descriptor takes as the transfer needs it."""
 
 
