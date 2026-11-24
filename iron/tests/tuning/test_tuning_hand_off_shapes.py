@@ -531,13 +531,14 @@ def test_a_join_held_in_l1_past_the_channels_its_core_s_own_inputs_leave_waits(
         fit(profile, [Timed(recording)], device)
 
 
-def _core_fifo_bytes(recording, region) -> dict[tuple[int, int], int]:
-    """Return each tile's objectfifo buffers, in bytes, in ``region``'s composed module as aie-opt places and lowers it."""
+def _core_bytes(recording, region, device) -> dict[tuple[int, int], int]:
+    """Return each core tile's bytes in ``region``'s composed module as aie-opt places and lowers it: its buffers (fifos', words') and its core's stack."""
     profile = Profile()
     profile.add_entry(Entry(region))
     _, fused = composed(recording, profile)
     image = Image(recording, FullELF(), fusions=fused)
     image._prepare()
+    default = get_target_model(device.resolve()).get_default_core_stack_size()
     held: dict[tuple[int, int], int] = {}
     with ir.Context(), ir.Location.unknown():
         module = ir.Module.parse(Composition(image).text())
@@ -545,24 +546,27 @@ def _core_fifo_bytes(recording, region) -> dict[tuple[int, int], int]:
             "builtin.module(aie-canonicalize-device,aie-place-tiles,aie.device("
             "aie-assign-lock-ids,aie-objectFifo-stateful-transform))"
         ).run(module.operation)
-        # Each configuration's device; the one holding the runtime has no fifos.
+        # Each configuration's device; the one holding the runtime has no cores.
         for op in (
             op
             for device_op in module.body.operations
             if device_op.operation.name == "aie.device"
             for op in device_op.regions[0].blocks[0].operations
         ):
-            # A fifo's buffers are named after it; a core's words are not.
-            if (
-                op.operation.name != "aie.buffer"
-                or "__buf" not in ir.StringAttr(op.attributes["sym_name"]).value
-            ):
+            if op.operation.name not in ("aie.buffer", "aie.core"):
                 continue
             tile = op.operands[0].owner
             at = (
                 ir.IntegerAttr(tile.attributes["col"]).value,
                 ir.IntegerAttr(tile.attributes["row"]).value,
             )
+            if op.operation.name == "aie.core":
+                held[at] = held.get(at, 0) + (
+                    ir.IntegerAttr(op.attributes["stack_size"]).value
+                    if "stack_size" in op.attributes
+                    else default
+                )
+                continue
             memref = ir.MemRefType(op.result.type)
             held[at] = held.get(at, 0) + int(
                 np.prod(memref.shape) * memref.element_type.width // 8
@@ -587,15 +591,16 @@ def test_a_line_held_in_l1_as_rank_two_rows_counts_its_reader_s_read_by_dma(devi
 
 @pytest.mark.parametrize("device", WIDE, indirect=True)
 def test_fit_counts_a_rank_two_reader_s_end_as_the_composed_module_allocates(device):
-    """RoPE reading a held line's pool by DMA into rank-2 rows of its own: fit counts the core's bytes as the composed module's fifos take them.
+    """RoPE reading a held line's pool by DMA into rank-2 rows of its own: fit counts the core's bytes as the composed module lays them out.
 
-    So 4096 columns held three deep are past a core's memory, by the bytes
-    the module allocates, and 2048 are not.
+    Its fifos, its cores' words and its stack: so 4096 columns held three
+    deep are past a core's memory, by the bytes the module takes, and 2048
+    are not.
     """
     for cols, past in ((2048, False), (4096, True)):
         recording, region = rows_into_rope(cols, streamed=True)
         region = region.held(1, Hold.L1).deepened(1, 3)
-        allocated = max(_core_fifo_bytes(recording, region).values())
+        allocated = max(_core_bytes(recording, region, device).values())
         profile = Profile()
         profile.add_entry(Entry(region))
         result = fit(profile, [Timed(recording)], device)

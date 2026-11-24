@@ -31,13 +31,13 @@ import numpy as np
 from aie import ir
 from aie.dialects.aie import WireBundle, get_target_model
 from aie.helpers.taplib import Affine
-from aie.iron import Worker
+from aie.iron import Buffer, Worker
 from aie.iron.dataflow.objectfifo import ObjectFifo, ObjectFifoHandle
 from aie.iron.device import Device
 from aie.utils import bfp, set_current_device
 from aie.utils.compile.jit.params import OperatorParam
 
-from ..common.declare import Profile
+from ..common.declare import Profile, Rtp
 from ..common.declare.composition import (
     Binding,
     Configuration,
@@ -3651,6 +3651,8 @@ def _restaged_on_cores(
         )
     }
     on_core: list[list] = [[] for _ in range(cores)]
+    # The workers each core runs, one body each.
+    run_on: list[dict[int, Worker]] = [{} for _ in range(cores)]
     for step, fifos, at in ((p, lanes[0], range(len(lanes[0]))), (c, lanes[1], core)):
         for k, fifo in zip(at, fifos):
             # A lane several cores read: the first on core k, the rest apart.
@@ -3661,13 +3663,26 @@ def _restaged_on_cores(
             ):
                 if n:
                     on_core.append([])
-                on_core[len(on_core) - 1 if n else k] += [
+                    run_on.append({})
+                at_core = len(on_core) - 1 if n else k
+                run_on[at_core][id(worker)] = worker
+                on_core[at_core] += [
                     h
                     for h in worker.fifos
                     if h.object_fifo not in on_chip
                     and h.object_fifo not in (*lanes[0], *lanes[1])
                 ]
     inputs, outputs, held, bds, locks = ([0] * len(on_core) for _ in range(5))
+    # A core's stack, its bodies' largest or the target's default, and each
+    # body's words and buffers (an Rtp's among them), as the build lays them.
+    for k, workers in enumerate(run_on):
+        stacks = [w.stack_size for w in workers.values() if w.stack_size is not None]
+        held[k] += max(stacks) if stacks else model.get_default_core_stack_size()
+        for w in workers.values():
+            for arg in w.fn_args:
+                kept = arg.buffer if isinstance(arg, Rtp) else arg
+                if isinstance(kept, Buffer):
+                    held[k] += math.prod(kept.shape) * bfp.itemsize(kept.dtype)
     for k, handles in enumerate(on_core):
         here = Counter(h.object_fifo for h in handles)
         for h in handles:
@@ -3738,12 +3753,13 @@ def _restaged_on_cores(
     # out, and its own end in, as deep as its build reads it.
     if len(sink.obj_shape) != 1:
         for j in joins:
-            (end,) = {
+            # The deepest of its consumer ends on the core, as built.
+            end = max(
                 h.depth
                 for w in derivation.recorded[c][1].cores
                 for h in w.owner.fifos
                 if h.object_fifo is lanes[1][j] and h.handle_type == "cons"
-            }
+            )
             taken[core[j]] += 1
             sent[core[j]] += 1
             bds[core[j]] += deep + end
