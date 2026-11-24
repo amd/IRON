@@ -22,6 +22,7 @@ from ml_dtypes import bfloat16
 import iron
 from iron import Profile, Scratchpad
 from iron.common import Built, Operator, Rtp, Unresolvable, Value, Xclbin
+from iron.common.declare.composition import StateLayout
 from iron.common.declare.operand import active_runtime, axis_of
 from iron.common.design import OperatorDesign, OperatorRuntime
 from iron.operators.mha import MHA
@@ -339,6 +340,16 @@ def test_a_field_resolve_computes_is_kept_by_copies_and_checked_once_known():
     assert r.half == 16 and r.copy().half == 16
     with pytest.raises(ValueError, match="half=32 is past 16"):
         Derived(M=1024, K=128).resolved(NPU2)
+
+
+def test_a_copy_of_a_resolved_operator_keeps_its_access_and_layout_resolved_again():
+    layout = StateLayout(buffer="A", order=("row", "element"), tile=(32,))
+    access = dict(
+        burst_length=256, transfer_bytes=4096, relaid=(("A", layout, (1024, 128)),)
+    )
+    again = MV(M=1024, K=128).resolved(NPU2).replace(**access).resolved(NPU2)
+    assert {n: vars(again)[n] for n in access} == access
+    assert again.replace(transfer_bytes=0).resolved(NPU2).transfer_bytes == 0
 
 
 def test_a_profile_fills_the_tunables_a_call_leaves_open():

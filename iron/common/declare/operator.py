@@ -579,6 +579,23 @@ class Operator(jit.Operator, library=True):
             transfer_bytes,
             relaid,
         )
+        extras = (bound_values, pinned, burst_length, transfer_bytes, relaid)
+        twin = new._unresolved
+        # ``resolved`` re-resolves a copy of a resolved operator from its twin.
+        if twin is not new and extras != (
+            twin.bound_values,
+            twin.pinned,
+            twin.burst_length,
+            twin.transfer_bytes,
+            twin.relaid,
+        ):
+            new._unresolved = twin.replace(
+                bound_values=bound_values,
+                pinned=pinned,
+                burst_length=burst_length,
+                transfer_bytes=transfer_bytes,
+                relaid=relaid,
+            )
         new._check_complete()
         return new
 
