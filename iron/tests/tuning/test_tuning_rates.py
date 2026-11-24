@@ -21,6 +21,7 @@ from iron.operators.gemm import GEMM
 from iron.operators.limbs import Limbs
 from iron.tests.support import sequences, toys_edges
 from iron.tests.support import toys_dataflow as toys
+from iron.tests.support.declare import Triangle
 from iron.tests.support.tools import DEVICES
 from iron.tests.support.tuning import unbuilt
 from iron.tune.autotune import Timed
@@ -133,6 +134,31 @@ def test_a_bounded_gemms_loops_are_read_off_its_words(n, device):
         nested += reversed([s for s in scope.body if isinstance(s, Scope)])
     blocks = -(-n // 16)
     assert loops == [blocks, 1, 1, 3 - blocks, 1]
+
+
+@pytest.mark.parametrize("runs", [1, 4, 6])
+def test_a_loop_whose_trips_follow_the_loop_around_it_is_read_at_each_entry(
+    runs, device
+):
+    """``Triangle``'s run ``r`` converts ``r + 1`` tiles: its inner loop's bound reads the outer loop's index.
+
+    The program's own count at each entry, in program order (one count
+    where every entry runs alike), and the analysis settles every tile a
+    call moves.
+    """
+    op = Triangle(runs=runs)
+    recording = Recording.of_steps(
+        "triangle", sequences.steps((op, "x", "y")), ["x"], ["y"]
+    )
+    region = Region((toys_edges.member(op),))
+    derivation = Derivation(region, recording, device)
+    (core,) = derivation.recorded[0][1].cores
+    (outer,) = [s for s in core.body if isinstance(s, Scope)]
+    (inner,) = [s for s in outer.body if isinstance(s, Scope)]
+    assert derivation.read[id(inner)] == (1 if runs == 1 else tuple(range(1, runs + 1)))
+    analysis = analyze(region, recording, device)
+    assert analysis.consistent and analysis.why is None
+    assert analysis.repetition == {0: runs}
 
 
 def _bounded_rows_region(columns: int, kind: EdgeKind) -> tuple[Recording, Region]:

@@ -750,7 +750,7 @@ class Derivation:
                 except ValueError:
                     pass
         # A loop's trips the program reads off this call's words, by id of its scope.
-        self.read: dict[int, int] = {}
+        self.read: dict[int, int | tuple[int, ...]] = {}
         # Each transfer a sequence sizes per call by a value of its own choosing
         # (not a lane's declared length), as it issues them.
         issued: list[tuple[ObjectFifo, Value, int]] = []
@@ -996,8 +996,11 @@ class Derivation:
         ``scf.for`` ops, in order, its ``for`` scopes, each at its scope's
         source line; a core where they differ is not read. A bound is
         followed back through ``arith`` to constants, the words its
-        sequence writes to a buffer (``aiex.npu.rtp_write``), and the
-        scratchpad parameters ``words`` gives (``Value.symbol``).
+        sequence writes to a buffer (``aiex.npu.rtp_write``), the
+        scratchpad parameters ``words`` gives (``Value.symbol``), and the
+        indices of the loops around it: a loop inside another is read at
+        each of its entries, its trips one count where every entry runs
+        alike, else one an entry, in program order.
         """
         written: dict[tuple[str, int], int | None] = {}
         programs: list[list[ir.Operation]] = []
@@ -1040,21 +1043,81 @@ class Derivation:
                 for scope, loop in zip(scopes, loops)
             ):
                 continue
-            for scope, loop in zip(scopes, loops):
+            # Each loop's enclosing loop, by its place in pre-order.
+            enclosing: list[int | None] = []
+            for loop in loops:
+                parent = loop.parent.operation
+                while parent.name not in ("scf.for", "aie.core"):
+                    parent = parent.parent.operation
+                enclosing.append(
+                    next(
+                        (k for k, other in enumerate(loops) if other == parent),
+                        None,
+                    )
+                )
+            # Each loop's entries in program order, by the indices of the loops
+            # around it: its bounds read at each, one count an entry.
+            entries: list[list[tuple[tuple[ir.Value, int], ...]] | None] = []
+            for k, (scope, loop) in enumerate(zip(scopes, loops)):
+                outer = enclosing[k]
+                if outer is None:
+                    at: list[tuple[tuple[ir.Value, int], ...]] | None = [()]
+                elif entries[outer] is None:
+                    at = None
+                else:
+                    index = loops[outer].regions[0].blocks[0].arguments[0]
+                    at = []
+                    for env in entries[outer]:
+                        bounds = [
+                            self._word(v, written, words, env)
+                            for v in loops[outer].operands[:3]
+                        ]
+                        if None in bounds:
+                            at = None
+                            break
+                        at += [(*env, (index, i)) for i in range(*bounds)]
+                # A bound no loop index moves is read once.
                 bounds = [self._word(v, written, words) for v in loop.operands[:3]]
                 if None not in bounds:
                     self.read[id(scope)] = len(range(*bounds))
+                    entries.append(at)
+                    continue
+                trips = []
+                for env in at or ():
+                    bounds = [
+                        self._word(v, written, words, env) for v in loop.operands[:3]
+                    ]
+                    if None in bounds:
+                        break
+                    trips.append(len(range(*bounds)))
+                if at is None or len(trips) < len(at):
+                    entries.append(None)
+                    continue
+                entries.append(at)
+                # One count where every entry runs alike, else one an entry.
+                self.read[id(scope)] = (
+                    trips[0] if len(set(trips)) == 1 else tuple(trips)
+                )
 
     def _word(
         self,
         value: ir.Value,
         written: Mapping[tuple[str, int], int | None],
         words: Mapping[str, int],
+        env: Sequence[tuple[ir.Value, int]] = (),
     ) -> int | None:
-        """Return ``value`` at this call as the program computes it, None where a word it reads is not known."""
+        """Return ``value`` at this call as the program computes it, None where a word it reads is not known.
+
+        ``env`` gives the loops' indices it may read: each index and its
+        value at this entry.
+        """
+        # The values' own identity: an arith value's == builds a comparison.
+        given = [i for index, i in env if ir.Value.__eq__(index, value) is True]
+        if given:
+            return given[0]
         owner = value.owner
         if not isinstance(owner, ir.OpView):
-            return None  # a block argument: a loop's index
+            return None  # a block argument: another loop's index
         operation = owner.operation
         name = operation.name
         if name == "arith.constant":
@@ -1073,13 +1136,13 @@ class Derivation:
                 or "sym_name" not in buffer.operation.attributes
             ):
                 return None
-            index = [self._word(v, written, words) for v in operation.operands[1:]]
+            index = [self._word(v, written, words, env) for v in operation.operands[1:]]
             if len(index) != 1 or index[0] is None:
                 return None
             return written.get(
                 (ir.StringAttr(buffer.operation.attributes["sym_name"]).value, index[0])
             )
-        args = [self._word(v, written, words) for v in operation.operands]
+        args = [self._word(v, written, words, env) for v in operation.operands]
         if None in args:
             return None
         # An unsigned op reads a negative word as a large one: not modelled.
@@ -1147,16 +1210,17 @@ class Derivation:
                             self.objects[f] = each
                             changed = True
 
-    def _trips(self, core: Scope) -> dict[int, int]:
+    def _trips(self, core: Scope) -> dict[int, int | tuple[int, ...]]:
         """Return each loop of ``core``'s trip count, by ``id`` of its scope, solved from the objects its fifos move.
 
         Each fifo whose objects a call moves is known gives one equation: its
-        releases' counts, each times the trips of the loops it sits in, add
-        to those objects. A loop with every bound an ``int`` is fixed; the
-        rest are solved together, outermost first, each trying the values
-        every equation it is in admits, so a loop no fifo is released in
-        directly (GEMV's batches around its head tiles and rows) is still
-        settled.
+        releases' counts, each times the runs of the loops it sits in, add
+        to those objects. A loop with every bound an ``int`` is fixed, and so
+        is one its program reads (``_read_trips``), one count an entry where
+        its entries differ, whose runs are their sum; the rest are solved
+        together, outermost first, each trying the values every equation it
+        is in admits, so a loop no fifo is released in directly (GEMV's
+        batches around its head tiles and rows) is still settled.
 
         Raises:
             NotImplementedError: A run-time branch or ``forever_``, or loops
@@ -1206,13 +1270,21 @@ class Derivation:
             if fifo in self.objects
         ]
         free = [id(loop) for loop in loops if id(loop) not in fixed]
-        found: list[dict[int, int]] = []
-        assigned = [dict(fixed)]
+
+        def runs(path: Sequence[int], trips: Mapping[int, Any]) -> int:
+            """Return how often the innermost loop of ``path`` runs its body: a loop read an entry at a time runs the sum of its entries'."""
+            count = 1
+            for s in path:
+                t = trips[s]
+                count = sum(t) if isinstance(t, tuple) else count * t
+            return count
+
+        found: list[dict[int, Any]] = []
+        assigned: list[dict[int, Any]] = [dict(fixed)]
         while assigned and len(found) < 2:
             trips = assigned.pop()
             settled = [
-                sum(c * math.prod(trips[s] for s in path) for c, path in terms)
-                == objects
+                sum(c * runs(path, trips) for c, path in terms) == objects
                 for objects, terms in equations
                 if all(s in trips for _, path in terms for s in path)
             ]
@@ -1228,12 +1300,10 @@ class Derivation:
                 if {s for _, path in terms for s in path if s not in trips} != {loop}:
                     continue
                 known = sum(
-                    c * math.prod(trips[s] for s in path)
-                    for c, path in terms
-                    if loop not in path
+                    c * runs(path, trips) for c, path in terms if loop not in path
                 )
                 per = sum(
-                    c * math.prod(trips[s] for s in path if s != loop)
+                    c * runs([s for s in path if s != loop], trips)
                     for c, path in terms
                     if loop in path
                 )
@@ -1258,7 +1328,7 @@ class Derivation:
             )
         return found[0]
 
-    def _all_trips(self) -> dict[int, dict[int, int]]:
+    def _all_trips(self) -> dict[int, dict[int, int | tuple[int, ...]]]:
         """Return every core's loop trip counts (``_trips``), by ``id`` of its scope.
 
         A core whose fifos no fill, drain or link settles waits on others: once
@@ -1301,15 +1371,40 @@ class Derivation:
             self._through_links(self.links)
 
     def _events(
-        self, body: Sequence[Access | Scope], trips: Mapping[int, int]
+        self,
+        body: Sequence[Access | Scope],
+        trips: Mapping[int, int | tuple[int, ...]],
+        entered: dict[int, int] | None = None,
     ) -> list[Access]:
-        """Return ``body``'s accesses in program order, each loop unrolled ``trips`` times."""
+        """Return ``body``'s accesses in program order, each loop unrolled ``trips`` times.
+
+        A loop read an entry at a time (``_read_trips``) runs its next
+        entry's count each time it is entered (``entered``, by ``id`` of its
+        scope).
+        """
+        entered = {} if entered is None else entered
         out: list[Access] = []
         for node in body:
-            if isinstance(node, Scope):
-                out += self._events(node.body, trips) * trips[id(node)]
-            else:
+            if not isinstance(node, Scope):
                 out.append(node)
+                continue
+            t = trips[id(node)]
+            nested = [n for n in node.body if isinstance(n, Scope)]
+            alike = True
+            while nested and alike:
+                inner = nested.pop()
+                alike = not isinstance(trips[id(inner)], tuple)
+                nested += [n for n in inner.body if isinstance(n, Scope)]
+            if isinstance(t, int) and alike:
+                # Every loop in it runs alike: once, repeated.
+                out += self._events(node.body, trips, entered) * t
+                continue
+            if isinstance(t, tuple):
+                k = entered.get(id(node), 0)
+                entered[id(node)] = k + 1
+                t = t[k]
+            for _ in range(t):
+                out += self._events(node.body, trips, entered)
         return out
 
     def _link_events(
