@@ -22,6 +22,7 @@ from ..declare.composition import (
     RuntimePlan,
     Schedule,
     Switch,
+    Unschedulable,
 )
 from ..declare.operand import Slicing
 from ..declare.profile import Profile
@@ -225,7 +226,7 @@ def _stream_runs(recording: Recording) -> list[Fusion]:
     return found
 
 
-class NoCoreHolds(ValueError):
+class NoCoreHolds(Unschedulable):
     """An edge held in L1 between two steps that compute nothing, whose buffer between them is kept, so neither dissolves."""
 
 
