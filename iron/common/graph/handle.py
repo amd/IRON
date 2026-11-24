@@ -455,7 +455,7 @@ class Handle:
             if (
                 walk.rank != 4
                 or dev is None
-                or not dev.dma_bd_fits(0, 0, walk, self.dtype)
+                or not dev.dma_bd_fits(0, 0, walk, self.dtype, iteration=True)
             ):
                 raise ValueError(
                     f"{walk} takes a per-call repeat or length as one shim "

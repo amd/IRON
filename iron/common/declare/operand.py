@@ -805,7 +805,7 @@ class Operand:
             dev is not None
         ), "fits() is read during sequence derivation, with a device bound"
         # Every shim tile's descriptor is alike; column 0's stands for a lane's.
-        return dev.dma_bd_fits(0, 0, tap, self.dtype)
+        return dev.dma_bd_fits(0, 0, tap, self.dtype, iteration=True)
 
     def split(self, elements: int) -> tuple[int, int] | None:
         """Return a contiguous run of ``elements`` of this operand as ``(d1, d0)``.
@@ -828,7 +828,7 @@ class Operand:
                 [1, 2, elements // d0, d0],
                 [0, 4 * elements, d0, 1],
             )
-            if dev.dma_bd_fits(0, 0, probe, self.dtype):
+            if dev.dma_bd_fits(0, 0, probe, self.dtype, iteration=True):
                 return elements // d0, d0
         return None
 
@@ -1273,7 +1273,7 @@ class Staging:
                 ):
                     continue
                 walk = TensorAccessPattern((joined.shape[1],), 0, found[1], found[2])
-                if dev.dma_bd_fits(0, row, walk, sink.dtype):
+                if dev.dma_bd_fits(0, row, walk, sink.dtype, iteration=False):
                     break
             else:
                 raise ValueError(
