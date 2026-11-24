@@ -27,12 +27,13 @@ from iron.common.declare.composition import (
     Hold,
     Refinement,
     Region,
+    Schedule,
 )
 from iron.common.graph.fusion import composed
 from iron.common.graph.record import Recording
 from iron.common.graph.sdf import Derivation
 from iron.common.image.compose import Composition, places
-from iron.common.image.link import FullELF
+from iron.common.image.link import FullELF, FusedDesign, PerStep
 from iron.common.image.sequence import Image
 from iron.common.image.step import Edge as CompositionEdge
 from iron.common.image.step import HandOff
@@ -338,7 +339,47 @@ def test_a_rope_row_written_into_the_cache_at_a_per_call_position_dissolves(devi
     ]
     assert "strides = [0, 0, 128, 1]" in drain
     assert "out_offset_position" in drain
-    assert fit(profile, [Timed(recording, values={"position": 5})], device).ok
+    calls = [Timed(recording, values={"position": 5})]
+    if device.can_dispatch_full_elf:
+        assert fit(profile, calls, device).ok
+    else:
+        with pytest.raises(NotImplementedError, match="per-call offset on an xclbin"):
+            fit(profile, calls, device)
+
+
+@pytest.mark.supported_devices("npu2")
+def test_a_dissolve_at_a_fixed_offset_on_an_xclbin_per_step_is_bit_identical(device):
+    """The RoPE row's write at a position fixed at build, dissolved on an xclbin per step, is bit-identical to the steps run apart.
+
+    Its offset is the drain's own, no per-call value.
+    """
+    recording, region = rope_row_into_cache(at=3)
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    profile.add_schedule(Schedule(version=recording.version, packaging="xclbin"))
+    _, (fusion,) = composed(recording, profile)
+    assert fusion.dissolved([recording.steps[j].op for j in fusion.steps])
+    result = check(profile, Profile(), [Timed(recording)], device, Refinement.EXACT)
+    assert result.ok, result.why
+
+
+def test_a_dissolve_at_a_per_call_offset_waits_on_an_xclbin_per_step(device):
+    """The RoPE row's write dissolved at the call's position, on an xclbin per step: fit waits, and so does its fused design.
+
+    An xclbin's per-call values are its sequences' scalars, and the dissolved
+    write runs no sequence to take its offset.
+    """
+    recording, region = rope_row_into_cache()
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    profile.add_schedule(Schedule(version=recording.version, packaging="xclbin"))
+    with pytest.raises(NotImplementedError, match="per-call offset on an xclbin"):
+        fit(profile, [Timed(recording, values={"position": 5})], device)
+    _, (fusion,) = composed(recording, profile)
+    image = Image(recording, PerStep(), fusions=(fusion,))
+    image._prepare()
+    with pytest.raises(NotImplementedError, match="per-call offset on an xclbin"):
+        FusedDesign(fusion, [image.steps[j].op for j in fusion.steps])
 
 
 @pytest.mark.parametrize("position", sorted(POSITIONS))

@@ -65,7 +65,7 @@ from ..common.graph.fold import apply_folds, composed_folds, fold_candidates
 from ..common.graph.fusion import composed, in_turn, memory_waits, narrowed
 from ..common.graph.record import Limit, NotLegalAtCapacity, Recording
 from ..common.graph.sdf import Derivation
-from ..common.image.compose import ANNEALED, SEQUENTIAL
+from ..common.image.compose import ANNEALED, DISSOLVED_PER_CALL_ON_XCLBIN, SEQUENTIAL
 from ..common.image.packaging import SCRATCHPAD_WORDS, attached_part
 from ..common.image.step import Edge, EdgeKind, FusionKind, HandOff
 from .autotune import Point, Timed, refusal, settings
@@ -2579,6 +2579,12 @@ def fit(
                 )
             except NotImplementedError as e:
                 waiting.append(str(e))
+                continue
+            offset = [
+                e for e, (_, word) in derivation.through.items() if word is not None
+            ]
+            if offset and (xclbin or not device.can_dispatch_full_elf):
+                waiting.append(f"{offset[0]}: {DISSOLVED_PER_CALL_ON_XCLBIN}")
                 continue
             cores = [len(recorded.cores) for _, recorded in derivation.recorded]
             shared = {s for worker in region.workers for s in worker}

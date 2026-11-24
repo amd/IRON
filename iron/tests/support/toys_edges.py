@@ -505,13 +505,16 @@ def kv_write_then_read(position: int, table_rows: int = 8, row: int = 8):
     return recording, tuple(member(s.op) for s in recording.steps)
 
 
-def rope_row_into_cache(table_rows: int = 8, groups: int = 4, head_dim: int = 64):
+def rope_row_into_cache(
+    table_rows: int = 8, groups: int = 4, head_dim: int = 64, at: int | None = None
+):
     """Return a decode step's RoPE k into its KV cache: the rotated row written at a per-call position, each head's keys' slot, then the cache read up to it.
 
     The write is a ``Copy`` into ``cache[position, :, 0]``, a view at a
     per-call offset striding past each head's values, as a decoder's
     ``KVCache.attend`` writes it; the region holds the RoPE and the write,
-    the edge between them in L1.
+    the edge between them in L1. Given ``at``, the position is that one,
+    fixed at build.
     """
     cache = iron.state((table_rows, groups, 2, head_dim), bfloat16, name="cache")
 
@@ -522,9 +525,17 @@ def rope_row_into_cache(table_rows: int = 8, groups: int = 4, head_dim: int = 64
             )
             return Copy.step(cache[: position + 1])
 
+    class _RopeIntoCacheAt(iron.Graph):
+        def body(self, x, angles):
+            cache[at, :, 0] = RoPE.step(
+                x, angles, rows=groups, cols=head_dim, angle_rows=1
+            )
+            return Copy.step(cache[: at + 1])
+
+    graph = _RopeIntoCache() if at is None else _RopeIntoCacheAt()
     recording = dataclasses.replace(
-        _RopeIntoCache().record(x=(groups, head_dim), angles=(1, head_dim)),
-        name="toy_rope_into_cache",
+        graph.record(x=(groups, head_dim), angles=(1, head_dim)),
+        name="toy_rope_into_cache" if at is None else f"toy_rope_into_cache_at_{at}",
     )
     region = Region(
         tuple(member(s.op) for s in recording.steps[:2]), (Edge(0, "y", 1, "x"),)

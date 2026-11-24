@@ -73,6 +73,13 @@ SHIM_SHORT = "DMA channel(s) free"
 # Its diagnostic where the core it chose takes more channels than it has.
 CORE_SHORT = "output DMA channels, but only"
 
+# An xclbin's per-call values are its sequences' scalars; a dissolved step has none.
+DISSOLVED_PER_CALL_ON_XCLBIN = (
+    "a step dissolved into its neighbour's DMA at a per-call offset on an xclbin "
+    "per step is not built yet: the offset is a dispatch scalar of the step's own "
+    "sequence, which it does not run"
+)
+
 # Each packed group's or lone fusion's placer and the diagnostic where none
 # routes it, by its designs' identities or the fusion's symbol.
 _placed: dict[Hashable, tuple[str, str | None]] = {}

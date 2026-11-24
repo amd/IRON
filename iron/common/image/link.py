@@ -25,7 +25,13 @@ from ..declare import Operator
 from ..design import OperatorDesign
 from .artifacts import Design
 from .callable import FullELFCallable, PerStepCallable
-from .compose import Composition, Packing, fused_configuration, transported
+from .compose import (
+    DISSOLVED_PER_CALL_ON_XCLBIN,
+    Composition,
+    Packing,
+    fused_configuration,
+    transported,
+)
 from .packaging import require_device
 from .step import Fusion
 
@@ -182,6 +188,15 @@ class FusedDesign:
                 f"sequence a phase, which a full ELF dispatches in turn and an "
                 f"xclbin's one kernel cannot"
             )
+        members = dict(zip(fusion.steps, ops, strict=True))
+        for e, j in fusion.dissolved(ops).items():
+            neighbour, name = (
+                (e.producer, e.output) if j == e.consumer else (e.consumer, e.input)
+            )
+            (moved,) = [b for b in members[neighbour].buffers if b.name == name]
+            through = members[j].moved_through(moved)
+            if through is not None and through[1] is not None:
+                raise NotImplementedError(f"{e}: {DISSOLVED_PER_CALL_ON_XCLBIN}")
         self.fusion = fusion
         self.designs = [OperatorDesign(op, full_elf=False) for op in ops]
         # A dispatch parameter is bound by one runtime, so each member takes its

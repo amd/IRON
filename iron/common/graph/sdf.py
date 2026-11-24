@@ -27,6 +27,7 @@ from typing import Any, get_origin
 import numpy as np
 from aie import ir
 from aie.dialects._aie_enum_gen import ObjectFifoLinkMode, ObjectFifoPort
+from aie.helpers.taplib import TensorAccessPattern
 from aie.iron import DmaEndpoint, Program, Worker
 from aie.iron.dataflow.objectfifo import ObjectFifo, ObjectFifoLink
 from aie.iron.device import Device
@@ -625,6 +626,9 @@ class Derivation:
         # that step's DMA: it has no actors, and its edge is the neighbour's
         # host stream.
         self.dissolved = dissolves(recording, self.match, region)
+        # Each dissolved edge's walk its neighbour's lanes land through, and
+        # the per-call value offsetting it.
+        self.through: dict[Edge, tuple[TensorAccessPattern, Value | None]] = {}
         # A carry across calls is no splice within the call: its initial
         # objects model it.
         one_core = [
@@ -847,6 +851,7 @@ class Derivation:
             through = self.recorded[j][0].op.moved_through(moved)
             assert through is not None, "dissolves() found it moved through"
             moved.landing(through)
+            self.through[e] = through
         self.carried = set(recording.feedback) | {
             h.ref().root for _, h in recording.states.values()
         }
