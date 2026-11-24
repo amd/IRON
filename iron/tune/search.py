@@ -2350,6 +2350,8 @@ def fit(
             }
             for s in range(len(recording.steps))
         ]
+        # The steps the composer builds regions over, entry by entry.
+        gathered: set[int] = set()
         for index, entry in enumerate(profile.entries()):
             region = entry.root
             turns: tuple[tuple[int, int], ...] = ()
@@ -2368,12 +2370,33 @@ def fit(
             else:
                 found = recording.occurrences(entry)
             if not found:
-                # Matched as recorded, its steps gathered into a region
-                # before it: it gives way, as an overlapping entry does.
-                if single.occurrences(entry):
+                # Named whole where another entry splits its steps by fission:
+                # it gives way.
+                split = {
+                    id(step.whole) for step in recording.steps if step.whole is not None
+                }
+                as_recorded = single.occurrences(entry)
+                if as_recorded and all(
+                    any(id(single.steps[s].op) in split for s in match)
+                    for match in as_recorded
+                ):
                     matched.add(index)
                 continue
             matched.add(index)
+            # A region is built at each match no entry before it took a step
+            # of: one each of whose matches another's region took gives way.
+            if isinstance(region, Region) or (
+                isinstance(region, Configuration)
+                and not all(isinstance(p, Member) for p in region.parts)
+            ):
+                free = []
+                for match in found:
+                    if not gathered & set(match):
+                        free.append(match)
+                        gathered.update(match if len(match) > 1 else ())
+                if not free:
+                    continue
+                found = tuple(free)
             inside = set(found[0])
             applied.append(region)
             xclbin = any(

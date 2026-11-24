@@ -377,6 +377,24 @@ def test_a_region_its_phases_reorder_is_composed_and_fitted(device):
     assert "below its least depth" in (verdict.why or "")
 
 
+def test_a_region_over_steps_another_gathered_gives_way(device):
+    """The second window, refused alone below its least depth, after the region of both windows: it gives way, and only that region is built."""
+    recording = toys.independent_regions_recording("gives_way")
+    region = _reordered_windows(recording)
+    gemv1, silu1 = (member(step.op) for step in recording.steps[2:])
+    window = Region((gemv1, silu1), (Edge(0, "C", 1, "x"),)).deepened(0, 0)
+    alone = Profile()
+    alone.add_entry(Entry(window))
+    verdict = fit(alone, [Timed(recording)], device)
+    assert not verdict.ok and "below its least depth" in (verdict.why or "")
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    profile.add_entry(Entry(window))
+    assert fit(profile, [Timed(recording)], device).ok
+    _, fused = composed(recording.ordered(profile), profile)
+    assert [f.steps for f in fused] == [(0, 1, 2, 3)]
+
+
 @pytest.mark.supported_devices("npu1", "npu2")
 def test_a_region_its_phases_reorder_is_bit_identical(device):
     """The two windows as one region, the first's SiLU a phase later, run in phase order: bit-identical to the steps apart."""
