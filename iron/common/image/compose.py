@@ -1120,10 +1120,19 @@ def phases(fusion: Fusion, arrays: Mapping[int, BuiltArray]) -> dict[int, int]:
                 f"{e}: an output on the cascade that also feeds another step "
                 f"on-chip is not built yet"
             )
+    # A step dissolved into its neighbour's DMA runs in its neighbour's phase,
+    # what host memory orders it by its neighbour's.
+    through = fusion.dissolved([arrays[j].op for j in fusion.steps])
+    alias = {
+        j: e.producer if j == e.consumer else e.consumer for e, j in through.items()
+    }
+    waits = [(alias.get(p, p), alias.get(c, c)) for p, c in fusion.waits]
     seen: set[tuple[int, str]] = set()
     starts, holds, joins = [], [], []
     for j in fusion.steps:
         for e in incoming.get(j, ()):
+            if e in through:
+                continue
             (sink,) = [b for b in arrays[j].op.buffers if b.name == e.input]
             per_object = math.prod(sink.obj_shape)
             whole = all(n <= per_object for n in sink.moved_per_lane().values())
@@ -1132,6 +1141,7 @@ def phases(fusion: Fusion, arrays: Mapping[int, BuiltArray]) -> dict[int, int]:
             (starts if whole else holds if later else joins).append(e)
     if fusion.phases is not None:
         phase = dict(zip(fusion.steps, fusion.phases, strict=True))
+        phase |= {j: phase[k] for j, k in alias.items()}
         unmet = (
             [
                 f"{e} joins its producer's phase {phase[e.producer]} and its "
@@ -1149,7 +1159,7 @@ def phases(fusion: Fusion, arrays: Mapping[int, BuiltArray]) -> dict[int, int]:
             + [
                 f"step {c} reads in host memory what step {p} writes, in its phase "
                 f"{phase[p]}"
-                for p, c in fusion.waits
+                for p, c in waits
                 if phase[c] <= phase[p]
             ]
         )
@@ -1163,9 +1173,7 @@ def phases(fusion: Fusion, arrays: Mapping[int, BuiltArray]) -> dict[int, int]:
         phase = dict.fromkeys(fusion.steps, 0)
     while True:
         before = dict(phase)
-        for producer, consumer in [(e.producer, e.consumer) for e in starts] + list(
-            fusion.waits
-        ):
+        for producer, consumer in [(e.producer, e.consumer) for e in starts] + waits:
             phase[consumer] = max(phase[consumer], phase[producer] + 1)
         for e in holds:
             phase[e.consumer] = max(phase[e.consumer], phase[e.producer])
@@ -1173,6 +1181,7 @@ def phases(fusion: Fusion, arrays: Mapping[int, BuiltArray]) -> dict[int, int]:
             phase[e.producer] = phase[e.consumer] = max(
                 phase[e.producer], phase[e.consumer]
             )
+        phase |= {j: phase[k] for j, k in alias.items()}
         if phase == before:
             break
         # Consistent demands need no more phases than members; past that, they cycle.
