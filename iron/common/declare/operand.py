@@ -1445,6 +1445,20 @@ class Staging:
                 fifos[k] = out
         return fifos
 
+    def descriptors(self, pools: Sequence[int]) -> int:
+        """Return the buffer descriptors the memtile holding most takes, each group's pool ``pools`` rounds deep.
+
+        A pool's round takes a descriptor for each end it joins in and each
+        it sends out, a ratio's both on its one pool; a join of more ends than
+        a memtile takes, or a split to more than it sends, joins or splits in
+        parts on other memtiles first, so a memtile takes its fan-in and
+        fan-out at most.
+        """
+        return max(
+            pool * (min(len(ins), self.fan_in) + min(len(outs), self.fan_out))
+            for pool, (ins, _, outs, _) in zip(pools, self.groups, strict=True)
+        )
+
     def held_fifos(self) -> list[ObjectFifo]:
         """Make each lane of ``sink``'s fifo, held in L1 lane by lane, and plan the links ``wire`` makes.
 
@@ -1634,26 +1648,6 @@ class Staging:
                 pool = max(pool, *(-(-depth * produce // slot) for slot in taken))
             pools.append(max(pool, rounds) if self.later else pool)
         return pools
-
-    def footprint(self, pools: Sequence[int]) -> tuple[int, int]:
-        """Return the bytes and the buffer descriptors of the memtile pool holding the most, each group's ``pools`` rounds deep (``pooled``).
-
-        A round's slot of each end joined in and each sent out takes a
-        descriptor: a join's ends and its output, a split's input and its
-        ends, or a ratio's, joined then split on one pool, both sides', each
-        side at most a memtile's channels.
-        """
-        return (
-            self.item
-            * max(
-                pool * sum(taken)
-                for pool, (_, taken, _, _) in zip(pools, self.groups, strict=True)
-            ),
-            max(
-                pool * (min(len(ins), self.fan_in) + min(len(outs), self.fan_out))
-                for pool, (ins, _, outs, _) in zip(pools, self.groups, strict=True)
-            ),
-        )
 
     def joined(
         self,
