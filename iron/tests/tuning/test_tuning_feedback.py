@@ -40,7 +40,7 @@ from iron.tests.support.toys_edges import (
     sample_token_cycle,
     scan_state_cycle,
 )
-from iron.tests.support.tuning import reached_by_candidates, unbuilt
+from iron.tests.support.tuning import reached_by_candidates
 from iron.tune.autotune import Timed
 from iron.tune.search import BUILT_PLACERS, check, fit, search
 
@@ -243,7 +243,12 @@ def test_a_carry_held_on_chip_is_bit_identical_to_the_calls_run_apart(
     assert result.ok, result.why
 
 
-@unbuilt
+@pytest.mark.xfail(
+    strict=True,
+    raises=AssertionError,
+    reason="the composer shares a core's channel by packets on packets-ir "
+    "(148f0410..8b9d9f56); on this branch alone the placer refuses the circuits",
+)
 def test_a_carry_kept_in_one_core_across_calls_takes_each_call_s_inputs_there(device):
     """Two calls a command, the carry kept in one core's memory, put both calls' adds on that core, which fits.
 

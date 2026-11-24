@@ -284,7 +284,12 @@ def test_mismatched_tile_sizes_are_refused(device):
     )
 
 
-@unbuilt
+@pytest.mark.xfail(
+    strict=True,
+    raises=AssertionError,
+    reason="the composer shares a core's channel by packets on packets-ir "
+    "(148f0410..8b9d9f56); on this branch alone the placer refuses the circuits",
+)
 def test_more_than_a_core_s_two_input_channels_share_one_by_packets(device):
     """A consumer on its producer's core needing more input channels than the core has fits, two of its inputs sharing one channel by packets.
 
