@@ -204,6 +204,26 @@ def test_an_edge_through_host_memory_is_a_phase_boundary_where_phases_are_chosen
     assert region.phases == (1, 2)
 
 
+def test_a_carry_through_host_memory_is_no_phase_boundary_and_a_hold_moved_off_one_drops_it():
+    """``add -> SiLU``, ``SiLU -> mul`` a phase later, ``mul`` carried through host memory into the SiLU's next call: phases (0, 0, 1).
+
+    The carry is read in the next call, not a phase later in this one. Held
+    in a memtile instead, the later phase's edge stops being a boundary.
+    """
+    add, silu, mul = toys_dataflow.add_silu_mul()
+    region = Region(
+        toys_dataflow.add_silu_mul_region(add, silu, mul).parts,
+        (
+            CompositionEdge(0, "y", 1, "x"),
+            CompositionEdge(1, "y", 2, "a"),
+            CompositionEdge(2, "y", 1, "x"),
+        ),
+    )
+    region = region.held(2, Hold.DDR).held(1, Hold.LATER_PHASE)
+    assert region.step_phases() == (0, 0, 1)
+    assert region.held(1, Hold.MEMTILE).step_phases() == (0, 0, 0)
+
+
 @pytest.mark.supported_devices("npu1", "npu2")
 def test_window_schedule_is_bit_identical_with_no_hang(device):
     """The window at every ``RuntimePlan`` setting is bit-identical to the steps run apart, and does not hang."""
