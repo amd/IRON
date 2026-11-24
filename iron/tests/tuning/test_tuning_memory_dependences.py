@@ -44,6 +44,7 @@ from iron.tests.support.tools import DEVICES
 from iron.tests.support.toys_edges import (
     combination_toy,
     copies_through_memory,
+    gemv_v_into_cache,
     interleaved_kv_write,
     kv_write_then_read,
     lane_counts,
@@ -387,6 +388,47 @@ def test_a_dissolve_at_a_per_call_offset_waits_on_an_xclbin_per_step(device):
 def test_a_rope_row_written_into_the_cache_dissolved_is_bit_identical(position, device):
     """The RoPE k row written into the cache at each position, the write dissolved into the RoPE's drain: bit-identical to the steps run apart."""
     recording, region = rope_row_into_cache()
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    call = Timed(recording, values={"position": POSITIONS[position]})
+    result = check(profile, Profile(), [call], device, Refinement.EXACT)
+    assert result.ok, result.why
+
+
+def test_a_gemv_v_written_into_the_cache_dissolves_into_its_own_sequence_s_drains(
+    device,
+):
+    """A decode step's V projection into its KV cache, the write held in L1 beside the GEMV: its own sequence drains each lane into its head's values.
+
+    Each lane's rows land in its head's row, past the keys' slot, at the
+    offset the call's position gives, the word the write would have taken.
+    """
+    recording, region = gemv_v_into_cache()
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    _, (fusion,) = composed(recording, profile)
+    assert fusion.dissolved([recording.steps[j].op for j in fusion.steps])
+    image = Image(recording, FullELF(), fusions=(fusion,))
+    image._prepare()
+    drains = [
+        line
+        for line in Composition(image).text().splitlines()
+        if "dma_bd" in line and "out_offset_position" in line
+    ]
+    (lane,) = {int(line.split("len = ")[1].split()[0]) for line in drains}
+    starts = sorted(int(line.split("offset = ")[1].split()[0]) for line in drains)
+    # Head h's values: 128 elements a head, its keys' 64 first (the word's 64).
+    assert starts == [k * lane // 64 * 128 + k * lane % 64 for k in range(len(drains))]
+    assert all("p64" in line for line in drains)
+    if device.can_dispatch_full_elf:
+        assert fit(profile, [Timed(recording, values={"position": 5})], device).ok
+
+
+@pytest.mark.parametrize("position", sorted(POSITIONS))
+@pytest.mark.supported_devices("npu2")
+def test_a_gemv_v_written_into_the_cache_dissolved_is_bit_identical(position, device):
+    """The GEMV's v row written into the cache at each position, the write dissolved into the GEMV's own drains: bit-identical to the steps run apart."""
+    recording, region = gemv_v_into_cache()
     profile = Profile()
     profile.add_entry(Entry(region))
     call = Timed(recording, values={"position": POSITIONS[position]})

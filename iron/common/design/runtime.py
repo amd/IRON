@@ -197,14 +197,12 @@ class OperatorRuntime(Runtime):
         The drains awaited when ``tg`` finishes; an on-chip operand's fill/drain emit
         nothing.
         """
-        # Through a dissolved step's view, at the per-call offset it takes.
         for buf in self.op.inputs:
             for lane, tap, word, unit in buf.transfers():
                 buf.fill(
                     tap,
                     lane=lane,
                     group=tg,
-                    offset_parameter=None if buf.through is None else buf.through[1],
                     length_parameter=word,
                     length_unit=unit,
                 )
@@ -215,7 +213,6 @@ class OperatorRuntime(Runtime):
                     lane=lane,
                     group=tg,
                     wait=True,
-                    offset_parameter=None if buf.through is None else buf.through[1],
                     length_parameter=word,
                     length_unit=unit,
                 )
@@ -248,6 +245,19 @@ class OperatorRuntime(Runtime):
             lane = 0
         buffer = operand if source is None else source
         tap = buffer.tap if tap is None else tap
+        # Moved through a dissolved step's walk of another buffer, at its offset.
+        if source is None and operand.through is not None:
+            if any(
+                v is not None
+                for v in (offset_parameter, length_parameter, repeat_parameter)
+            ):
+                raise NotImplementedError(
+                    f"{type(self.op).__name__}.{operand.name}: a transfer offset, "
+                    f"sized or repeated per call, moved through a dissolved step's "
+                    f"view, is not built yet"
+                )
+            tap = operand.land(tap, operand.through)
+            offset_parameter = operand.through[1]
         # A sequence naming its own lanes, not the host lanes a drain join
         # folds them into (``Operand.transfers``), names one past them.
         if operand.drain_join > 1 and lane >= len(operand.handles):

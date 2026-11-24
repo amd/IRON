@@ -780,8 +780,10 @@ class Copy(Operator):
         where a view gave one; no repeat. Bounded per call, by one graph
         value, as ``neighbour`` is (the rows of the bounded axis the
         elements ``neighbour``'s bound moves, the other side whole), or
-        neither bounded. Away from its whole buffer in order, ``neighbour``'s
-        operator derives its own sequence, which takes the walk.
+        neither bounded. Away from its whole buffer in order, or at a
+        per-call offset, neither is bounded. Whoever writes ``neighbour``'s
+        sequence, its fills and drains land through the walk
+        (``Operand.land``).
 
         Args:
             neighbour: The operand of the step beside it that its edge joins.
@@ -803,9 +805,7 @@ class Copy(Operator):
             return None
         offset = far_offset if far_offset.per_call else None
         whole = far == TensorAccessPattern.full(far.tensor_dims)
-        if (not whole or offset is not None) and (
-            neighbour.op.has_sequence_override() or self.src_bound is not None
-        ):
+        if (not whole or offset is not None) and self.src_bound is not None:
             return None
         try:
             bounded = neighbour.bounded
