@@ -3643,9 +3643,10 @@ def _bds_past(
     On a core several steps share, the ends summed, each end whose fifo's
     other end is the host or a memtile link takes a channel, as does a
     reader beside its writer of an output the host keeps too. Ends whose one
-    peer is a memtile link (not a time link's several) may take turns on one
-    channel, as the placer credits where the core moves them in a fixed
-    order. Past a core tile's channels on a side, the composer shares one
+    peer is a memtile link (not a time link's several), neither packet
+    routed, repeated nor pinned to a channel or a core port, may take turns
+    on one channel, as the placer credits where the core moves them in a
+    fixed order (``CoreTurns``). Past a core tile's channels on a side, the composer shares one
     among the ends that move the fewest bytes a call, as many as bring it
     within them: host fills that one core reads, or outputs only the host
     drains, each a static count a call. A shared end holds a pool of a
@@ -3837,6 +3838,8 @@ def _bds_past(
                             else None
                         )
                     )
+                # The placer's turns (ObjectFifoCreateOp::canTakeTurns) as far as
+                # IRON's objects show them; the core's order is the placer's.
                 producer, *consumers = h.all_of_endpoints()
                 peer = producer if h.handle_type == "cons" else consumers[0]
                 turns = (
@@ -3845,6 +3848,13 @@ def _bds_past(
                     and not (
                         peer.mode == ObjectFifoLinkMode.Time
                         and len(peer.dsts if h.handle_type == "cons" else peer.srcs) > 1
+                    )
+                    and (fifo.transport is None or fifo.transport.packet is None)
+                    and (fifo.repeat_count or 1) == 1
+                    and all(
+                        end.port is None
+                        or (end.port.bundle == "DMA" and end.port.channel is None)
+                        for end in (h, fifo.prod())
                     )
                 )
                 item = bfp.itemsize(h.dtype)
