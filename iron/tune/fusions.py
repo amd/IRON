@@ -483,7 +483,7 @@ def group_fit_verdict(
         if verdict == "fits":
             return None
         refusal = verdict.removeprefix("refused: ")
-        if SHIM_SHORT not in refusal and CORE_SHORT not in refusal:
+        if SHIM_SHORT not in refusal and not any(s in refusal for s in CORE_SHORT):
             break
     return refusal
 

@@ -5,10 +5,13 @@
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 
 import pytest
 from aie.dialects.aie import WireBundle, get_target_model
+from aie.iron import Port
+from aie.iron.dataflow.objectfifo import ObjectFifoHandle
 from aie.utils import set_current_device
 
 from iron.common.declare.composition import (
@@ -22,7 +25,10 @@ from iron.common.declare.composition import (
     Region,
 )
 from iron.common.declare.profile import Profile
+from iron.common.design import OperatorDesign
+from iron.common.graph.fusion import composed
 from iron.common.graph.record import Recording
+from iron.common.image.compose import fused_configuration
 from iron.operators import (
     GEMV,
     ElementwiseAdd,
@@ -272,21 +278,10 @@ def test_mismatched_tile_sizes_are_refused(device):
     )
 
 
-def test_more_than_a_core_s_two_input_channels_is_refused(device):
-    """A consumer on its producer's core needing more input channels than the core has is refused by the placer, before any build.
-
-    RoPE has no fold hook, so a second RoPE on its core runs as an actor of
-    its own there: the first reads ``x`` and ``angles``, and the second its
-    own angles, one input more than the target model gives a core. Each on a
-    core of its own, the pair fits.
-    """
-    model = get_target_model(device.resolve())
-    row = next(r for r in range(model.rows()) if model.is_core_tile(0, r))
-    channels = model.get_num_dest_switchbox_connections(0, row, WireBundle.DMA)
+def _rope_into_rope() -> tuple[Recording, RoPE, RoPE]:
+    """Return a RoPE into a second RoPE, each with angles of its own, and the recording of the two."""
     producer = RoPE(rows=1, cols=M, angle_rows=1)
     consumer = RoPE(rows=1, cols=M, angle_rows=1)
-    assert producer.fold(consumer, 0) is None
-    assert channels < 3
     recording = Recording.of_steps(
         "no_channel",
         sequences.steps(
@@ -295,6 +290,24 @@ def test_more_than_a_core_s_two_input_channels_is_refused(device):
         ["x", "angles", "angles2"],
         ["out"],
     )
+    return recording, producer, consumer
+
+
+def test_more_than_a_core_s_two_input_channels_share_one_by_packets(device):
+    """A consumer on its producer's core needing more input channels than the core has fits, two of its inputs sharing one channel by packets.
+
+    RoPE has no fold hook, so a second RoPE on its core runs as an actor of
+    its own there: the first reads ``x`` and ``angles``, and the second its
+    own angles, one input more than the target model gives a core; each
+    holds a call within the core, so two share one channel out of order,
+    each through a memtile. Each on a core of its own, the pair fits.
+    """
+    model = get_target_model(device.resolve())
+    row = next(r for r in range(model.rows()) if model.is_core_tile(0, r))
+    channels = model.get_num_dest_switchbox_connections(0, row, WireBundle.DMA)
+    recording, producer, consumer = _rope_into_rope()
+    assert producer.fold(consumer, 0) is None
+    assert channels < 3
     calls = [Timed(recording)]
     apart = Profile()
     apart.add_entry(
@@ -311,8 +324,35 @@ def test_more_than_a_core_s_two_input_channels_is_refused(device):
         Entry(root=_joined_region(member(producer), member(consumer), "y", "x"))
     )
     verdict = fit(joined, calls, device, placements=tuple(BUILT_PLACERS))
-    assert not verdict.ok and verdict.stage == "placer"
-    assert "DMA channels" in (verdict.why or "")
+    assert verdict.ok, verdict.why
+    _, (fusion,) = composed(recording, joined)
+    designs = [OperatorDesign(recording.steps[s].op.resolved()) for s in fusion.steps]
+    _, arrays = fused_configuration(
+        "joined", dataclasses.replace(fusion, packets=True), designs
+    )
+    (core,) = [w for array in arrays for w in array.workers]
+    shared = [
+        h
+        for h in core.fifos
+        if isinstance(h, ObjectFifoHandle)
+        and h.handle_type == "cons"
+        and h.port == Port.dma(0)
+        and h.object_fifo.transport is not None
+        and h.object_fifo.transport.out_of_order
+    ]
+    assert len(shared) == 2
+
+
+@pytest.mark.supported_devices("npu2")
+def test_more_than_a_core_s_two_input_channels_sharing_one_is_bit_identical(device):
+    """The RoPE into RoPE on one core, two of its three inputs sharing one channel by packets, is bit-identical to the two run apart."""
+    recording, producer, consumer = _rope_into_rope()
+    joined = Profile()
+    joined.add_entry(
+        Entry(root=_joined_region(member(producer), member(consumer), "y", "x"))
+    )
+    result = check(joined, Profile(), [Timed(recording)], device, Refinement.EXACT)
+    assert result.ok, result.why
 
 
 @pytest.mark.supported_devices("npu2")

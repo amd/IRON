@@ -33,6 +33,7 @@ from iron.common.image.step import Edge
 from iron.operators.elementwise_add import ElementwiseAdd
 from iron.operators.elementwise_mul import ElementwiseMul
 from iron.tests.support import sequences
+from iron.tests.support.tools import DEVICES
 from iron.tests.support.toys_edges import (
     cross_call_trail,
     member,
@@ -242,7 +243,13 @@ def test_a_carry_through_host_memory_with_no_initial_value_is_refused(device):
 
 @pytest.mark.parametrize(
     "hold, calls_per_command",
-    [(Hold.L1, 1), (Hold.MEMTILE, 1), (Hold.MEMTILE, 2), (Hold.MEMTILE, 3)],
+    [
+        (Hold.L1, 1),
+        (Hold.L1, 2),
+        (Hold.MEMTILE, 1),
+        (Hold.MEMTILE, 2),
+        (Hold.MEMTILE, 3),
+    ],
 )
 @pytest.mark.supported_devices("npu2")
 def test_a_carry_held_on_chip_is_bit_identical_to_the_calls_run_apart(
@@ -251,7 +258,9 @@ def test_a_carry_held_on_chip_is_bit_identical_to_the_calls_run_apart(
     """A carry held on chip, its multiply on chip too, is bit-identical to the calls run apart one after another.
 
     It is filled on a command's first call and drained after its last; in
-    between, each call's carry stays on chip into the next.
+    between, each call's carry stays on chip into the next. Kept in one
+    core's memory across two calls, both calls' adds run on that core, two
+    of its three inputs sharing one channel by packets.
     """
     recording, region = _accumulator_into_mul()
     profile = Profile()
@@ -265,35 +274,58 @@ def test_a_carry_held_on_chip_is_bit_identical_to_the_calls_run_apart(
     assert result.ok, result.why
 
 
+@pytest.mark.parametrize(
+    "device",
+    [
+        # npu1 runs a step an xclbin, which takes one call a command.
+        pytest.param(name, marks=unbuilt if name == "npu1" else ())
+        for name in sorted(DEVICES)
+    ],
+    indirect=True,
+)
 def test_a_carry_kept_in_one_core_across_calls_takes_each_call_s_inputs_there(device):
-    """Two calls a command, the carry kept in one core's memory, put both calls' adds on that core: the placer refuses it before any build.
+    """Two calls a command, the carry kept in one core's memory, put both calls' adds on that core, which fits.
 
     Each call's add brings its own input stream to the one core: three
-    streams into a core tile's two input channels, which neither the
-    sequential placer nor the annealing one places.
+    streams into a core tile's two input channels, two of them sharing one
+    by packets, each fifo holding a call.
     """
     recording, region = _accumulator_into_mul()
     profile = Profile()
     profile.add_entry(Entry(region.held(0, Hold.L1)))
     profile.add_schedule(Schedule(version=recording.version, calls_per_command=2))
     verdict = fit(profile, [Timed(recording)], device, placements=tuple(BUILT_PLACERS))
-    assert not verdict.ok and verdict.stage == "placer"
-    assert "DMA budget" in (verdict.why or "")
+    assert verdict.ok, verdict.why
 
 
-def test_a_carry_on_a_step_sharing_its_core_gets_a_verdict(device):
-    """The accumulator and its multiply on one core, the carry a self-loop: fit gives the placer's verdict, before any build.
-
-    The analysis joins the two steps' actors within the call and leaves the
-    carry across calls to its initial objects; it neither splices the carry
-    into its own step nor joins that step to itself.
-    """
+def _carry_on_its_core() -> tuple[Recording, Profile]:
+    """Return the accumulator and its multiply on one core, the carry a self-loop, and its profile."""
     recording, region = _accumulator_into_mul()
     profile = Profile()
     profile.add_entry(Entry(dataclasses.replace(region, workers=((0, 1),))))
+    return recording, profile
+
+
+def test_a_carry_on_a_step_sharing_its_core_gets_a_verdict(device):
+    """The accumulator and its multiply on one core, the carry a self-loop: fit places it before any build.
+
+    The analysis joins the two steps' actors within the call and leaves the
+    carry across calls to its initial objects; it neither splices the carry
+    into its own step nor joins that step to itself. The core's three host
+    fills share one of its two input channels by packets; the other brings
+    back the add's output, which the host drains too.
+    """
+    recording, profile = _carry_on_its_core()
     verdict = fit(profile, [Timed(recording)], device, placements=tuple(BUILT_PLACERS))
-    assert not verdict.ok and verdict.stage == "placer"
-    assert "DMA channels" in (verdict.why or "")
+    assert verdict.ok, verdict.why
+
+
+@pytest.mark.supported_devices("npu2")
+def test_a_carry_on_a_step_sharing_its_core_is_bit_identical(device):
+    """The accumulator and its multiply on one core, its fills sharing a channel by packets, is bit-identical to the steps run apart."""
+    recording, profile = _carry_on_its_core()
+    result = check(profile, Profile(), [Timed(recording)], device, Refinement.EXACT)
+    assert result.ok, result.why
 
 
 @pytest.mark.parametrize("hold", [Hold.L1, Hold.MEMTILE])

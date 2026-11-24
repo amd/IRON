@@ -14,6 +14,7 @@ import pytest
 from iron.common.declare import Profile
 from iron.common.declare.composition import Entry, Refinement, Region
 from iron.common.graph.sdf import analyze
+from iron.tests.support.tools import DEVICES
 from iron.tests.support.toys_edges import (
     HELDS,
     diamond_qkv_merge,
@@ -78,13 +79,29 @@ def test_a_reconvergent_diamond_round_trips(device):
     )
 
 
+# Each device's ways of holding the skip the composer builds bit-identical
+# there: held in L1, the first add and the last share a core, two of its
+# three inputs sharing one channel by packets (npu1's waits on host 203); a
+# DDR edge waits.
+_BUILT_HOLDS = {
+    "npu1": {"memtile", "later_phase"},
+    "npu2": {"memtile", "later_phase", "l1"},
+}
+
+
 @pytest.mark.parametrize(
-    "held",
+    ("device", "held"),
     [
-        # One worker past IRON's folds and a DDR edge wait.
-        h if h in ("memtile", "later_phase") else pytest.param(h, marks=unbuilt)
+        pytest.param(
+            name,
+            h,
+            id=f"device_{name}-{h}",
+            marks=() if h in _BUILT_HOLDS[name] else unbuilt,
+        )
+        for name in sorted(DEVICES)
         for h in HELDS
     ],
+    indirect=["device"],
 )
 @pytest.mark.supported_devices("npu1", "npu2")
 def test_a_residual_skip_is_bit_identical_for_every_way_of_holding_it(held, device):

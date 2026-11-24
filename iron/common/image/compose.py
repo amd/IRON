@@ -15,13 +15,15 @@ import hashlib
 import itertools
 import logging
 import math
-from collections.abc import Hashable, Iterable, Iterator, Mapping, Sequence
+from collections import Counter
+from collections.abc import Collection, Hashable, Iterable, Iterator, Mapping, Sequence
 from typing import Any
 
 import numpy as np
 from aie import ir
 from aie.dialects import aie as aie_d
 from aie.dialects import memref, vector
+from aie.dialects.aie import WireBundle, get_target_model
 from aie.extras.dialects.arith import constant
 from aie.helpers.npdtypes import np_ndarray_type_get_dtype, np_ndarray_type_get_shape
 from aie.helpers.util import np_dtype_to_mlir_type, np_ndarray_type_to_memref_type
@@ -34,7 +36,7 @@ from aie.iron import (
     Worker,
 )
 from aie.iron.controlflow import range_
-from aie.iron.dataflow.objectfifo import ObjectFifoHandle
+from aie.iron.dataflow.objectfifo import ObjectFifoHandle, ObjectFifoLink
 from aie.passmanager import PassManager
 from aie.utils import bfp
 from aie.utils.compile.jit.compilabledesign import compile_context
@@ -68,8 +70,14 @@ SEQUENTIAL, ANNEALED = "sequential_placer", "sa_placer"
 # The sequential placer's diagnostic where no shim tile has a channel left.
 SHIM_SHORT = "DMA channel(s) free"
 
-# Its diagnostic where the core it chose takes more channels than it has.
-CORE_SHORT = "output DMA channels, but only"
+# The placers' diagnostics where a core takes more DMA channels than it has:
+# the sequential placer's on the tile it chose, or on every tile its compute
+# peers leave it, and the channel allocation's after the annealing placer's.
+CORE_SHORT = (
+    "output DMA channels, but only",
+    "compute-peer DMA budget unsatisfiable",
+    "DMA channel exceeded",
+)
 
 # Each packed group's or lone fusion's placer and the diagnostic where none
 # routes it, by its designs' identities or the fusion's symbol.
@@ -242,7 +250,7 @@ def transported(
         refused = fits(members, words, fusion=tried)
         if refused is None:
             return fusion if k == 0 else tried
-        if SHIM_SHORT not in refused and CORE_SHORT not in refused:
+        if SHIM_SHORT not in refused and not any(s in refused for s in CORE_SHORT):
             return fusion
     return fusion
 
@@ -254,6 +262,7 @@ def fused_configuration(
     words: Mapping[str, str] | None = None,
     dispatch: Sequence[Mapping[str, object]] | None = None,
     independent: Mapping[str, BuiltArray] | None = None,
+    shared: Mapping[int, Collection[str]] | None = None,
 ) -> tuple[DeviceConfiguration, list[BuiltArray]]:
     """Return ``fusion``'s members, ``designs`` in its step order, as one device configuration ``name`` and their arrays.
 
@@ -265,7 +274,9 @@ def fused_configuration(
     xclbin, ``dispatch`` is each member's dispatch-time scalars. Given ``independent``,
     each of its arrays takes its own sequence beside the fusion's, in the same
     configuration: a packing group's other members, where one of its members is a
-    fusion (``Composition``, ``common.graph.packing``).
+    fusion (``Composition``, ``common.graph.packing``). ``shared`` names, by step,
+    the operands whose ends share a channel on their cores (``Operand.shares``);
+    None leaves it to ``short_channels`` where ``fusion.packets`` is set, else none.
     """
     incoming: dict[int, list[Edge]] = {}
     for e in fusion.edges:
@@ -451,16 +462,22 @@ def fused_configuration(
                     if e in chosen and (e.producer, e.output) not in delivered
                 },
             },
+            # A fill sharing its core's channel reaches its memtile on a
+            # circuit: on the shim's shared channel too, the router finds a
+            # wait cycle through both.
             packeted=(
                 [
                     b.name
                     for b in design.op.buffers
-                    if not b.drains and (j, b.name) not in on_chip
+                    if not b.drains
+                    and (j, b.name) not in on_chip
+                    and b.name not in (shared or {}).get(j, ())
                 ]
                 + held
                 if fusion.packets
                 else ()
             ),
+            shared=(shared or {}).get(j, ()),
             splices=[e.output for e in [*joined_in, *cascades] if e.producer == j],
             joined_drains=(
                 {
@@ -603,6 +620,20 @@ def fused_configuration(
                 for fifos in (source.lane_fifos, sink.staged)
             )
         )
+    if fusion.packets and shared is None:
+        short = short_channels(
+            {j: arrays[j] for j in fusion.steps},
+            {
+                (j, b.name)
+                for j in fusion.steps
+                for b in arrays[j].op.buffers
+                if b.drains and (j, b.name) not in first_reader
+            },
+        )
+        if short:
+            return fused_configuration(
+                name, fusion, designs, words, dispatch, independent, short
+            )
     for send, receive in relays:
         CascadeFlow(joined[id(send)], joined[id(receive)])
     grouped: dict[int, list[str]] = {}
@@ -973,6 +1004,131 @@ def share(
     for j in group[1:]:
         arrays[j].workers = []
     return into
+
+
+def short_channels(
+    arrays: Mapping[int, BuiltArray], drained: Collection[tuple[int, str]]
+) -> dict[int, set[str]]:
+    """Return, by step, the operands whose ends share a channel on a core their circuits run short of DMA channels.
+
+    A core's fifo end takes a channel of its own where another end of its
+    fifo is the host or a link on another tile, a reader beside its writer
+    included. One meeting another core takes none: the two may share a
+    neighbour's memory, as the placer counts it. Ends a link on the core's
+    own tile reaches are counted at the link's far side, and those pinned
+    there to one channel out of order (a held join's pieces,
+    ``Staging.shared``) take that one. On a core past a core tile's input
+    or output channels, its host fills, and its outputs the host alone
+    reads (``drained``), each lane's fifo with no other end on a core,
+    share one channel, the fewest bytes a call first, as many as bring the
+    core within its channels (``Operand.shared_depths``). A core its host
+    ends cannot bring within them is left to the placer to refuse.
+
+    Args:
+        arrays: Each step's array, its cores joined (``share``).
+        drained: Each ``(step, output)`` the host alone reads.
+
+    Returns:
+        Each step's operands to share, by name; empty where no core runs short.
+    """
+    dev = next(iter(arrays.values())).op.dev
+    assert dev is not None, "arrays are built with a device bound"
+    model = get_target_model(dev.resolve())
+    row = next(r for r in range(model.rows()) if model.is_core_tile(0, r))
+    most = {
+        "cons": model.get_num_dest_switchbox_connections(0, row, WireBundle.DMA),
+        "prod": model.get_num_source_switchbox_connections(0, row, WireBundle.DMA),
+    }
+    cores = [w for array in arrays.values() for w in array.workers]
+    on_cores = Counter(
+        id(h.object_fifo)
+        for w in cores
+        for h in w.fifos
+        if isinstance(h, ObjectFifoHandle)
+    )
+    # Each lane fifo the host alone fills or drains: its step, operand and
+    # bytes a call.
+    hosted: dict[int, tuple[int, str, int]] = {}
+    for j, array in arrays.items():
+        for b in array.op.buffers:
+            if (
+                (j, b.name) not in drained or b.drain_join > 1
+                if b.drains
+                else not b.fills or b.fed_from is not None or b.cascade is not None
+            ):
+                continue
+            try:
+                moved = b.moved_per_lane()
+            except ValueError:  # a count only the sequence knows sizes no pool
+                continue
+            for lane, fifo in enumerate(b.lane_fifos):
+                if on_cores[id(fifo)] != 1:
+                    continue
+                per_object = math.prod(fifo.shape)
+                objects = -(-moved.get(lane, 0) // per_object)
+                hosted[id(fifo)] = (
+                    j,
+                    b.name,
+                    objects * per_object * bfp.itemsize(fifo.dtype),
+                )
+    shared: dict[int, set[str]] = {}
+    for core in cores:
+        tile = core.tile
+        ends: dict[str, list[ObjectFifoHandle | None]] = {"cons": [], "prod": []}
+        pinned = {"cons": False, "prod": False}
+        for h in core.fifos:
+            if not isinstance(h, ObjectFifoHandle):
+                continue
+            side = h.handle_type
+            if id(h.object_fifo) in hosted:
+                ends[side].append(h)
+                continue
+            # A fifo moving by DMA reaches its ends on this core by DMA too, a
+            # reader beside its writer included.
+            try:
+                others = h.all_of_endpoints()
+            except ValueError:  # the host's end, bound with the sequence
+                ends[side].append(None)
+                continue
+            others.remove(core)
+            if any(
+                not isinstance(e, (Worker, ObjectFifoLink))
+                or (isinstance(e, ObjectFifoLink) and e.tile is not tile)
+                for e in others
+            ):
+                ends[side].append(None)
+            for link in others:
+                if not isinstance(link, ObjectFifoLink) or link.tile is not tile:
+                    continue
+                for far in link.srcs if side == "cons" else link.dsts:
+                    try:
+                        beyond = [e for e in far.all_of_endpoints() if e is not link]
+                    except ValueError:
+                        beyond = [None]
+                    if all(isinstance(e, Worker) and e.tile is tile for e in beyond):
+                        continue
+                    if far.port is not None:
+                        pinned[side] = True
+                    else:
+                        ends[side].append(None)
+        for side, listed in ends.items():
+            count = len(listed) + pinned[side]
+            if count <= most[side]:
+                continue
+            need = count - most[side] + (not pinned[side])
+            shareable = sorted(
+                (hosted[id(h.object_fifo)][2], k)
+                for k, h in enumerate(listed)
+                if h is not None
+            )
+            if len(shareable) < need:
+                continue
+            for _, k in shareable[:need]:
+                end = listed[k]
+                assert end is not None, "only a host end is shareable"
+                j, name, _ = hosted[id(end.object_fifo)]
+                shared.setdefault(j, set()).add(name)
+    return shared
 
 
 def cascade_relay(end: ObjectFifoHandle, objects: int, send: bool) -> Worker:
