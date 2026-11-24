@@ -36,6 +36,12 @@ if TYPE_CHECKING:
 active_runtime: ContextVar[OperatorRuntime | None] = ContextVar(
     "active_runtime", default=None
 )
+# Where an analysis keeps each transfer a sequence sizes per call, in issue
+# order: its fifo, the per-call value its length is, and that value's unit
+# in elements (``OperatorRuntime.transfer``); None where none listens.
+sized_transfers: ContextVar[list[tuple[Any, Value, int]] | None] = ContextVar(
+    "sized_transfers", default=None
+)
 
 
 @dataclasses.dataclass

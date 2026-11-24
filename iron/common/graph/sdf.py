@@ -27,7 +27,7 @@ from typing import Any, get_origin
 import numpy as np
 from aie import ir
 from aie.dialects._aie_enum_gen import ObjectFifoLinkMode, ObjectFifoPort
-from aie.iron import Program, Worker
+from aie.iron import DmaEndpoint, Program, Worker
 from aie.iron.dataflow.objectfifo import ObjectFifo, ObjectFifoLink
 from aie.iron.device import Device
 from aie.iron.kernel import ExternalFunction
@@ -36,8 +36,9 @@ from aie.iron.trace import Access, Scope, record
 from aie.iron.trace import Recording as Recorded
 from aie.utils import bfp, set_current_device
 
-from ..declare import Operator
+from ..declare import Operator, Value
 from ..declare.composition import Entry, Inflow, Region
+from ..declare.operand import sized_transfers
 from ..declare.profile import Profile
 from ..design import BuiltArray, OperatorDesign, configuration
 from ..elementwise import Elementwise
@@ -750,6 +751,9 @@ class Derivation:
                     pass
         # A loop's trips the program reads off this call's words, by id of its scope.
         self.read: dict[int, int] = {}
+        # Each transfer a sequence sizes per call by a value of its own choosing
+        # (not a lane's declared length), as it issues them.
+        issued: list[tuple[ObjectFifo, Value, int]] = []
         part = {i: frozenset([i]) for i in range(len(self.recorded))}
         for p, c in [(p, c) for c, (p, _) in spliced_into.items()] + [
             (p, c) for _, p, c in relayed
@@ -760,12 +764,24 @@ class Derivation:
         for group in sorted(set(part.values()), key=min):
             steps = sorted(group)
             arrays = {j: self.recorded[j][0] for j in steps}
+            pinned = [
+                (type(arrays[j].op).__name__, b.name)
+                for j in steps
+                for b in arrays[j].op.buffers
+                if any(isinstance(h, DmaEndpoint) for h in b.lane_handles)
+            ]
+            if pinned:
+                raise NotImplementedError(
+                    f"{pinned[0][0]}.{pinned[0][1]} is pinned to shim channels its "
+                    f"build places itself; analysing it is not modelled yet"
+                )
             owner = {id(w): j for j in steps for w in arrays[j].workers}
             for c, (p, made) in spliced_into.items():
                 if c in group:
                     staged = [stage.workers[0] for _, stage in made.cores]
                     arrays[p].workers += staged
                     owner |= {id(w): c for w in staged}
+            listened = sized_transfers.set(issued)
             with set_current_device(device), record() as resolved:
                 for e, p, c in relayed:
                     if p not in group:
@@ -793,6 +809,7 @@ class Derivation:
                     module = Program.compose(
                         [configured], entry=configured.runtimes[0]
                     ).resolve_program()
+            sized_transfers.reset(listened)
             self._read_trips(module, resolved.cores, words)
             # A spliced step's host operands move along its producer's lanes:
             # their transfers are its own.
@@ -839,6 +856,12 @@ class Derivation:
                         else op.derived_at(length.name, **extents)
                     )
                     sized.setdefault(lanes[b.name][lane], []).append(tiles * unit)
+            # A sequence of its own sizes its transfers by values it names.
+            declared = set(sized)
+            own = {f for fifos in lanes.values() for f in fifos}
+            for fifo, value, unit in issued:
+                if fifo in own and fifo not in declared and value.symbol in words:
+                    sized.setdefault(fifo, []).append(words[value.symbol] * unit)
             moved: dict[ObjectFifo, int] = {}
             for transfer in recorded.transfers:
                 fifo = transfer.fifo
@@ -1024,9 +1047,11 @@ class Derivation:
             )
         if name == "memref.load":
             buffer = operation.operands[0].owner
+            # An unnamed buffer holds no word the sequence writes.
             if (
                 not isinstance(buffer, ir.OpView)
                 or buffer.operation.name != "aie.buffer"
+                or "sym_name" not in buffer.operation.attributes
             ):
                 return None
             index = [self._word(v, written, words) for v in operation.operands[1:]]
