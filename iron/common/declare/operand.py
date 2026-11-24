@@ -109,9 +109,10 @@ class Operand:
     of the other, ``delivers`` that reader's object type: each lane's fifo
     sends its own objects and its reader receives its own (the dialect's
     asymmetric fifo). An input ``resident`` on chip (``Operator.resident``)
-    holds the symbol its lanes' data is kept by and each lane's elements a
-    call: each lane is a memtile sending what an earlier configuration left
-    there, again each call, rather than a host fill.
+    holds the symbol its lanes' data is kept by, each lane's elements a
+    call and the column of the memtile each lane is pinned to (none: the
+    placer's choice): each lane is a memtile sending what an earlier
+    configuration left there, again each call, rather than a host fill.
     """
 
     def __init__(self, member: Any, op: Operator) -> None:
@@ -136,7 +137,7 @@ class Operand:
         self.read_lanes: set[int] = set()
         self.drain_join = 1
         self.delivers: type[np.ndarray] | None = None
-        self.resident: tuple[str, tuple[int, ...]] | None = None
+        self.resident: tuple[str, tuple[int, ...], tuple[int, ...]] | None = None
         self._decl = member.of(op)
 
     def __getattr__(self, name: str) -> Any:
@@ -328,7 +329,7 @@ class Operand:
         obj_type = self.obj_type if obj_type is None else obj_type
         types = obj_type if isinstance(obj_type, list) else [obj_type] * self.lanes
         if self.resident is not None:
-            symbol, counts = self.resident
+            symbol, counts, columns = self.resident
             made = []
             for lane, (count, lane_type) in enumerate(zip(counts, types, strict=True)):
                 kept = np.ndarray[
@@ -344,8 +345,18 @@ class Operand:
                     )
                 )
             ends = [f.prod() for f in made]
-            for end in ends:
-                end.endpoint = ObjectFifoEndpoint(Tile(tile_type=AnyMemTile.tile_type))
+            dev = self.op.dev
+            row = next(
+                r
+                for r in range(dev.rows)
+                if get_target_model(dev.resolve()).is_mem_tile(0, r)
+            )
+            for lane, end in enumerate(ends):
+                end.endpoint = ObjectFifoEndpoint(
+                    Tile(columns[lane], row, tile_type=AnyMemTile.tile_type)
+                    if columns
+                    else Tile(tile_type=AnyMemTile.tile_type)
+                )
             self.lane_fifos = made
             self.bind(ends)
             if readers is None:

@@ -348,7 +348,7 @@ def test_a_copy_of_a_resolved_operator_keeps_its_access_layout_and_residency_res
         burst_length=256,
         transfer_bytes=4096,
         relaid=(("A", layout, (1024, 128)),),
-        resident=(("B", "kept_B", (128,)),),
+        resident=(("B", "kept_B", (128,), (0,)),),
     )
     again = MV(M=1024, K=128).resolved(NPU2).replace(**access).resolved(NPU2)
     assert {n: vars(again)[n] for n in access} == access

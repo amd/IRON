@@ -11,6 +11,7 @@ import re
 import aie.utils as aie_utils
 import pytest
 from aie.dialects.aie import get_target_model
+from aie.iron.device import from_name
 
 import iron
 from iron.common.declare.composition import (
@@ -28,7 +29,7 @@ from iron.common.declare.composition import (
 from iron.common.declare.profile import Profile
 from iron.common.graph.compiled import apply_profile, packaged, unbuilt_image
 from iron.common.graph.fusion import composed, in_turn
-from iron.common.graph.record import Recording, kept_on_chip
+from iron.common.graph.record import Recording, kept_on_chip, pinned
 from iron.common.image.compose import Composition
 from iron.common.image.link import FullELF
 from iron.common.image.packaging import Plan
@@ -787,11 +788,36 @@ def test_a_buffer_kept_on_chip_is_filled_before_its_reader_each_command(device):
         text = composition.text()
     reader = applied.steps[0].op
     assert reader.feed_b
-    ((name, symbol, counts),) = reader.resident
+    ((name, symbol, counts, columns),) = reader.resident
     assert (name, counts) == ("A", (16384,) * 4) and symbol.startswith("kept_A_")
+    # Each 32 KiB lane on a memtile of its own.
+    assert columns == (0, 1, 2, 3)
     configured = re.findall(r"aiex\.configure @(\w+)", text)
     assert configured[:2] == [Composition.kept_device, composition.steps[0][0]]
     assert f"@{symbol}_3" in text and "@A_0" not in text
+    # The fill writes each lane on the memtile its reader sends from.
+    memtiles = {
+        device: re.findall(r"logical_tile<MemTile>\((\d+), (\d+)\)", block)
+        for device, block in re.findall(
+            r"(?ms)^  aie\.device\(\w+\) @(\w+) \{(.*?)^  \}", text
+        )
+    }
+    pinned_at = [(str(c), "1") for c in columns]
+    assert memtiles[Composition.kept_device] == pinned_at
+    assert memtiles[composition.steps[0][0]] == pinned_at
+
+
+def test_kept_lanes_spread_over_memtiles_before_any_shares_one():
+    """``pinned`` puts each lane on the memtile with the most bytes still free.
+
+    Two 256 KiB lanes and a 64 KiB one each on a memtile of its own, a
+    384 KiB lane on the fourth; five 384 KiB lanes on four are refused.
+    """
+    npu2 = from_name("npu2", n_cols=4)
+    pins = pinned({"v": [256 << 10, 256 << 10, 64 << 10], "w": [384 << 10]}, npu2)
+    assert pins == {"v": (0, 1, 2), "w": (3,)}
+    with pytest.raises(ValueError, match="past what any memtile still holds"):
+        pinned({"w": [384 << 10] * 5}, npu2)
 
 
 @_FULL_ELF

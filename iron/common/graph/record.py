@@ -17,8 +17,10 @@ from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Seq
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
+from aie.dialects.aie import get_target_model
 from aie.helpers.taplib import Affine, PerCall, TensorAccessPattern
 from aie.iron import In, InOut, Out
+from aie.iron.device import Device
 from aie.utils import bfp
 from aie.utils.compile.jit.params import OperatorParam
 from aie.utils.verify import Tolerance, compare
@@ -699,12 +701,17 @@ def version_key(inputs: Mapping[str, tuple[tuple[int, ...], Any]]) -> Version:
     )
 
 
-def kept_on_chip(op: Operator, names: Mapping[str, str]) -> Operator:
+def kept_on_chip(
+    op: Operator,
+    names: Mapping[str, str],
+    pins: Mapping[str, tuple[int, ...]] | None = None,
+) -> Operator:
     """Return ``op`` with each input ``names`` maps to the buffer it reads sent from a memtile, as that buffer's fill left it there.
 
     Kept so (``Operator.resident``), each lane's elements a call as ``op``'s own sequence sends them
-    (``lane_streams``), kept by a symbol the buffer names. Run under the
-    device ``op`` resolves for.
+    (``lane_streams``), kept by a symbol the buffer names, each lane on the
+    memtile of the column ``pins`` gives the buffer (``pinned``), else on
+    one the placer chooses. Run under the device ``op`` resolves for.
 
     Raises:
         NotImplementedError: ``op``'s sequence sends another buffer on such
@@ -737,9 +744,45 @@ def kept_on_chip(op: Operator, names: Mapping[str, str]) -> Operator:
         spelled = re.sub(r"\W", "_", root)
         digest = hashlib.sha256(root.encode()).hexdigest()[:8]
         resident.append(
-            (name, f"kept_{spelled}_{digest}", tuple(counts[k] for k in sorted(counts)))
+            (
+                name,
+                f"kept_{spelled}_{digest}",
+                tuple(counts[k] for k in sorted(counts)),
+                (pins or {}).get(root, ()),
+            )
         )
     return op.replace(resident=tuple(resident)).resolved()
+
+
+def pinned(
+    lanes: Mapping[str, Sequence[int]], device: Device
+) -> dict[str, tuple[int, ...]]:
+    """Return the memtile column each lane of each kept buffer is pinned to, by buffer.
+
+    ``lanes`` gives each buffer's lanes' bytes. The buffers in name order,
+    each lane on the column whose memtile holds the most bytes still free
+    (the lowest of a tie), so lanes spread over memtiles before any shares
+    one.
+
+    Raises:
+        ValueError: A lane is past the bytes every memtile still holds.
+    """
+    held = get_target_model(device.resolve()).get_mem_tile_size()
+    free = [held] * device.cols
+    pins: dict[str, tuple[int, ...]] = {}
+    for root in sorted(lanes):
+        columns = []
+        for n in lanes[root]:
+            column = max(range(len(free)), key=lambda c: (free[c], -c))
+            if free[column] < n:
+                raise ValueError(
+                    f"keeping {root} on chip: a lane of {n} bytes is past what any "
+                    f"memtile still holds, {free[column]} at most"
+                )
+            free[column] -= n
+            columns.append(column)
+        pins[root] = tuple(columns)
+    return pins
 
 
 @dataclasses.dataclass
@@ -1656,8 +1699,9 @@ class Recording:
                 f"configurations is not built yet"
             )
         steps = list(self.steps)
-        rebuilt: dict[int, list[Operator]] = {}
+        reading: dict[int, tuple[dict[str, str], Operator]] = {}
         lanes: dict[str, tuple[int, ...]] = {}
+        nbytes: dict[str, list[int]] = {}
         for s, roots in sorted(kept.items()):
             op = steps[s].op
             names = {
@@ -1667,15 +1711,33 @@ class Recording:
             }
             if not names:
                 continue
-            new = kept_on_chip(op, names)
-            for (name, _, each), root in zip(new.resident, names.values()):
+            unpinned = kept_on_chip(op, names)
+            reading[s] = names, unpinned
+            items = {b.name: bfp.itemsize(b.dtype) for b in op.buffers}
+            for (name, _, each, _), root in zip(
+                unpinned.resident, names.values(), strict=True
+            ):
                 if lanes.setdefault(root, each) != each:
                     raise NotImplementedError(
                         f"{self.name}: keeping {root} resident on chip for designs "
                         f"that read it in other lanes ({lanes[root]} and {each} "
                         f"elements) is not built yet"
                     )
-            rebuilt.setdefault(id(op), []).append(new)
+                nbytes[root] = [n * items[name] for n in each]
+        # Each buffer's lanes on memtiles of their own where they fit, for
+        # every design reading it and the fill alike.
+        pins = pinned(nbytes, steps[min(reading)].op.dev) if reading else {}
+        rebuilt: dict[int, list[Operator]] = {}
+        for s, (names, unpinned) in reading.items():
+            new = unpinned.replace(
+                resident=tuple(
+                    (name, symbol, each, pins[root])
+                    for (name, symbol, each, _), root in zip(
+                        unpinned.resident, names.values(), strict=True
+                    )
+                )
+            ).resolved()
+            rebuilt.setdefault(id(steps[s].op), []).append(new)
             steps[s] = dataclasses.replace(steps[s], op=new)
         recording = dataclasses.replace(self, steps=steps)
         recording.rebind(rebuilt)

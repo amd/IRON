@@ -230,7 +230,10 @@ class BuiltArray:
             else:
                 value.param = dispatch[value.symbol]
         view = op.layout()
-        resident = {name: (symbol, counts) for name, symbol, counts in op.resident}
+        resident = {
+            name: (symbol, counts, columns)
+            for name, symbol, counts, columns in op.resident
+        }
         # feed() reads host shapes, which the layout view does not carry.
         operands = {b.name: b for b in op.buffers}
         for name, source in fed.items():

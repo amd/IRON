@@ -22,7 +22,7 @@ import numpy as np
 from aie import ir
 from aie.dialects import aie as aie_d
 from aie.dialects import memref, vector
-from aie.dialects.aie import AIETileType
+from aie.dialects.aie import AIETileType, get_target_model
 from aie.extras.dialects.arith import constant
 from aie.helpers.npdtypes import np_ndarray_type_get_dtype, np_ndarray_type_get_shape
 from aie.helpers.taplib import TensorAccessPattern
@@ -1611,21 +1611,22 @@ class Composition:
                     f"{name}: an exported design reading a buffer kept on chip is "
                     f"not built yet"
                 )
-            streams: dict[str, list] = {operand: [] for operand, _, _ in op.resident}
+            streams: dict[str, list] = {operand: [] for operand, _, _, _ in op.resident}
             token = lane_streams.set(streams)
             try:
                 BuiltArray(design, words).program().resolve_program()
             finally:
                 lane_streams.reset(token)
             hosted = [b for b in op.buffers if not b.on_chip]
-            for operand, symbol, counts in op.resident:
+            for operand, symbol, counts, columns in op.resident:
                 at = [b.name for b in hosted].index(operand)
                 walks = [
                     [tap for lane, _, tap, _ in streams[operand] if lane == k]
                     for k in range(len(counts))
                 ]
                 found = kept.setdefault(
-                    symbol, (types[name][at], walks, hosted[at].obj_type, counts)
+                    symbol,
+                    (types[name][at], walks, hosted[at].obj_type, counts, columns),
                 )
                 if [[(t.offset, t.sizes, t.strides) for t in w] for w in found[1]] != [
                     [(t.offset, t.sizes, t.strides) for t in w] for w in walks
@@ -1636,12 +1637,20 @@ class Composition:
                     )
                 reads.setdefault(name, []).append((symbol, at))
         fills: dict[str, Runtime] = {}
-        for symbol, (view_type, walks, obj_type, counts) in kept.items():
+        model = get_target_model(device.resolve())
+        row = next(r for r in range(device.rows) if model.is_mem_tile(0, r))
+        for symbol, (view_type, walks, obj_type, counts, columns) in kept.items():
             dtype = np_ndarray_type_get_dtype(obj_type)
             lanes = []
             for k, (lane_walks, count) in enumerate(zip(walks, counts, strict=True)):
                 lane_type = np.ndarray[(count,), np.dtype[dtype]]
-                memtile = Tile(tile_type=AIETileType.MemTile)
+                # The memtile each reader's lane is pinned to, so the fill
+                # writes where the reader sends from.
+                memtile = (
+                    Tile(columns[k], row, tile_type=AIETileType.MemTile)
+                    if columns
+                    else Tile(tile_type=AIETileType.MemTile)
+                )
                 lanes.append(
                     (
                         Flow(Tile(tile_type=AIETileType.ShimNOCTile), memtile),

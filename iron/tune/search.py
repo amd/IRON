@@ -75,6 +75,7 @@ from ..common.graph.record import (
     NotLegalAtCapacity,
     Recording,
     kept_on_chip,
+    pinned,
     rows_apart,
 )
 from ..common.graph.sdf import Derivation
@@ -2695,6 +2696,7 @@ def fit(
         except NotImplementedError as e:
             waiting.append(str(e))
         readers, writers = recording.users()
+        pins = _resident_pins(recording, profile, device)
         applied: list[Configuration | Region | Member] = []
         together: dict[int, list[tuple[tuple[tuple[int, ...], ...], Entry]]] = {}
         after = [
@@ -2853,6 +2855,7 @@ def fit(
                     device,
                     cores_on_array // model.columns(),
                     placements,
+                    pins,
                 )
                 if isinstance(verdict, Fit):
                     return verdict
@@ -4206,6 +4209,51 @@ def _bds_past(
     return None
 
 
+def _resident_pins(
+    recording: Recording, profile: Profile, device: Device
+) -> dict[str, tuple[int, ...]]:
+    """Return the memtile column each lane of each buffer ``profile``'s configurations keep on chip is pinned to.
+
+    As the build pins them (``Recording.resided``): each read by its configuration's first match, its members' tunables as
+    the configuration gives them (``narrowed``); a buffer whose reader is
+    not kept yet (``kept_on_chip``) is left out, for its configuration's
+    fit to wait on, and lanes no memtile holds pin nothing, for the counts
+    to refuse.
+    """
+    nbytes: dict[str, list[int]] = {}
+    for entry in profile.entries():
+        root = entry.root
+        found = recording.occurrences(entry)
+        if not isinstance(root, Configuration) or not root.resident or not found:
+            continue
+        try:
+            with set_current_device(device):
+                members = narrowed(root, found[0], recording).steps()
+                for s, m in zip(found[0], members, strict=True):
+                    op = recording.steps[s].op
+                    op = (
+                        op._with_tunables(**m.tunables) if m.tunables else op
+                    ).resolved(device)
+                    names = {
+                        b.name: ref.root
+                        for ref, b in zip(recording.steps[s].refs(), op.buffers)
+                        if ref.root in root.resident
+                    }
+                    if not names:
+                        continue
+                    items = {b.name: bfp.itemsize(b.dtype) for b in op.buffers}
+                    for (name, _, each, _), kept in zip(
+                        kept_on_chip(op, names).resident, names.values(), strict=True
+                    ):
+                        nbytes[kept] = [n * items[name] for n in each]
+        except NotImplementedError:
+            continue
+    try:
+        return pinned(nbytes, device)
+    except ValueError:
+        return {}
+
+
 def _configuration_fit(
     configuration: Configuration,
     match: tuple[int, ...],
@@ -4215,6 +4263,7 @@ def _configuration_fit(
     device: Device,
     core_rows: int,
     placements: Sequence[str],
+    pins: Mapping[str, tuple[int, ...]],
 ) -> Fit | list[str]:
     """Return ``configuration``'s refusal at ``match``, its steps in ``recording``, or what is not fitted of it yet.
 
@@ -4236,6 +4285,9 @@ def _configuration_fit(
         device: The device.
         core_rows: The core tiles a column holds.
         placements: The placer's settings a fit may try.
+        pins: The memtile column each lane of each buffer the profile keeps
+            on chip is pinned to, by buffer (``pinned``), its readers placed
+            on them as built.
 
     Returns:
         A ``Fit`` refusing it, or each thing not fitted yet.
@@ -4349,7 +4401,7 @@ def _configuration_fit(
                 continue
             try:
                 with set_current_device(device):
-                    ops[k] = kept_on_chip(ops[k], names)
+                    ops[k] = kept_on_chip(ops[k], names, pins)
             except NotImplementedError as e:
                 unbuilt.append(str(e))
                 break
@@ -4358,7 +4410,7 @@ def _configuration_fit(
         lanes: dict[str, list[int]] = {}
         for op in ops:
             items = {b.name: bfp.itemsize(b.dtype) for b in op.buffers}
-            for name, symbol, counts in op.resident:
+            for name, symbol, counts, _ in op.resident:
                 lanes[symbol] = [n * items[name] for n in counts]
         held = get_target_model(device.resolve()).get_mem_tile_size()
         kept = sum(sum(each) for each in lanes.values())

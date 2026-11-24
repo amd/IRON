@@ -117,9 +117,11 @@ class Operator(jit.Operator, library=True):
             sequence walks the buffer so laid out. Part of its design.
         resident: Each input read from a buffer kept on chip across
             configurations (``Configuration.resident``), with the symbol its
-            lanes' data is kept by and each lane's elements a call: a
-            memtile sends each lane what an earlier configuration left
-            there, which its sequence then does not fill. Part of its design.
+            lanes' data is kept by, each lane's elements a call, and the
+            column of the memtile each lane is pinned to (none: the placer's
+            choice): a memtile sends each lane what an earlier configuration
+            left there, which its sequence then does not fill. Part of its
+            design.
     """
 
     _external: ClassVar[Any] = None
@@ -146,7 +148,7 @@ class Operator(jit.Operator, library=True):
     burst_length: int = 0
     transfer_bytes: int = 0
     relaid: tuple[tuple[str, StateLayout, tuple[int, ...]], ...] = ()
-    resident: tuple[tuple[str, str, tuple[int, ...]], ...] = ()
+    resident: tuple[tuple[str, str, tuple[int, ...], tuple[int, ...]], ...] = ()
     _image: OperatorImage | None = None
 
     def __init_subclass__(cls, image=None, **kwargs) -> None:
