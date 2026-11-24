@@ -24,7 +24,8 @@ def test_a_core_s_inputs_past_its_channels_take_turns_where_the_placer_gives_the
 
     Read two of ``a`` to each ``b``, the core's period is one the placer
     reads, so the two take turns on one channel across their memtiles,
-    which the placer then puts on one tile, and the region fits. Read 2100
+    which the placer then puts on one tile (it groups forwards to memtiles
+    not placed yet as one peer, COMPILER-FAILURES #20), and the region fits. Read 2100
     of ``a`` to each, the period is past what the placer reads
     (``core_turn_savings``), so fit counts three input channels and waits
     there, naming why the placer gives them no turns.
