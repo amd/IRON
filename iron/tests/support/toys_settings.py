@@ -89,6 +89,48 @@ def coded_consumer_recording_with_weight(
     return CodedConsumer(weight).record(x=shape)
 
 
+def kv_rows(positions: int = 8, row: int = 64):
+    """Return a decode step over a persistent ``cache`` of ``positions`` rows: its row written at the call's ``pos``, then the first ``n`` rows read back.
+
+    What a decoder's KV cache does each token: a row at a per-call position,
+    then a read sized per call.
+    """
+    cache = iron.state((positions, row), name="cache")
+
+    class KVRows(iron.Graph):
+        def body(self, x, *, pos: Scratchpad[np.int32], n: Scratchpad[np.int32]):
+            cache[pos] = x
+            return Copy.step(cache[:n])
+
+    return KVRows()
+
+
+def _reversed(source: np.ndarray, target: np.ndarray) -> None:
+    """Copy ``source``'s rows into ``target`` last first: a host step (``iron.on_host``)."""
+    target[...] = source[::-1]
+
+
+def mirrored_cache(positions: int = 4, row: int = 64):
+    """Return a graph whose host step copies a persistent ``cache``'s rows into a persistent ``mirror`` last first, then adds the two.
+
+    A step writes ``cache`` (``x`` into it), the host reads it and writes
+    ``mirror``, which no step writes, and a step reads both whole.
+    """
+    size = positions * row
+    cache = iron.state((positions, row), name="cache")
+    mirror = iron.state((positions, row), name="mirror")
+
+    class Mirrored(iron.Graph):
+        def body(self, x):
+            ElementwiseAdd.step(x, x, cache.reshape(size), tile_size=row)
+            iron.on_host(_reversed, cache, writes=(mirror,))
+            return ElementwiseAdd.step(
+                cache.reshape(size), mirror.reshape(size), tile_size=row
+            )
+
+    return Mirrored()
+
+
 class BoundRows(iron.Graph):
     """An add over the first ``n`` rows of 256 of ``x`` and ``b``: one per-call value bounding one extent, taking a few values (0 to the rows given)."""
 

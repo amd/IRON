@@ -1217,8 +1217,8 @@ def _chosen(calls: Sequence[Timed], profile: Profile, device: Device) -> Iterato
     range over it; and at compile time where it takes at most
     COMPILE_VALUES values, with a design per value (its variants: the steps
     whose design a value changes, each at that value's capacity). And each
-    persistent buffer every step walks whole and no host step touches, laid
-    out each other way that reorders it (``LayOutState``): positions then
+    persistent buffer laid out each other way that reorders it, where every
+    step's walk of it builds (``Recording.laid``) (``LayOutState``): positions then
     elements, or elements then positions, untiled or its inner axis cut in
     runs of each object size a step reading or writing it moves, where they
     divide it, and the runs it keeps in order are whole 4-byte words.
@@ -1526,16 +1526,6 @@ def _chosen(calls: Sequence[Timed], profile: Profile, device: Device) -> Iterato
             touching = sorted(
                 {*readers.get(h.name, []), *writers.get(h.name, [])} - {-1}
             )
-            refs = [
-                ref for s in touching for ref in steps[s].refs() if ref.root == h.name
-            ]
-            # Each step walks it whole, and no host step: what builds.
-            if any(ref.start or ref.nbytes is not None for ref in refs) or any(
-                g.name == h.name
-                for host in recording.host
-                for g in (*host.reads, *host.writes)
-            ):
-                continue
             with set_current_device(device):
                 tokens = {
                     math.prod(operand.obj_shape)
@@ -1559,6 +1549,11 @@ def _chosen(calls: Sequence[Timed], profile: Profile, device: Device) -> Iterato
                         or ("layout", layout) in offered
                     ):
                         continue
+                    try:
+                        with set_current_device(device):
+                            recording.laid([layout])
+                    except NotImplementedError:
+                        continue  # a step walks it as it does not build yet
                     offered.append(("layout", layout))
                     yield LayOutState(layout, frozenset(touching))
 
@@ -1789,28 +1784,11 @@ def fit(
                 f"is a pattern",
             )
         for timed in calls:
-            recording = timed.recording
-            part = [
-                type(step.op).__name__
-                for step in recording.steps
-                for ref in step.refs()
-                if ref.root == layout.buffer and (ref.start or ref.nbytes is not None)
-            ]
-            hosted = [
-                h.name
-                for host in recording.host
-                for h in (*host.reads, *host.writes)
-                if h.name == layout.buffer
-            ]
-            if part or hosted:
-                waiting.append(
-                    f"building {layout} is not built yet: "
-                    + (
-                        f"{part[0]} walks part of {layout.buffer!r}"
-                        if part
-                        else f"a host step reads or writes {layout.buffer!r}"
-                    )
-                )
+            try:
+                with set_current_device(device):
+                    timed.recording.laid([layout])
+            except NotImplementedError as e:
+                waiting.append(str(e))
     images = 0
     versions: set[Version] = set()
     ranged: list[tuple[Timed, Variants]] = []

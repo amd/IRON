@@ -9,14 +9,21 @@ import numpy as np
 import pytest
 from aie.helpers.taplib import TensorAccessPattern
 
+import iron
+from iron import Scratchpad
 from iron.common.declare import Profile
 from iron.common.declare.composition import Refinement, StateLayout
 from iron.common.design.runtime import laid_out
 from iron.common.graph.compiled import unbuilt_image
 from iron.common.image.compose import Composition
 from iron.common.image.packaging import Plan
+from iron.operators.copy import Copy
 from iron.tests.support.tools import DEVICES
-from iron.tests.support.toys_settings import shared_kv_state
+from iron.tests.support.toys_settings import (
+    kv_rows,
+    mirrored_cache,
+    shared_kv_state,
+)
 from iron.tests.support.tuning import unbuilt
 from iron.tune.autotune import Timed
 from iron.tune.fusions import Applied
@@ -172,6 +179,75 @@ def test_each_step_walks_the_state_as_laid_out(device):
         moved = [(o, p) for (_, o), (_, p) in zip(plain, walked) if o != p]
         assert moved
         assert all(p == place[o] for o, p in moved)
+
+
+@pytest.mark.parametrize("device", _LAYOUT_RUNS, indirect=True)
+@pytest.mark.supported_devices("npu1", "npu2")
+def test_a_row_written_at_a_per_call_position_holds_laid_out(device):
+    """A decode step's row written at the call's position into a cache laid out in runs of 32, then read back sized per call: bit-identical.
+
+    Against the cache as recorded, at the first position, a middle one and
+    the last.
+    """
+    graph = kv_rows()
+    recording = graph.record(x=(64,))
+    tuned = Profile()
+    tuned.add_state_layout(
+        StateLayout(buffer="cache", order=("position", "element"), tile=(32,))
+    )
+    for pos in (0, 3, 7):
+        call = Timed(recording, values={"pos": pos, "n": pos + 1})
+        result = check(tuned, Profile(), [call], device, refinement=Refinement.EXACT)
+        assert result.ok, f"pos = {pos}: {result.why}"
+
+
+@pytest.mark.parametrize("device", _LAYOUT_RUNS, indirect=True)
+@pytest.mark.supported_devices("npu1", "npu2")
+def test_a_host_step_reads_and_writes_states_laid_out(device):
+    """A host step reversing a cache's rows into a mirror, both laid out in runs of 32, sees them as recorded: bit-identical to the states as recorded.
+
+    Reversed as laid out in memory, the rows would not match.
+    """
+    recording = mirrored_cache().record(x=(256,))
+    tuned = Profile()
+    for name in ("cache", "mirror"):
+        tuned.add_state_layout(
+            StateLayout(buffer=name, order=("position", "element"), tile=(32,))
+        )
+    result = check(
+        tuned, Profile(), [Timed(recording)], device, refinement=Refinement.EXACT
+    )
+    assert result.ok, result.why
+
+
+def test_a_row_placed_per_call_moves_by_whole_positions_so_laid_out(device):
+    """The word placing a row per call is rescaled to the layout (``pos * 32`` for runs of 32), and the read sized per call keeps whole positions outermost."""
+    recording = kv_rows().record(x=(64,))
+    tuned = Profile()
+    tuned.add_state_layout(
+        StateLayout(buffer="cache", order=("position", "element"), tile=(32,))
+    )
+    applied = Applied.of(Timed(recording, values={"pos": 3, "n": 4}), tuned, device)
+    (offset,) = [b for b in applied.recording.bindings if b.member.name == "out_offset"]
+    assert (offset.expression.scale, offset.expression.bias) == (32, 0)
+
+
+def test_a_place_moved_within_a_position_waits(device):
+    """A row written at an element offset the call moves (not whole positions) of a cache laid out in runs of 32 waits, naming why."""
+    cache = iron.state((8, 64), name="cache")
+
+    class Within(iron.Graph):
+        def body(self, x, *, at: Scratchpad[np.int32]):
+            cache.reshape(512)[at : at + 32] = x
+            return Copy.step(cache.reshape(512))
+
+    recording = Within().record(x=(32,))
+    profile = Profile()
+    profile.add_state_layout(
+        StateLayout(buffer="cache", order=("position", "element"), tile=(32,))
+    )
+    with pytest.raises(NotImplementedError, match="whole positions"):
+        fit(profile, [Timed(recording, values={"at": 32})], device)
 
 
 def test_a_layout_of_runs_short_of_a_word_is_refused(device):

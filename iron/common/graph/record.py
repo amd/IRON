@@ -1213,6 +1213,119 @@ class Recording:
                 chosen.add(root.cls, **root.dims, **root.tunables)
         return recording, chosen
 
+    def laid(self, layouts: Sequence[StateLayout]) -> Recording:
+        """Return this recording with each of its states ``layouts`` reorders laid out so.
+
+        Every step walking it walks it so laid out (``Operator.relaid``), the
+        host's reads and writes going through it (``laid_out``).
+
+        A step may walk the state at a place a per-call value moves
+        (``accept_views``' offsets: a row written at a call's position): the
+        layout must move each position as a whole, by one stride, and the
+        place by whole positions, which the word the host writes per call is
+        then rescaled to. Run under the device the steps resolve for.
+
+        Raises:
+            NotImplementedError: A step walks part of a state so laid out
+                fixed at a place other than its start, or at a per-call place
+                the layout does not move by whole positions.
+        """
+        shapes = {h.name: h.shape for _, h in self.states.values()}
+        laid = {
+            layout.buffer: layout
+            for layout in layouts
+            if layout.buffer in shapes and not layout.kept(shapes[layout.buffer])
+        }
+        if not laid:
+            return self
+        steps = list(self.steps)
+        replaced: dict[int, Operator] = {}
+        moved: dict[int, dict[str, Affine]] = {}
+        for i, step in enumerate(self.steps):
+            op = step.op
+            touching = [
+                (ref, b) for ref, b in zip(step.refs(), op.buffers) if ref.root in laid
+            ]
+            if not touching:
+                continue
+            part = [
+                b.name for ref, b in touching if ref.start or ref.nbytes is not None
+            ]
+            if part:
+                raise NotImplementedError(
+                    f"{self.name}: {type(op).__name__}.{part[0]} walks a fixed part "
+                    f"of a state laid out otherwise, which is not built yet"
+                )
+            if id(op) not in replaced:
+                offsets = {
+                    b.name: member
+                    for b, (_, member) in zip(op.buffers, type(op).accept_views)
+                }
+                rescaled = dict(op.bound_values)
+                for ref, b in touching:
+                    member = offsets.get(b.name)
+                    e = rescaled.get(member or "")
+                    if member is None or e is None:
+                        continue
+                    shape = shapes[ref.root]
+                    positions = shape[0] if len(shape) > 1 else 1
+                    elements = math.prod(shape) // positions
+                    place = np.empty(math.prod(shape), dtype=np.int64)
+                    place[laid[ref.root].arrangement(shape)] = np.arange(place.size)
+                    grid = place.reshape(positions, elements)
+                    stride = int(grid[1, 0] - grid[0, 0]) if positions > 1 else 0
+                    scale, bias = e.scale * e.mul, e.bias * e.mul + e.add + e.post
+                    if (
+                        not e.linear
+                        or scale % elements
+                        or bias % elements
+                        or not (
+                            grid == grid[:1] + stride * np.arange(positions)[:, None]
+                        ).all()
+                    ):
+                        raise NotImplementedError(
+                            f"{self.name}: {type(op).__name__}.{b.name} walks "
+                            f"{laid[ref.root]} at a place {e.value.name} moves other "
+                            f"than by whole positions one stride apart, which is not "
+                            f"built yet"
+                        )
+                    rescaled[member] = Affine(
+                        e.value,
+                        scale // elements * stride,
+                        bias // elements * stride,
+                    )
+                moved[id(op)] = {
+                    n: a
+                    for n, a in rescaled.items()
+                    if a is not None and a is not op.bound_values[n]
+                }
+                replaced[id(op)] = op.replace(
+                    bound_values=rescaled,
+                    relaid=tuple(
+                        (b.name, laid[ref.root], shapes[ref.root])
+                        for ref, b in touching
+                    ),
+                ).resolved()
+            steps[i] = dataclasses.replace(step, op=replaced[id(op)])
+        bindings = []
+        for b in self.bindings:
+            new = replaced.get(id(b.op))
+            if new is None:
+                bindings.append(b)
+                continue
+            expression = moved[id(b.op)].get(b.member.name, b.expression)
+            bindings.append(
+                dataclasses.replace(
+                    b, op=new, member=new.value(b.member.name), expression=expression
+                )
+            )
+        return dataclasses.replace(
+            self,
+            steps=steps,
+            bindings=bindings,
+            laid_out={root: (layout, shapes[root]) for root, layout in laid.items()},
+        )
+
     def fixed(self, values: Mapping[str, int]) -> Recording:
         """Return this recording with each per-call value in ``values`` fixed at its number: each extent it bounds taken whole, reading no word for it.
 

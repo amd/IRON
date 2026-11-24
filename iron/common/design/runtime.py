@@ -411,15 +411,21 @@ class OperatorRuntime(Runtime):
         tap = buffer.tap if tap is None else tap
         laid = {name: (layout, shape) for name, layout, shape in self.op.relaid}
         if buffer.name in laid:
-            if (offset_parameter, length_parameter, repeat_parameter) != (None,) * 3:
-                raise NotImplementedError(
-                    f"{type(self.op).__name__}.{buffer.name}: a walk of a state laid "
-                    f"out otherwise, placed or sized per call, is not built yet"
-                )
+            # Placed per call, the word the host writes is the place so laid out
+            # (``Recording.laid``); sized per call, the walk's outermost units
+            # stay outermost, which the length search below holds it to.
             layout, shape = laid[buffer.name]
             place = np.empty(prod(shape), dtype=np.int64)
             place[layout.arrangement(shape)] = np.arange(prod(shape))
             tap = laid_out(tap, place, buffer.nbytes // buffer.elements)
+            if repeat_parameter is not None or (
+                offset_parameter is not None and tap.offset
+            ):
+                raise NotImplementedError(
+                    f"{type(self.op).__name__}.{buffer.name}: a walk of a state laid "
+                    f"out otherwise, repeated per call or placed per call from other "
+                    f"than its start, is not built yet"
+                )
         handle = operand.handles[lane]
         pinned = isinstance(handle, DmaEndpoint)
         symbol = f"{operand.name}_{lane}"
@@ -472,6 +478,12 @@ class OperatorRuntime(Runtime):
             ):
                 # One linear run, whose length counts its elements: units of them.
                 dim, scale = 3, length_unit
+            if dim is None and buffer.name in laid:
+                raise NotImplementedError(
+                    f"{type(self.op).__name__}.{buffer.name}: {tap}, a walk of a "
+                    f"state laid out otherwise, sized per call in {length_unit}-"
+                    f"element units, keeps no dimension of them outermost"
+                )
             if dim is None:
                 raise ValueError(
                     f"{type(self.op).__name__}.{buffer.name}: {tap} has no "

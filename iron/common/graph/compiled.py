@@ -891,58 +891,10 @@ def apply_profile(
             steps[s] = dataclasses.replace(steps[s], op=op)
         recording = dataclasses.replace(recording, steps=steps)
         recording.rebind(rebuilt)
-    # Each state laid out other than as recorded: each step reading or
-    # writing it walks it so (``Operator.relaid``), and the host's reads and
-    # writes of it go through it (``Recording.laid_out``).
-    shapes = {h.name: h.shape for _, h in recording.states.values()}
-    laid = {
-        layout.buffer: layout
-        for layout in profile.state_layouts()
-        if layout.buffer in shapes and not layout.kept(shapes[layout.buffer])
-    }
-    if laid:
-        hosted = [
-            h.name
-            for host in recording.host
-            for h in (*host.reads, *host.writes)
-            if h.name in laid
-        ]
-        if hosted:
-            raise NotImplementedError(
-                f"{recording.name}: a host step reading or writing {hosted[0]!r}, "
-                f"laid out otherwise, is not built yet"
-            )
-        steps = list(recording.steps)
-        rebuilt = {}
-        for i, step in enumerate(recording.steps):
-            touching = [
-                (ref, b)
-                for ref, b in zip(step.refs(), step.op.buffers)
-                if ref.root in laid
-            ]
-            if not touching:
-                continue
-            part = [
-                b.name for ref, b in touching if ref.start or ref.nbytes is not None
-            ]
-            if part:
-                raise NotImplementedError(
-                    f"{recording.name}: {type(step.op).__name__}.{part[0]} walks part "
-                    f"of a state laid out otherwise, which is not built yet"
-                )
-            op = step.op.replace(
-                relaid=tuple(
-                    (b.name, laid[ref.root], shapes[ref.root]) for ref, b in touching
-                )
-            ).resolved(dev)
-            rebuilt.setdefault(id(step.op), []).append(op)
-            steps[i] = dataclasses.replace(step, op=op)
-        recording = dataclasses.replace(
-            recording,
-            steps=steps,
-            laid_out={root: (layout, shapes[root]) for root, layout in laid.items()},
-        )
-        recording.rebind(rebuilt)
+    # Each state laid out other than as recorded: each step walking it walks
+    # it so, the host's reads and writes going through it.
+    with aie_utils.set_current_device(dev):
+        recording = recording.laid(profile.state_layouts())
     taken = {s for f in regions for s in f.steps}
     fused = regions + tuple(
         f for f in graph_fusions(recording, profile) if not taken & set(f.steps)
@@ -1228,22 +1180,54 @@ class CompiledGraph:
         return _results(outputs, self._next_values(values))
 
     def _host(self, steps: list[HostStep], values: Mapping[str, int]) -> None:
-        """Run ``steps`` on the device's buffers, then push what they wrote."""
+        """Run ``steps`` on the device's buffers, then push what they wrote.
+
+        A state laid out otherwise (``Recording.laid_out``) is read as
+        recorded and written back through its layout.
+        """
         for s in steps:
             reads = []
             for h in s.reads:
-                whole = self._storage(h).numpy()[: h.elements].reshape(h.shape)
+                laid = self.recording.laid_out.get(h.name)
+                if laid is None:
+                    whole = self._storage(h).numpy()[: h.elements].reshape(h.shape)
+                else:
+                    whole = self._as_recorded(h, laid)
                 reads.append(whole[h.valid_index(values)])
             with contextlib.ExitStack() as borrowed:
                 writes = [
-                    borrowed.enter_context(self._storage(h).overwrite())[
-                        : h.elements
-                    ].reshape(h.shape)
+                    (
+                        borrowed.enter_context(self._storage(h).overwrite())[
+                            : h.elements
+                        ].reshape(h.shape)
+                        if h.name not in self.recording.laid_out
+                        else self._as_recorded(h, self.recording.laid_out[h.name])
+                    )
                     for h in s.writes
                 ]
                 s.fn(*reads, *writes)
-            for h in s.writes:
+            for h, written in zip(s.writes, writes):
+                laid = self.recording.laid_out.get(h.name)
+                if laid is not None:
+                    layout, shape = laid
+                    storage = self.callable.get_storage(h.name)
+                    held = storage.numpy_view()[: int(np.prod(shape))]
+                    start = h.ref().start // bfp.itemsize(h.dtype)
+                    place = np.empty(held.size, dtype=np.int64)
+                    place[layout.arrangement(shape)] = np.arange(held.size)
+                    held[place[start : start + h.elements]] = written.reshape(-1)
+                    storage.to("npu")
+                    continue
                 self._storage(h).to("npu")
+
+    def _as_recorded(self, h: Handle, laid: tuple) -> np.ndarray:
+        """Return the part ``h`` of a state laid out otherwise, as recorded: a copy."""
+        layout, shape = laid
+        held = self.callable.get_storage(h.name).numpy()[: int(np.prod(shape))]
+        whole = np.empty_like(held)
+        whole[layout.arrangement(shape)] = held
+        start = h.ref().start // bfp.itemsize(h.dtype)
+        return whole[start : start + h.elements].reshape(h.shape)
 
     def returned(self, run: FullELFRun | None = None) -> dict[str, np.ndarray]:
         """Return a copy of each output the last call returned, by name, from ``run``'s own buffers where it holds them."""
