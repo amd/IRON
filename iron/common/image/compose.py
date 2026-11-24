@@ -1593,7 +1593,14 @@ class Composition:
         # writes each lane's memtile, as the reader's own sequence would send
         # it, before a command's first step reading it.
         kept: dict[
-            str, tuple[Any, list[list[TensorAccessPattern]], Any, tuple[int, ...]]
+            str,
+            tuple[
+                Any,
+                list[list[TensorAccessPattern]],
+                Any,
+                tuple[int, ...],
+                tuple[int, ...],
+            ],
         ] = {}
         reads: dict[str, list[tuple[str, int]]] = {}
         for symbol, (members, _) in self.fusions.items():
