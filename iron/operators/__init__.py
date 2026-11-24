@@ -6,6 +6,7 @@
 from . import flm
 from .axpy import AXPY
 from .clamp import Clamp
+from .convert import Convert
 from .copy import Copy, Gather, GatherWords
 from .decode import Decode
 from .depthwise_conv1d import DepthwiseConv1d
@@ -35,6 +36,7 @@ from .tanh import Tanh
 __all__ = [
     "AXPY",
     "Clamp",
+    "Convert",
     "Copy",
     "Decode",
     "DepthwiseConv1d",

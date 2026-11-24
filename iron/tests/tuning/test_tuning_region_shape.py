@@ -5,25 +5,50 @@
 
 from __future__ import annotations
 
+import dataclasses
+
 import numpy as np
 import pytest
 
+import iron
 from iron.common.declare.composition import (
+    Edge,
     Entry,
+    Hold,
+    Inflow,
     Member,
     Refinement,
     Region,
+    RuntimePlan,
     Schedule,
 )
 from iron.common.declare.profile import Profile
-from iron.operators import GEMV, ElementwiseAdd
-from iron.operators.copy import Copy
+from iron.common.elementwise import FinishStep
+from iron.common.graph.compiled import apply_profile
+from iron.common.graph.fusion import composed
+from iron.common.graph.record import HostStep, Recording
+from iron.common.image.link import FullELF
+from iron.common.image.sequence import Image
+from iron.common.image.step import BufferRef, SequenceStep
+from iron.operators import GEMV, ElementwiseAdd, ReLU, SiLU, Tanh
+from iron.tests.support import sequences, toys_dataflow, toys_settings
 from iron.tests.support import toys_composition as toys
 from iron.tests.support.llama_model import small
 from iron.tests.support.toys_edges import member
 from iron.tests.support.tuning import unbuilt
 from iron.tune.autotune import Timed
-from iron.tune.search import candidates, check, fit, measure, search
+from iron.tune.fusions import drawn_inputs
+from iron.tune.search import (
+    AddEntry,
+    HoldEdge,
+    PlanRegion,
+    ScheduleVersion,
+    candidates,
+    check,
+    fit,
+    measure,
+    search,
+)
 
 pytestmark = pytest.mark.usefixtures("device")
 
@@ -57,7 +82,6 @@ def test_a_convex_non_contiguous_set_round_trips_reordered(tmp_path, device):
     )
 
 
-@unbuilt
 def test_recomputation_round_trips_in_a_schedule(tmp_path, device):
     """A schedule running a step again inside a later part round-trips and is proposed."""
     recording = toys.qkv_among_rope_recording("qkv_recompute")
@@ -77,25 +101,25 @@ def test_recomputation_round_trips_in_a_schedule(tmp_path, device):
     )
 
 
-@unbuilt
 @pytest.mark.parametrize(
     "parts, refinement, recording",
     [
         (
             (
-                Member(GEMV, dict(M=M, K=M), part=("M", 0, M // 2)),
-                Member(GEMV, dict(M=M, K=M), part=("M", M // 2, M)),
+                dataclasses.replace(member(GEMV(M=M, K=M)), part=("M", 0, M // 2)),
+                dataclasses.replace(member(GEMV(M=M, K=M)), part=("M", M // 2, M)),
             ),
             Refinement.EXACT,
             toys.independent_regions_recording("fission_rows"),
         ),
         (
             (
-                Member(GEMV, dict(M=M, K=M), part=("K", 0, M // 2)),
-                Member(GEMV, dict(M=M, K=M), part=("K", M // 2, M)),
+                dataclasses.replace(member(GEMV(M=M, K=M)), part=("K", 0, M // 2)),
+                dataclasses.replace(member(GEMV(M=M, K=M)), part=("K", M // 2, M)),
             ),
             Refinement.NO_WORSE,
-            toys.gemv_fan_in_recording("fission_reduction", M, M, 2),
+            # Partials over K = 2M: each a GEMV over K = M, split in two.
+            toys.gemv_fan_in_recording("fission_reduction", M, M * 2, 2),
         ),
     ],
     ids=["independent_rows", "reduction"],
@@ -110,17 +134,16 @@ def test_fission_round_trips_as_an_entry(
     profile.save(tmp_path / "profile.json")
     calls = [Timed(recording)]
     assert any(
-        entry in edit.apply(Profile()).entries()
+        entry in edit.apply(Profile()).entries() and edit.refinement is refinement
         for edit in candidates(calls, Profile(), device)
     )
 
 
-@unbuilt
 def test_a_partial_order_of_independent_regions_round_trips(tmp_path, device):
     region = Region(
         parts=(
-            Region(parts=(Member(GEMV, dict(M=M, K=M)),)),
-            Region(parts=(Member(GEMV, dict(M=M, K=M)),)),
+            Region(parts=(member(GEMV(M=M, K=M)),)),
+            Region(parts=(member(GEMV(M=M, K=M)),)),
         ),
         edges=(),
     )
@@ -173,7 +196,351 @@ def test_a_reordered_region_is_bit_identical_to_the_recorded_order(device):
     assert result.ok, result.why
 
 
-@unbuilt
+@pytest.mark.supported_devices("npu1", "npu2")
+def test_qkv_reading_x_once_is_bit_identical(device):
+    """``{Q, K, V}`` run at once reading ``x`` once, its stream fed on chip to each (inflows): bit-identical to the recorded order.
+
+    The fused dispatch takes ``x`` once: one host fill.
+    """
+    recording = toys.qkv_among_rope_recording("qkv_read_once")
+    region = dataclasses.replace(
+        _qkv_region(), inflows=tuple(Inflow("x", k, "B") for k in range(3))
+    )
+    profile, base = Profile(), Profile()
+    profile.add_entry(Entry(root=region))
+    ordered = recording.ordered(profile)
+    _, (fusion,) = composed(ordered, profile)
+    refs = fusion.host_refs([SequenceStep(s.op, s.refs()) for s in ordered.steps])
+    assert [ref.root for ref in refs].count("x") == 1
+    result = check(profile, base, [Timed(recording)], device, Refinement.EXACT)
+    assert result.ok, result.why
+
+
+@pytest.mark.supported_devices("npu1", "npu2")
+def test_an_inflow_s_source_sent_as_packets_feeds_its_readers_too(device):
+    """``{Q, K, V}`` reading ``x`` once, the host fills sent as packet flows: bit-identical to the steps apart.
+
+    ``x``'s packet flow into Q's cores is the stream K's and V's read too:
+    one packet flow, three consumers (``Fusion.packets``, ``Fusion.inflows``).
+    """
+    recording = toys.qkv_among_rope_recording("qkv_packets")
+    region = dataclasses.replace(
+        _qkv_region(), inflows=tuple(Inflow("x", k, "B") for k in range(3))
+    )
+    profile = Profile()
+    profile.add_entry(Entry(root=region))
+    built, (fusion,), _ = apply_profile(recording.ordered(profile), profile, device)
+    inputs = drawn_inputs(built, 0)
+    outputs = []
+    for fusions in ((dataclasses.replace(fusion, packets=True),), ()):
+        image = Image(built, FullELF(), fusions=fusions)
+        image.compile()
+        run = image.get_callable()
+        for h, x in zip(built.inputs, inputs, strict=True):
+            run.get_buffer(BufferRef(h.name)).numpy_view()[:] = x.reshape(-1)
+        run()
+        outputs.append(
+            [run.get_buffer(BufferRef(h.name)).numpy().copy() for h in built.outputs]
+        )
+    for fused, apart in zip(*outputs, strict=True):
+        assert np.array_equal(fused.view(np.uint8), apart.view(np.uint8))
+
+
+def test_an_inflow_read_in_two_phases_is_proposed(device):
+    """The window over ``x``'s four readers, its inflows reading ``x`` once, is proposed; with one edge held a phase later, so is the other."""
+    region, recording = toys.split_phase_readers("split_phases_proposed")
+    assert any(
+        isinstance(edit, AddEntry) and edit.entry == Entry(region)
+        for edit in candidates([Timed(recording)], Profile(), device)
+    )
+    start = Profile()
+    start.add_entry(Entry(region.held(0, Hold.LATER_PHASE)))
+    assert any(
+        isinstance(edit, HoldEdge)
+        and edit.apply(start).entries()
+        == [Entry(region.held(0, Hold.LATER_PHASE).held(1, Hold.LATER_PHASE))]
+        for edit in candidates([Timed(recording)], start, device)
+    )
+
+
+@pytest.mark.parametrize("place", [Hold.LATER_PHASE, Hold.DDR], ids=lambda h: h.value)
+@pytest.mark.supported_devices("npu1", "npu2")
+def test_an_inflow_read_in_two_phases_is_read_once_a_phase(place, device):
+    """``x``'s readers in two phases: each phase's first reader fills ``x`` and feeds the other there, bit-identical.
+
+    A phase's sequence awaits its own fills, so one fill cannot feed a
+    later phase: the dispatch takes ``x`` once a phase.
+    """
+    region, recording = toys.split_phase_readers(f"split_phases_{place.value}")
+    profile = Profile()
+    profile.add_entry(Entry(region.held(0, place).held(1, place)))
+    ordered = recording.ordered(profile)
+    _, (fusion,) = composed(ordered, profile)
+    assert fusion.inflows == ((0, "x", 1, "x", None), (2, "a", 3, "a", None))
+    refs = fusion.host_refs([SequenceStep(s.op, s.refs()) for s in ordered.steps])
+    assert [ref.root for ref in refs].count("x") == 2
+    result = check(profile, Profile(), [Timed(recording)], device, Refinement.EXACT)
+    assert result.ok, result.why
+
+
+@pytest.mark.supported_devices("npu1", "npu2")
+def test_independent_regions_run_at_once_are_bit_identical(device):
+    """Two GEMV -> SiLU windows no path joins, nested in one region and run at once: bit-identical to apart."""
+    recording = toys.independent_regions_recording("at_once")
+    ops = [step.op for step in recording.steps]
+    windows = tuple(
+        Region((member(gemv), member(silu)), (Edge(0, "C", 1, "x"),))
+        for gemv, silu in (ops[:2], ops[2:])
+    )
+    profile, base = Profile(), Profile()
+    profile.add_entry(Entry(root=Region(windows)))
+    result = check(profile, base, [Timed(recording)], device, Refinement.EXACT)
+    assert result.ok, result.why
+
+
+def _two_windows(recording) -> tuple[Region, Region]:
+    """Return the two GEMV -> SiLU windows of ``independent_regions_recording``, each streamed."""
+    ops = [step.op for step in recording.steps]
+    return tuple(
+        Region((member(gemv), member(silu)), (Edge(0, "C", 1, "x"),))
+        for gemv, silu in (ops[:2], ops[2:])
+    )
+
+
+def test_a_nested_region_s_phases_round_trip_and_are_proposed(tmp_path, device):
+    """The first window's edge held a phase later inside the region nesting both round-trips; ``candidates`` proposes the hold of the nested region's edge."""
+    recording = toys.independent_regions_recording("nested_phases")
+    first, second = _two_windows(recording)
+    entry = Entry(Region((first.held(0, Hold.LATER_PHASE), second)))
+    profile = Profile()
+    profile.add_entry(entry)
+    profile.save(tmp_path / "profile.json")
+    assert Profile.load(tmp_path / "profile.json").entries() == [entry]
+    start = Profile()
+    start.add_entry(Entry(Region((first, second))))
+    assert any(
+        isinstance(edit, HoldEdge) and edit.apply(start).entries() == [entry]
+        for edit in candidates([Timed(recording)], start, device)
+    )
+
+
+@pytest.mark.supported_devices("npu1", "npu2")
+def test_a_nested_region_at_its_chosen_phases_is_bit_identical(device):
+    """The first window's SiLU a phase after the rest, its GEMV's output staged: run in phase order, bit-identical to the steps apart."""
+    recording = toys.independent_regions_recording("nested_phases_check")
+    first, second = _two_windows(recording)
+    profile = Profile()
+    profile.add_entry(Entry(Region((first.held(0, Hold.LATER_PHASE), second))))
+    result = check(profile, Profile(), [Timed(recording)], device, Refinement.EXACT)
+    assert result.ok, result.why
+
+
+def test_a_nested_region_s_runtime_plan_round_trips_and_is_proposed(tmp_path, device):
+    """The region nesting both windows, its transfers awaited per channel, round-trips; ``candidates`` proposes the plan of the region nesting them."""
+    recording = toys.independent_regions_recording("nested_plan")
+    windows = _two_windows(recording)
+    entry = Entry(Region(windows, runtime=RuntimePlan(waits="per_channel")))
+    profile = Profile()
+    profile.add_entry(entry)
+    profile.save(tmp_path / "profile.json")
+    assert Profile.load(tmp_path / "profile.json").entries() == [entry]
+    start = Profile()
+    start.add_entry(Entry(Region(windows)))
+    assert any(
+        isinstance(edit, PlanRegion) and edit.apply(start).entries() == [entry]
+        for edit in candidates([Timed(recording)], start, device)
+    )
+
+
+@pytest.mark.supported_devices("npu1", "npu2")
+def test_a_nested_region_s_runtime_plan_is_bit_identical(device):
+    """The first window choosing per-channel awaits, the one region of both runs its plan: bit-identical to the steps apart."""
+    recording = toys.independent_regions_recording("nested_plan_check")
+    first, second = _two_windows(recording)
+    first = dataclasses.replace(first, runtime=RuntimePlan(waits="per_channel"))
+    profile = Profile()
+    profile.add_entry(Entry(Region((first, second))))
+    result = check(profile, Profile(), [Timed(recording)], device, Refinement.EXACT)
+    assert result.ok, result.why
+
+
+def test_nested_regions_choosing_different_runtime_plans_are_refused(device):
+    """Two windows nested in one region, one awaiting per channel and one chaining its descriptors: one region of steps runs one plan."""
+    recording = toys.independent_regions_recording("nested_plans_differ")
+    first, second = _two_windows(recording)
+    profile = Profile()
+    profile.add_entry(
+        Entry(
+            Region(
+                (
+                    dataclasses.replace(
+                        first, runtime=RuntimePlan(waits="per_channel")
+                    ),
+                    dataclasses.replace(second, runtime=RuntimePlan(chained=True)),
+                )
+            )
+        )
+    )
+    verdict = fit(profile, [Timed(recording)], device)
+    assert not verdict.ok and verdict.stage == "analysis"
+    assert "one plan" in (verdict.why or "")
+
+
+@pytest.mark.supported_devices("npu1", "npu2")
+def test_dependent_nested_regions_run_with_a_wait_are_bit_identical(device):
+    """Two windows nested in one region, the second reading the first's output through host memory: bit-identical to apart.
+
+    One fusion of the four steps, the second window's first step waiting on
+    the first window's last.
+    """
+    a, b, c, d = toys.crossed_pairs()
+    recording = toys.dependent_windows_recording("dependent_nested", a, b, c, d)
+    first = Region((member(a), member(b)), (Edge(0, "y", 1, "x"),))
+    second = Region((member(c), member(d)), (Edge(0, "y", 1, "x"),))
+    profile = Profile()
+    profile.add_entry(Entry(Region((first, second))))
+    _, (fusion,) = composed(recording.ordered(profile), profile)
+    assert fusion.steps == (0, 1, 2, 3) and fusion.waits == ((1, 2),)
+    result = check(profile, Profile(), [Timed(recording)], device, Refinement.EXACT)
+    assert result.ok, result.why
+
+
+@pytest.mark.supported_devices("npu1", "npu2")
+def test_interleaved_regions_run_at_once_are_bit_identical(device):
+    """``R1 = {a, d}``, ``R2 = {b, c}``, each a chain, their steps interleaved in recorded order: run at once, bit-identical to apart."""
+    a, b, c, d = toys.crossed_pairs()
+    recording = toys.crossed_pairs_recording("interleaved", a, b, c, d)
+    r1 = Region((member(a), member(d)), (Edge(0, "y", 1, "x"),))
+    r2 = Region((member(b), member(c)), (Edge(0, "y", 1, "x"),))
+    profile, base = Profile(), Profile()
+    profile.add_entry(Entry(root=Region((r1, r2))))
+    result = check(profile, base, [Timed(recording)], device, Refinement.EXACT)
+    assert result.ok, result.why
+
+
+@pytest.mark.supported_devices("npu1", "npu2")
+def test_a_recomputed_step_is_bit_identical(device):
+    """A SiLU two steps read, run again right before each: bit-identical to the recorded order."""
+    recording = toys.shared_read_recording("recompute")
+    profile, base = Profile(), Profile()
+    profile.add_schedule(Schedule(version=recording.version, recompute=(0,)))
+    assert len(recording.ordered(profile).steps) == 4
+    result = check(profile, base, [Timed(recording)], device, Refinement.EXACT)
+    assert result.ok, result.why
+
+
+@pytest.mark.supported_devices("npu1", "npu2")
+def test_a_scheduled_order_of_independent_regions_is_bit_identical(device):
+    """One window entry's two matches, the second's GEMV (part 2) scheduled before the first's (part 0): bit-identical to the recorded order.
+
+    Two GEMV -> SiLU windows no path joins, so either may run first.
+    """
+    recording = toys.independent_regions_recording("order")
+    ops = [step.op for step in recording.steps]
+    gemv, silu = ops[:2]
+    profile, base = Profile(), Profile()
+    profile.add_entry(
+        Entry(Region((member(gemv), member(silu)), (Edge(0, "C", 1, "x"),)))
+    )
+    profile.add_schedule(Schedule(version=recording.version, order=((2, 0),)))
+    ordered = recording.ordered(profile)
+    assert [id(s.op) for s in ordered.steps] == [id(op) for op in ops[2:] + ops[:2]]
+    result = check(profile, base, [Timed(recording)], device, Refinement.EXACT)
+    assert result.ok, result.why
+
+
+@pytest.mark.supported_devices("npu1", "npu2")
+def test_fission_of_independent_rows_is_bit_identical(device):
+    """Each GEMV's rows split in halves run at once, each half its share of A and C in place: bit-identical to the GEMVs whole."""
+    region = Region(
+        tuple(
+            dataclasses.replace(member(GEMV(M=M, K=M)), part=("M", lo, lo + M // 2))
+            for lo in (0, M // 2)
+        )
+    )
+    recording = toys.independent_regions_recording("fission_rows_check")
+    profile, base = Profile(), Profile()
+    profile.add_entry(Entry(root=region))
+    result = check(profile, base, [Timed(recording)], device, Refinement.EXACT)
+    assert result.ok, result.why
+
+
+def test_fission_of_rows_past_a_batch_round_trips_and_is_proposed(tmp_path, device):
+    """A batched GEMV's rows in halves round-trip and are proposed: each half no contiguous run of A or C, each batch's half apart."""
+    recording = toys.batched_gemv_recording("fission_batched")
+    gemv = member(recording.steps[0].op)
+    entry = Entry(
+        Region(
+            tuple(
+                dataclasses.replace(gemv, part=("M", lo, lo + M // 2))
+                for lo in (0, M // 2)
+            )
+        )
+    )
+    profile = Profile()
+    profile.add_entry(entry)
+    profile.save(tmp_path / "profile.json")
+    assert Profile.load(tmp_path / "profile.json").entries() == [entry]
+    assert any(
+        entry in edit.apply(Profile()).entries()
+        for edit in candidates([Timed(recording)], Profile(), device)
+    )
+
+
+@pytest.mark.supported_devices("npu1", "npu2")
+def test_fission_of_rows_past_a_batch_is_bit_identical(device):
+    """A batched GEMV's rows in halves, each half's A gathered and C scattered by a Copy: bit-identical to the GEMV whole."""
+    recording = toys.batched_gemv_recording("fission_batched_check")
+    gemv = member(recording.steps[0].op)
+    profile = Profile()
+    profile.add_entry(
+        Entry(
+            Region(
+                tuple(
+                    dataclasses.replace(gemv, part=("M", lo, lo + M // 2))
+                    for lo in (0, M // 2)
+                )
+            )
+        )
+    )
+    result = check(profile, Profile(), [Timed(recording)], device, Refinement.EXACT)
+    assert result.ok, result.why
+
+
+def _bounded_halves(recording) -> Region:
+    """Return ``BoundedChain``'s add split in halves of its size, each bounded by its share of ``n``."""
+    add = member(recording.steps[0].op)
+    return Region(
+        tuple(dataclasses.replace(add, part=("size", lo, lo + 512)) for lo in (0, 512))
+    )
+
+
+def test_fission_of_a_bounded_step_round_trips_and_is_proposed(tmp_path, device):
+    """An add over the first ``n`` of its elements, in halves, round-trips and is proposed."""
+    recording = toys_dataflow.BoundedChain().record(a=(1024,), b=(1024,), c=(1024,))
+    entry = Entry(_bounded_halves(recording))
+    profile = Profile()
+    profile.add_entry(entry)
+    profile.save(tmp_path / "profile.json")
+    assert Profile.load(tmp_path / "profile.json").entries() == [entry]
+    assert any(
+        entry in edit.apply(Profile()).entries()
+        for edit in candidates([Timed(recording)], Profile(), device)
+    )
+
+
+@pytest.mark.parametrize("n", [700, 300])
+@pytest.mark.supported_devices("npu1", "npu2")
+def test_fission_of_a_bounded_step_is_bit_identical(n, device):
+    """The add's halves each move their share of ``n`` (at 300, the second none): bit-identical to the add whole."""
+    recording = toys_dataflow.BoundedChain().record(a=(1024,), b=(1024,), c=(1024,))
+    profile = Profile()
+    profile.add_entry(Entry(_bounded_halves(recording)))
+    calls = [Timed(recording, values={"n": n})]
+    result = check(profile, Profile(), calls, device, Refinement.EXACT)
+    assert result.ok, result.why
+
+
 @pytest.mark.supported_devices("npu1", "npu2")
 def test_fission_of_a_reduction_is_no_worse(device):
     region = Region(
@@ -239,16 +606,218 @@ def test_two_regions_each_depending_on_the_other_are_refused(device):
     assert "cyclic" in (verdict.why or "")
 
 
-@unbuilt
 @pytest.mark.supported_devices("npu1", "npu2")
 def test_a_cyclic_contraction_is_refused(device):
-    """``R1 = {a, c}``, ``R2 = {b, d}``: each convex alone, their contraction a cycle (``a -> d``, ``b -> c``)."""
-    copy_dims = dict(dtype=np.float32, input_buffer_size=64)
-    r1 = Region(parts=(Member(Copy, copy_dims), Member(Copy, copy_dims)))
-    r2 = Region(parts=(Member(Copy, copy_dims), Member(Copy, copy_dims)))
-    region = Region(parts=(r1, r2))
+    """``R1 = {a, c}``, ``R2 = {b, d}`` nested in one region: each convex alone, their contraction a cycle (``a -> d``, ``b -> c``).
+
+    Each step its own class, so the nested regions name these steps apart.
+    """
+    a, b, c, d = toys.crossed_pairs()
+    recording = toys.crossed_pairs_recording("cyclic", a, b, c, d)
+    r1 = Region(parts=(member(a), member(c)))
+    r2 = Region(parts=(member(b), member(d)))
     profile = Profile()
-    profile.add_entry(Entry(root=region))
-    recording = toys.acyclic_contraction_recording("cyclic")
+    profile.add_entry(Entry(root=Region(parts=(r1, r2))))
     verdict = fit(profile, [Timed(recording)], device)
     assert not verdict.ok and verdict.stage == "analysis"
+    assert "cyclic" in (verdict.why or "")
+
+
+class StagedAfterARead(iron.Graph):
+    """A SiLU of ``staged``, read by a Tanh; the host then stages the input into ``staged``, and a ReLU reads the SiLU's output."""
+
+    def __init__(self):
+        self.staged = iron.state((M,))
+
+    def body(self, x):
+        s = SiLU.step(self.staged, tile_size=32)
+        t = Tanh.step(s, tile_size=32)
+        iron.on_host(self.stage, x, writes=(self.staged,))
+        return t, ReLU.step(s, tile_size=32)
+
+    def stage(self, x, staged):
+        staged[:] = x
+
+
+def test_a_step_run_again_keeps_a_host_step_after_its_reader(device):
+    """The host copies the ReLU's output after it: the SiLU run again before the Tanh and the ReLU, the host step still runs after the ReLU."""
+    recording = toys.SharedReadThenHost().record(x=(M,))
+    again = recording.recomputed([0])
+    assert [type(s.op) for s in again.steps] == [SiLU, Tanh, SiLU, ReLU]
+    assert [h.at for h in again.host] == [4]
+
+
+@pytest.mark.supported_devices("npu1", "npu2")
+def test_a_step_run_again_before_a_host_step_is_bit_identical(device):
+    """The SiLU run again for each reader, the host then copying the ReLU's output into a state: bit-identical, that state too."""
+    recording = toys.SharedReadThenHost().record(x=(M,))
+    profile = Profile()
+    profile.add_schedule(Schedule(version=recording.version, recompute=(0,)))
+    result = check(profile, Profile(), [Timed(recording)], device, Refinement.EXACT)
+    assert result.ok, result.why
+
+
+def test_a_step_reading_what_a_later_host_step_writes_is_not_run_again(device):
+    """The host writes the SiLU's input between its readers: neither run again nor proposed.
+
+    Run again before the ReLU, the SiLU would read what the host wrote.
+    """
+    recording = StagedAfterARead().record(x=(M,))
+    with pytest.raises(ValueError, match="a host step after it writes"):
+        recording.recomputed([0])
+    edits = []
+    with pytest.raises(NotImplementedError, match="does not generate yet"):
+        edits.extend(candidates([Timed(recording)], Profile(), device))
+    assert not any(
+        isinstance(e, ScheduleVersion) and e.field == "recompute" for e in edits
+    )
+
+
+def test_a_schedule_running_a_part_past_a_host_step_is_refused(device):
+    """The second GEMV -> SiLU window scheduled first, a host step between the windows: refused and not proposed.
+
+    No step moves past a host step. With the host step after both windows,
+    the order keeps it there.
+    """
+    recording = toys.independent_regions_recording("past_host")
+    gemv, silu = (step.op for step in recording.steps[:2])
+    window = Entry(Region((member(gemv), member(silu)), (Edge(0, "C", 1, "x"),)))
+    start = Profile()
+    start.add_entry(window)
+    ordered = start.copy()
+    ordered.add_schedule(Schedule(version=recording.version, order=((2, 0),)))
+    after = dataclasses.replace(recording, host=[HostStep(4, print, (), ())])
+    assert [h.at for h in after.ordered(ordered).host] == [4]
+    between = dataclasses.replace(recording, host=[HostStep(2, print, (), ())])
+    with pytest.raises(ValueError, match="past a host step"):
+        between.ordered(ordered)
+    edits = []
+    with pytest.raises(NotImplementedError, match="does not generate yet"):
+        edits.extend(candidates([Timed(between)], start, device))
+    assert not any(isinstance(e, ScheduleVersion) and e.field == "order" for e in edits)
+
+
+def _flat_halves(recording) -> Entry:
+    """Return ``RowsThenHost``'s multiply split in halves of the 512 elements it walks."""
+    mul = member(recording.steps[0].op)
+    return Entry(
+        Region(
+            tuple(
+                dataclasses.replace(mul, part=("size", lo, lo + 256)) for lo in (0, 256)
+            )
+        )
+    )
+
+
+def test_fission_takes_its_share_as_its_operator_walks_it(device):
+    """A multiply handed ``(2, 256)`` walks 512 elements flat: each half takes 256 of them (512 bytes).
+
+    Whatever rows the graph handed it in; the host step after it runs after
+    both halves.
+    """
+    recording = toys.RowsThenHost().record(a=(2, 256), b=(2, 256))
+    profile = Profile()
+    profile.add_entry(_flat_halves(recording))
+    split = recording.fissioned(profile)
+    assert [str(s.slots[0].ref()) for s in split.steps] == ["a[0:512]", "a[512:1024]"]
+    assert [h.at for h in split.host] == [2]
+
+
+@pytest.mark.supported_devices("npu1", "npu2")
+def test_fission_of_a_flat_step_handed_rows_is_bit_identical(device):
+    """The multiply's halves, the host then copying its output into a state: bit-identical, that state too."""
+    recording = toys.RowsThenHost().record(a=(2, 256), b=(2, 256))
+    profile = Profile()
+    profile.add_entry(_flat_halves(recording))
+    result = check(profile, Profile(), [Timed(recording)], device, Refinement.EXACT)
+    assert result.ok, result.why
+
+
+def test_a_part_naming_fewer_bytes_than_its_operator_declares_is_refused(device):
+    """A half of the multiply named with a quarter of ``a``: parts of one buffer are independent only by their bytes, so the image refuses it."""
+    recording = toys.RowsThenHost().record(a=(2, 256), b=(2, 256))
+    profile = Profile()
+    profile.add_entry(_flat_halves(recording))
+    split = recording.fissioned(profile)
+    first = split.steps[0]
+    narrow = first.slots[0][0:128]
+    broken = dataclasses.replace(
+        first, slots=[narrow, *first.slots[1:]], inputs=[narrow, *first.inputs[1:]]
+    )
+    split = dataclasses.replace(split, steps=[broken, *split.steps[1:]])
+    with pytest.raises(ValueError, match="256 bytes; it declares 512"):
+        Image(split, FullELF()).prepare()
+
+
+def _fissions(recording, device) -> list[Entry]:
+    """Return the entries ``candidates`` proposes from an empty profile whose members name a share."""
+    edits = []
+    with pytest.raises(NotImplementedError, match="does not generate yet"):
+        edits.extend(candidates([Timed(recording)], Profile(), device))
+    return [
+        e.entry
+        for e in edits
+        if isinstance(e, AddEntry)
+        and any(isinstance(p, Member) and p.part for p in e.entry.root.parts)
+    ]
+
+
+def _halves(op, dimension: str, extent: int) -> Profile:
+    """Return a profile splitting ``op`` in halves of ``dimension``."""
+    profile = Profile()
+    profile.add_entry(
+        Entry(
+            Region(
+                tuple(
+                    dataclasses.replace(
+                        member(op), part=(dimension, lo, lo + extent // 2)
+                    )
+                    for lo in (0, extent // 2)
+                )
+            )
+        )
+    )
+    return profile
+
+
+def test_fission_refuses_a_sum_of_finished_parts(device):
+    """A GEMV finishing its output with a SiLU: a sum of its halves of ``K``, each finished, is not it finished. Its rows still split."""
+    gemv = GEMV(
+        M=M,
+        K=M,
+        tile_size_input=4,
+        tile_size_output=32,
+        finish=(FinishStep.of(SiLU(size=M, tile_size=32), 0),),
+    )
+    recording = Recording.of_steps(
+        "finished", sequences.steps((gemv, "A", "B", "C")), ["A", "B"], ["C"]
+    )
+    with pytest.raises(ValueError, match="each finished"):
+        recording.fissioned(_halves(gemv, "K", M))
+    assert [
+        [p.part[0] for p in e.root.parts] for e in _fissions(recording, device)
+    ] == [["M", "M"]]
+
+
+def test_fission_refuses_an_output_no_part_takes_a_share_of(device):
+    """A scan's ``y`` leads with its rows, its ``final`` state does not: each half would write all of ``final``, so its rows neither split nor are proposed."""
+    recording = toys.multi_output_recording("scan_rows", rows=2)
+    scan = recording.steps[0].op
+    with pytest.raises(ValueError, match="takes no share of rows"):
+        recording.fissioned(_halves(scan, "rows", 2))
+    assert not any(
+        p.cls is type(scan) for e in _fissions(recording, device) for p in e.root.parts
+    )
+
+
+def test_fission_refuses_a_coded_operand(device):
+    """A ``Decode``'s coded ``A`` holds its rows as bytes, not its elements: its rows neither split nor are proposed."""
+    decode, gemv = toys_settings.coded_consumer(M, M, rows=2)
+    recording = toys_settings.coded_consumer_recording("coded_rows", decode, gemv)
+    with pytest.raises(NotImplementedError, match="coded rows are bytes"):
+        recording.fissioned(_halves(decode, "M", M))
+    assert not any(
+        p.cls is type(decode)
+        for e in _fissions(recording, device)
+        for p in e.root.parts
+    )

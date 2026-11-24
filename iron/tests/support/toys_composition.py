@@ -22,6 +22,7 @@ from iron.common.declare.composition import (
     Configuration,
     Entry,
     Hold,
+    Inflow,
     Member,
     Region,
 )
@@ -45,7 +46,6 @@ from iron.operators import (
     Softmax,
     Tanh,
 )
-from iron.operators.copy import Copy
 from iron.tests.support import fusable, sequences
 from iron.tests.support.toys_edges import member
 
@@ -681,15 +681,6 @@ def qkv_among_rope_recording(name: str, M: int = 64) -> Recording:
     return Recording.of_steps(name, steps, ["Wq", "Wk", "Wv", "x", "angles"], ["out"])
 
 
-def acyclic_contraction_recording(name: str) -> Recording:
-    """Return ``a, b, c, d`` with ``a -> d`` and ``b -> c``: ``R1 = {a, c}``, ``R2 = {b, d}`` are each convex, their contraction a cycle."""
-    a, b, c, d = (Copy(dtype=np.float32, input_buffer_size=64) for _ in range(4))
-    steps = sequences.steps(
-        (a, "x0", "o_a"), (b, "x1", "o_b"), (c, "o_b", "o_c"), (d, "o_a", "o_d")
-    )
-    return Recording.of_steps(name, steps, ["x0", "x1"], ["o_c", "o_d"])
-
-
 def crossed_pairs(M: int = 64) -> tuple[SiLU, Tanh, ReLU, Sigmoid]:
     """Return ``a, b, c, d`` for ``crossed_pairs_recording``, each its own class so a region names them apart."""
     return (
@@ -706,6 +697,90 @@ def crossed_pairs_recording(name: str, a, b, c, d) -> Recording:
         (a, "x0", "o_a"), (b, "x1", "o_b"), (c, "o_b", "o_c"), (d, "o_a", "o_d")
     )
     return Recording.of_steps(name, steps, ["x0", "x1"], ["o_c", "o_d"])
+
+
+def dependent_windows_recording(name: str, a, b, c, d) -> Recording:
+    """Return ``a -> b`` then ``c -> d``, ``c`` reading ``b``'s output: two windows, the second depending on the first through memory."""
+    steps = sequences.steps((a, "x", "s"), (b, "s", "t"), (c, "t", "r"), (d, "r", "o"))
+    return Recording.of_steps(name, steps, ["x"], ["o"])
+
+
+def shared_read_recording(name: str, M: int = 64) -> Recording:
+    """Return a SiLU of the input read by a Tanh and a ReLU: a step two later steps read, which a schedule may run again for each."""
+    silu = SiLU(size=M, tile_size=32)
+    tanh = Tanh(size=M, tile_size=32)
+    relu = ReLU(size=M, tile_size=32)
+    steps = sequences.steps((silu, "x", "s"), (tanh, "s", "t"), (relu, "s", "r"))
+    return Recording.of_steps(name, steps, ["x"], ["t", "r"])
+
+
+class SharedReadThenHost(iron.Graph):
+    """``shared_read_recording``'s steps, then the host copying the ReLU's output into ``copied``: a host step after a step a schedule runs again."""
+
+    def __init__(self, M: int = 64):
+        self.copied = iron.state((M,))
+
+    def body(self, x):
+        s = SiLU.step(x, tile_size=32)
+        t = Tanh.step(s, tile_size=32)
+        r = ReLU.step(s, tile_size=32)
+        iron.on_host(self.copy, r, writes=(self.copied,))
+        return t, r
+
+    def copy(self, r, copied):
+        copied[:] = r
+
+
+class RowsThenHost(iron.Graph):
+    """A multiply handed ``(2, 256)``, then the host copying its output into ``copied``.
+
+    Fission splits it along ``size``, which it walks flat; the host step
+    runs after it.
+    """
+
+    def __init__(self):
+        self.copied = iron.state((2, 256))
+
+    def body(self, a, b):
+        y = ElementwiseMul.step(a, b, tile_size=128, num_aie_columns=1)
+        iron.on_host(self.copy, y, writes=(self.copied,))
+        return y
+
+    def copy(self, y, copied):
+        copied[:] = y
+
+
+def split_phase_readers(name: str, M: int = 64) -> tuple[Region, Recording]:
+    """Return the window over four readers of ``x``, its inflows reading it once, and their recording.
+
+    A SiLU and a Tanh read ``x``, then an add of it and the SiLU's output
+    and a multiply of it and the Tanh's. Its two edges held a phase later
+    (or in host memory), the add and the multiply run a phase after the
+    SiLU and the Tanh.
+    """
+    silu, tanh = SiLU(size=M, tile_size=32), Tanh(size=M, tile_size=32)
+    add, mul = ElementwiseAdd(size=M, tile_size=32), ElementwiseMul(
+        size=M, tile_size=32
+    )
+    steps = sequences.steps(
+        (silu, "x", "s"), (tanh, "x", "t"), (add, "x", "s", "u"), (mul, "x", "t", "v")
+    )
+    region = Region(
+        tuple(member(op) for op in (silu, tanh, add, mul)),
+        (CompositionEdge(0, "y", 2, "b"), CompositionEdge(1, "y", 3, "b")),
+        inflows=tuple(
+            Inflow("x", c, name) for c, name in ((0, "x"), (1, "x"), (2, "a"), (3, "a"))
+        ),
+    )
+    return region, Recording.of_steps(name, steps, ["x"], ["u", "v"])
+
+
+def batched_gemv_recording(name: str, M: int = 64, batches: int = 2) -> Recording:
+    """Return a GEMV over ``batches`` matrices into a SiLU: its rows split in halves are no contiguous run of A or C, each batch's half apart."""
+    gemv = GEMV(M=M, K=M, num_batches=batches, tile_size_input=4, tile_size_output=32)
+    silu = SiLU(size=batches * M, tile_size=32)
+    steps = sequences.steps((gemv, "A", "B", "C"), (silu, "C", "y"))
+    return Recording.of_steps(name, steps, ["A", "B"], ["y"])
 
 
 def independent_regions_recording(name: str, M: int = 64) -> Recording:

@@ -363,9 +363,11 @@ def fused_configuration(
     # A member's buffers on-chip edges carry stay circuits: fed inputs, and
     # outputs read on-chip whose drain the host does not keep. A restage held
     # in L1 joins its pieces out of order over packets instead.
-    on_chip = {(e.consumer, e.input) for e in fusion.edges} | {
-        (p, output) for (p, output) in first_reader if (p, output) not in kept
-    }
+    on_chip = (
+        {(e.consumer, e.input) for e in fusion.edges}
+        | {(p, output) for (p, output) in first_reader if (p, output) not in kept}
+        | {(reader, input) for _, _, reader, input, _ in fusion.inflows}
+    )
     # A stream within one worker group whose producer joins its cores' fifos
     # in a memtile: its consumer's kernel is spliced into those cores.
     joined_in = {
@@ -463,6 +465,12 @@ def fused_configuration(
                     )
                 held.append(e.input)
             fed[e.input] = sliced.get((j, e.input), source)
+        # An inflow's reader reads the stream the host fills its source's input with.
+        for source_step, source_input, reader, input, _ in fusion.inflows:
+            if reader == j:
+                fed[input] = next(
+                    b for b in arrays[source_step].op.buffers if b.name == source_input
+                )
         arrays[j] = BuiltArray(
             design,
             words,
@@ -487,6 +495,11 @@ def fused_configuration(
                 # A DDR edge's reader fills its input from host memory at the
                 # edge's chosen depth.
                 **{name: depth for s, name, depth in fusion.filled if s == j},
+                **{
+                    input: depth
+                    for _, _, reader, input, depth in fusion.inflows
+                    if reader == j and depth is not None
+                },
             },
             packeted=(
                 [
@@ -1067,7 +1080,8 @@ def phases(fusion: Fusion, arrays: Mapping[int, BuiltArray]) -> dict[int, int]:
     several objects, keeps producer and consumer in one phase: where the consumer
     runs later for another input, its producer runs later with it. A member that
     reads what another writes to host memory (``Fusion.waits``) runs a phase or
-    more after it.
+    more after it. An inflow's reader runs in its source's phase, whose fill it
+    takes (``Fusion.inflows``).
 
     Chosen phases (``Fusion.phases``) take the place of these demands' least
     phases where they meet them: a whole object's reader then runs in its
@@ -1081,8 +1095,8 @@ def phases(fusion: Fusion, arrays: Mapping[int, BuiltArray]) -> dict[int, int]:
             phase are not consecutive in ``fusion.steps``, so the phases' sequences
             could not run in step order.
         NotImplementedError: Chosen phases a demand does not meet: a reader
-            before its producer, or a reader of host memory in its writer's
-            phase.
+            before its producer, a reader of host memory in its writer's
+            phase, or an inflow's reader outside its source's.
     """
     # The order BuiltArray binds readers in: by consumer in step order, then edge.
     incoming: dict[int, list[Edge]] = {}
@@ -1110,17 +1124,27 @@ def phases(fusion: Fusion, arrays: Mapping[int, BuiltArray]) -> dict[int, int]:
             (starts if whole else holds if later else joins).append(e)
     if fusion.phases is not None:
         phase = dict(zip(fusion.steps, fusion.phases, strict=True))
-        unmet = [
-            f"{e} runs its consumer in phase {phase[e.consumer]}, before its "
-            f"producer's {phase[e.producer]}"
-            for e in [*starts, *holds, *joins]
-            if phase[e.consumer] < phase[e.producer]
-        ] + [
-            f"step {c} reads in host memory what step {p} writes, in its phase "
-            f"{phase[p]}"
-            for p, c in fusion.waits
-            if phase[c] <= phase[p]
-        ]
+        unmet = (
+            [
+                f"{e} runs its consumer in phase {phase[e.consumer]}, before its "
+                f"producer's {phase[e.producer]}"
+                for e in [*starts, *holds, *joins]
+                if phase[e.consumer] < phase[e.producer]
+            ]
+            + [
+                f"step {c} reads in host memory what step {p} writes, in its phase "
+                f"{phase[p]}"
+                for p, c in fusion.waits
+                if phase[c] <= phase[p]
+            ]
+            + [
+                f"step {reader} reads step {source}'s fill of {input} in phase "
+                f"{phase[reader]}, not its {phase[source]}: a phase awaits its "
+                f"own fills"
+                for source, input, reader, _, _ in fusion.inflows
+                if phase[source] != phase[reader]
+            ]
+        )
         if unmet:
             raise NotImplementedError(
                 f"fusion {fusion.steps} at its chosen phases is not built yet: "
@@ -1137,10 +1161,10 @@ def phases(fusion: Fusion, arrays: Mapping[int, BuiltArray]) -> dict[int, int]:
             phase[consumer] = max(phase[consumer], phase[producer] + 1)
         for e in holds:
             phase[e.consumer] = max(phase[e.consumer], phase[e.producer])
-        for e in joins:
-            phase[e.producer] = phase[e.consumer] = max(
-                phase[e.producer], phase[e.consumer]
-            )
+        for p, c in [(e.producer, e.consumer) for e in joins] + [
+            (source, reader) for source, _, reader, _, _ in fusion.inflows
+        ]:
+            phase[p] = phase[c] = max(phase[p], phase[c])
         if phase == before:
             break
         # Consistent demands need no more phases than members; past that, they cycle.

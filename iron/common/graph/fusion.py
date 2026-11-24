@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import dataclasses
-import itertools
 import math
 from collections.abc import Sequence
 from typing import Any
@@ -223,38 +222,6 @@ def _stream_runs(recording: Recording) -> list[Fusion]:
     return found
 
 
-def memory_waits(
-    recording: Recording, match: Sequence[int], edges: Sequence[Edge]
-) -> tuple[tuple[int, int], ...]:
-    """Each pair of a region's steps that depend through host memory with no edge between them.
-
-    Two steps depend where one writes a host buffer root the other reads or
-    writes too. With no edge of the region joining them, the later in
-    recorded order runs a phase after the earlier (``Fusion.waits``), so a
-    reader sees the write landed and a writer does not overwrite what is
-    still to be read.
-
-    Args:
-        recording: The recording ``match`` is a match in.
-        match: The region's steps, as indices into ``recording.steps``.
-        edges: The region's edges, indexing ``match``.
-
-    Returns:
-        Each such pair ``(earlier, later)``, as indices into ``recording.steps``.
-    """
-    joined = {(match[e.producer], match[e.consumer]) for e in edges}
-    uses = {s: recording.steps[s].roots() for s in match}
-    return tuple(
-        (a, b)
-        for a, b in itertools.combinations(sorted(match), 2)
-        if (a, b) not in joined
-        and (
-            set(uses[a][1]) & {*uses[b][0], *uses[b][1]}
-            or set(uses[b][1]) & set(uses[a][0])
-        )
-    )
-
-
 def _pack_runs(recording: Recording) -> list[Fusion]:
     """Every maximal run of consecutive, pairwise independent steps.
 
@@ -427,29 +394,24 @@ def in_turn(
 
     Raises:
         NotImplementedError: Its parts run at once, it takes a partial
-            width, or a part nests regions, takes inflows or chooses phases.
+            width, or a part takes inflows or chooses phases.
     """
-    parts = [p.parts if isinstance(p, Region) else (p,) for p in configuration.parts]
+    # A part nesting regions is the one region of its steps.
+    flat = [p.flattened() if isinstance(p, Region) else p for p in configuration.parts]
+    parts = [p.parts if isinstance(p, Region) else (p,) for p in flat]
     if (
         configuration.concurrent is not None
         or configuration.columns is not None
         or any(
-            isinstance(p, Region)
-            and (
-                p.inflows
-                or p.phases is not None
-                or not all(isinstance(m, Member) for m in p.parts)
-            )
-            for p in configuration.parts
+            isinstance(p, Region) and (p.inflows or p.phases is not None) for p in flat
         )
     ):
         raise NotImplementedError(
             f"building {configuration} is not built yet: regions among its parts "
-            f"run at once, at a partial width, nested, with inflows or chosen "
-            f"phases"
+            f"run at once, at a partial width, with inflows or chosen phases"
         )
     edges, workers, turns, at = [], [], [], 0
-    for part, members in zip(configuration.parts, parts):
+    for part, members in zip(flat, parts):
         if isinstance(part, Region):
             edges += [
                 dataclasses.replace(
@@ -483,12 +445,17 @@ def composed(
     edge and no two of its steps depend. A DDR edge's consumer reads what its
     producer wrote to host memory a phase or more later (a phased fusion,
     ``Fusion.waits``), and so does the later of two steps that depend
-    through host memory with no edge between them (``memory_waits``). A cascade
+    through host memory with no edge between them (``Recording.memory_waits``). A cascade
     edge carries its producer's output to its consumer's core over the
     cascade (``Operand.cascade_to``). Chosen phases run each step in its in-edges'
     phase (``Fusion.phases``). An edge across calls (``Edge.across_calls``)
     held in DDR is the recording's own carry of the buffer it names, read by
-    the next call from host memory, so it adds nothing to the fusion.
+    the next call from host memory, so it adds nothing to the fusion. A
+    region nesting regions runs as the one region of its steps
+    (``Region.flattened``), in recorded order. An inflow's buffer is read
+    once a phase, by its first reader there, and each other reader in that
+    phase takes that stream on chip (``Region.shared_reads``,
+    ``Fusion.inflows``).
 
     A configuration of steps gives each its member's tunables; which
     designs it loads together is the packing's (``packing.configured``). The
@@ -497,7 +464,8 @@ def composed(
 
     Raises:
         NotImplementedError: What the composer does not build yet: a
-            profile's schedules beyond their packaging, calls a command
+            profile's schedules beyond their order and recomputed steps
+            (``Recording.ordered``), packaging, calls a command
             (``Recording.repeated``), merged calls (``Recording.merged``) and
             commands in flight (the host's, ``CarriedLoop``), variants,
             values bound at compile time (one bound at run time or per range
@@ -510,7 +478,8 @@ def composed(
             declares no column count (``narrowed``), a runtime plan other than one task
             group, chosen phases a fusion's demands do not meet
             (``compose.phases``, at build), or an entry rooted at a step,
-            with nested regions, inflows, shared workers, fission, an edge
+            with shared workers, nested regions choosing
+            phases or a runtime plan (``Region.flattened``), an edge
             across calls held on chip (the carry resident between calls),
             cascades beside staged or DDR edges, matching steps that are not
             consecutive, or
@@ -518,17 +487,20 @@ def composed(
             the region, a DDR edge or the host also read keeps its drain to
             host (a tee, ``Fusion.kept``).
         ValueError: An edge across calls names a buffer the recording does
-            not carry, or one other than its consumer reads.
+            not carry, or one other than its consumer reads, or an inflow is
+            held other than on chip.
     """
     for kind, kept in (
         (
-            "schedules beyond their packaging, calls a command, merged calls "
-            "and commands in flight",
+            "schedules beyond their order, recomputed steps, packaging, calls "
+            "a command, merged calls and commands in flight",
             [
                 s
                 for s in profile.schedules()
                 if dataclasses.replace(
                     s,
+                    order=(),
+                    recompute=(),
                     packaging=None,
                     commands_in_flight=1,
                     calls_per_command=1,
@@ -590,15 +562,10 @@ def composed(
             root, turns = in_turn(root)
         else:
             turns = ()
-        if (
-            not isinstance(root, Region)
-            or not all(isinstance(part, Member) for part in root.parts)
-            or root.inflows
-            or any(m.part is not None for m in root.steps())
-        ):
+        if not isinstance(root, Region):
             raise NotImplementedError(
                 f"building {entry} is not built yet: the composer builds a "
-                f"region of steps with no inflow"
+                f"region of steps"
             )
         # Several calls a command carry from one to the next within it, as one
         # region over the command's calls; one call a command, a carry held
@@ -609,12 +576,18 @@ def composed(
             root, matches = spanned[0], (spanned[1],)
         else:
             matches = recording.occurrences(entry)
-        across = [e for e in root.edges if e.across_calls]
-        within = [e for e in root.edges if not e.across_calls]
+        # Nested regions run at once beside their siblings: one region of
+        # steps, in recorded order at each match.
+        nested = not all(isinstance(part, Member) for part in root.parts)
+        flat = root.flattened()
+        within = [e for e in flat.edges if not e.across_calls]
         kinds = {e.kind for e in within}
-        chosen = root.step_phases()
-        phased = any(e.kind is EdgeKind.DDR for e in within) or chosen is not None
-        plan = root.runtime or RuntimePlan()
+        # An inflow's reader whose lanes differ reads the host's stream restaged.
+        staged = EdgeKind.STAGED in kinds or any(
+            i.kind is EdgeKind.STAGED for i in flat.inflows
+        )
+        phased = any(e.kind is EdgeKind.DDR for e in within) or flat.phases is not None
+        plan = flat.runtime or RuntimePlan()
         # One task group: every task issued at once, then each awaited. In one
         # phase a barrier and per-channel awaits are the same awaits.
         unbuilt = [
@@ -641,7 +614,7 @@ def composed(
                 f"building {entry} is not built yet: a runtime plan with "
                 f"{unbuilt[0]}"
             )
-        if root.workers and kinds - {
+        if flat.workers and kinds - {
             EdgeKind.STREAM,
             EdgeKind.CASCADE,
             EdgeKind.STAGED,
@@ -655,15 +628,33 @@ def composed(
                 f"building {entry} is not built yet: cascades beside staged or "
                 f"DDR edges"
             )
-        on_chip = [e for e in within if e.kind is not EdgeKind.DDR]
-        through_memory = [e for e in within if e.kind is EdgeKind.DDR]
+        read = [
+            i for i in flat.inflows if i.kind not in (EdgeKind.STREAM, EdgeKind.STAGED)
+        ]
+        if read:
+            raise ValueError(
+                f"{read[0]} is held in {read[0].kind.value}: an inflow is read on "
+                f"chip, as a stream or staged; a buffer read in host memory is "
+                f"each reader's own read, no inflow"
+            )
         carried = set(recording.feedback) | {
             h.ref().root for _, h in recording.states.values()
         }
-        given = root.step_tunables()
         for match in matches:
             if taken & set(match):
                 continue
+            region = root.flattened(match) if nested else root
+            match = tuple(sorted(match)) if nested else match
+            across = [e for e in region.edges if e.across_calls]
+            on_chip = [
+                e
+                for e in region.edges
+                if not e.across_calls and e.kind is not EdgeKind.DDR
+            ]
+            through_memory = [
+                e for e in region.edges if not e.across_calls and e.kind is EdgeKind.DDR
+            ]
+            given = region.step_tunables()
             if len(match) > 1 and match != tuple(range(match[0], match[-1] + 1)):
                 raise NotImplementedError(
                     f"building a region of steps {match}, which are not "
@@ -691,27 +682,21 @@ def composed(
                         f"the recording carries, read where it was written"
                     )
             ordered = (
-                *memory_waits(recording, match, root.edges),
+                *recording.memory_waits(match, region.edges),
                 *((match[a], match[b]) for a, b in turns),
             )
             # Chosen phases carry what the region names no edge for: a step
-            # ordered after another runs a phase later, and each edge from it
-            # keeps the gap the region chose.
-            lifted = None if chosen is None else list(chosen)
+            # ordered after another runs a phase later.
             region_step = {s: k for k, s in enumerate(match)}
-            while lifted is not None:
-                before = list(lifted)
-                for a, b in ordered:
-                    first, then = region_step[a], region_step[b]
-                    lifted[then] = max(lifted[then], lifted[first] + 1)
-                for e in within:
-                    gap = chosen[e.consumer] - chosen[e.producer]
-                    if e.producer != e.consumer and gap >= 0:
-                        lifted[e.consumer] = max(
-                            lifted[e.consumer], lifted[e.producer] + gap
-                        )
-                if lifted == before:
-                    break
+            chosen = region.step_phases(
+                (region_step[a], region_step[b]) for a, b in ordered
+            )
+            inflows = tuple(
+                (match[first], into, match[i.consumer], i.input, i.depth)
+                for first, into, i in region.shared_reads(
+                    (match.index(a), match.index(b)) for a, b in ordered
+                )
+            )
             kept: list[tuple[int, str]] = []
             slices: list[tuple[int, str, int]] = []
             sliced: dict[tuple[int, str, bool], list[tuple[Operator, str, int]]] = {}
@@ -748,7 +733,7 @@ def composed(
                 # Steps on one core meet lane by lane, or the consumer runs
                 # spliced into the producer's cores, and a cascade into or out
                 # of such a core runs core to core: the composer's to say.
-                grouped = {s for group in root.workers for s in group}
+                grouped = {s for group in region.workers for s in group}
                 if (read_ref.start, read_ref.nbytes) != (
                     made_ref.start,
                     made_ref.nbytes,
@@ -759,7 +744,8 @@ def composed(
                     # A slice is read off a memtile, or in place on its
                     # producer's core where the two share a worker.
                     held = e.kind is EdgeKind.STREAM and any(
-                        {e.producer, e.consumer} <= set(group) for group in root.workers
+                        {e.producer, e.consumer} <= set(group)
+                        for group in region.workers
                     )
                     if e.kind is not EdgeKind.STAGED and not held:
                         raise NotImplementedError(
@@ -776,7 +762,8 @@ def composed(
                 if (
                     e.kind is EdgeKind.STREAM
                     and any(
-                        {e.producer, e.consumer} <= set(group) for group in root.workers
+                        {e.producer, e.consumer} <= set(group)
+                        for group in region.workers
                     )
                 ) or (
                     e.kind is EdgeKind.CASCADE
@@ -830,13 +817,13 @@ def composed(
                 fused.append(
                     Fusion(
                         (
-                            (
-                                FusionKind.STAGED
-                                if EdgeKind.STAGED in kinds
-                                else FusionKind.STREAM
+                            FusionKind.STAGED
+                            if staged
+                            else (
+                                FusionKind.STREAM
+                                if kinds or ordered
+                                else FusionKind.PACK
                             )
-                            if kinds or ordered
-                            else FusionKind.PACK
                         ),
                         match,
                         tuple(
@@ -863,16 +850,20 @@ def composed(
                             ),
                             *ordered,
                         ),
+                        # A step alone on a worker is a step on its own cores.
                         workers=tuple(
-                            tuple(match[i] for i in group) for group in root.workers
+                            tuple(match[i] for i in group)
+                            for group in region.workers
+                            if len(group) > 1
                         ),
-                        phases=None if lifted is None else tuple(lifted),
+                        phases=chosen,
                         slices=tuple(slices),
                         filled=tuple(
                             (match[e.consumer], e.input, e.depth)
                             for e in through_memory
                             if e.depth is not None
                         ),
+                        inflows=inflows,
                         burst=plan.burst,
                     )
                 )
