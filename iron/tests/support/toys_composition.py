@@ -655,6 +655,38 @@ def gemm_silu_splice(
     return recording, region
 
 
+def gemm_residual_splice(name: str) -> tuple[Recording, Region]:
+    """Return a one-core ``GEMM`` into a residual ``ElementwiseAdd`` spliced into its core, and its region.
+
+    The core reads the GEMM's A and B and the add's residual, each from a
+    memtile: three input ends where a core has two channels, two of them
+    taking turns on one.
+    """
+    gemm = GEMM(
+        M=32,
+        K=64,
+        N=128,
+        tile_m=32,
+        tile_n=32,
+        num_aie_columns=1,
+        b_col_maj=True,
+        precision=Precision.MEDIUM,
+    )
+    add = ElementwiseAdd(size=32 * 128, tile_size=32 * 32)
+    recording = Recording.of_steps(
+        name,
+        sequences.steps((gemm, "A", "B", "c"), (add, "c", "r", "out")),
+        ["A", "B", "r"],
+        ["out"],
+    )
+    region = Region(
+        (member(gemm), member(add)),
+        (CompositionEdge(0, "C", 1, "a"),),
+        workers=((0, 1),),
+    )
+    return recording, region
+
+
 def kept_outputs_on_one_core(
     name: str, size: int, fan_in: bool
 ) -> tuple[Recording, Region]:

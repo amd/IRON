@@ -29,10 +29,10 @@ from typing import Literal, Protocol
 
 import numpy as np
 from aie import ir
-from aie.dialects.aie import WireBundle, get_target_model
+from aie.dialects.aie import ObjectFifoLinkMode, WireBundle, get_target_model
 from aie.helpers.taplib import Affine
 from aie.iron import Worker
-from aie.iron.dataflow.objectfifo import ObjectFifo, ObjectFifoHandle
+from aie.iron.dataflow.objectfifo import ObjectFifo, ObjectFifoHandle, ObjectFifoLink
 from aie.iron.device import Device
 from aie.utils import bfp, set_current_device
 from aie.utils.compile.jit.params import OperatorParam
@@ -3623,19 +3623,23 @@ def _bds_past(
     ``depths``, counted where no core produces that fifo; a stream's
     producer and a cascade's ends are on-chip. Steps sharing a worker run a
     consumer's lane on the producer core its first element pairs it with
-    (``Staging.pairs``), else on a core of its own.
+    (``Staging.pairs``), else on a core of its own; a step spliced into its
+    producer's cores on each of them.
 
     On a core several steps share, the ends summed, each end whose fifo's
     other end is the host or a memtile link takes a channel, as does a
-    reader beside its writer of an output the host keeps too. Past a core
-    tile's channels on a side, the composer shares one among the ends that
-    move the fewest bytes a call, as many as bring it within them: host
-    fills that one core reads, or outputs only the host drains, each a
-    static count a call. A shared end holds a pool of a call's objects (its
-    depth at least) on the core, an object and a buffer descriptor each,
-    and a shared fill as many on a memtile, a descriptor each way; of ends
-    sharing one channel, all but one must hold their calls however built. A
-    lower bound: what the placer adds it counts itself.
+    reader beside its writer of an output the host keeps too. Ends whose one
+    peer is a memtile link (not a time link's several) may take turns on one
+    channel, as the placer credits where the core moves them in a fixed
+    order. Past a core tile's channels on a side, the composer shares one
+    among the ends that move the fewest bytes a call, as many as bring it
+    within them: host fills that one core reads, or outputs only the host
+    drains, each a static count a call. A shared end holds a pool of a
+    call's objects (its depth at least) on the core, an object and a buffer
+    descriptor each, and a shared fill as many on a memtile, a descriptor
+    each way; of ends sharing one channel, all but one must hold their
+    calls however built. A lower bound: what the placer adds it counts
+    itself.
 
     Args:
         derivation: The region's derivation, each step built alone.
@@ -3668,40 +3672,49 @@ def _bds_past(
     ]
     core = {id(w): (s, k) for s, ws in enumerate(workers) for k, w in enumerate(ws)}
     for edge, p, c in sorted(derivation.wired, key=lambda wired: wired[2]):
-        # A spliced step runs on its producer's cores by construction.
         if (
             edge.kind is not EdgeKind.STREAM
             or edge.across_calls
             or edge in derivation.dissolved
-            or edge in derivation.spliced
             or group.get(p, p) != group.get(c, c)
         ):
             continue
-        outs = derivation.lanes[p].get(edge.output, [])
-        ins = derivation.lanes[c].get(edge.input, [])
-        pairs = list(zip(outs, ins))
-        if len(outs) != len(ins):
-            (made,) = [
-                b for b in derivation.recorded[p][0].op.buffers if b.name == edge.output
-            ]
-            (taken,) = [
-                b for b in derivation.recorded[c][0].op.buffers if b.name == edge.input
-            ]
-            try:
-                with set_current_device(derivation.device):
-                    paired = Staging(made, taken).pairs
-            except ValueError:
-                paired = []
-            pairs = [(outs[k], ins[j]) for k, j in paired]
-        for out, inp in pairs:
-            writing = [
-                w for w in workers[p] if any(h.object_fifo is out for h in w.fifos)
-            ]
-            reading = [
-                w for w in workers[c] if any(h.object_fifo is inp for h in w.fifos)
-            ]
-            if writing and reading:
-                core[id(reading[0])] = core[id(writing[0])]
+        # A spliced step runs on its producer's cores by construction.
+        joined = [
+            (writer, stage) for writer, stage, _ in derivation.spliced.get(edge, [])
+        ]
+        if edge not in derivation.spliced:
+            outs = derivation.lanes[p].get(edge.output, [])
+            ins = derivation.lanes[c].get(edge.input, [])
+            pairs = list(zip(outs, ins))
+            if len(outs) != len(ins):
+                (made,) = [
+                    b
+                    for b in derivation.recorded[p][0].op.buffers
+                    if b.name == edge.output
+                ]
+                (taken,) = [
+                    b
+                    for b in derivation.recorded[c][0].op.buffers
+                    if b.name == edge.input
+                ]
+                try:
+                    with set_current_device(derivation.device):
+                        paired = Staging(made, taken).pairs
+                except ValueError:
+                    paired = []
+                pairs = [(outs[k], ins[j]) for k, j in paired]
+            for out, inp in pairs:
+                writing = [
+                    w for w in workers[p] if any(h.object_fifo is out for h in w.fifos)
+                ]
+                reading = [
+                    w for w in workers[c] if any(h.object_fifo is inp for h in w.fifos)
+                ]
+                if writing and reading:
+                    joined.append((writing[0], reading[0]))
+        for writer, reader in joined:
+            core[id(reader)] = core[id(writer)]
     made_on_cores = {
         h.object_fifo
         for ws in workers
@@ -3742,9 +3755,11 @@ def _bds_past(
     steps: dict[tuple[int, int], set[int]] = {}
     # Per core and side, each end taking a channel: its bytes a call, the
     # objects and bytes its pool would hold shared, the descriptors counted
-    # for it already, and why it may not share (None where it may).
+    # for it already, why it may not share (None where it may), and whether
+    # it may take turns.
     ends: dict[
-        tuple[tuple[int, int], str], list[tuple[int, int, int, int, str | None]]
+        tuple[tuple[int, int], str],
+        list[tuple[int, int, int, int, str | None, bool]],
     ] = {}
     for s, ws in enumerate(workers):
         operands = {
@@ -3806,6 +3821,16 @@ def _bds_past(
                             else None
                         )
                     )
+                producer, *consumers = h.all_of_endpoints()
+                peer = producer if h.handle_type == "cons" else consumers[0]
+                turns = (
+                    len(consumers) == 1
+                    and isinstance(peer, ObjectFifoLink)
+                    and not (
+                        peer.mode == ObjectFifoLinkMode.Time
+                        and len(peer.dsts if h.handle_type == "cons" else peer.srcs) > 1
+                    )
+                )
                 item = bfp.itemsize(h.dtype)
                 pool = max(h.depth, -(-(count or 0) // math.prod(h.shape)))
                 ends.setdefault((key, h.handle_type), []).append(
@@ -3815,6 +3840,7 @@ def _bds_past(
                         pool * math.prod(h.shape) * item,
                         counted,
                         gap,
+                        turns,
                     )
                 )
     shared_bytes: dict[tuple[int, int], int] = {}
@@ -3823,29 +3849,32 @@ def _bds_past(
         most, what = (
             (channels[1], "output") if side == "prod" else (channels[0], "input")
         )
-        if len(steps[key]) < 2 or len(taking) <= most:
+        turning = sum(t[5] for t in taking)
+        apart = [t for t in taking if not t[5]] if turning > 1 else taking
+        taken = len(apart) + (turning > 1)
+        if len(steps[key]) < 2 or taken <= most:
             continue
         names = ", ".join(
             f"{t} ({type(derivation.ops[t]).__name__})" for t in sorted(steps[key])
         )
         where = (
-            f"steps {names}'s core {key[1]} takes {len(taking)} {what} channels "
+            f"steps {names}'s core {key[1]} takes {taken} {what} channels "
             f"by DMA; a core tile has {most}"
         )
-        need = len(taking) - most + 1
-        shareable = sorted(t for t in taking if t[4] is None)
+        need = taken - most + 1
+        shareable = sorted(t for t in apart if t[4] is None)
         if need > len(shareable):
             # Of the ends sharing one channel, all but one hold their calls.
-            least = sum(sorted(t[2] for t in taking)[: len(taking) - most])
+            least = sum(sorted(t[2] for t in apart)[: taken - most])
             if least > memory:
                 return (
                     f"{where}, and sharing one by packets holds a call of each fifo "
                     f"but one, {least} bytes at the least; a core tile holds {memory}"
                 )
-            gaps = sorted({t[4] for t in taking if t[4] is not None})
+            gaps = sorted({t[4] for t in apart if t[4] is not None})
             waits.append(f"{where}: sharing a core's channel with {gaps[0]}")
             continue
-        for _, pool, pooled, counted, _ in shareable[:need]:
+        for _, pool, pooled, counted, _, _ in shareable[:need]:
             moved[key] = moved.get(key, 0) + pool - counted
             shared_bytes[key] = shared_bytes.get(key, 0) + pooled
             if side == "cons" and (pooled > memtile[0] or 2 * pool > memtile[1]):

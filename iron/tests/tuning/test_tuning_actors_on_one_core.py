@@ -395,3 +395,19 @@ def test_three_outputs_past_a_core_s_two_channels_hold_one_call_at_the_least(
     verdict = fit(profile, [Timed(recording)], device)
     assert not verdict.ok and verdict.stage == "counts"
     assert refused in (verdict.why or "")
+
+
+@pytest.mark.supported_devices("npu2")
+def test_a_residual_add_spliced_into_a_gemm_s_core_takes_turns_and_is_bit_identical(
+    device,
+):
+    """A residual add spliced into a one-core GEMM reads three inputs from memtiles on a core with two channels: two take turns on one, and it is bit-identical.
+
+    Fit counts the add's residual on the GEMM's core, and credits the turns
+    the placer gives, so it does not wait.
+    """
+    recording, region = toys.gemm_residual_splice("gemm_residual_splice")
+    profile = Profile()
+    profile.add_entry(Entry(root=region))
+    result = check(profile, Profile(), [Timed(recording)], device, Refinement.EXACT)
+    assert result.ok, result.why
