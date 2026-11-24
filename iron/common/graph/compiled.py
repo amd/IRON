@@ -14,6 +14,7 @@ import contextlib
 import dataclasses
 import functools
 import inspect
+import itertools
 import logging
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from fractions import Fraction
@@ -576,29 +577,39 @@ class Graph:
             if dev is not None
             else contextlib.nullcontext()
         ):
-            recording, chosen, fused, packing = self._planned(
-                full_elf, check, shapes, teardown=teardown
-            )
-            logger.info("%s", recording.report(chosen, self.name))
-            emit, sized = self._emit(recording, chosen, feeds)
-            version = CompiledGraph(
-                recording,
-                chosen,
-                check=check,
-                arena=self._arena,
-                emit=emit,
-                fusions=fused,
-                packing=packing,
-            )
-            if sized is not None and len(version.parameters) != len(sized):
-                read = {p.name for p in version.parameters}
-                raise NotImplementedError(
-                    f"{self.name}: the image reads {len(version.parameters)} of the "
-                    f"{len(sized)} words its Emit was sized for; a word it reads only "
-                    f"through a derivation cannot be fed yet (sized for but not "
-                    f"read: {sorted(w.symbol for w in sized if w.symbol not in read)})"
+            designs = self._planned(full_elf, check, shapes, teardown=teardown)
+            built: list[CompiledGraph] = []
+            for boxes, recording, chosen, fused, packing in designs:
+                logger.info("%s", recording.report(chosen, self.name))
+                emit, sized = self._emit(recording, chosen, feeds)
+                if emit is not None and len(designs) > 1:
+                    raise NotImplementedError(
+                        f"{self.name}: a looping version with a design per range of "
+                        f"its per-call values is not built yet"
+                    )
+                version = CompiledGraph(
+                    recording,
+                    chosen,
+                    check=check,
+                    arena=self._arena,
+                    emit=emit,
+                    fusions=fused,
+                    packing=packing,
                 )
-            self._versions[recording.version] = version
+                if sized is not None and len(version.parameters) != len(sized):
+                    read = {p.name for p in version.parameters}
+                    raise NotImplementedError(
+                        f"{self.name}: the image reads {len(version.parameters)} of "
+                        f"the {len(sized)} words its Emit was sized for; a word it "
+                        f"reads only through a derivation cannot be fed yet (sized "
+                        f"for but not read: "
+                        f"{sorted(w.symbol for w in sized if w.symbol not in read)})"
+                    )
+                version.boxes = boxes
+                built.append(version)
+            version = built[0]
+            version.ranged = built[1:]
+            self._versions[version.recording.version] = version
             return version
 
     def _planned(
@@ -607,31 +618,70 @@ class Graph:
         check: bool,
         shapes: Mapping[str, Any],
         teardown: bool = False,
-    ) -> tuple[Recording, Plan, tuple[Fusion, ...], Packing]:
-        """Record the version for ``shapes`` as ``compile`` builds it on the current device: weights coded, profile applied, planned."""
+    ) -> list[
+        tuple[
+            tuple[tuple[str, tuple[int, int]], ...],
+            Recording,
+            Plan,
+            tuple[Fusion, ...],
+            Packing,
+        ]
+    ]:
+        """Record the version for ``shapes`` as ``compile`` builds it on the current device: weights coded, profile applied, planned.
+
+        A design per combination of the ranges of the profile's variants
+        over its per-call values, each value it binds at compile time fixed
+        (``Recording.selected``), with the ranges it serves; one design, of
+        none, where there are none.
+        """
         recording = self.record(**shapes)
         recording.code_weights()
         profile = self._profile()
-        fused: tuple[Fusion, ...] = ()
-        packing = Packing()
+        designs: list[tuple[tuple[tuple[str, tuple[int, int]], ...], Recording, Any]]
+        designs = [((), recording, profile)]
         if not check and profile is not None:
             profile = profile.for_part(attached_part())
-            recording, fused, packing = apply_profile(
-                recording.ordered(profile), profile, require_device()
+            names = {v.name for v in recording.values}
+            sets = [v for v in profile.variants() if set(v.values) <= names]
+            if sets or any(
+                b.how == "compile" and b.value in names for b in profile.bindings()
+            ):
+                designs = []
+                for combo in itertools.product(*(v.ranges for v in sets)):
+                    boxes = tuple(
+                        (name, span)
+                        for v, (box, _) in zip(sets, combo, strict=True)
+                        for name, span in zip(v.values, box, strict=True)
+                    )
+                    design, chosen = recording.selected(
+                        profile, {name: hi for name, (_, hi) in boxes}
+                    )
+                    designs.append((boxes, design, chosen))
+            else:
+                designs = [((), recording, profile)]
+        planned = []
+        for boxes, design, design_profile in designs:
+            fused: tuple[Fusion, ...] = ()
+            packing = Packing()
+            elf, torn = full_elf, teardown
+            if not check and design_profile is not None:
+                design, fused, packing = apply_profile(
+                    design.ordered(design_profile), design_profile, require_device()
+                )
+                chosen_elf, chosen_teardown = packaged(design, design_profile)
+                elf = chosen_elf if elf is None else elf
+                torn = torn or chosen_teardown
+            chosen = plan(
+                require_device(),
+                design,
+                elf,
+                check,
+                step_words=_step_words(design),
+                fusions=fused,
+                teardown=torn,
             )
-            elf, torn = packaged(recording, profile)
-            full_elf = elf if full_elf is None else full_elf
-            teardown = teardown or torn
-        chosen = plan(
-            require_device(),
-            recording,
-            full_elf,
-            check,
-            step_words=_step_words(recording),
-            fusions=fused,
-            teardown=teardown,
-        )
-        return recording, chosen, fused, packing
+            planned.append((boxes, design, chosen, fused, packing))
+        return planned
 
     def held_bytes(
         self, versions: Sequence[Mapping[str, Any]], dev: Device | None = None
@@ -650,11 +700,13 @@ class Graph:
             else contextlib.nullcontext()
         ):
             for shapes in versions:
-                recording, chosen, fused, packing = self._planned(None, False, shapes)
-                recordings.append(recording)
-                held += unbuilt_image(
-                    recording, chosen, arena=arena, fusions=fused, packing=packing
-                ).held_bytes()
+                for _, recording, chosen, fused, packing in self._planned(
+                    None, False, shapes
+                ):
+                    recordings.append(recording)
+                    held += unbuilt_image(
+                        recording, chosen, arena=arena, fusions=fused, packing=packing
+                    ).held_bytes()
         return held + arena.size
 
     def _emit(
@@ -1019,6 +1071,10 @@ class CompiledGraph:
         self._addressed: dict[str, tuple[Any, int]] = {}
         # Shared with the arena when there is one: its weights are every image's.
         self._loaded: set = set() if arena is None else arena.loaded
+        # The ranges of per-call values this design serves, and the version's
+        # designs for the others (``Graph.compile``), which a call picks from.
+        self.boxes: tuple[tuple[str, tuple[int, int]], ...] = ()
+        self.ranged: list[CompiledGraph] = []
 
     @property
     def callable(self) -> FullELFCallable | PerStepCallable:
@@ -1028,7 +1084,9 @@ class CompiledGraph:
         return self._callable
 
     def release(self) -> None:
-        """Free this version's runs, image and the buffers it holds outside the arena."""
+        """Free this version's runs, image and the buffers it holds outside the arena, its other designs' too."""
+        for design in self.ranged:
+            design.release()
         if isinstance(self._callable, FullELFCallable):
             self._callable.release(force=True)
         self._callable = None
@@ -1141,7 +1199,9 @@ class CompiledGraph:
         release: Callable[[np.ndarray], None] | None = None,
         piece_bytes: int = UPLOAD_PIECE,
     ) -> CompiledGraph:
-        """Load the image, upload its weights and open its hw_context now rather than on first call."""
+        """Load the image, upload its weights and open its hw_context now rather than on first call, its other designs' too."""
+        for design in self.ranged:
+            design.load(release, piece_bytes)
         call = self.callable
         self.upload(release, piece_bytes)
         if isinstance(call, FullELFCallable):
@@ -1150,6 +1210,26 @@ class CompiledGraph:
         return self
 
     def __call__(self, *tensors, **values) -> Any:
+        """Run the call on the design whose ranges hold ``values``.
+
+        Raises:
+            ValueError: No design's ranges hold ``values``.
+        """
+        if self.ranged:
+            design = next(
+                (
+                    d
+                    for d in (self, *self.ranged)
+                    if all(lo <= values[n] <= hi for n, (lo, hi) in d.boxes)
+                ),
+                None,
+            )
+            if design is None:
+                raise ValueError(
+                    f"{self.recording.name}: no design's ranges hold {values}"
+                )
+            if design is not self:
+                return design(*tensors, **values)
         self._stage(tensors, values)
         call = self.callable
         hosted: dict[int, list[HostStep]] = {}

@@ -9,6 +9,7 @@ import itertools
 import numpy as np
 import pytest
 from aie.dialects.aie import get_target_model
+from ml_dtypes import bfloat16
 
 import iron
 from iron import Carried, Precision, Scratchpad
@@ -244,6 +245,62 @@ def test_a_value_bound_at_compile_time_is_bit_identical_to_run_time(device):
         call = Timed(recording, values={"n": n})
         result = check(profile, Profile(), [call], device, Refinement.EXACT)
         assert result.ok, f"n = {n}: {result.why}"
+
+
+@pytest.mark.supported_devices("npu1", "npu2")
+def test_a_compiled_graph_runs_each_call_on_its_ranges_design(device):
+    """``Graph.compile`` builds a design per range of a profile's variants and per value it binds at compile time: bit-identical to the graph compiled plain.
+
+    Each call runs on its own range's design.
+
+    ``BoundRows``' ``n`` bound at compile time (a design for 1, one for 2, and
+    0 as recorded, idling), and ``RangedPair``'s ``rows`` split at 256.
+    """
+    rng = np.random.default_rng(0)
+    entries = [
+        Entry(root=Member(cls=ElementwiseAdd, dims={"size": size}))
+        for size in (512, 256, 512)
+    ]
+    fixed = Profile()
+    fixed.add_variants(
+        Variants(
+            values=("n",),
+            ranges=tuple(
+                (((n, n),), entry) for n, entry in zip(range(3), entries, strict=True)
+            ),
+        )
+    )
+    fixed.add_binding(Binding("n", "compile"))
+    tuned, plain = BoundRows(), BoundRows()
+    tuned.profile = fixed
+    shapes = dict(x=(2, 256), b=(2, 256))
+    version, alone = tuned.compile(**shapes), plain.compile(**shapes)
+    assert len(version.ranged) == 2
+    x, b = (small_integer_weight((2, 256), k) for k in (2, 3))
+    for n in (2, 1, 0):
+        got, want = version(x, b, n=n), alone(x, b, n=n)
+        assert np.array_equal(
+            np.asarray(got)[: n * 256].view(np.uint16),
+            np.asarray(want)[: n * 256].view(np.uint16),
+        ), f"n = {n}"
+    split = Profile()
+    split.add_variants(_split_at_256())
+    tuned, plain = RangedPair(K=256, N=256), RangedPair(K=256, N=256)
+    tuned.profile = split
+    shapes = dict(x=(2048, 256), w=(256, 256), y=(2048,))
+    version, alone = tuned.compile(**shapes), plain.compile(**shapes)
+    assert len(version.ranged) == 1
+    x = rng.standard_normal((2048, 256)).astype(np.float32).astype(bfloat16)
+    w = rng.standard_normal((256, 256)).astype(np.float32).astype(bfloat16)
+    y = rng.standard_normal(2048).astype(np.float32).astype(bfloat16)
+    for rows in (128, 1024):
+        got = version(x, w, y, rows=rows, valid=256)
+        want = alone(x, w, y, rows=rows, valid=256)
+        for g, e in zip(got, want, strict=True):
+            assert np.array_equal(
+                np.asarray(g)[:rows].view(np.uint16),
+                np.asarray(e)[:rows].view(np.uint16),
+            ), f"rows = {rows}"
 
 
 @unbuilt
