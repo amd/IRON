@@ -506,13 +506,16 @@ class OperatorRuntime(Runtime):
             assert length_unit is not None, "length_unit accompanies length_parameter"
             # A patched descriptor's length ends at its outermost dimension
             # below the iteration; an xclbin's stream, regenerated per call,
-            # sizes any dimension of length_unit-element units.
+            # sizes any dimension of length_unit-element units, but a walk of
+            # a state laid out otherwise only its outermost: the dimensions
+            # above would cut the units the layout spreads over them.
             patched = length_parameter.ssa is None
+            outermost = patched or buffer.name in laid
             dim = next(
                 (
                     d
                     for d in range(1, 4)
-                    if (prod(static_sizes[1:d]) == 1 or not patched)
+                    if (prod(static_sizes[1:d]) == 1 or not outermost)
                     and prod(static_sizes[d + 1 :]) == length_unit
                 ),
                 None,
@@ -534,7 +537,7 @@ class OperatorRuntime(Runtime):
                 raise ValueError(
                     f"{type(self.op).__name__}.{buffer.name}: {tap} has no "
                     f"descriptor dimension of {length_unit}-element units"
-                    + (" below the iteration, outermost" if patched else "")
+                    + (" below the iteration, outermost" if outermost else "")
                 )
         data = self._tensors[buffer.name]
         common: dict[str, Any]

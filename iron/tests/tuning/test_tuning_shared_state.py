@@ -5,6 +5,7 @@
 
 import re
 
+import aie.utils as aie_utils
 import numpy as np
 import pytest
 from aie.helpers.taplib import TensorAccessPattern
@@ -18,6 +19,7 @@ from iron.common.graph.compiled import unbuilt_image
 from iron.common.image.compose import Composition
 from iron.common.image.packaging import Plan
 from iron.operators.copy import Copy
+from iron.tests.support.build import generated_sequence
 from iron.tests.support.tools import DEVICES
 from iron.tests.support.toys_settings import (
     kv_rows,
@@ -292,6 +294,27 @@ def test_a_laid_walk_no_descriptor_takes_is_refused(device):
     result = fit(profile, [Timed(recording, values={"pos": 0, "n": 8})], device)
     assert not result.ok and result.stage == "counts"
     assert "fit one buffer descriptor" in (result.why or "")
+
+
+def test_a_walk_of_runs_of_positions_sized_per_call_waits_in_either_packaging(device):
+    """A float32 cache laid out elements then positions in runs of 2, read sized per call in positions, waits on a full ELF and an xclbin.
+
+    No descriptor dimension holds whole positions outermost. On an xclbin, sizing the runs' dimension while the blocks above it still
+    iterate would read ``n`` positions from every block, not the first ``n``.
+    """
+    cache = iron.state((8, 64), dtype=np.float32, name="cache")
+
+    class Runs(iron.Graph):
+        def body(self, x, *, n: Scratchpad[np.int32]):
+            return Copy.step(cache[:n], dtype=np.float32)
+
+    recording = Runs().record(x=((4,), np.float32))
+    layout = StateLayout(buffer="cache", order=("element", "position"), tile=(2,))
+    with aie_utils.set_current_device(device):
+        (op,) = [s.op for s in recording.laid([layout]).steps if s.op.relaid]
+        for full_elf in (True, False):
+            with pytest.raises(NotImplementedError, match="keeps no dimension"):
+                generated_sequence(op, full_elf=full_elf)
 
 
 def test_a_layout_of_runs_short_of_a_word_is_refused(device):
