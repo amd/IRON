@@ -52,6 +52,7 @@ from iron.tests.support.tuning import unbuilt
 from iron.tune.autotune import Timed
 from iron.tune.fusions import drawn_inputs
 from iron.tune.search import (
+    CONNECTED_STEPS,
     AddEntry,
     DepthEdge,
     HoldEdge,
@@ -67,13 +68,6 @@ from iron.tune.search import (
 pytestmark = pytest.mark.usefixtures("device")
 
 M = 64
-
-# Llama 1B decode (16 layers, 293 steps): convex connected sets a legal order makes
-# consecutive, up to 8 steps, of which this many are consecutive already, and legal
-# orders per layer.
-LLAMA1B_DECODE_CONVEX_SETS = 770
-LLAMA1B_DECODE_CONSECUTIVE = 446
-LLAMA1B_DECODE_ORDERS_PER_LAYER = 252
 
 
 def _qkv_region() -> Region:
@@ -188,17 +182,76 @@ def test_a_whole_graph_partition_drops_no_step(device):
     assert touched <= set(range(len(recording.steps)))
 
 
-@unbuilt
-@pytest.mark.extensive
-def test_llama_1b_decode_s_region_count_is_an_a_expectation(device):
-    """Llama 1B decode's region count, as what a cheap, device-free candidate generator should reach."""
+def test_the_regions_proposed_on_a_decode_are_its_convex_hand_off_joined_sets(device):
+    """Every convex set of 2 to ``CONNECTED_STEPS`` steps hand-offs join is proposed on the small decode, and every region proposed is convex.
+
+    Each proposed with edges is consecutive or joined by hand-offs.
+    Enumerated here from the recording's dependences and its steps' roots,
+    not by ``candidates``' code: a hand-off joins a step to a later one
+    reading a buffer it writes, and a set is convex where no step outside it
+    depends on one of it and has one depend on it, and no host step runs
+    among its steps.
+    """
     model = small()
     # Each device resolves its own widths: the small model's profile is npu2's tune.
     model.profile = Profile()
     decode_shapes, _ = model.shapes()
     recording = model.record(**decode_shapes)
-    found = list(candidates([Timed(recording)], Profile(), device))
-    assert len(found) <= LLAMA1B_DECODE_CONVEX_SETS
+    steps = recording.steps
+    after: list[set[int]] = [set() for _ in steps]
+    for i, j in recording.dependences():
+        after[i].add(j)
+    reach: list[set[int]] = [set() for _ in steps]
+    for i in reversed(range(len(steps))):
+        for j in after[i]:
+            reach[i] |= {j} | reach[j]
+    joined: list[set[int]] = [set() for _ in steps]
+    for j, later in enumerate(steps):
+        reads, _ = later.roots()
+        for i in range(j):
+            if set(reads) & set(steps[i].roots()[1]):
+                joined[i] |= {j}
+                joined[j] |= {i}
+
+    def convex(group: frozenset[int]) -> bool:
+        outside = set().union(*(reach[i] for i in group)) - group
+        return not any(reach[o] & group for o in outside) and not any(
+            min(group) < h.at <= max(group) for h in recording.host
+        )
+
+    def connected(group: frozenset[int]) -> bool:
+        seen, frontier = {min(group)}, [min(group)]
+        while frontier:
+            for j in joined[frontier.pop()] & group - seen:
+                seen.add(j)
+                frontier.append(j)
+        return seen == group
+
+    edits = []
+    with pytest.raises(NotImplementedError, match="does not generate yet"):
+        edits.extend(candidates([Timed(recording)], Profile(), device))
+    regions = [
+        e
+        for e in edits
+        if isinstance(e, AddEntry)
+        and isinstance(e.entry.root, Region)
+        and len(e.entry.root.parts) > 1
+        and all(isinstance(p, Member) and p.part is None for p in e.entry.root.parts)
+    ]
+    assert all(convex(e.touches) for e in regions)
+    assert all(
+        connected(e.touches) or max(e.touches) - min(e.touches) < len(e.touches)
+        for e in regions
+        if e.entry.root.edges
+    )
+    proposed = {frozenset(m) for e in regions for m in recording.occurrences(e.entry)}
+    sets: set[frozenset[int]] = set()
+    grown = {frozenset([s]) for s in range(len(steps))}
+    for _ in range(CONNECTED_STEPS - 1):
+        grown = {g | {k} for g in grown for s in g for k in joined[s] - g}
+        sets |= {g for g in grown if convex(g)}
+    assert sets
+    assert not sorted(sorted(g) for g in sets - proposed)
 
 
 @pytest.mark.supported_devices("npu1", "npu2")

@@ -391,6 +391,11 @@ DEPTH_DOUBLINGS = 4
 # are powers of two up to this many doublings.
 SCHEDULE_DOUBLINGS = 2
 
+# Every convex step set of at most this many steps the recording's hand-offs
+# join is proposed as a region; a window of consecutive steps runs to the
+# array's cores.
+CONNECTED_STEPS = 8
+
 logger = logging.getLogger(__name__)
 
 # A measured ratio under this gains: past the paired timing's noise.
@@ -480,8 +485,10 @@ def candidates(
 
     A region edit names a window of consecutive recorded steps, no host step
     inside it and no more steps than the array has cores, or the steps of
-    such a window its edges join to both its ends, where a legal order moves
-    the others out of the way (``Recording.gatherable``), with an edge for
+    such a window its edges join to both its ends, or any other set of at
+    most ``CONNECTED_STEPS`` steps hand-offs join (a step and each later one
+    reading a buffer it writes), where a legal order moves the others out of
+    the way (``Recording.gatherable``), with an edge for
     each hand-off the recording makes inside it: one step the only writer of
     a whole, streamed buffer, a later step reading it whole or a slice of it,
     the two ends one buffer (or the reader's a part of it); or, the buffer state the graph holds, any step of the window
@@ -827,9 +834,42 @@ def candidates(
                     if repr(widened) not in proposed:
                         proposed.add(repr(widened))
                         yield AddEntry(widened, touches)
-        # Each buffer's readers independent of one another, run at once.
+        # Every other convex set of steps hand-offs join, grown a neighbour at
+        # a time: a step joined to each that reads what it writes.
         readers, _ = recording.users()
         dependences = recording.dependences()
+        near: list[set[int]] = [set() for _ in steps]
+        for root, wrote in writers.items():
+            for w in wrote:
+                for r in readers.get(root, []):
+                    if 0 <= w < r:
+                        near[w].add(r)
+                        near[r].add(w)
+        # Each step's dependents, transitively: a set no path leaves and
+        # re-enters is the one ``gatherable`` is asked about.
+        reach: list[set[int]] = [set() for _ in steps]
+        for i, j in sorted(dependences, reverse=True):
+            reach[i] |= {j} | reach[j]
+        grown = {frozenset([s]) for s in range(len(steps))}
+        for _ in range(CONNECTED_STEPS - 1):
+            grown = {g | {n} for g in grown for s in g for n in near[s] - g}
+            for group in sorted(sorted(g) for g in grown):
+                if (
+                    group == list(range(group[0], group[-1] + 1))
+                    or any(
+                        reach[o] & set(group)
+                        for o in set().union(*(reach[s] for s in group)) - set(group)
+                    )
+                    or not recording.gatherable(group)
+                ):
+                    continue
+                entry = Entry(
+                    Region(tuple(members[s] for s in group), tuple(edges_among(group)))
+                )
+                if repr(entry) not in proposed:
+                    proposed.add(repr(entry))
+                    yield AddEntry(entry, frozenset(group))
+        # Each buffer's readers independent of one another, run at once.
         for reading in readers.values():
             together: list[int] = []
             for s in dict.fromkeys(r for r in reading if r >= 0):
