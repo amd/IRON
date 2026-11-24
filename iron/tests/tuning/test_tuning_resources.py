@@ -261,12 +261,17 @@ def test_a_join_in_parts_counts_the_pools_it_builds(device):
     assert result.ok, result.why
 
 
-@pytest.mark.parametrize("rounds", [8, 10])
+@pytest.mark.parametrize("rounds", [8, 9, 10])
 def test_a_ratio_restage_counts_both_sides_of_its_pool(rounds, device):
-    """Two SiLU lanes restaged into three ReLU lanes join then split on one memtile pool, a descriptor a round for each of the five ends.
+    """Two SiLU lanes restaged into three ReLU lanes, joined then split: fit's descriptors a round are the five ends', and its verdicts the placer's.
 
-    Eight rounds deep take 40 descriptors and fit; ten take 50, past the
-    memtile's, and are refused before any build.
+    The fifo joining the two links takes a descriptor a round for each slot
+    at each end: two segments at the join, three at the split. On two
+    memtiles the join takes 2 + 2 a round and the split 3 + 3 (the placer's
+    own count, pinned apart: 54 at nine rounds, 60 at ten); on one, all
+    seven ends. Five a round is below either. Eight rounds fit (the placer
+    places them apart); nine pass the count and the placer refuses them;
+    ten, 50, are refused at the count.
     """
     size = 6 * 64 * 16
     silu = SiLU(size=size, tile_size=64, num_aie_columns=2)
@@ -281,6 +286,10 @@ def test_a_ratio_restage_counts_both_sides_of_its_pool(rounds, device):
     )
     profile = Profile()
     profile.add_entry(Entry(root=region))
+    if rounds == 9:
+        with pytest.raises(NotImplementedError, match="buffer descriptors"):
+            fit(profile, [Timed(recording)], device)
+        return
     result = fit(profile, [Timed(recording)], device)
     if rounds == 8:
         assert result.ok, result.why
