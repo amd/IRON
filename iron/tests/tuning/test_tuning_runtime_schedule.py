@@ -8,6 +8,7 @@ from __future__ import annotations
 import dataclasses
 import re
 
+import aie.utils as aie_utils
 import pytest
 from aie.dialects.aie import get_target_model
 from aie.helpers.taplib import TensorAccessPattern
@@ -45,6 +46,7 @@ from iron.tests.support.fusable import (
     silu_mul_recording,
 )
 from iron.tests.support.toys_edges import member
+from iron.tests.support.toys_settings import kv_rows
 from iron.tests.support.tuning import planned_by_candidates
 from iron.tune.autotune import Timed
 from iron.tune.fusions import Applied
@@ -497,6 +499,39 @@ def test_two_steps_of_one_class_past_their_queues_wait(device):
     )
     with pytest.raises(NotImplementedError, match="step 0 .* and GEMV.A .step 1"):
         fit(profile, [Timed(recording)], device)
+
+
+@pytest.mark.parametrize(
+    ("kind", "verdict"), [(EdgeKind.DDR, None), (EdgeKind.STREAM, "1 objects written")]
+)
+def test_a_region_of_reads_sized_per_call_is_analysed_on_its_device(
+    kind, verdict, device
+):
+    """A row written per call and the rows read back sized per call, as one region, are analysed with the fitted device bound.
+
+    A DDR edge fits; a stream edge, one row written and four read, is
+    refused. Copy's lanes read the device's descriptor limits as the analysis derives
+    what each call moves.
+    """
+    recording = kv_rows().record(x=(64,))
+    write, read = (s.op for s in recording.steps)
+    profile = Profile()
+    profile.add_entry(
+        Entry(
+            Region(
+                parts=(member(write), member(read)),
+                edges=(CompositionEdge(0, "y", 1, "x", kind=kind),),
+            )
+        )
+    )
+    # None bound, as a search fitting another device than the attached one:
+    # the analysis reads the fitted device's limits, not the bound one's.
+    with aie_utils.set_current_device(None):
+        result = fit(profile, [Timed(recording, values={"pos": 3, "n": 4})], device)
+    if verdict is None:
+        assert result.ok, result.why
+    else:
+        assert not result.ok and verdict in (result.why or "")
 
 
 def test_a_transfer_is_cut_along_one_dimension_into_whole_objects(device):

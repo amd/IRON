@@ -3736,7 +3736,10 @@ def _balanced_at(
             for b in array.op.buffers:
                 if not b.streamed or not b.lane_handles:
                     continue
-                for _, _, length, unit in b.transfers():
+                # An operator's lanes may read the device's descriptor limits.
+                with set_current_device(derivation.device):
+                    described = b.transfers()
+                for _, _, length, unit in described:
                     if length is not None and length.name in words:
                         row.append(
                             -(-words[length.name] * unit // math.prod(b.obj_shape))
