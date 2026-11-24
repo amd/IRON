@@ -40,6 +40,7 @@ from aie.passmanager import PassManager
 from aie.utils import bfp
 from aie.utils.compile.jit.compilabledesign import compile_context
 
+from ..declare import Operator
 from ..declare.operand import Operand, Slicing, in_place
 from ..design import (
     BuiltArray,
@@ -662,7 +663,7 @@ def fused_configuration(
         CascadeFlow(joined[id(send)], joined[id(receive)])
     grouped: dict[int, list[str]] = {}
     if fusion.phased:
-        for j, p in phases(fusion, arrays).items():
+        for j, p in phases(fusion, {j: arrays[j].op for j in fusion.steps}).items():
             grouped.setdefault(p, []).append(str(j))
     configured = configuration(
         name,
@@ -1072,10 +1073,12 @@ def cascade_relay(end: ObjectFifoHandle, objects: int, send: bool) -> Worker:
     return Worker(relay, [end])
 
 
-def phases(fusion: Fusion, arrays: Mapping[int, BuiltArray]) -> dict[int, int]:
-    """Return each member's phase, the sequence of a phased fusion that runs it.
+def phases(fusion: Fusion, ops: Mapping[int, Operator]) -> dict[int, int]:
+    """Return each member's phase, the sequence of a phased fusion that runs it, given each member's resolved operator (``ops``, by step).
 
-    A phase must finish without the next phase's transfers, as a dispatch does: its
+    Read from the fusion and its operators alone, so a build knows its phases
+    without generating its module. A phase must finish without the next phase's
+    transfers, as a dispatch does: its
     sequence awaits its fills, and the next takes the shim's channels after it. So a
     member's producer finishes into the member's fifo only where that fifo holds
     the producer's whole call: an input whose lanes each move one object a call
@@ -1121,7 +1124,7 @@ def phases(fusion: Fusion, arrays: Mapping[int, BuiltArray]) -> dict[int, int]:
     starts, holds, joins = [], [], []
     for j in fusion.steps:
         for e in incoming.get(j, ()):
-            (sink,) = [b for b in arrays[j].op.buffers if b.name == e.input]
+            (sink,) = [b for b in ops[j].buffers if b.name == e.input]
             per_object = math.prod(sink.obj_shape)
             whole = all(n <= per_object for n in sink.moved_per_lane().values())
             later = (e.producer, e.output) in seen
@@ -1188,13 +1191,14 @@ def phases(fusion: Fusion, arrays: Mapping[int, BuiltArray]) -> dict[int, int]:
         raise ValueError(
             f"fusion {fusion.steps}: its phases {order} do not follow step order"
         )
-    # A phase with no host transfer holds no shim channel, and its own sequence would
-    # take no arguments: it runs in the latest hosted phase before it, else the first.
+    # A phase with no host transfer (each buffer ``Fusion.on_chip``) holds no shim
+    # channel: it runs in the latest hosted phase before it, else the first.
+    on_chip = fusion.on_chip
     hosted = sorted(
         {
             phase[j]
             for j in fusion.steps
-            if any(not b.on_chip for b in arrays[j].op.buffers)
+            if any((j, b.name) not in on_chip for b in ops[j].buffers)
         }
     ) or [order[0]]
     merged = {

@@ -930,12 +930,12 @@ class Derivation:
             return [0] * len(self.match)
         alone = Profile()
         alone.add_entry(Entry(self.region))
-        arrays = {s: array for s, (array, _) in zip(self.match, self.recorded)}
+        ops = {s: array.op for s, (array, _) in zip(self.match, self.recorded)}
         try:
             with set_current_device(self.device):
                 _, fused = composed(self.recording, alone)
                 (fusion,) = [f for f in fused if set(f.steps) == set(self.match)]
-                step = compose.phases(fusion, arrays)
+                step = compose.phases(fusion, ops)
         except (NotImplementedError, ValueError):
             return None
         return [step[s] for s in self.match]

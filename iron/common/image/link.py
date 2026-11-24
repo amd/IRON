@@ -22,10 +22,10 @@ from aie.utils.compile.jit.compilabledesign import CompilableDesign
 from aie.utils.npukernel import NPUKernel
 
 from ..declare import Operator
-from ..design import OperatorDesign
+from ..design import OperatorDesign, phase_sequence
 from .artifacts import Design
 from .callable import FullELFCallable, PerStepCallable
-from .compose import Composition, Packing, fused_configuration, transported
+from .compose import Composition, Packing, fused_configuration, phases, transported
 from .packaging import require_device
 from .step import Fusion
 
@@ -240,11 +240,17 @@ class FusedDesign:
 
     @functools.cached_property
     def phases(self) -> tuple[str, ...]:
-        """Its sequences, a phase each, in the order they run: each an entry of its xclbin."""
-        configured, _ = fused_configuration(
-            self.name, transported(self.fusion, self.designs), self.designs
+        """Its sequences, a phase each, in the order they run: each an entry of its xclbin.
+
+        Read from the fusion and its members' operators (``compose.phases``),
+        as a cache hit generates nothing.
+        """
+        if not self.fusion.phased:
+            return (phase_sequence(0),)
+        per = phases(
+            self.fusion, {j: d.op for j, d in zip(self.fusion.steps, self.designs)}
         )
-        return tuple(r.name for r in configured.runtimes if r.name is not None)
+        return tuple(phase_sequence(p) for p in sorted(set(per.values())))
 
     @functools.cached_property
     def identity(self) -> str:

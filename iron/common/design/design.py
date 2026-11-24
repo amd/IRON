@@ -454,6 +454,11 @@ def identities(arrays: Mapping[str, BuiltArray]) -> dict[str, Hashable]:
     }
 
 
+def phase_sequence(phase: int) -> str:
+    """Return the sequence a phased fusion runs its ``phase``-th phase in (``configuration``)."""
+    return "sequence" if phase == 0 else f"sequence_{phase}"
+
+
 def configuration(
     name: str,
     arrays: Mapping[str, BuiltArray],
@@ -547,7 +552,7 @@ def configuration(
                     )
                     for k in steps
                 ],
-                "sequence" if p == 0 else f"sequence_{p}",
+                phase_sequence(p),
             )
             for p, phase in enumerate(phases or (steps,))
         ]

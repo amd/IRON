@@ -24,7 +24,12 @@ from iron.common.design import BuiltArray, OperatorDesign, configuration
 from iron.common.graph.fusion import candidates
 from iron.common.graph.fusion import fusions as graph_fusions
 from iron.common.graph.record import Recording
-from iron.common.image.compose import Composition, phases, places
+from iron.common.image.compose import (
+    Composition,
+    fused_configuration,
+    phases,
+    places,
+)
 from iron.common.image.link import FullELF, FusedDesign, PerStep
 from iron.common.image.sequence import Image
 from iron.common.image.step import BufferRef, Edge, Fusion, FusionKind
@@ -531,8 +536,8 @@ def test_a_reader_of_a_whole_object_starts_a_phase():
     rec = _mul_down_recording("phases_of", mul, down)
     image = Image(rec, FullELF(), fusions=(_mul_down_fusion(True),))
     image._prepare()
-    arrays = {j: BuiltArray(OperatorDesign(rec.steps[j].op.resolved())) for j in (0, 1)}
-    assert phases(_mul_down_fusion(True), arrays) == {0: 0, 1: 1}
+    ops = {j: rec.steps[j].op.resolved() for j in (0, 1)}
+    assert phases(_mul_down_fusion(True), ops) == {0: 0, 1: 1}
 
 
 def test_a_first_reader_of_several_objects_runs_in_its_producers_phase():
@@ -547,25 +552,28 @@ def test_a_first_reader_of_several_objects_runs_in_its_producers_phase():
     for mul_first, want in ((True, {0: 0, 1: 1, 2: 1, 3: 1}), (False, None)):
         ops, steps, order = _residual(mul_first)
         rec = _residual_recording("residual_phases", order, steps)
-        arrays = {
-            j: BuiltArray(OperatorDesign(rec.steps[j].op.resolved())) for j in range(4)
-        }
+        resolved = {j: rec.steps[j].op.resolved() for j in range(4)}
         if want is None:
             with pytest.raises(ValueError, match="do not follow step order"):
-                phases(_residual_fusion(order), arrays)
+                phases(_residual_fusion(order), resolved)
         else:
-            assert phases(_residual_fusion(order), arrays) == want
+            assert phases(_residual_fusion(order), resolved) == want
 
 
 def test_a_later_reader_may_run_phases_after_its_producer():
-    """Run the skip window's second add, a later reader of the first, two phases on."""
+    """Run the skip window's second add, a later reader of the first, phases on: the norm takes the add's row whole, the GEMV the norm's.
+
+    The norm's phase moves nothing to or from the host (its input and output are
+    edges'), so it runs in the add's: two sequences, as the build groups them.
+    """
     rec = _skip_recording("skip_phases", *_skip())
-    arrays = {
-        j: BuiltArray(OperatorDesign(rec.steps[j].op.resolved())) for j in range(4)
-    }
+    ops = {j: rec.steps[j].op.resolved() for j in range(4)}
     fusion = Fusion(FusionKind.STAGED, (0, 1, 2, 3), _skip_fusion().edges, phased=True)
-    # The norm takes the add's row whole, the GEMV the norm's: three phases.
-    assert phases(fusion, arrays) == {0: 0, 1: 1, 2: 2, 3: 2}
+    assert phases(fusion, ops) == {0: 0, 1: 0, 2: 1, 3: 1}
+    configured, _ = fused_configuration(
+        "skip_phases", fusion, [OperatorDesign(op) for op in ops.values()]
+    )
+    assert len(configured.runtimes) == 2
 
 
 def test_a_phased_fusion_takes_the_shims_channels_a_phase_at_a_time():
