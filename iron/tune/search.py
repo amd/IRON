@@ -51,6 +51,7 @@ from ..common.declare.composition import (
     Variants,
     Version,
     refinement,
+    streamed_flags,
 )
 from ..common.declare.operand import PastMemtile, Staging, axis_of
 from ..common.design import OperatorDesign
@@ -603,7 +604,14 @@ def candidates(
                 for c in range(lo, hi + 1):
                     for sink, read in zip(steps[c].op.buffers, steps[c].refs()):
                         made = writers.get(read.root, [])
-                        if not sink.fills or not sink.streamed or len(made) != 1:
+                        # An input streamed under a flag streams fed on chip
+                        # (``Region.step_tunables``).
+                        if (
+                            not sink.fills
+                            or len(made) != 1
+                            or not sink.streamed
+                            and sink.name not in streamed_flags(type(steps[c].op))
+                        ):
                             continue
                         p = made[0]
                         # State a step of the window writes is carried: read

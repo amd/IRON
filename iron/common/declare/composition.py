@@ -205,24 +205,8 @@ class Region:
             if i.kind in (EdgeKind.STREAM, EdgeKind.STAGED)
         ]
         for consumer in fed:
-            declaration = steps[consumer].cls.declaration
-            for operand in declaration.operands:
-                dims = operand.obj_dims
-                if (
-                    not isinstance(operand, In)
-                    or dims is None
-                    or len(dims) != 1
-                    or not isinstance(dims[0], Select)
-                ):
-                    continue
-                shape = dims[0]
-                flag = shape.flag.name
-                streams = shape.when_true is not None
-                if (
-                    flag in declaration.tunables
-                    and (shape.when_false is None) == streams
-                ):
-                    tunables[consumer].setdefault(flag, streams)
+            for flag, streams in streamed_flags(steps[consumer].cls).values():
+                tunables[consumer].setdefault(flag, streams)
         return tuple(tunables)
 
     def shared_reads(self) -> tuple[tuple[int, str, Inflow], ...]:
@@ -645,6 +629,33 @@ class StateLayout:
     buffer: str
     order: tuple[str, ...]
     tile: tuple[int, ...] | None = None
+
+
+def streamed_flags(cls: type) -> dict[str, tuple[str, bool]]:
+    """Return each input of ``cls`` whose stream a flag declares, by name: the flag and the value that streams it.
+
+    An input declared ``obj_shape=Select(flag, ...)`` with one branch no
+    stream (GEMV's ``B`` under ``feed_b``), its flag a tunable.
+    """
+    declaration = cls.declaration
+    found = {}
+    for operand in declaration.operands:
+        dims = operand.obj_dims
+        if (
+            not isinstance(operand, In)
+            or dims is None
+            or len(dims) != 1
+            or not isinstance(dims[0], Select)
+        ):
+            continue
+        shape = dims[0]
+        streams = shape.when_true is not None
+        if (
+            shape.flag.name in declaration.tunables
+            and (shape.when_false is None) == streams
+        ):
+            found[operand.name] = (shape.flag.name, streams)
+    return found
 
 
 def refinement(cls: type, tunable: str) -> Refinement:
