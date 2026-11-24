@@ -153,12 +153,18 @@ class Limit:
 def _take_views(cls, operands, kwargs, values):
     """Hand each view operand's pattern to the operator (``cls.accept_views``).
 
-    Stand its parent in; a bound on one view bounds the others alike, and
-    a source with a per-call repeat or length (``Handle.at``) takes them
-    itself.
+    Stand its parent in. Where the operator copies views
+    (``cls.copies_views``), every leading operand is a pattern, a bound on
+    one view bounds the others alike, and a source with a per-call repeat
+    or length (``Handle.at``) takes them itself; else an operand that is no
+    view stays as given.
+
+    Raises:
+        NotImplementedError: A view the operator does not copy is bounded,
+            repeated or moved per call.
     """
     given = operands[: len(cls.accept_views)]
-    held = next((h for h in given if h.valid), None)
+    held = next((h for h in given if h.valid), None) if cls.copies_views else None
     if held is not None and len(held.valid) == 1:
         ((axis, count),) = held.valid.items()
         for i, (param, _) in enumerate(cls.accept_views):
@@ -185,6 +191,25 @@ def _take_views(cls, operands, kwargs, values):
             out.append(h)
             continue
         param, offset_member = cls.accept_views[i]
+        if not cls.copies_views:
+            # The view stays the operand, its pattern the operator's to walk
+            # its buffer by (``Operand.view``).
+            if view is not None:
+                if (
+                    h.valid
+                    or not isinstance(view.tap, TensorAccessPattern)
+                    or view.repeat is not None
+                    or view.length is not None
+                    or view.offset is not None
+                ):
+                    raise NotImplementedError(
+                        f"{cls.__name__} reading {h!r}, a view bounded, repeated, "
+                        f"of several walks or moved per call, is not built yet: "
+                        f"only a copy takes one"
+                    )
+                kwargs.setdefault(param, view.tap)
+            out.append(h)
+            continue
         tap = TensorAccessPattern.full(h.shape or (1,)) if view is None else view.tap
         offset = None if view is None else view.offset
         if (
@@ -2599,6 +2624,11 @@ class Recording:
             ref = h.ref()
             if ref.root not in buffers:
                 buffers[ref.root] = np.zeros(h.buffer.nbytes, np.uint8)
+            if isinstance(h.layout, Strided):
+                # A view a step reads (``Operand.view``): its walk of the buffer.
+                whole = buffers[ref.root].view(h.dtype)
+                walked = h.layout.tap.gather(np.arange(whole.size))
+                return whole[walked].reshape(h.shape)
             raw = buffers[ref.root][ref.start : ref.start + h.nbytes]
             return raw if bfp.is_bfp(h.dtype) else raw.view(h.dtype).reshape(h.shape)
 
@@ -2652,6 +2682,11 @@ class Recording:
                 # Each extent reads as this call's in the reference.
                 op = op._at_extents(**extents)
             declared = list(zip(op.buffers, step.slots))
+            if any(isinstance(h.layout, Strided) for b, h in declared if b.drains):
+                raise NotImplementedError(
+                    f"{self.name}: step {type(op).__name__} writes a view, which "
+                    f"only a copy's walk does"
+                )
             inputs = {
                 b.name: logical[h.name] if h.name in logical else view(h)
                 for b, h in declared
@@ -3255,7 +3290,7 @@ class Recorder:
                     like = called[[i.name for i in ins].index(b.like.name)]
                     shape, bounds = like.shape, dict(like.valid)
                 # A copy of a view has the view's; like= gives the buffer's dims.
-                elif type(op).accept_views and called[0].elements == b.elements:
+                elif type(op).copies_views and called[0].elements == b.elements:
                     shape, bounds = called[0].shape, dict(called[0].valid)
                 if not bounds:
                     bounds = self._output_bounds(op, b, len(shape))

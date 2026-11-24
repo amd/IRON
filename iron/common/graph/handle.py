@@ -68,7 +68,7 @@ class Dense:
 
 @dataclasses.dataclass(frozen=True)
 class Strided:
-    """What ``tap`` walks of the buffer, which only a copy takes.
+    """What ``tap`` walks of the buffer, which a copy takes, or, static and unbounded, an operator walking it itself (``Operand.view``).
 
     Per call, ``offset`` moves it, ``repeat`` and ``length`` size its first
     two dimensions, and ``window`` holds ``x[s : s + W]``'s axis, ``s``,

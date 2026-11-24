@@ -166,6 +166,29 @@ def test_a_gemv_past_a_core_is_proposed_as_its_k_split_alone():
     assert not GEMV(M=256, K=2048).equivalents()
 
 
+def test_a_k_split_reads_its_windows_as_views_within_the_gemv_s_tolerance():
+    """Each window's GEMV reads its K out of A's wider rows itself, no copy between, and the split's own reference is within the GEMV's tolerance of its."""
+    held = GEMV(M=256, K=32768, num_batches=2, repeat=2)
+    recording = Recording.of_steps(
+        "windows", sequences.steps((held, "A", "B", "C")), ["A", "B"], ["C"]
+    )
+    profile = Profile()
+    profile.add_substitution(Substitution(member(held), "k_split_4"))
+    with aie_utils.set_current_device(DEVICES["npu2"]()):
+        split = recording.substituted(profile)
+    windows = [step.op for step in split.steps if isinstance(step.op, GEMV)]
+    assert [(w.K, w.A.shape, w.B.shape) for w in windows] == [
+        (8192, (1, 256, 32768), (2, 32768))
+    ] * 4
+    assert not [s for s in split.steps if type(s.op).__name__ == "Copy"]
+    rng = np.random.default_rng(0)
+    A = rng.standard_normal(held.A.shape).astype(bfloat16)
+    B = rng.standard_normal(held.B.shape).astype(bfloat16)
+    (got,), _ = split.reference({"A": A, "B": B}, {})
+    verdict = compare(np.asarray(got), held.reference(A, B), held.tolerance())
+    assert verdict, verdict.detail
+
+
 def _substitutes_until_configurations(recording: Recording) -> list[Substitute]:
     """Return the ``Substitute`` edits ``candidates`` yields on ``recording`` (npu2), up to its configurations."""
     device = DEVICES["npu2"]()
@@ -183,8 +206,9 @@ def _substitutes_until_configurations(recording: Recording) -> list[Substitute]:
 def test_a_gemv_past_a_core_runs_as_its_k_split_within_its_tolerance(device):
     """A GEMV whose K (32768) a core cannot hold runs as its K split, within the GEMV's own tolerance of its reference.
 
-    Four windows copied out, their float32 partials summed in float32 and
-    rounded once, as the GEMV would round its float32 sums.
+    Four windows, each a GEMV reading its K out of A's and B's wider rows,
+    their float32 partials summed in float32 and rounded once, as the GEMV
+    would round its float32 sums.
     """
     held = GEMV(M=256, K=32768)
     recording = Recording.of_steps(

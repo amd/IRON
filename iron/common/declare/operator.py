@@ -120,8 +120,12 @@ class Operator(jit.Operator, library=True):
     # given tunables), so equal operators resolve once a process.
     _resolutions: ClassVar[dict[tuple, Operator]] = {}
     # Per leading operand that may be a view: the param holding its pattern
-    # and the per-call value a dynamic index binds.
-    accept_views: ClassVar[tuple[tuple[str, str], ...]] = ()
+    # and the per-call value a dynamic index binds (None: a static view only).
+    accept_views: ClassVar[tuple[tuple[str, str | None], ...]] = ()
+    # Its views carry their bounds and repeats as its own params, every
+    # leading operand a pattern, and its output takes the view's shape (a
+    # copy); else only a view is a pattern, and the rest stay as given.
+    copies_views: ClassVar[bool] = False
     # Its outputs are discrete choices made from its inputs (a token drawn, a
     # top-k), which an error upstream however small can flip.
     selects: ClassVar[bool] = False

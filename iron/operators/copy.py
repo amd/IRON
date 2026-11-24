@@ -616,6 +616,7 @@ class Copy(Operator):
     """
 
     accept_views = (("src", "in_offset"), ("dst", "out_offset"))
+    copies_views = True
 
     test = Testing(
         [

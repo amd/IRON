@@ -151,6 +151,36 @@ class Operand:
         return TensorAccessPattern.full((self.elements,))
 
     @property
+    def view(self) -> TensorAccessPattern | None:
+        """The walk of a wider host buffer this operand reads, where its step reads a view of one (``Operator.accept_views``).
+
+        None for the operand as declared, and for an operator that copies
+        views, whose operands are their buffers.
+        """
+        cls = type(self.op)
+        if cls.copies_views:
+            return None
+        names = [m.name for m in cls.declaration.operands]
+        at = names.index(self.name)
+        if at >= len(cls.accept_views):
+            return None
+        return vars(self.op)[cls.accept_views[at][0]]
+
+    @property
+    def shape(self) -> tuple[int, ...]:
+        """What moves: the declared shape, or a view's host buffer's."""
+        view = self.view
+        return (
+            tuple(self._decl.shape)
+            if view is None
+            else concrete(view.tensor_dims, view)
+        )
+
+    @property
+    def elements(self) -> int:
+        return self._decl.elements if self.view is None else math.prod(self.shape)
+
+    @property
     def nbytes(self) -> int:
         # np.dtype() raises on the block-float marker class.
         return self.elements * bfp.itemsize(self.dtype)
@@ -179,8 +209,13 @@ class Operand:
     def logical_form(self, data: np.ndarray) -> np.ndarray:
         """Return ``data``, this operand's host buffer, as the logical tensor a reference reads.
 
-        A coded operand's rows decoded, any other as it is.
+        A coded operand's rows decoded, a view's walk of its buffer, any other
+        as it is.
         """
+        view = self.view
+        if view is not None:
+            flat = np.asarray(data).reshape(-1)
+            return flat[view.gather(np.arange(flat.size))].reshape(self.logical_shape)
         if not self.coded:
             return data
         rows = np.asarray(data).reshape(self.shape)
@@ -1004,6 +1039,21 @@ class Operand:
         described = self.op.lane_transfers(self)
         if described is not None:
             return described
+        view = self.view
+        if view is not None:
+            # Derived over the tensor the view is, each walk then its buffer's.
+            if self.bounded is not None:
+                raise NotImplementedError(
+                    f"{name}, a view of a wider buffer bounded per call, is not "
+                    f"built yet"
+                )
+            logical = TensorAccessPattern.full(tuple(self.logical_shape))
+            parts = (
+                [logical] * self.lanes
+                if self.lanes == 1 or self.replicate
+                else logical.partition(self.lanes, self.batch_axes)
+            )
+            return [(i, viewed(view, part), None, None) for i, part in enumerate(parts)]
         count, shape = self.lanes, self.shape
         bounded = self.bounded
         if bounded is None:
@@ -1845,6 +1895,48 @@ def concrete(values, where) -> tuple[int, ...]:
     if len(out) != len(values):
         raise TypeError(f"{where}: a symbolic size, stride or offset, read as static")
     return out
+
+
+def viewed(view: TensorAccessPattern, tap: TensorAccessPattern) -> TensorAccessPattern:
+    """Return ``tap``, a walk of the contiguous tensor ``view.sizes`` shapes, as a walk of the buffer ``view`` walks.
+
+    Each of ``tap``'s dimensions steps along one axis of that tensor: its
+    stride a whole number of the axis's elements, its walk within it.
+
+    Raises:
+        ValueError: A dimension of ``tap`` steps across the tensor's axes or
+            past one, or ``tap`` walks another tensor's elements.
+    """
+    shape = concrete(view.sizes, view)
+    units = [math.prod(shape[i + 1 :]) for i in range(len(shape))]
+    if math.prod(concrete(tap.tensor_dims, tap)) != math.prod(shape):
+        raise ValueError(f"{tap} walks {tap.tensor_dims}, not the {shape} {view} views")
+    (start,) = concrete((tap.offset,), tap)
+    index = []
+    for unit in units:
+        at, start = divmod(start, unit)
+        index.append(at)
+    reach = list(index)
+    sizes, strides = [], []
+    for size, stride in zip(concrete(tap.sizes, tap), concrete(tap.strides, tap)):
+        if size == 1 or stride == 0:
+            sizes.append(size)
+            strides.append(0)
+            continue
+        axis = next((i for i, u in enumerate(units) if stride % u == 0), None)
+        if axis is None or (stride // units[axis]) * (size - 1) >= shape[axis]:
+            raise ValueError(
+                f"{tap} steps {stride} elements {size} times, across the axes of "
+                f"the {shape} {view} views"
+            )
+        reach[axis] += (stride // units[axis]) * (size - 1)
+        sizes.append(size)
+        strides.append(stride // units[axis] * concrete(view.strides, view)[axis])
+    if any(r >= n for r, n in zip(reach, shape)):
+        raise ValueError(f"{tap} walks past the {shape} {view} views")
+    (base,) = concrete((view.offset,), view)
+    offset = base + sum(i * s for i, s in zip(index, concrete(view.strides, view)))
+    return TensorAccessPattern(view.tensor_dims, offset, sizes, strides)
 
 
 def axis_of(dims: tuple, name: str, op) -> int | None:

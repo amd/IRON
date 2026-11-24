@@ -13,6 +13,7 @@ identity) is mlir-aie's and tested there. The design-generating half is
 
 import numpy as np
 import pytest
+from aie.helpers.taplib import TensorAccessPattern
 from aie.iron import In, ObjectFifo, Out, ScratchpadParameter
 from aie.iron.device import from_name
 from aie.utils import bfp
@@ -22,7 +23,7 @@ from ml_dtypes import bfloat16
 import iron
 from iron import Profile, Scratchpad
 from iron.common import Built, Operator, Rtp, Unresolvable, Value, Xclbin
-from iron.common.declare.operand import active_runtime, axis_of
+from iron.common.declare.operand import active_runtime, axis_of, viewed
 from iron.common.design import OperatorDesign, OperatorRuntime
 from iron.operators.mha import MHA
 from iron.tests.support.declare import Rows
@@ -618,3 +619,16 @@ def test_an_equal_operator_resolves_from_the_first_unless_a_binding_differs(npu2
     assert copied.kv_depth == 2 and copied is not first
     again.use_value("s_q")
     assert not copied.value("s_q").per_call and first.bound_values == {}
+
+
+def test_a_walk_of_a_window_is_a_walk_of_its_wider_rows():
+    """A block of a window's rows walks the same rows of the buffer, each its window's run; a walk across the window's rows has no walk there."""
+    window = TensorAccessPattern((8, 32), 8, [8, 16], [32, 1])
+    rows = TensorAccessPattern((8, 16), 32, [4, 16], [16, 1])
+    walked = viewed(window, rows)
+    buffer = np.arange(8 * 32)
+    want = buffer.reshape(8, 32)[2:6, 8:24].reshape(-1)
+    assert np.array_equal(buffer[walked.gather(np.arange(buffer.size))], want)
+    across = TensorAccessPattern((8, 16), 0, [1, 32], [0, 1])
+    with pytest.raises(ValueError, match="across the axes"):
+        viewed(window, across)

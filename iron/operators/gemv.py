@@ -24,7 +24,7 @@ from aie.utils.verify import Tolerance
 from ml_dtypes import bfloat16
 
 from iron.common import Built, Precision, Rtp
-from iron.common.declare.operand import concrete
+from iron.common.declare.operand import concrete, viewed
 from iron.common.elementwise import (
     Finish,
     Finishing,
@@ -34,7 +34,6 @@ from iron.common.elementwise import (
 )
 from iron.common.testing import Case, Testing
 from iron.operators.convert import Convert
-from iron.operators.copy import Copy
 from iron.operators.elementwise_add import ElementwiseAdd
 from iron.operators.gemm import GEMM
 
@@ -144,10 +143,16 @@ class GEMV(Finishing):
     ``B.feed()`` can then take from another operator's output on-chip.
     """
 
+    accept_views = (("a_view", None), ("b_view", None))
+
     test = Testing(_cases, draw=lambda op: dict(normal=(op.A, op.B)))
 
     M: int = param()
     K: int = param()
+    # A's or B's walk of a wider host buffer where the step reads a view of it
+    # (``accept_views``, ``Operand.view``); None: the operand as it is.
+    a_view: TensorAccessPattern | None = param(default=None, repr=False)
+    b_view: TensorAccessPattern | None = param(default=None, repr=False)
     # float32: C is the kernel's float32 sums, unrounded.
     output_dtype: Any = param(default=bfloat16, repr=False)
     # None: a single batch, with no batch dimension.
@@ -248,6 +253,12 @@ class GEMV(Finishing):
             raise ValueError(
                 f"GEMV: output_dtype must be bfloat16 or float32, got "
                 f"{np.dtype(self.output_dtype)}"
+            )
+        viewed = self.a_view is not None or self.b_view is not None
+        if viewed and (self.coded_a or self.finish or (self.num_matrices or 1) > 1):
+            raise NotImplementedError(
+                "GEMV: reading a view of wider rows with coded A, a finish step "
+                "or several matrices is not built yet"
             )
         f32 = np.dtype(self.output_dtype) == np.dtype(np.float32)
         if f32 and (self.coded_a or self.finish):
@@ -369,9 +380,7 @@ class GEMV(Finishing):
         item = np.dtype(bfloat16).itemsize
         line = self.K * item
         out = new.tile_size_output * np.dtype(self.output_dtype).itemsize
-        tile_bytes = (
-            new.tile_size_input * new.A.shape[-1] * np.dtype(new.A.dtype).itemsize
-        )
+        tile_bytes = math.prod(new.A.obj_shape) * np.dtype(new.A.dtype).itemsize
         rest = line + new.C.depth * out + dev.default_core_stack_bytes
         # A folded finish chain ping-pongs its tile through up to two scratch
         # tiles, and a binary step's own input streams in at C's depth.
@@ -412,6 +421,11 @@ class GEMV(Finishing):
 
     def merged(self, calls: int, kept: frozenset[str]) -> Self:
         batches = calls * (self.num_batches or 1)
+        if self.a_view is not None or self.b_view is not None:
+            raise NotImplementedError(
+                f"GEMV: {calls} calls merged into one, reading views of wider "
+                f"rows, are not built yet"
+            )
         if kept - {"A"}:
             raise NotImplementedError(
                 f"GEMV: {calls} calls merged into one, each reading the one "
@@ -428,16 +442,17 @@ class GEMV(Finishing):
         return self.replace(num_batches=batches, repeat=batches)
 
     # The most K splits declared: the fewest windows that are whole runs of
-    # Copy's and the kernel's vectors, a few of them.
+    # B's copy vectors and the kernel's, a few of them.
     K_SPLITS: ClassVar[int] = 3
 
     def equivalents(self) -> dict[str, bool]:
         """GEMM where batches share one matrix; where a core cannot hold K, K split into windows whose float32 partials sum, rounded once.
 
-        A K window is copied out of A's and B's rows (``Copy`` of a view)
-        into a GEMV of its own: the one design a K past a core has. Where
-        this GEMV runs, the copies only add a pass over A and B, so no split
-        is declared. Neither is bit-identical: each sums in another order.
+        Each K window is a GEMV of its own reading it out of A's and B's
+        wider rows (``a_view``, ``b_view``): the one design a K past a core
+        has. Where this GEMV runs, the partials only add their sums, so no
+        split is declared. Neither is bit-identical: each sums in another
+        order.
         """
         if self.coded_a or self.finish:
             return {}
@@ -478,8 +493,8 @@ class GEMV(Finishing):
         for j in range(splits):
             window = slice(j * share, (j + 1) * share)
             part = GEMV.step(
-                Copy.step(A[(slice(None),) * (len(A.shape) - 1) + (window,)]),
-                Copy.step(B[(slice(None),) * (len(B.shape) - 1) + (window,)]),
+                A[(slice(None),) * (len(A.shape) - 1) + (window,)],
+                B[(slice(None),) * (len(B.shape) - 1) + (window,)],
                 num_batches=self.num_batches,
                 repeat=self.repeat,
                 output_dtype=np.float32,
@@ -741,10 +756,13 @@ class GEMV(Finishing):
                 )
                 for k, tap, word, unit in rows
             ]
+        # B's row as a walk of its host buffer: its view's where it reads one.
+        logical_b = tuple(self.B.logical_shape)
         for b in range(self.num_batches or 1):
             if self.feed_b:
+                row = TensorAccessPattern(logical_b, b * K, [1, K], [0, 1])
                 self.B.fill(
-                    TensorAccessPattern(self.B.shape, b * K, [1, K], [0, 1]),
+                    row if self.b_view is None else viewed(self.b_view, row),
                     managed=False,
                 )
             elif self.coded_a:
@@ -760,11 +778,12 @@ class GEMV(Finishing):
                     )
             else:
                 # B's row repeated over an A tile in the iteration dim (stride 0).
+                head = TensorAccessPattern(
+                    logical_b, b * K, [tsi, 1, 1, K], [0, 0, 0, 1]
+                )
                 heads = [
                     (
-                        TensorAccessPattern(
-                            self.B.shape, b * K, [tsi, 1, 1, K], [0, 0, 0, 1]
-                        ),
+                        head if self.b_view is None else viewed(self.b_view, head),
                         self.B,
                     )
                 ]
