@@ -57,7 +57,12 @@ from ..common.declare.composition import (
     refinement,
     streamed_flags,
 )
-from ..common.declare.operand import PastMemtile, Staging, axis_of
+from ..common.declare.operand import (
+    DescriptorRefused,
+    PastMemtile,
+    Staging,
+    axis_of,
+)
 from ..common.design import OperatorDesign
 from ..common.design.design import BuiltArray
 from ..common.graph.carried import CarriedLoop
@@ -1594,7 +1599,7 @@ def _host_lanes(
 
 
 # Each laid-out design composed alone, by design key: what refuses or waits
-# (``ValueError``, ``NotImplementedError``), or None where it composes.
+# (``DescriptorRefused``, ``NotImplementedError``), or None where it composes.
 _LAID_COMPOSED: dict[Hashable, tuple[bool, str] | None] = {}
 
 
@@ -1606,7 +1611,7 @@ def _laid_fit(
     Applied (``Recording.laid``), each design walking the state composed
     alone, its sequence issued as the build issues it, once a process
     (``_LAID_COMPOSED``): a walk no descriptor takes refuses it (the build's
-    ``ValueError``), one not built yet waits.
+    ``DescriptorRefused``), one not built yet waits.
     """
     try:
         with set_current_device(device):
@@ -1622,7 +1627,7 @@ def _laid_fit(
                 _LAID_COMPOSED[key] = None
             except NotImplementedError as e:
                 _LAID_COMPOSED[key] = (False, str(e))
-            except ValueError as e:
+            except DescriptorRefused as e:
                 _LAID_COMPOSED[key] = (True, str(e))
         found = _LAID_COMPOSED[key]
         if found is not None:
@@ -3483,7 +3488,7 @@ def fit(
                 except NotImplementedError as e:
                     waiting.append(str(e))
                     continue
-                except ValueError as e:  # a walk the build's descriptors refuse
+                except DescriptorRefused as e:
                     return Fit(False, "placer", f"composing it: {e}")
             if len(refusals) < len(tried):
                 continue

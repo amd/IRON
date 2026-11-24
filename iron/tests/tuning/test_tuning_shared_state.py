@@ -296,6 +296,34 @@ def test_a_laid_walk_no_descriptor_takes_is_refused(device):
     assert "fit one buffer descriptor" in (result.why or "")
 
 
+class _UnnamedLane(Copy):
+    """Copy whose sequence fills its two-lane ``x`` naming no lane: a bug in an operator's own sequence."""
+
+    def sequence(self, rt):
+        self.x.fill()
+
+
+def test_a_sequence_bug_walking_a_laid_state_escapes_fit(device):
+    """A ValueError of an operator's own sequence, walking a state laid out otherwise, escapes fit.
+
+    Only a walk no descriptor takes (``DescriptorRefused``) is a refusal.
+    """
+    cache = iron.state((8, 64), name="cache")
+
+    class Rows(iron.Graph):
+        def body(self, x, *, pos: Scratchpad[np.int32], n: Scratchpad[np.int32]):
+            cache[pos] = x
+            return _UnnamedLane.step(cache[:n], num_channels=2)
+
+    recording = Rows().record(x=(64,))
+    profile = Profile()
+    profile.add_state_layout(
+        StateLayout(buffer="cache", order=("position", "element"), tile=(32,))
+    )
+    with pytest.raises(ValueError, match="name a lane"):
+        fit(profile, [Timed(recording, values={"pos": 0, "n": 8})], device)
+
+
 def test_a_walk_of_runs_of_positions_sized_per_call_waits_in_either_packaging(device):
     """A float32 cache laid out elements then positions in runs of 2, read sized per call in positions, waits on a full ELF and an xclbin.
 

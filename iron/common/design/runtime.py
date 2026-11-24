@@ -34,6 +34,7 @@ from aie.iron.runtime.dmatask import emit_shim_transfer
 
 from ..declare import Built, Operator, Value
 from ..declare.operand import (
+    DescriptorRefused,
     Operand,
     active_runtime,
     concrete,
@@ -555,7 +556,7 @@ class OperatorRuntime(Runtime):
                     f"element units, keeps no dimension of them outermost"
                 )
             if dim is None:
-                raise ValueError(
+                raise DescriptorRefused(
                     f"{type(self.op).__name__}.{buffer.name}: {tap} has no "
                     f"descriptor dimension of {length_unit}-element units"
                     + (" below the iteration, outermost" if outermost else "")
@@ -635,7 +636,7 @@ class OperatorRuntime(Runtime):
         # its push; an offset patches every split piece.
         per_call = length_parameter is not None or repeat_parameter is not None
         if per_call and not buffer.fits(tap):
-            raise ValueError(
+            raise DescriptorRefused(
                 f"{type(self.op).__name__}.{buffer.name}: {tap} moves by a per-call "
                 f"size, so it must fit one buffer descriptor, and does not"
             )

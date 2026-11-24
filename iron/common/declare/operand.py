@@ -1093,6 +1093,10 @@ class PastMemtile(ValueError):
     """A round ``Staging`` plans is past a memtile's memory."""
 
 
+class DescriptorRefused(ValueError):
+    """A transfer's walk no shim buffer descriptor takes as the transfer needs it."""
+
+
 class Staging:
     """``source``'s lanes restaged through memtiles into ``sink``'s, where they do not meet directly.
 
