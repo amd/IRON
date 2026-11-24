@@ -184,15 +184,19 @@ def test_a_whole_graph_partition_drops_no_step(device):
     assert touched <= set(range(len(recording.steps)))
 
 
-def test_the_regions_proposed_on_a_decode_are_its_convex_hand_off_joined_sets(device):
-    """Every convex set of 2 to ``CONNECTED_STEPS`` steps hand-offs join is proposed on the small decode, and every region proposed is convex.
+def test_the_regions_proposed_on_a_decode_are_its_convex_joined_sets(device):
+    """Every convex set of 2 to ``CONNECTED_STEPS`` steps hand-offs or memory dependences join is proposed on the small decode.
 
-    Each proposed with edges is consecutive or joined by hand-offs.
-    Enumerated here from the recording's dependences and its steps' roots,
-    not by ``candidates``' code: a hand-off joins a step to a later one
-    reading a buffer it writes, and a set is convex where no step outside it
-    depends on one of it and has one depend on it, and no host step runs
-    among its steps.
+    Every region proposed is convex, and each with edges consecutive or
+    joined. Enumerated here from
+    the recording's dependences and its steps' buffers, not by
+    ``candidates``' code: a hand-off joins a step to a later one reading a
+    buffer it alone writes, whole; a memory dependence one reading a buffer
+    it writes in part or beside others (a KV cache two copies write); a set
+    is convex
+    where no step outside it depends on one of it and has one depend on it,
+    and no host step runs among its steps. Some sets are joined only
+    through memory.
     """
     model = small()
     # Each device resolves its own widths: the small model's profile is npu2's tune.
@@ -207,13 +211,27 @@ def test_the_regions_proposed_on_a_decode_are_its_convex_hand_off_joined_sets(de
     for i in reversed(range(len(steps))):
         for j in after[i]:
             reach[i] |= {j} | reach[j]
+    whole = [
+        {
+            ref.root
+            for ref, b in zip(step.refs(), step.op.buffers)
+            if b.drains and ref.nbytes is None
+        }
+        for step in steps
+    ]
+    _, writers = recording.users()
+    handed: list[set[int]] = [set() for _ in steps]
     joined: list[set[int]] = [set() for _ in steps]
     for j, later in enumerate(steps):
         reads, _ = later.roots()
         for i in range(j):
-            if set(reads) & set(steps[i].roots()[1]):
+            shared = set(reads) & set(steps[i].roots()[1])
+            if shared:
                 joined[i] |= {j}
                 joined[j] |= {i}
+            if any(writers[r] == [i] for r in shared & whole[i]):
+                handed[i] |= {j}
+                handed[j] |= {i}
 
     def convex(group: frozenset[int]) -> bool:
         outside = set().union(*(reach[i] for i in group)) - group
@@ -221,10 +239,10 @@ def test_the_regions_proposed_on_a_decode_are_its_convex_hand_off_joined_sets(de
             min(group) < h.at <= max(group) for h in recording.host
         )
 
-    def connected(group: frozenset[int]) -> bool:
+    def connected(group: frozenset[int], near: list[set[int]]) -> bool:
         seen, frontier = {min(group)}, [min(group)]
         while frontier:
-            for j in joined[frontier.pop()] & group - seen:
+            for j in near[frontier.pop()] & group - seen:
                 seen.add(j)
                 frontier.append(j)
         return seen == group
@@ -242,7 +260,9 @@ def test_the_regions_proposed_on_a_decode_are_its_convex_hand_off_joined_sets(de
     ]
     assert all(convex(e.touches) for e in regions)
     assert all(
-        connected(e.touches) or max(e.touches) - min(e.touches) < len(e.touches)
+        connected(e.touches, handed)
+        or connected(e.touches, joined)
+        or max(e.touches) - min(e.touches) < len(e.touches)
         for e in regions
         if e.entry.root.edges
     )
@@ -252,7 +272,8 @@ def test_the_regions_proposed_on_a_decode_are_its_convex_hand_off_joined_sets(de
     for _ in range(CONNECTED_STEPS - 1):
         grown = {g | {k} for g in grown for s in g for k in joined[s] - g}
         sets |= {g for g in grown if convex(g)}
-    assert sets
+    assert {g for g in sets if connected(g, handed)}
+    assert {g for g in sets if not connected(g, handed)}
     assert not sorted(sorted(g) for g in sets - proposed)
 
 

@@ -392,8 +392,8 @@ DEPTH_DOUBLINGS = 4
 SCHEDULE_DOUBLINGS = 2
 
 # Every convex step set of at most this many steps the recording's hand-offs
-# join is proposed as a region; a window of consecutive steps runs to the
-# array's cores.
+# or memory dependences join is proposed as a region; a window of
+# consecutive steps runs to the array's cores.
 CONNECTED_STEPS = 8
 
 logger = logging.getLogger(__name__)
@@ -486,9 +486,11 @@ def candidates(
     A region edit names a window of consecutive recorded steps, no host step
     inside it and no more steps than the array has cores, or the steps of
     such a window its edges join to both its ends, or any other set of at
-    most ``CONNECTED_STEPS`` steps hand-offs join (a step and each later one
-    reading a buffer it writes), where a legal order moves the others out of
-    the way (``Recording.gatherable``), with an edge for
+    most ``CONNECTED_STEPS`` steps hand-offs or memory dependences join (a
+    step and each later one reading a buffer it writes, whole or in part: a
+    KV cache a copy writes a row of and attention reads, say, composed
+    through memory waits), where a legal order moves the others out of the
+    way (``Recording.gatherable``), with an edge for
     each hand-off the recording makes inside it: one step the only writer of
     a whole, streamed buffer, a later step reading it whole or a slice of it,
     the two ends one buffer (or the reader's a part of it); or, the buffer state the graph holds, any step of the window
@@ -851,8 +853,9 @@ def candidates(
                     if repr(widened) not in proposed:
                         proposed.add(repr(widened))
                         yield AddEntry(widened, touches)
-        # Every other convex set of steps hand-offs join, grown a neighbour at
-        # a time: a step joined to each that reads what it writes.
+        # Every other convex set of steps hand-offs or memory dependences
+        # join, grown a neighbour at a time: a step joined to each later one
+        # reading a buffer it writes, whole or in part.
         readers, _ = recording.users()
         dependences = recording.dependences()
         near: list[set[int]] = [set() for _ in steps]
@@ -862,23 +865,25 @@ def candidates(
                     if 0 <= w < r:
                         near[w].add(r)
                         near[r].add(w)
-        # Each step's dependents, transitively: a set no path leaves and
-        # re-enters is the one ``gatherable`` is asked about.
+        # Each step's dependents, transitively. The steps a path from a set
+        # leaves to and re-enters it through are those an order must gather
+        # with it: none, it is convex; more than the size allows, no set
+        # grown from it is.
         reach: list[set[int]] = [set() for _ in steps]
         for i, j in sorted(dependences, reverse=True):
             reach[i] |= {j} | reach[j]
         grown = {frozenset([s]) for s in range(len(steps))}
         for _ in range(CONNECTED_STEPS - 1):
             grown = {g | {n} for g in grown for s in g for n in near[s] - g}
-            for group in sorted(sorted(g) for g in grown):
-                if (
-                    group == list(range(group[0], group[-1] + 1))
-                    or any(
-                        reach[o] & set(group)
-                        for o in set().union(*(reach[s] for s in group)) - set(group)
-                    )
-                    or not recording.gatherable(group)
-                ):
+            between = {
+                g: {o for o in set().union(*(reach[s] for s in g)) - g if reach[o] & g}
+                for g in grown
+            }
+            grown = {g for g in grown if len(g) + len(between[g]) <= CONNECTED_STEPS}
+            for group in sorted(sorted(g) for g in grown if not between[g]):
+                if group == list(
+                    range(group[0], group[-1] + 1)
+                ) or recording.crosses_host(group[0], group[-1]):
                     continue
                 entry = Entry(
                     Region(tuple(members[s] for s in group), tuple(edges_among(group)))
