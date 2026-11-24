@@ -368,8 +368,14 @@ def test_more_buffer_descriptors_than_a_tile_has_is_refused(device):
     assert "descriptor" in (result.why or "") or "BD" in (result.why or "")
 
 
-def test_a_skip_crossing_a_phase_boundary_unheld_is_refused(device):
-    """A skip edge on the stream, held in no memtile or DDR, crossing a phase boundary is refused before any build."""
+def test_a_skip_crossing_a_phase_boundary_unheld_waits_on_a_first_reader_a_phase_later(
+    device,
+):
+    """A skip edge on the stream, held in no memtile or DDR, crossing a phase boundary: not refused, its reader's end holds the add's call.
+
+    Its first reader taking several objects a phase after its producer is
+    what the composer does not build yet, so fit waits, naming it.
+    """
     add, norm, proj, add2 = toys_schedule.skip()
     members = (
         Member(type(add), {"size": add.size}),
@@ -389,7 +395,5 @@ def test_a_skip_crossing_a_phase_boundary_unheld_is_refused(device):
     )
     profile = Profile()
     profile.add_entry(Entry(root=region))
-    result = fit(profile, [Timed(recording)], device)
-    assert not result.ok
-    assert result.stage == "analysis"
-    assert "phase" in (result.why or "")
+    with pytest.raises(NotImplementedError, match="a lane's first reader of several"):
+        fit(profile, [Timed(recording)], device)

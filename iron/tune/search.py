@@ -1422,8 +1422,10 @@ def fit(
     the next across its own teardown, or wider than the array; a runtime
     plan keeping more tasks in flight than a channel's queue holds, or
     chaining more chunks than a shim tile has buffer descriptors; chosen
-    phases that put a consumer before its producer, or a stream across a
-    phase boundary. A configuration at its first match (``_configuration_fit``)
+    phases that put a consumer before its producer (a stream into a later
+    phase's reader holds the producer's call in the reader's end: the
+    analysis's least depth, held to a core's memory). A configuration at its
+    first match (``_configuration_fit``)
     has parts run at once independent, its cores counted, what it keeps on
     chip read or written by its steps and within its columns' memtiles, and
     its steps placed
@@ -1810,14 +1812,6 @@ def fit(
                         "analysis",
                         f"{e} runs its consumer in phase {p}, before its producer "
                         f"in phase {made}",
-                    )
-                if e.kind is EdgeKind.STREAM and made < p:
-                    return Fit(
-                        False,
-                        "analysis",
-                        f"{e} is a stream from phase {made} into phase {p}: a value "
-                        f"crossing a phase boundary waits in a memtile or DDR, "
-                        f"and a stream holds it in neither",
                     )
     for schedule in profile.schedules():
         if schedule.packaging == "full_elf" and not device.can_dispatch_full_elf:
