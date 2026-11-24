@@ -494,7 +494,11 @@ class Operator(jit.Operator, library=True):
         return None
 
     def repeated(self, operand: Operand) -> bool:
-        """Return whether ``sequence(rt)`` runs ``operand``'s walk a per-call count of times (``fill``'s ``repeat_parameter``), so a call moves more than ``Operand.transfers`` says."""
+        """Return whether ``sequence(rt)`` runs ``operand``'s walk a per-call count of times.
+
+        A ``fill``'s ``repeat_parameter`` makes a call move more than
+        ``Operand.transfers`` says.
+        """
         return False
 
     def design_key(self):
