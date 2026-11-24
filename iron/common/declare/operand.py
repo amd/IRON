@@ -1363,8 +1363,11 @@ class Staging:
         least: a core runs its producer's whole call before its consumer's.
         A ``packeted`` sink's distributed pieces into a join ride packet
         flows out of order, sharing the joining core's one input channel
-        (``shared`` names those sink lanes): as each pool holds a call, no
-        packet waits on a full pool and stalls the others.
+        (``shared`` names those sink lanes), and a source lane whose pieces
+        two or more other cores read sends them as packet flows from its
+        core's one output channel, each pushed as the core releases the
+        lane's object (``sent`` names those source lanes): as each pool
+        holds a call, no packet waits on a full pool and stalls the others.
 
         Returns:
             Per lane of ``sink``, the fifo it reads, of ``sink``'s
@@ -1406,6 +1409,13 @@ class Staging:
             and len(pieces) > 1
             and all(len(cut[k]) > 1 or to == 0 for k, _, _, to, _ in pieces)
         }
+        # A piece leaves its source lane's core unless its sink lane runs
+        # there (``pairs``).
+        self.sent = {
+            k
+            for k, pieces in cut.items()
+            if sink.packeted and sum((k, p[1]) not in self.pairs for p in pieces) > 1
+        }
         packets = Transport.dma(packet=Packet(), out_of_order=True)
         for k, pieces in cut.items():
             if len(pieces) == 1:
@@ -1415,7 +1425,15 @@ class Staging:
                     np.ndarray[(size,), elements],
                     depth=depth,
                     consumer_obj_type=read_as if len(taking[j]) == 1 else None,
-                    transport=packets if j in self.shared else None,
+                    transport=(
+                        packets
+                        if j in self.shared
+                        else (
+                            Transport.dma(packet=Packet())
+                            if k in self.sent and (k, j) not in self.pairs
+                            else None
+                        )
+                    ),
                 )
                 for _, j, _, _, size in pieces
             ]
@@ -1464,8 +1482,23 @@ class Staging:
                         and len(end.object_fifo.shape) == 1
                     ):
                         fifo.delegate_tile = tile
+                # Pieces sharing the output channel pin it, as push_queue takes.
                 ObjectFifoLink(
-                    end, [f.prod() for f in made], tile, [], [p[2] for p in pieces]
+                    end,
+                    [
+                        f.prod(
+                            port=(
+                                Port.dma(0)
+                                if lane in self.sent
+                                and (lane, piece[1]) not in self.pairs
+                                else None
+                            )
+                        )
+                        for piece, f in zip(pieces, made)
+                    ],
+                    tile,
+                    [],
+                    [p[2] for p in pieces],
                 )
                 continue
             tile = sink_tiles[lane]
