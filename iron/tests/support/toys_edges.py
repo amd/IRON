@@ -349,10 +349,18 @@ def rms_norm_into_rowwise_mul(rows=8, size=256):
 
 
 def gemm_into_rowwise_add(M=64, K=64, N=256):
-    """Return a projection's rows plus its bias row (``RowwiseAdd``): the GEMM's tiles restaged into the add's rows."""
+    """Return a projection's rows plus its bias row (``RowwiseAdd``): the GEMM's tiles restaged into the add's rows.
+
+    The GEMM on one column, so the pair fits npu1's sixteen cores too.
+    """
     return _pair(
         "toy_gemm_rowwise_add",
-        (GEMM(M=M, K=K, N=N, precision=Precision.MEDIUM), "A", "B", "h"),
+        (
+            GEMM(M=M, K=K, N=N, precision=Precision.MEDIUM, num_aie_columns=1),
+            "A",
+            "B",
+            "h",
+        ),
         (RowwiseAdd(rows=M, tile_size=N, num_aie_columns=1), "h", "bias", "y"),
         kind=EdgeKind.STAGED,
     )
