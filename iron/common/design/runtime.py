@@ -203,7 +203,7 @@ class OperatorRuntime(Runtime):
         # The tasks put on each lane's channel and not yet awaited here, and
         # each task's channel.
         self.on_channel: dict[str, int] = {}
-        self._channel_of: dict[int, str] = {}
+        self._channel_of: dict[Task, str] = {}
         # Raises if any stream of a built array is unbound. A stream kept
         # on-chip has no host end.
         lanes = [
@@ -295,7 +295,7 @@ class OperatorRuntime(Runtime):
 
     def awaited(self, task: Task) -> None:
         """Free ``task``'s place on its channel, awaited here."""
-        symbol = self._channel_of.pop(id(task), None)
+        symbol = self._channel_of.pop(task, None)
         if symbol is not None:
             self.on_channel[symbol] -= 1
 
@@ -394,7 +394,7 @@ class OperatorRuntime(Runtime):
                 oldest.await_()
                 runtime.awaited(oldest)
                 task = fn(data, tap=tap, **common)
-                runtime._channel_of[id(task)] = symbol
+                runtime._channel_of[task] = symbol
                 runtime.on_channel[symbol] += 1
                 queue.append(task)
         for runtime in runtimes:
@@ -608,7 +608,7 @@ class OperatorRuntime(Runtime):
                 tasks.pop("group", None)
                 issued = [fn(data, tap=t, **tasks) for t in chunks[:free]]
                 for task in issued:
-                    self._channel_of[id(task)] = symbol
+                    self._channel_of[task] = symbol
                 queue += issued
                 self.on_channel[symbol] = on_channel + len(issued)
                 if len(chunks) > free:
@@ -660,7 +660,7 @@ class OperatorRuntime(Runtime):
                 ),
                 **common,
             )
-            self._channel_of[id(task)] = symbol
+            self._channel_of[task] = symbol
             if pinned and managed:
                 queue.append(task)
             return task
@@ -697,7 +697,7 @@ class OperatorRuntime(Runtime):
             tap=TensorAccessPattern(tap.tensor_dims, offset, sizes, strides),
             **common,
         )
-        self._channel_of[id(task)] = symbol
+        self._channel_of[task] = symbol
         if pinned and managed:
             queue.append(task)
         return task
