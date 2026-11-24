@@ -1110,6 +1110,7 @@ def candidates(
         # operand split.
         for s, step in enumerate(steps):
             op = step.op
+            # A gather is all DMA, its feeds already spread over shim pairs.
             if step.part is not None or step.gather is not None:
                 continue
             for name, p in op.declaration.params.items():

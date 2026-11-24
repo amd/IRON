@@ -15,18 +15,22 @@ from __future__ import annotations
 
 import dataclasses
 from collections.abc import Iterable, Mapping
-from typing import TYPE_CHECKING, Any, ClassVar, Self
+from typing import TYPE_CHECKING, Any, ClassVar, Self, get_origin
 
 import aie.dialects.memref as memref
 import numpy as np
 from aie.helpers.taplib import TensorAccessPattern
-from aie.helpers.util import np_ndarray_type_to_memref_type
+from aie.helpers.util import (
+    np_ndarray_type_get_dtype,
+    np_ndarray_type_to_memref_type,
+)
 from aie.iron import Buffer, In, ObjectFifo, Out, Worker, ceildiv, kernels
 from aie.iron.controlflow import range_
 from aie.iron.device import Device
 from aie.iron.kernel import ExternalFunction
 from aie.iron.kernels import eltwise
 from aie.utils.compile.jit.params import (
+    OperatorParam,
     Select,
     divisors,
     param,
@@ -196,6 +200,17 @@ class FinishStep:
         )
         return cls(type(consumer), dims, at, len(consumer.inputs) > 1)
 
+    @property
+    def written(self) -> Any:
+        """The element type this step writes: its consumer's output's, as its dims set it."""
+        (out,) = [o for o in self.consumer.declaration.operands if isinstance(o, Out)]
+        declared = out.declared_dtype
+        if isinstance(declared, OperatorParam):
+            return dict(self.dims).get(
+                declared.name, self.consumer.declaration.params[declared.name].default
+            )
+        return declared
+
     def consumer_at(self, line: int, dev, elements: int | None = None) -> Elementwise:
         """Return ``consumer``, resolved for ``dev``, whose cores run a ``line``-element tile matching the producer's own.
 
@@ -291,19 +306,29 @@ class Finish:
         self.fifos = None if finish0 is None else finish0.fifos(finish0.l1_depth)
         self.kernels = []
         self.calls = []
+        # Each tile a step reads, in the type its kernel reads it: the
+        # producer's own output first, then each step's but the last.
+        self.tiles: list[Any] = []
         for step in producer.finish:
             consumer = step.consumer_at(line, producer.dev)
             kernel = consumer.layout().kernel()
             positions, scalars = consumer.arguments(
-                kernel, consumer.scalars(), len(consumer.inputs), 1
+                kernel, consumer.chain()[0].scalars, len(consumer.inputs), 1
             )
+            types = {
+                i: np_ndarray_type_get_dtype(t)
+                for i, t in enumerate(kernel.arg_types())
+                if get_origin(t) is np.ndarray
+            }
+            self.tiles.append(types[positions[step.at]])
             self.kernels.append(kernel)
-            self.calls.append((positions, scalars, step.at, step.binary))
-        # A second scratch buffer, to ping-pong, only past one step: an L1 line
-        # this core otherwise never holds at once.
+            self.calls.append((positions, scalars, step.at, step.binary, types))
+        # Tile i in buffer i % 2, ping-ponging past one step (an L1 line this
+        # core otherwise never holds at once), one more where its type differs.
+        self.slots = list(dict.fromkeys((i % 2, t) for i, t in enumerate(self.tiles)))
         self.scratch = [
-            [Buffer(out.obj_type) for _ in range(out.lanes)]
-            for _ in range(min(len(self.calls), 2))
+            [Buffer(np.ndarray[out.obj_shape, np.dtype[t]]) for _ in range(out.lanes)]
+            for _, t in self.slots
         ]
         self.width = len(self.args(0))
 
@@ -333,19 +358,24 @@ class Finish:
         ]
         scratch = chain[-len(self.scratch) :]
         tile = scratch[0]
-        for idx, (fn, (positions, scalars, at, binary)) in enumerate(
+        for idx, (fn, (positions, scalars, at, binary, types)) in enumerate(
             zip(fns, self.calls)
         ):
             last = idx == len(self.calls) - 1
-            dst = out if last else (scratch[1] if tile is scratch[0] else scratch[0])
+            dst = (
+                out
+                if last
+                else scratch[self.slots.index(((idx + 1) % 2, self.tiles[idx + 1]))]
+            )
             extra = None
             if binary:
                 assert source is not None, "the ridden fifo or finish0's own"
                 extra = source.acquire(1)
                 if cast:
+                    other = next(i for i in range(len(positions) - 1) if i != at)
                     extra = memref.reinterpret_cast(
                         np_ndarray_type_to_memref_type(
-                            np.ndarray[(self.line,), np.dtype[bfloat16]]
+                            np.ndarray[(self.line,), np.dtype[types[positions[other]]]]
                         ),
                         extra,
                         [],
@@ -387,7 +417,7 @@ def finish_reference(
             tile if i == step.at else next(given) for i in range(len(consumer.inputs))
         ]
         tile = np.ravel(np.asarray(consumer.reference(*args)))
-    return tile.reshape(y.shape).astype(y.dtype, copy=False)
+    return tile.reshape(y.shape).astype(finish[-1].written, copy=False)
 
 
 class Elementwise(Finishing):
@@ -506,7 +536,7 @@ class Elementwise(Finishing):
             )
             calls.append(
                 KernelCall(
-                    consumer.layout().kernel(), consumer.layout().scalars(), operands
+                    consumer.layout().kernel(), consumer.chain()[0].scalars, operands
                 )
             )
         return tuple(calls)
@@ -591,7 +621,14 @@ class Elementwise(Finishing):
             .kernel()
             .expected(lines, scalars=scalars, arch=resolve_target_arch(op.dev))
         )
-        y = np.asarray(y).astype(out.host_dtype, copy=False)
+        # Finished, its tile is what its first step reads, not its output.
+        first = op.finish[0] if op.finish else None
+        dtype = (
+            out.host_dtype
+            if first is None
+            else first.consumer_at(op.tile_size, op.dev).inputs[first.at].host_dtype
+        )
+        y = np.asarray(y).astype(dtype, copy=False)
         return y.reshape(out.host_shape, copy=False)
 
     def judge(
