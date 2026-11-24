@@ -317,13 +317,18 @@ def fused_configuration(
             if b.name == e.input
         ]
         per_object = math.prod(sink.obj_shape)
-        if e in chosen or all(n <= per_object for n in sink.moved_per_lane().values()):
+        if e.kind is EdgeKind.CASCADE or all(
+            n <= per_object for n in sink.moved_per_lane().values()
+        ):
             continue
+        # Whatever depth is chosen: a restage's pools hold the call, as the
+        # lanes' end does where they meet.
         if fusion.kind is FusionKind.STAGED and sink.mismatch(source) is not None:
             later.add(e)
             continue
         per_object = math.prod(source.obj_shape)
-        chosen[e] = max(-(-n // per_object) for n in source.moved_per_lane().values())
+        call = max(-(-n // per_object) for n in source.moved_per_lane().values())
+        chosen[e] = max(chosen.get(e, 0), call)
     # A stream whose ends' objects are each a whole number of the other's:
     # one fifo, each end at its own object size.
     delivered: dict[tuple[int, str], Any] = {}

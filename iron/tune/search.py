@@ -2791,6 +2791,48 @@ def fit(
                     continue
                 if counted is not None:
                     past.append(counted)
+            # A reader of several objects restaged a phase after its producer
+            # is built with memtile pools holding the producer's call, whatever
+            # depth is chosen (compose.fused_configuration's later): counted as
+            # built. Past a memtile, the call could still wait in the reader's
+            # own end, which the composer does not build.
+            position = {s: i for i, s in enumerate(found[0])}
+            phase = region.step_phases(
+                (position[a], position[b])
+                for a, b in recording.memory_waits(found[0], region.edges)
+            )
+            for edge, p, c in derivation.wired:
+                if (
+                    phase is None
+                    or phase[c] <= phase[p]
+                    or edge.kind is not EdgeKind.STAGED
+                    or edge.across_calls
+                ):
+                    continue
+                (source,) = [
+                    b
+                    for b in derivation.recorded[p][0].op.buffers
+                    if b.name == edge.output
+                ]
+                (sink,) = [
+                    b
+                    for b in derivation.recorded[c][0].op.buffers
+                    if b.name == edge.input
+                ]
+                read = math.prod(sink.obj_shape)
+                if all(n <= read for n in sink.moved_per_lane().values()):
+                    continue
+                written = math.prod(source.obj_shape)
+                call = max(-(-n // written) for n in source.moved_per_lane().values())
+                why = _held_past(
+                    derivation, edge, p, max(edge.depth or 0, call), held_in, locks
+                )
+                if why is not None:
+                    unbuilt.append(
+                        f"{edge} is read a phase after it is written, its memtile "
+                        f"pools holding the call: {why}; holding the call in its "
+                        f"reader's end is not built yet"
+                    )
             firm = [why for what, why in past if not what.endswith("channels")]
             if firm:
                 return Fit(False, "counts", firm[0])
