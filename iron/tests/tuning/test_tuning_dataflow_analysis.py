@@ -4,6 +4,7 @@
 """The SDF analysis on textbook graphs with known exact answers, resolved for a real device."""
 
 import pytest
+from aie import ir
 from aie.dialects.aie import get_target_model
 
 from iron.common.declare.composition import Edge, Entry, Region
@@ -214,3 +215,48 @@ def test_each_channel_runs_in_the_phase_its_reader_runs_in(device):
     assert [c.phase for c in flow.channels] == [
         flow.phases[c.consumer] for c in flow.channels
     ]
+
+
+_CORE_WORDS = """
+module {
+  aie.device(npu2) {
+    %t = aie.tile(0, 2)
+    %rows = aie.buffer(%t) {sym_name = "rows"} : memref<4xi32> = dense<[8, 9, 10, 11]>
+    %filled = aie.buffer(%t) {sym_name = "filled"} : memref<4xi32> = dense<[8, 9, 10, 11]>
+    %scale = aie.buffer(%t) {sym_name = "scale"} : memref<4xf32> = dense<[1.0, 2.0, 3.0, 4.0]>
+    func.func private @fill(memref<4xi32>)
+    %core = aie.core(%t) {
+      %c1 = arith.constant 1 : index
+      func.call @fill(%filled) : (memref<4xi32>) -> ()
+      %a = memref.load %rows[%c1] : memref<4xi32>
+      %b = memref.load %filled[%c1] : memref<4xi32>
+      %f = memref.load %scale[%c1] : memref<4xf32>
+      aie.end
+    }
+  }
+}
+"""
+
+
+def test_a_core_s_word_is_its_buffer_s_initial_value_only_where_nothing_writes_it():
+    """A word a core loads is its buffer's integer initial value where only loads use the buffer; a kernel writing it, or a float value, leaves it unknown."""
+    with ir.Context(), ir.Location.unknown():
+        module = ir.Module.parse(_CORE_WORDS)
+        written = Derivation._written(module, {})
+        loads = {}
+        stack = [module.operation]
+        while stack:
+            operation = stack.pop()
+            if operation.name == "memref.load":
+                buffer = operation.operands[0].owner.operation
+                loads[ir.StringAttr(buffer.attributes["sym_name"]).value] = operation
+            stack += [
+                inner.operation
+                for region in operation.regions
+                for block in region.blocks
+                for inner in block.operations
+            ]
+        assert {
+            name: Derivation._word(load.result, written, {})
+            for name, load in loads.items()
+        } == {"rows": 9, "filled": None, "scale": None}

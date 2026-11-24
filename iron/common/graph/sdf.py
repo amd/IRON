@@ -812,14 +812,17 @@ class Derivation:
             sized_transfers.reset(listened)
             self._read_trips(module, resolved.cores, words)
             # A spliced step's host operands move along its producer's lanes:
-            # their transfers are its own.
+            # their transfers are its own. A buffer any of whose lanes is no
+            # fifo has none, as below.
             fifo_step = {
                 h.object_fifo: j
                 for j in steps
                 for b in arrays[j].op.buffers
                 if b.streamed
+                and all(
+                    isinstance(h, ObjectFifoHandle) for h in b.lane_handles or [None]
+                )
                 for h in b.lane_handles
-                if isinstance(h, ObjectFifoHandle)
             }
             for core in resolved.cores:
                 if id(core.owner) in owner:
@@ -1001,8 +1004,7 @@ class Derivation:
         sequence writes to a buffer (``aiex.npu.rtp_write``), and the
         scratchpad parameters ``words`` gives (``Value.symbol``).
         """
-        # Index None: a core stores into the buffer, so no word of it is known.
-        written: dict[tuple[str, int | None], int | None] = {}
+        written = self._written(module, words)
         programs: list[list[ir.Operation]] = []
         stack = [module.operation]
         while stack:
@@ -1011,22 +1013,6 @@ class Derivation:
                 programs.append([])
             elif operation.name == "scf.for" and programs:
                 programs[-1].append(operation)
-            elif operation.name == "memref.store":
-                target = operation.operands[1].owner
-                if (
-                    isinstance(target, ir.OpView)
-                    and target.operation.name == "aie.buffer"
-                    and "sym_name" in target.operation.attributes
-                ):
-                    sym = ir.StringAttr(target.operation.attributes["sym_name"]).value
-                    written[(sym, None)] = None
-            elif operation.name == "aiex.npu.rtp_write":
-                key = (
-                    ir.FlatSymbolRefAttr(operation.attributes["buffer"]).value,
-                    ir.IntegerAttr(operation.attributes["index"]).value,
-                )
-                value = self._word(operation.operands[0], {}, words)
-                written[key] = value if written.get(key, value) == value else None
             stack += reversed(
                 [
                     inner.operation
@@ -1057,17 +1043,58 @@ class Derivation:
                 if None not in bounds:
                     self.read[id(scope)] = len(range(*bounds))
 
+    @staticmethod
+    def _written(
+        module: ir.Module, words: Mapping[str, int]
+    ) -> dict[tuple[str, int | None], int | None]:
+        """Return the words ``module``'s sequence writes into named buffers (``aiex.npu.rtp_write``), by buffer and index.
+
+        A buffer some op uses other than to load from (a store, a kernel
+        call, a view, a DMA) is under index None: no word of it is known. A
+        word the sequence writes twice differently is None.
+        """
+        written: dict[tuple[str, int | None], int | None] = {}
+        stack = [module.operation]
+        while stack:
+            operation = stack.pop()
+            if (
+                operation.name == "aie.buffer"
+                and "sym_name" in operation.attributes
+                and any(
+                    use.owner.operation.name != "memref.load"
+                    for use in operation.result.uses
+                )
+            ):
+                sym = ir.StringAttr(operation.attributes["sym_name"]).value
+                written[(sym, None)] = None
+            elif operation.name == "aiex.npu.rtp_write":
+                key = (
+                    ir.FlatSymbolRefAttr(operation.attributes["buffer"]).value,
+                    ir.IntegerAttr(operation.attributes["index"]).value,
+                )
+                value = Derivation._word(operation.operands[0], {}, words)
+                written[key] = value if written.get(key, value) == value else None
+            stack += reversed(
+                [
+                    inner.operation
+                    for region in operation.regions
+                    for block in region.blocks
+                    for inner in block.operations
+                ]
+            )
+        return written
+
+    @staticmethod
     def _word(
-        self,
         value: ir.Value,
         written: Mapping[tuple[str, int | None], int | None],
         words: Mapping[str, int],
     ) -> int | None:
         """Return ``value`` at this call as the program computes it, None where a word it reads is not known.
 
-        A buffer's word is what the sequence writes there, else, where no
-        core stores into the buffer, its initial value (a core's own
-        constant, as ProjectionGEMM's column).
+        A buffer's word is what the sequence writes there (``_written``),
+        else, where nothing but loads uses the buffer, its integer initial
+        value (a core's own constant, as ProjectionGEMM's column).
         """
         owner = value.owner
         if not isinstance(owner, ir.OpView):
@@ -1090,21 +1117,21 @@ class Derivation:
                 or "sym_name" not in buffer.operation.attributes
             ):
                 return None
-            index = [self._word(v, written, words) for v in operation.operands[1:]]
+            index = [
+                Derivation._word(v, written, words) for v in operation.operands[1:]
+            ]
             if len(index) != 1 or index[0] is None:
-                return None
-            if "sym_name" not in buffer.operation.attributes:
                 return None
             sym = ir.StringAttr(buffer.operation.attributes["sym_name"]).value
             if (sym, index[0]) in written or (sym, None) in written:
                 return written.get((sym, index[0]))
             if "initial_value" not in buffer.operation.attributes:
                 return None
-            held = list(
-                ir.DenseIntElementsAttr(buffer.operation.attributes["initial_value"])
-            )
-            return held[index[0]] if 0 <= index[0] < len(held) else None
-        args = [self._word(v, written, words) for v in operation.operands]
+            held = buffer.operation.attributes["initial_value"]
+            if not isinstance(held, ir.DenseIntElementsAttr):
+                return None
+            return int(held[index[0]]) if 0 <= index[0] < len(held) else None
+        args = [Derivation._word(v, written, words) for v in operation.operands]
         if None in args:
             return None
         # An unsigned op reads a negative word as a large one: not modelled.
