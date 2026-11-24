@@ -49,6 +49,10 @@ _BUILT_COMBOS = {
         (HandOff.EQUAL, "fan_out", "memtile", "min", "different", "smaller"),
         (HandOff.EQUAL, "skip", "memtile", "min_minus_one", "same", "recorded"),
         (HandOff.SLICES, "skip", "ddr", "min_minus_one", "same", "recorded"),
+        (HandOff.BROADCAST, "chain", "ddr", "min", "same", "recorded"),
+        (HandOff.SPLIT, "fan_out", "ddr", "knee", "same", "recorded"),
+        (HandOff.RATIO, "feedback", "ddr", "knee", "different", "recorded"),
+        (HandOff.EQUAL, "through_memory", "ddr", "more", "same", "recorded"),
         (HandOff.RATIO, "diamond", "ddr", "min_minus_one", "same", "recorded"),
         (HandOff.LAYOUT, "chain", "ddr", "min_minus_one", "same", "recorded"),
         (HandOff.RATIO, "fan_out", "later_phase", "min_minus_one", "same", "recorded"),
@@ -92,29 +96,17 @@ _REFUSED_COMBOS = {
 }
 
 
-# Each device's combos fit refuses at the analysis whatever their depth, and
-# what the refusal names: a tail bounded at 0 that reads none of what its
-# producer writes it through a memtile, or a stream across a phase boundary.
-_REFUSED_AT_ANALYSIS = {
-    "npu1": {},
-    "npu2": {
-        (HandOff.SPLIT, "diamond", "l1", "min_minus_one", "different", "smaller"): (
-            "at n = 0,"
-        ),
-        (HandOff.RATIO, "skip", "l1", "min", "same", "smaller"): "at n = 0,",
-        **dict.fromkeys(
-            (
-                (shape, role, "later_phase", depth, rate, "recorded")
-                for shape, role, depth, rate in (
-                    (HandOff.JOIN, "skip", "more", "different"),
-                    (HandOff.EQUAL, "diamond", "knee", "same"),
-                    (HandOff.SLICES, "fan_in", "min", "same"),
-                )
-            ),
-            "a stream from phase",
-        ),
-    },
-}
+# Combos fit refuses at the analysis whatever their depth, on every device,
+# and what the refusal names: a tail bounded at 0 that reads none of what its
+# producer writes it through a memtile.
+_REFUSED_AT_ANALYSIS = dict.fromkeys(
+    (
+        (HandOff.SPLIT, "diamond", "l1", "min_minus_one", "different", "smaller"),
+        (HandOff.RATIO, "skip", "l1", "min", "same", "smaller"),
+        (HandOff.JOIN, "fan_in", "ddr", "knee", "same", "smaller"),
+    ),
+    "at n = 0,",
+)
 
 
 def _combo_id(combo: tuple) -> str:
@@ -222,14 +214,14 @@ def test_each_toy_round_trips_and_is_reached_by_candidate_edits(
             name,
             combo,
             combo in _REFUSED_COMBOS[name],
-            _REFUSED_AT_ANALYSIS[name].get(combo),
+            _REFUSED_AT_ANALYSIS.get(combo),
             id=f"device_{name}-{_combo_id(combo)}",
             marks=(
                 ()
                 if combo
                 in _BUILT_COMBOS[name]
                 | _REFUSED_COMBOS[name]
-                | _REFUSED_AT_ANALYSIS[name].keys()
+                | _REFUSED_AT_ANALYSIS.keys()
                 else unbuilt
             ),
         )

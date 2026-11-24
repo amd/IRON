@@ -62,7 +62,7 @@ from ..common.graph.carried import CarriedLoop
 from ..common.graph.coded import CodedWeight, encode_all
 from ..common.graph.compiled import CompiledGraph, _words
 from ..common.graph.fold import apply_folds, composed_folds, fold_candidates
-from ..common.graph.fusion import composed, in_turn, memory_waits, narrowed
+from ..common.graph.fusion import composed, in_turn, narrowed
 from ..common.graph.record import Limit, NotLegalAtCapacity, Recording, rows_apart
 from ..common.graph.sdf import Derivation
 from ..common.image.compose import ANNEALED, SEQUENTIAL
@@ -1817,8 +1817,10 @@ def fit(
     the next across its own teardown, or wider than the array; a runtime
     plan keeping more tasks in flight than a channel's queue holds, or
     chaining more chunks than a shim tile has buffer descriptors; chosen
-    phases that put a consumer before its producer, or a stream across a
-    phase boundary. A configuration at its first match (``_configuration_fit``)
+    phases that put a consumer before its producer (a stream into a later
+    phase's reader holds the producer's call in the reader's end: the
+    analysis's least depth, held to a core's memory). A configuration at its
+    first match (``_configuration_fit``)
     has parts run at once independent, its cores counted, what it keeps on
     chip read or written by its steps and within its columns' memtiles, and
     its steps placed
@@ -2222,14 +2224,6 @@ def fit(
                         f"{e} runs its consumer in phase {p}, before its producer "
                         f"in phase {made}",
                     )
-                if e.kind is EdgeKind.STREAM and made < p:
-                    return Fit(
-                        False,
-                        "analysis",
-                        f"{e} is a stream from phase {made} into phase {p}: a value "
-                        f"crossing a phase boundary waits in a memtile or DDR, "
-                        f"and a stream holds it in neither",
-                    )
     for schedule in profile.schedules():
         if schedule.packaging == "full_elf" and not device.can_dispatch_full_elf:
             return Fit(
@@ -2422,7 +2416,7 @@ def fit(
                         )
                         or (
                             part is region
-                            and memory_waits(recording, found[0], part.edges)
+                            and recording.memory_waits(found[0], part.edges)
                         )
                     )
                 ):
@@ -2812,19 +2806,158 @@ def fit(
                     )
                 }
             )
-            try:
-                past = [
-                    _restaged_on_cores(
+            # Every restage is counted: one past a core's memory, descriptors
+            # or locks is refused whatever another waits on. One past its
+            # channels is refused only where none waits: what shares a core's
+            # channel (packets, turns) is not counted yet, so that count is no
+            # lower bound to set against a wait.
+            past, unbuilt = [], []
+            for edge, p, c in on_cores:
+                try:
+                    counted = _restaged_on_cores(
                         derivation, edge, (p, c), (p, edge.output) in kept, model
                     )
-                    for edge, p, c in on_cores
+                except NotImplementedError as e:
+                    unbuilt.append(str(e))
+                    continue
+                if counted is not None:
+                    past.append(counted)
+            # A reader of several objects a phase after its producer holds the
+            # producer's call, whatever depth is chosen (compose.fused_
+            # configuration): counted as built. Where the lanes meet, the
+            # reader's own end on its core, filled by DMA; restaged, the
+            # memtile pools (Staging's later), each round a descriptor for
+            # each end joined in and each sent out. Past either, the call
+            # could still wait elsewhere, which the composer does not build.
+            position = {s: i for i, s in enumerate(found[0])}
+            phase = region.step_phases(
+                (position[a], position[b])
+                for a, b in recording.memory_waits(found[0], region.edges)
+            )
+            firsts: dict[tuple[int, str], Edge] = {}
+            for edge, p, c in sorted(derivation.wired, key=lambda w: w[2]):
+                firsts.setdefault((p, edge.output), edge)
+            for edge, p, c in derivation.wired:
+                if (
+                    phase is None
+                    or phase[c] <= phase[p]
+                    or edge.kind is not EdgeKind.STAGED
+                    or edge.across_calls
+                ):
+                    continue
+                (source,) = [
+                    b
+                    for b in derivation.recorded[p][0].op.buffers
+                    if b.name == edge.output
                 ]
-            except NotImplementedError as e:
-                waiting.append(str(e))
+                (sink,) = [
+                    b
+                    for b in derivation.recorded[c][0].op.buffers
+                    if b.name == edge.input
+                ]
+                read = math.prod(sink.obj_shape)
+                if all(n <= read for n in sink.moved_per_lane().values()):
+                    continue
+                written = math.prod(source.obj_shape)
+                call = max(-(-n // written) for n in source.moved_per_lane().values())
+                item = bfp.itemsize(source.dtype)
+                if sink.mismatch(source) is None:
+                    depth = max(edge.depth or 0, call)
+                    where, tile = (
+                        f"its reader's end holds {depth} objects",
+                        "a core tile",
+                    )
+                    counts = [
+                        (
+                            "bytes",
+                            depth * written * item,
+                            model.get_local_memory_size(),
+                        ),
+                        ("buffer descriptors", depth, core_bds),
+                        ("objects", depth, locks),
+                    ]
+                elif firsts[(p, edge.output)] is not edge or (p, edge.output) in kept:
+                    unbuilt.append(
+                        f"{edge} is read a phase after it is written, restaged for "
+                        f"a reader not its output's first: its memtile takes the "
+                        f"call in the producer's objects at its end in; holding "
+                        f"the call elsewhere is not built yet"
+                    )
+                    continue
+                else:
+                    try:
+                        with set_current_device(derivation.device):
+                            staging = Staging(source, sink, later=True)
+                    except ValueError:
+                        continue  # fit's Staging counts and the composer refuse it
+                    pools = [
+                        max(
+                            k,
+                            (
+                                2
+                                if 2 * sum(slots) * staging.item <= staging.capacity
+                                else 1
+                            ),
+                        )
+                        for k, (_, slots, _, _) in zip(
+                            staging.rounds, staging.groups, strict=True
+                        )
+                    ]
+                    where = f"its memtile pools hold {max(pools)} rounds"
+                    tile = "a memtile"
+                    counts = [
+                        (
+                            "bytes",
+                            staging.item
+                            * max(
+                                pool * sum(slots)
+                                for pool, (_, slots, _, _) in zip(
+                                    pools, staging.groups, strict=True
+                                )
+                            ),
+                            held_in[EdgeKind.STAGED][1],
+                        ),
+                        (
+                            "buffer descriptors",
+                            max(
+                                pool
+                                * (
+                                    1
+                                    + max(
+                                        min(len(ins), staging.fan_in),
+                                        min(len(outs), staging.fan_out),
+                                    )
+                                )
+                                for pool, (ins, _, outs, _) in zip(
+                                    pools, staging.groups, strict=True
+                                )
+                            ),
+                            held_in[EdgeKind.STAGED][2],
+                        ),
+                        ("rounds", max(pools), locks),
+                    ]
+                over = [
+                    (
+                        f"{n} {what}; {tile} has {most}"
+                        if what in ("bytes", "buffer descriptors")
+                        else f"more {what} than a lock counts ({most})"
+                    )
+                    for what, n, most in counts
+                    if n > most
+                ]
+                if over:
+                    unbuilt.append(
+                        f"{edge} is read a phase after it is written: {where}, "
+                        f"{over[0]}; holding the call elsewhere is not built yet"
+                    )
+            firm = [why for what, why in past if not what.endswith("channels")]
+            if firm:
+                return Fit(False, "counts", firm[0])
+            if unbuilt:
+                waiting.append(unbuilt[0])
                 continue
-            why = next((w for w in past if w is not None), None)
-            if why is not None:
-                return Fit(False, "counts", why)
+            if past:
+                return Fit(False, "counts", past[0][1])
             for edge, p, c in derivation.wired:
                 made = derivation.obj_elements[p].get(edge.output)
                 taken = derivation.obj_elements[c].get(edge.input)
@@ -2872,27 +3005,36 @@ def fit(
                 unplaceable.append(
                     "placing with anything but the sequential placer is not built yet"
                 )
+            # The placer takes its steps as they run: an order may have moved
+            # them from the recorded order the region's indices follow.
+            position = {s: i for i, s in enumerate(found[0])}
+            running = sorted(range(len(found[0])), key=found[0].__getitem__)
+            to = {k: n for n, k in enumerate(running)}
+            # The composer's own phases, chosen ones lifted past what the
+            # region names no edge for, as its steps run, and its DDR edges'
+            # fills; a region it composes as no fusion (one step) keeps its
+            # chosen phases.
+            chosen = region.step_phases()
+            phases = None if chosen is None else tuple(chosen[k] for k in running)
+            filled: tuple[tuple[int, str, int], ...] = ()
             if not unplaceable:
                 alone = Profile()
                 alone.add_entry(entry)
                 try:
                     with set_current_device(device):
-                        composed(recording, alone)
+                        _, fused = composed(recording, alone)
+                    for f in fused:
+                        if set(f.steps) == set(found[0]):
+                            phases, filled = f.phases, f.filled
                 except NotImplementedError as e:
                     unplaceable.append(str(e))
             if unplaceable:
                 waiting += unplaceable
                 continue
-            position = {s: i for i, s in enumerate(found[0])}
             ordered = [
                 (position[a], position[b])
-                for a, b in memory_waits(recording, found[0], region.edges)
+                for a, b in recording.memory_waits(found[0], region.edges)
             ] + list(turns)
-            # The placer takes its steps as they run: an order may have moved
-            # them from the recorded order the region's indices follow.
-            running = sorted(range(len(found[0])), key=found[0].__getitem__)
-            to = {k: n for n, k in enumerate(running)}
-            phases = region.step_phases()
             tried = [s for s in placements if s in BUILT_PLACERS]
             refusals: list[str] = []
             # As the composer builds it: an inflow restaged makes it staged.
@@ -2945,11 +3087,13 @@ def fit(
                                 for g in region.workers
                                 if len(g) > 1
                             ),
-                            phases=(
-                                None if phases is None else [phases[k] for k in running]
-                            ),
+                            phases=phases,
                             placer=BUILT_PLACERS[setting],
                             slices=[(to[c], i, at) for c, i, at in derivation.slices],
+                            filled=[
+                                (to[position[s]], name, depth)
+                                for s, name, depth in filled
+                            ],
                             inflows=[
                                 (to[first], into, to[i.consumer], i.input, i.depth)
                                 for first, into, i in region.shared_reads(ordered)
@@ -3357,8 +3501,8 @@ def _restaged_on_cores(
     ends: tuple[int, int],
     kept: bool,
     model,
-) -> str | None:
-    """Return why ``edge``'s restage, held in L1 on the cores its two steps share, is past one of them under every placement; else None.
+) -> tuple[str, str] | None:
+    """Return what of a core ``edge``'s restage, held in L1 on the cores its two steps share, is past under every placement, and why; else None.
 
     Counted as ``Staging`` holds it lane by lane: a source lane cut into
     several pieces distributes them from its core, and a sink lane taking
@@ -3386,8 +3530,8 @@ def _restaged_on_cores(
         model: The device's target model.
 
     Returns:
-        The first core past a core tile's input or output channels,
-        memory, buffer descriptors or locks, or None.
+        For the first core past a core tile's, its input or output channels,
+        bytes, buffer descriptors or locks, and why; or None.
 
     Raises:
         NotImplementedError: What ``Staging.held_fifos`` or the composer
@@ -3567,7 +3711,7 @@ def _restaged_on_cores(
                 shared = " even with its pieces sharing one by packets" * (
                     what.endswith("channels")
                 )
-                return (
+                return what, (
                     f"{edge}, restaged in L1, takes {n} {what}{shared} on core {k} "
                     f"of its steps' worker, however it is placed; a core tile has "
                     f"{most}"

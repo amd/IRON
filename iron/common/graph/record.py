@@ -28,7 +28,7 @@ from ..declare.operand import axis_of, concrete
 from ..declare.operator import graph_recorder
 from ..declare.profile import Profile, Version
 from ..image.packaging import Kind, Plan
-from ..image.step import BufferRef, SequenceStep
+from ..image.step import BufferRef, Edge, SequenceStep
 from ..testing import draws
 from .coded import CodedWeight, encode_all
 from .handle import (
@@ -1997,9 +1997,16 @@ class Recording:
                             f"steps together"
                         )
                 places = self.places(match)
-                chosen = root.flattened(places).step_phases()
+                flat = root.flattened(places)
                 place = dict(zip(match, places, strict=True))
                 match = tuple(sorted(match))
+                # The flat region's steps in its index order: the match by place.
+                by_place = sorted(match, key=place.__getitem__)
+                index = {s: k for k, s in enumerate(by_place)}
+                chosen = flat.step_phases(
+                    (index[a], index[b])
+                    for a, b in self.memory_waits(by_place, flat.edges)
+                )
                 if len(match) > 1 and self.gatherable(match):
                     regions.append(match)
                 if chosen is None:
@@ -2008,9 +2015,7 @@ class Recording:
                 # in phase order, where no dependence among them runs back.
                 if dependences is None:
                     dependences = self.dependences()
-                phase = dict(
-                    zip(sorted(match, key=place.__getitem__), chosen, strict=True)
-                )
+                phase = dict(zip(by_place, chosen, strict=True))
                 if all(
                     phase[i] <= phase[j]
                     for i, j in dependences
@@ -2473,6 +2478,31 @@ class Recording:
             for h in host_step.writes:
                 writers.setdefault(h.ref().root, []).append(-1)
         return readers, writers
+
+    def memory_waits(
+        self, match: Sequence[int], edges: Sequence[Edge]
+    ) -> tuple[tuple[int, int], ...]:
+        """Each pair of a region's steps that depend through host memory with no edge between them.
+
+        Two steps depend where one writes bytes of a host buffer the other
+        reads or writes too (``Step.conflicts``). With no edge of the region
+        joining them, the later in recorded order runs a phase after the
+        earlier (``Fusion.waits``), so a reader sees the write landed and a
+        writer does not overwrite what is still to be read.
+
+        Args:
+            match: The region's steps, as indices into ``steps``.
+            edges: The region's edges, indexing ``match``.
+
+        Returns:
+            Each such pair ``(earlier, later)``, as indices into ``steps``.
+        """
+        joined = {(match[e.producer], match[e.consumer]) for e in edges}
+        return tuple(
+            (a, b)
+            for a, b in itertools.combinations(sorted(match), 2)
+            if (a, b) not in joined and self.steps[a].conflicts(self.steps[b])
+        )
 
     def dependences(self) -> set[tuple[int, int]]:
         """Index pairs ``(i, j)``, ``i < j``, whose steps are not independent: one writes bytes of a buffer the other reads or writes (``Step.conflicts``)."""
