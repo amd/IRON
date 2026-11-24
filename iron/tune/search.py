@@ -4246,14 +4246,14 @@ def check(
             calls (``fit``), a call leaves the host nothing to compare, or
             ``base_calls`` does not pair with ``calls`` as above (or pairs
             calls of one version with base calls of several, holds other
-            states, is checked at points that do not pair with its call's,
-            or, held ``EXACT``, batches calls its call runs one at a
-            time).
+            states, or is checked at points that do not pair with its
+            call's).
         NotImplementedError: What is not checked yet: a no-worse call that
             carries state (``_no_worse``), a call checked apart that carries
             a value to the next with no range recorded to start it in, a call
-            holding state at points of several designs, and what ``fit`` or
-            the composer (``composed``) does not take yet.
+            holding state at points of several designs, a call run one at a
+            time held ``EXACT`` to a base that batches it, and what ``fit``
+            or the composer (``composed``) does not take yet.
     """
     fitted = fit(profile, calls, device)
     if not fitted.ok:
@@ -4324,10 +4324,11 @@ def check(
             and (s.calls_per_command > 1 or s.size is not None)
         ]
         if refinement is Refinement.EXACT and merging and not batching:
-            raise ValueError(
+            raise NotImplementedError(
                 f"{old.recording.name}: the base batches its calls and "
                 f"{call.recording.name}'s profile runs them one at a time; an "
-                f"exact check runs a base batched only beside a batched call"
+                f"exact check of calls one at a time against a batched base is "
+                f"not built yet"
             )
         if refinement is Refinement.EXACT and not batching:
             call, old = _started(call), _started(old)
