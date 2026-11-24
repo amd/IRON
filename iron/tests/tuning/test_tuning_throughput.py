@@ -4,7 +4,6 @@
 """Throughput: the bottleneck actor and one trip around a cycle, from the analysis and measured runs."""
 
 import dataclasses
-import itertools
 from fractions import Fraction
 
 import aie.utils as aie_utils
@@ -72,19 +71,47 @@ def test_every_core_is_priced_its_kernels_own_scalars_and_calls(device):
     ]
     assert len(priced) == 3
     assert all(cycles > 0 for cycles in priced)
-    assert ((norm.epsilon,),) in [s for actor in analysis.scalars for s in actor]
+    assert (0, (norm.epsilon,)) in [
+        call for actor in analysis.calls for made in actor if made for call in made
+    ]
 
 
 def test_a_scan_block_is_priced_at_the_rows_its_core_computes(device):
     """A scan bounded to 3 of its 8 rows, 2 a block: the analysis reads each block's live rows off the core's program.
 
-    The core computes them as ``clamp(n - 2b, 0, 2)``: each of its two
-    slices' four blocks, in turn, 2, 1, 0 and 0.
+    The core computes them as ``clamp(n - 2b, 0, 2)``, 2, 1, 0 and 0 for
+    each of its two slices' four blocks. Writing none, it is priced before
+    each input it frees the calls since the one before: a block's call
+    before the next block's first row, the last block's before its slice.
     """
     recording, region = toys_edges.scan_bounded(rows=8, block_rows=2)
     analysis = analyze(region, recording, device, {"n": 3})
-    (scalars,) = [s for k, s in zip(analysis.kernels, analysis.scalars) if k]
-    assert [s for s, _ in itertools.groupby(scalars)] == [((2,),), ((1,),), ((0,),)] * 2
+    (calls,) = [c for k, c in zip(analysis.kernels, analysis.calls) if k]
+    live = [((0, (rows,)),) for rows in (2, 1, 0, 0)]
+    per_slice = [(), (), live[0], (), live[1], (), live[2], (), live[3]]
+    assert calls == per_slice * 2
+
+
+def test_a_core_is_priced_every_kernel_call_before_its_work(device):
+    """A GEMV whose core calls its kernel once a row pair, freeing its vector once a call: priced every call before that one free, not one."""
+    norm, gate, up = toys_schedule.two_gemv_window(columns=1, channels=1)
+    recording = toys_schedule.two_gemv_window_recording("priced", norm, gate, up)
+    region = Region(
+        (member(norm), member(gate), member(up)),
+        (
+            Edge(0, "y", 1, "B", kind=EdgeKind.STREAM),
+            Edge(0, "y", 2, "B", kind=EdgeKind.STREAM),
+        ),
+    )
+    analysis = analyze(region, recording, device)
+    resolved = gate.resolved(device)
+    rows = resolved.M // resolved.num_aie_columns // resolved.num_channels
+    counts = [
+        [len(made) for made in calls]
+        for kernels, calls in zip(analysis.kernels, analysis.calls)
+        if kernels and "matvec" in kernels[0].name
+    ]
+    assert counts == [[rows // resolved.tile_size_input]] * 2
 
 
 # npu1's waits on host 203.
