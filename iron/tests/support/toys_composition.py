@@ -49,6 +49,7 @@ from iron.operators import (
     Softmax,
     Tanh,
 )
+from iron.operators.copy import Copy
 from iron.tests.support import fusable, sequences
 from iron.tests.support.toys_edges import member
 
@@ -743,6 +744,16 @@ def shared_read_recording(name: str, M: int = 64) -> Recording:
     relu = ReLU(size=M, tile_size=32)
     steps = sequences.steps((silu, "x", "s"), (tanh, "s", "t"), (relu, "s", "r"))
     return Recording.of_steps(name, steps, ["x"], ["t", "r"])
+
+
+class Lookup(iron.Graph):
+    """Rows of a held table gathered by ``ids``: a gather, all DMA."""
+
+    def __init__(self, table):
+        self.table = iron.weight(table)
+
+    def body(self, ids):
+        return Copy.step(self.table[ids])
 
 
 class SharedReadThenHost(iron.Graph):
