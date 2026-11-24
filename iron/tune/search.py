@@ -37,7 +37,7 @@ from aie.iron.device import Device
 from aie.utils import bfp, set_current_device
 from aie.utils.compile.jit.params import OperatorParam
 
-from ..common.declare import Profile
+from ..common.declare import Profile, Unresolvable
 from ..common.declare.composition import (
     Binding,
     Configuration,
@@ -1149,6 +1149,17 @@ def candidates(
                         apart = rows_apart(op, name, [(0, half), (half, value)])
                     if apart is not None:
                         continue
+                # A half, its partial sums in float32, resolves on the device.
+                partial = (
+                    {"output_dtype": np.float32}
+                    if summed and "output_dtype" in op.declaration.params
+                    else {}
+                )
+                try:
+                    with set_current_device(device):
+                        op.replace(**{name: half}, **partial).resolved(device)
+                except (Unresolvable, ValueError):
+                    continue
                 entry = Entry(
                     Region(
                         tuple(
@@ -2583,6 +2594,8 @@ def fit(
             except NotImplementedError as e:
                 waiting.append(str(e))
                 continue
+            except ValueError as e:  # a member's tunables do not resolve here, say
+                return Fit(False, "analysis", str(e))
             cores = [len(recorded.cores) for _, recorded in derivation.recorded]
             shared = {s for worker in region.workers for s in worker}
             needed = sum(k for s, k in enumerate(cores) if s not in shared) + sum(

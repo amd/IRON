@@ -32,6 +32,7 @@ from iron.common.image.link import FullELF
 from iron.common.image.sequence import Image
 from iron.common.image.step import BufferRef, SequenceStep
 from iron.operators import (
+    GEMM,
     GEMV,
     MHA,
     DepthwiseConv1d,
@@ -41,7 +42,7 @@ from iron.operators import (
     SiLU,
     Tanh,
 )
-from iron.tests.support import sequences, toys_dataflow, toys_settings
+from iron.tests.support import sequences, toys_dataflow, toys_schedule, toys_settings
 from iron.tests.support import toys_composition as toys
 from iron.tests.support.llama_model import small
 from iron.tests.support.toys_edges import member
@@ -903,3 +904,27 @@ def test_the_rows_check_refuses_where_its_reference_refuses_the_split(device):
     decode, _ = toys_settings.coded_consumer(M, M, rows=2)
     why = rows_apart(decode.resolved(device), "M", [(0, M // 2), (M // 2, M)])
     assert why is not None and "its reference refuses" in why
+
+
+@pytest.mark.parametrize(
+    "device", [pytest.param("npu1", id="device_npu1")], indirect=True
+)
+def test_a_half_that_does_not_resolve_on_the_device_is_neither_proposed_nor_fitted(
+    device,
+):
+    """On npu1 a GEMM's halves of K, their partial sums float32, take more core memory than a core holds.
+
+    Not proposed, and fit refuses one named rather than raising.
+    """
+    recording = toys_schedule.PreNormMLP(512, 1024, device.cols).record(
+        x=(256, 512), up=(512, 1024), down=(1024, 512)
+    )
+    gemm = next(step.op for step in recording.steps if isinstance(step.op, GEMM))
+    assert not any(
+        p.cls is GEMM and p.part[0] == "K"
+        for e in _fissions(recording, device)
+        for p in e.root.parts
+    )
+    verdict = fit(_halves(gemm, "K", gemm.K), [Timed(recording)], device)
+    assert not verdict.ok and verdict.stage == "analysis"
+    assert "a core holds" in (verdict.why or "")
