@@ -3,10 +3,12 @@
 
 """Transformation tests for scope and variants, which design applies where and when."""
 
+import dataclasses
 import itertools
 
 import numpy as np
 import pytest
+from aie.dialects.aie import get_target_model
 
 import iron
 from iron import Carried, Precision, Scratchpad
@@ -33,6 +35,7 @@ from iron.operators.gemv import GEMV
 from iron.operators.layer_norm import LayerNorm
 from iron.operators.rms_norm import RMSNorm
 from iron.tests.support import toys_schedule
+from iron.tests.support.fusable import gemv_silu_mul, gemv_silu_mul_recording
 from iron.tests.support.toys_edges import member
 from iron.tests.support.toys_settings import (
     RangedPair,
@@ -138,6 +141,39 @@ def test_two_revisions_of_one_entry_in_a_round_give_way_to_the_first(device):
     assert taken.entries() == [first.entry]
     with pytest.raises(ValueError):
         second.apply(taken)
+
+
+def test_entries_scoped_to_two_parts_are_each_fitted_on_their_part(device):
+    """Two entries composing the same window, each scoped to its own device part: each part's build is fitted apart, and a refusal names its part.
+
+    No build applies both, so their union is fitted by no part: the second,
+    its GEMV wider than the device, is refused on its own part.
+    """
+    gemv, silu, mul = gemv_silu_mul(M=256, cols=4, tile=64)
+    recording = gemv_silu_mul_recording("parts_fitted", gemv, silu, mul)
+    edges = (
+        Edge(0, "C", 1, "x", kind=EdgeKind.STREAM),
+        Edge(1, "y", 2, "a", kind=EdgeKind.STREAM),
+    )
+    wider = 2 * get_target_model(device.resolve()).columns()
+    fitting = Region(parts=(member(gemv), member(silu), member(mul)), edges=edges)
+    too_wide = Region(
+        parts=(
+            dataclasses.replace(member(gemv), tunables={"num_aie_columns": wider}),
+            member(silu),
+            member(mul),
+        ),
+        edges=edges,
+    )
+    alone = Profile()
+    alone.add_entry(Entry(root=fitting, scope=Scope(device_part="strix-halo")))
+    assert fit(alone, [Timed(recording)], device).ok
+    profile = Profile()
+    profile.add_entry(Entry(root=fitting, scope=Scope(device_part="strix-halo")))
+    profile.add_entry(Entry(root=too_wide, scope=Scope(device_part="krackan")))
+    result = fit(profile, [Timed(recording)], device)
+    assert not result.ok
+    assert "on krackan" in (result.why or "")
 
 
 @pytest.mark.supported_devices("npu1", "npu2")

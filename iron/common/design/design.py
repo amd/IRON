@@ -469,8 +469,8 @@ def configuration(
     flight in two of them, so the phases take the shim's channels in turn. A key of
     ``arrays`` outside ``steps`` takes its own sequence beside them, named for its key,
     identity-shared with another such key the same way as when no ``steps`` are given.
-    ``burst`` is the shim DMA burst length, in bytes, the fused steps' host
-    transfers take; None leaves it to mlir-aie (the longest).
+    ``burst`` is the shim DMA burst length, in bytes, the steps' host
+    transfers take, fused or merged; None leaves each operator's own.
 
     Raises:
         ValueError: The arrays are built for different devices, traced with
@@ -481,8 +481,6 @@ def configuration(
         raise ValueError("fuse needs steps to fuse")
     if phases and (not fuse or [k for phase in phases for k in phase] != list(steps)):
         raise ValueError(f"phases {phases} are not the fused steps {steps} in order")
-    if burst is not None and not fuse:
-        raise ValueError("a burst length is chosen for fused steps")
     independent = [key for key in arrays if key not in steps]
     # Fused steps issue at once, so each keeps its own array: on one, a later
     # step's preamble would rewrite words an earlier step's core has not read yet.
@@ -527,17 +525,14 @@ def configuration(
         if fuse
         else MergedRuntime.merge
     )
-    runtimes = (
-        [
-            merge(
-                [owners[of[k]].runtime(arrays[k], None) for k in phase],
-                "sequence" if p == 0 else f"sequence_{p}",
-            )
-            for p, phase in enumerate(phases or (steps,))
-        ]
-        if steps
-        else []
-    )
+    runtimes: list[OperatorRuntime | MergedRuntime] = []
+    for p, phase in enumerate(phases or ((steps,) if steps else ())):
+        members = [owners[of[k]].runtime(arrays[k], None) for k in phase]
+        if burst is not None and not fuse:
+            # A merge runs its members' own sequences back to back.
+            for runtime in members:
+                runtime.burst_length = burst
+        runtimes.append(merge(members, "sequence" if p == 0 else f"sequence_{p}"))
     runtimes += [
         owners[of[key]].runtime(
             arrays[key], "sequence" if not steps and len(arrays) == 1 else key

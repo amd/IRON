@@ -315,7 +315,8 @@ class OperatorRuntime(Runtime):
             if group is not None:
                 raise ValueError("an unmanaged transfer joins no group")
             common = dict(wait=wait, managed=False)
-        common["burst_length"] = self.burst_length
+        if self.burst_length:
+            common["burst_length"] = self.burst_length
         # A per-call size lands in one descriptor's length, a repeat count in
         # its push; an offset patches every split piece.
         per_call = length_parameter is not None or repeat_parameter is not None

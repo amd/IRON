@@ -353,6 +353,10 @@ class BindValue:
 # doublings, beside its knee; past what a core or memtile holds, fit refuses.
 DEPTH_DOUBLINGS = 4
 
+# Each value's splits a two-value set of variants is tried at: those nearest
+# halving the call's timed weight.
+JOINT_SPLITS = 2
+
 # A runtime plan's chunks, and a schedule's calls a command or merged into one,
 # are powers of two up to this many doublings.
 SCHEDULE_DOUBLINGS = 2
@@ -500,7 +504,8 @@ def candidates(
     changed a design at: four ranges, each entry the first step any of their
     capacities changes, as it is at its range's: only where the call's timed
     points lie on both sides of each value's split (a split no point falls
-    below serves none), each capacity recorded once.
+    below serves none), at the JOINT_SPLITS of each nearest halving the
+    call's timed weight, each capacity recorded once.
 
     Last, the edits of what ``profile`` holds beyond its regions' edges and
     plans (its entries' scopes, its configurations' teardown, widths and
@@ -1021,15 +1026,17 @@ def candidates(
         # each its capacity's design; a box at a value's top is that value's
         # split alone (or the call itself), recorded once.
         timed_at = timed.timed_points()
-        served = {
-            name: [
-                b
-                for b in at
-                if any(v.get(name, spans[name][1]) <= b for _, v in timed_at)
-                and any(v.get(name, spans[name][1]) > b for _, v in timed_at)
-            ]
-            for name, at in points.items()
-        }
+        served: dict[str, list[int]] = {}
+        for name, at in points.items():
+            weighed = [(w, v.get(name, spans[name][1])) for w, v in timed_at]
+            total = sum(w for w, _ in weighed)
+            # The splits nearest halving the call's timed weight, which a
+            # design per side serves most evenly.
+            below = {b: sum(w for w, v in weighed if v <= b) for b in at}
+            served[name] = sorted(
+                (b for b in at if 0 < below[b] < total),
+                key=lambda b: abs(2 * below[b] - total),
+            )[:JOINT_SPLITS]
         for (first, (lo_a, top_a)), (second, (lo_b, top_b)) in itertools.combinations(
             [(n, spans[n]) for n in served if served[n]], 2
         ):
@@ -1473,9 +1480,10 @@ def fit(
 
     An entry scoped to some runs of its shape that sets a shape's tunables
     (one step's region) is refused by the analysis: a shape's tunables apply
-    to every run of it. An entry scoped to a device part is fitted as any
-    other: the part decides only where a build applies it
-    (``Profile.for_part``).
+    to every run of it. Where entries are scoped to device parts, the
+    profile each part builds (``Profile.for_part``: its own entries and the
+    unscoped ones), and the one a part none names builds, are each fitted;
+    the first refusal names its part.
 
     A refusal from any stage of any entry wins over what is not fitted yet;
     only where nothing refuses is the first of those raised.
@@ -1492,8 +1500,8 @@ def fit(
             none of their versions, a schedule orders a part its entries do
             not name, a region names other than a phase per edge, a
             binding or a set of variants names a value no call gives, a
-            state layout a buffer no call holds as state, or the calls hold
-            one state at two shapes.
+            state layout a buffer no call holds as state, or one the calls
+            hold at two shapes.
         NotImplementedError: What is not fitted yet, where nothing refuses:
             a state laid out other than as recorded,
             a schedule's choices past its packaging, a range's design at a
@@ -1504,6 +1512,35 @@ def fit(
             (``BUILT_PLACERS``), a region the composer does not build, and
             what the analysis does not model (``Derivation``).
     """
+    parts = sorted({e.scope.device_part for e in profile.entries()} - {None}, key=str)
+    if parts:
+        # Each part builds its own entries and the unscoped ones
+        # (``Profile.for_part``): each such profile must fit, as no build
+        # applies their union. A refusal on any wins over a wait on another.
+        waits: list[str] = []
+        for part in (None, *parts):
+            applied = profile.for_part(part)
+            for entry in applied.entries():
+                if entry.scope.device_part is not None:
+                    applied.replace_entry(
+                        entry,
+                        dataclasses.replace(
+                            entry,
+                            scope=dataclasses.replace(entry.scope, device_part=None),
+                        ),
+                    )
+            try:
+                fitted = fit(applied, calls, device, placements, max_images)
+            except NotImplementedError as e:
+                waits.append(str(e))
+                continue
+            if not fitted.ok:
+                return dataclasses.replace(
+                    fitted, why=f"on {part or 'a part none names'}: {fitted.why}"
+                )
+        if waits:
+            raise NotImplementedError(waits[0])
+        return Fit(True)
     waiting = [
         f"fitting {kind} is not built yet"
         for kind, kept in (
@@ -1532,21 +1569,24 @@ def fit(
             raise ValueError(
                 f"the profile binds or varies {name!r}, which no call gives"
             )
-    states: dict[str, tuple[int, ...]] = {}
+    states: dict[str, set[tuple[int, ...]]] = {}
     for timed in calls:
         for _, h in timed.recording.states.values():
-            if states.setdefault(h.name, h.shape) != h.shape:
-                raise ValueError(
-                    f"the calls hold state {h.name!r} as {states[h.name]} and "
-                    f"{h.shape}; one buffer has one shape in every version"
-                )
+            states.setdefault(h.name, set()).add(h.shape)
     for layout in profile.state_layouts():
         if layout.buffer not in states:
             raise ValueError(
                 f"the profile lays out {layout.buffer!r}, which no call holds as state"
             )
+        if len(states[layout.buffer]) > 1:
+            raise ValueError(
+                f"the profile lays out {layout.buffer!r}, which the calls hold at "
+                f"shapes {sorted(states[layout.buffer])}; a layout is one for every "
+                f"version"
+            )
+        (shape,) = states[layout.buffer]
         try:
-            kept = layout.kept(states[layout.buffer])
+            kept = layout.kept(shape)
         except ValueError as e:
             return Fit(False, "counts", str(e))
         if not kept:

@@ -820,9 +820,21 @@ def apply_profile(
     overlapping a composed region gives way to it. A region of one step whose
     runtime plan chooses a burst length gives it to its step's operator
     (``Operator.burst_length``). An entry scoped to a device part applies only
-    on that part (``attached_part``).
+    on that part (``attached_part``); where no runtime reads the part, none
+    applies, and the log says which.
     """
-    profile = profile.for_part(attached_part())
+    part = attached_part()
+    if part is None:
+        scoped = [e for e in profile.entries() if e.scope.device_part is not None]
+        if scoped:
+            logger.warning(
+                "%s: no NPU runtime reads this host's part, so the profile's %d "
+                "entries scoped to parts %s do not apply",
+                recording.name,
+                len(scoped),
+                sorted({e.scope.device_part for e in scoped}),
+            )
+    profile = profile.for_part(part)
     folds = chosen_folds(recording, profile)
     folded = {s for f in folds for s in f.steps}
     folds += tuple(
