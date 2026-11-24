@@ -227,6 +227,31 @@ def test_a_cache_write_held_in_l1_dissolves_into_its_producer_s_drain(device):
     assert fit(profile, [Timed(recording)], device).ok
 
 
+def test_a_bounded_cache_write_held_in_l1_dissolves_through_its_whole_buffer(device):
+    """The through-memory toy bounded per call, its cache write held in L1 beside the SiLU: it dissolves, its bounded lanes draining into the cache as they are.
+
+    The write's walk is its buffer whole. The analysis takes the dissolve,
+    and the composed drains keep their per-call lengths.
+    """
+    _, recording, region, _ = combination_toy(
+        device, HandOff.LAYOUT, "through_memory", "l1", "knee", "different", "smaller"
+    )
+    call = Timed(
+        recording,
+        values={
+            v.name: limit.hi - 1 for v, limit in zip(recording.values, recording.limits)
+        },
+    )
+    derivation = Derivation(region, recording, device, call.values)
+    assert len(derivation.dissolved) == 1
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    _, (fusion,) = composed(recording, profile)
+    image = Image(recording, FullELF(), fusions=(fusion,))
+    image._prepare()
+    assert "length_parameter" in Composition(image).text()
+
+
 def test_candidates_hold_the_cache_write_in_l1_beside_its_producer(device):
     """From the cache write through a memtile, ``candidates`` proposes holding it in L1 beside the SiLU writing it.
 

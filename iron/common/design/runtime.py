@@ -247,17 +247,21 @@ class OperatorRuntime(Runtime):
         tap = buffer.tap if tap is None else tap
         # Moved through a dissolved step's walk of another buffer, at its offset.
         if source is None and operand.through is not None:
-            if any(
-                v is not None
-                for v in (offset_parameter, length_parameter, repeat_parameter)
-            ):
+            far, word = operand.through
+            # Through its own buffer whole, only the walk's offset is the walk's.
+            if far == TensorAccessPattern.full(far.tensor_dims):
+                conflicting = [offset_parameter] if word is not None else []
+            else:
+                conflicting = [offset_parameter, length_parameter, repeat_parameter]
+            if any(v is not None for v in conflicting):
                 raise NotImplementedError(
                     f"{type(self.op).__name__}.{operand.name}: a transfer offset, "
                     f"sized or repeated per call, moved through a dissolved step's "
                     f"view, is not built yet"
                 )
             tap = operand.land(tap, operand.through)
-            offset_parameter = operand.through[1]
+            if word is not None:
+                offset_parameter = word
         # A sequence naming its own lanes, not the host lanes a drain join
         # folds them into (``Operand.transfers``), names one past them.
         if operand.drain_join > 1 and lane >= len(operand.handles):

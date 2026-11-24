@@ -977,16 +977,19 @@ class Operand:
                 (``Operator.moved_through``).
 
         Raises:
-            NotImplementedError: A lane bounded per call, or one no walk of at
-                most four dimensions takes.
+            NotImplementedError: A lane bounded per call through a walk other
+                than its buffer whole, or one no walk of at most four
+                dimensions takes.
         """
+        far, _ = through
+        whole = far == TensorAccessPattern.full(far.tensor_dims)
         landed = []
         for lane, tap, word, _ in self.transfers():
-            if word is not None:
+            if word is not None and not whole:
                 raise NotImplementedError(
                     f"{type(self.op).__name__}.{self.name}'s lane {lane} through "
-                    f"{through[0]}: a lane bounded per call moved through a "
-                    f"dissolved step's view is not built yet"
+                    f"{far}: a lane bounded per call moved through a dissolved "
+                    f"step's view is not built yet"
                 )
             landed.append((lane, self.land(tap, through)))
         return landed
