@@ -148,6 +148,8 @@ class Fusion:
     chosen rather than derived (``compose.phases``). ``slices`` names each
     ``(consumer, input, at)`` of an edge whose consumer reads part of what its
     producer makes, from the producer's element ``at`` on (``Slicing``).
+    ``burst`` is the shim DMA burst length, in bytes, every host transfer of
+    its members takes; None leaves it to mlir-aie (the longest).
     """
 
     kind: FusionKind
@@ -162,6 +164,7 @@ class Fusion:
     drains: int | None = None
     slices: tuple[tuple[int, str, int], ...] = ()
     filled: tuple[tuple[int, str, int], ...] = ()
+    burst: int | None = None
 
     def __post_init__(self) -> None:
         if len(self.steps) < 2:
@@ -300,6 +303,9 @@ class Fusion:
         )
         if self.phases is not None:
             wiring += "%" + ",".join(map(str, self.phases))
+        if self.burst is not None:
+            wiring += f"^{self.burst}"
+        wiring += "".join(f"<{self.steps.index(c)}:{i}={d}" for c, i, d in self.filled)
         kind = f"{self.kind.value}/phased" if self.phased else self.kind.value
         digest = hashlib.sha256(
             f"{kind}[{'|'.join(designs)}]({wiring})".encode()
