@@ -374,7 +374,9 @@ def dissolved(
     Such a step (``Operator.moved_through``, of its neighbour's operand on
     the edge) builds no core: its neighbour's DMA moves the neighbour's
     operand straight to or from the step's other buffer, element for
-    element.
+    element. Where both ends pass through (a copy into a copy), the one on
+    no other edge dissolves, the producer first: its neighbour's walk
+    reads or writes past it.
 
     Args:
         edges: The edges, their steps keys of ``ops``.
@@ -398,8 +400,13 @@ def dissolved(
             )
             is not None
         ]
-        if len(through) == 1:
-            found[e] = through[0]
+        free = [
+            s
+            for s in through
+            if not any(d != e and s in (d.producer, d.consumer) for d in edges)
+        ]
+        if through:
+            found[e] = (free or through)[0]
     return found
 
 

@@ -68,7 +68,7 @@ from ..common.graph.carried import CarriedLoop
 from ..common.graph.coded import CodedWeight, encode_all
 from ..common.graph.compiled import CompiledGraph, _words
 from ..common.graph.fold import apply_folds, composed_folds, fold_candidates
-from ..common.graph.fusion import composed, in_turn, narrowed
+from ..common.graph.fusion import NoCoreHolds, composed, in_turn, narrowed
 from ..common.graph.record import Limit, NotLegalAtCapacity, Recording, rows_apart
 from ..common.graph.sdf import Derivation
 from ..common.image.compose import ANNEALED, DISSOLVED_PER_CALL_ON_XCLBIN, SEQUENTIAL
@@ -2609,6 +2609,8 @@ def fit(
                     timed.values,
                     None if ceiling is None else ceiling.mixed,
                 )
+            except NoCoreHolds as e:
+                return Fit(False, "analysis", str(e))
             except NotImplementedError as e:
                 waiting.append(str(e))
                 continue

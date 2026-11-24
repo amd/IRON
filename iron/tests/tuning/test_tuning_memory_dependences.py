@@ -36,7 +36,7 @@ from iron.common.image.compose import Composition, places
 from iron.common.image.link import FullELF, FusedDesign, PerStep
 from iron.common.image.sequence import Image
 from iron.common.image.step import Edge as CompositionEdge
-from iron.common.image.step import HandOff
+from iron.common.image.step import EdgeKind, HandOff
 from iron.operators.copy import Copy
 from iron.operators.silu import SiLU
 from iron.tests.support import sequences
@@ -251,6 +251,95 @@ def test_a_bounded_cache_write_held_in_l1_dissolves_through_its_whole_buffer(dev
     image = Image(recording, FullELF(), fusions=(fusion,))
     image._prepare()
     assert "length_parameter" in Composition(image).text()
+
+
+def _copies_held(device, steps: tuple[int, ...]) -> tuple[Recording, Region]:
+    """Return the through-memory toy and a region of its ``steps``, the cache write into the read held in L1, a SiLU beside them staged.
+
+    As ``candidates`` proposes them.
+    """
+    _, recording, _, _ = combination_toy(
+        device, HandOff.EQUAL, "through_memory", "memtile", "min", "same", "recorded"
+    )
+    at = {s: k for k, s in enumerate(steps)}
+    edges = tuple(
+        CompositionEdge(
+            at[p],
+            "y",
+            at[p + 1],
+            "x",
+            kind=EdgeKind.STREAM if p == 1 else EdgeKind.STAGED,
+        )
+        for p in (0, 1, 2)
+        if p in at and p + 1 in at
+    )
+    region = Region(tuple(member(recording.steps[s].op) for s in steps), edges)
+    held = [k for k, e in enumerate(edges) if e.kind is EdgeKind.STREAM]
+    return recording, region.held(held[0], Hold.L1)
+
+
+@pytest.mark.parametrize(
+    "steps", [(1, 2), (1, 2, 3), (0, 1, 2)], ids=["copies", "then_silu", "after_silu"]
+)
+def test_a_copy_into_a_copy_held_in_l1_dissolves_one_into_the_other(steps, device):
+    """The cache write into the cache read held in L1: neither computes, so the one on no other edge dissolves into the other, the write first.
+
+    The copy left moves the write's input straight to the read's output (or
+    the SiLU's lanes straight into it): no core, and nothing moves the
+    cache.
+    """
+    recording, region = _copies_held(device, steps)
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    _, (fusion,) = composed(recording, profile)
+    image = Image(recording, FullELF(), fusions=(fusion,))
+    (cache,) = {r.root for r in recording.steps[1].refs()} & {
+        r.root for r in recording.steps[2].refs()
+    }
+    assert cache not in {r.root for r in fusion.host_refs(image.steps)}
+    assert fit(profile, [Timed(recording)], device).ok
+
+
+def test_a_copy_into_a_copy_both_on_other_edges_waits(device):
+    """The cache write into the read held in L1, a SiLU staged into the write and out of the read: dissolving either retargets a staged edge, not built yet."""
+    recording, region = _copies_held(device, (0, 1, 2, 3))
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    with pytest.raises(NotImplementedError, match="dissolved into its neighbour's DMA"):
+        fit(profile, [Timed(recording)], device)
+
+
+def test_a_copy_into_a_kept_cache_held_in_l1_is_refused(device):
+    """A copy into a cache the graph holds, read by a copy, the edge held in L1: no core holds it, and the cache must still be written, so neither dissolves."""
+    cache = iron.state((1536,), bfloat16, name="cache")
+
+    class _Kept(iron.Graph):
+        def body(self, x):
+            cache[:] = x
+            return Copy.step(cache[:])
+
+    recording = _Kept().record(x=(1536,))
+    region = Region(
+        tuple(member(s.op) for s in recording.steps), (CompositionEdge(0, "y", 1, "x"),)
+    ).held(0, Hold.L1)
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    result = fit(profile, [Timed(recording)], device)
+    assert not result.ok and result.stage == "analysis"
+    assert "no core to hold it" in (result.why or "")
+
+
+@pytest.mark.parametrize(
+    "steps", [(1, 2), (1, 2, 3), (0, 1, 2)], ids=["copies", "then_silu", "after_silu"]
+)
+@pytest.mark.supported_devices("npu2")
+def test_a_copy_into_a_copy_dissolved_is_bit_identical(steps, device):
+    """The cache write into the cache read held in L1, one dissolved into the other: bit-identical to the steps run apart."""
+    recording, region = _copies_held(device, steps)
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    result = check(profile, Profile(), [Timed(recording)], device, Refinement.EXACT)
+    assert result.ok, result.why
 
 
 def test_candidates_hold_the_cache_write_in_l1_beside_its_producer(device):

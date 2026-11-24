@@ -225,23 +225,27 @@ def _stream_runs(recording: Recording) -> list[Fusion]:
     return found
 
 
+class NoCoreHolds(ValueError):
+    """An edge held in L1 between two steps that compute nothing, whose buffer between them is kept, so neither dissolves."""
+
+
 def dissolves(
     recording: Recording, match: Sequence[int], region: Region
 ) -> dict[Edge, int]:
     """Return each of ``region``'s edges, matched at ``match``, whose step at one end dissolves into its neighbour's DMA, and that step (``step.dissolved``).
 
     Raises:
+        NoCoreHolds: Both steps pass through, so no core holds the edge, and
+            the buffer between them is read by another step or held by the
+            host, so neither dissolves.
         NotImplementedError: What the composer does not build of one: the
             dissolved step on another edge, or its neighbour's operand on
             another; the buffer between them read by any other step or held
             by the host; or the step's other buffer one its neighbour also
             reads or writes.
     """
-    found = dissolved(
-        region.edges,
-        region.workers,
-        {i: recording.steps[s].op for i, s in enumerate(match)},
-    )
+    ops = {i: recording.steps[s].op for i, s in enumerate(match)}
+    found = dissolved(region.edges, region.workers, ops)
     readers, _ = recording.users()
     for e, j in found.items():
         near, (neighbour, name) = (
@@ -266,6 +270,16 @@ def dissolves(
             )
             if b.name != name
         }
+        kept = between in recording.held or set(readers.get(between, [])) != {
+            match[e.consumer]
+        }
+        (moved,) = [b for b in ops[j].buffers if b.name == near]
+        if kept and ops[neighbour].moved_through(moved) is not None:
+            raise NoCoreHolds(
+                f"{e}: an edge held in L1 between two steps that compute nothing "
+                f"has no core to hold it, and the buffer between them is kept "
+                f"(held, or read by another step), so neither dissolves"
+            )
         if (
             any(
                 d != e
@@ -276,8 +290,7 @@ def dissolves(
                 )
                 for d in region.edges
             )
-            or between in recording.held
-            or set(readers.get(between, [])) != {match[e.consumer]}
+            or kept
             or far in others
         ):
             raise NotImplementedError(
