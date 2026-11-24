@@ -34,9 +34,12 @@ from iron.operators import (
     GEMM,
     GEMV,
     MHA,
+    Clamp,
     Decode,
     ElementwiseAdd,
     ElementwiseMul,
+    Log,
+    Magnitude,
     ReLU,
     RMSNorm,
     RoPE,
@@ -401,11 +404,39 @@ def rmsnorm_mul_recording(name: str, rms: RMSNorm, mul: ElementwiseMul) -> Recor
     return Recording.of_steps(name, steps, ["x", "w"], ["out"])
 
 
+def add_clamp_pair(size: int = 2048) -> tuple[ElementwiseAdd, Clamp]:
+    """Return a residual add and the clamp of its sum, whose bounds are words its cores read."""
+    add = ElementwiseAdd(size=size, tile_size=256, num_aie_columns=1)
+    clamp = Clamp(size=size, low=-1.0, high=1.0, tile_size=256, num_aie_columns=1)
+    return add, clamp
+
+
+def add_clamp_recording(name: str, add: ElementwiseAdd, clamp: Clamp) -> Recording:
+    """Return the recording of ``add``'s ``y`` feeding ``clamp``'s ``x``."""
+    steps = sequences.steps((add, "a", "b", "mid"), (clamp, "mid", "out"))
+    return Recording.of_steps(name, steps, ["a", "b"], ["out"])
+
+
+def magnitude_log_pair(rows: int = 64, width: int = 640) -> tuple[Magnitude, Log]:
+    """Return a spectrum's magnitudes, float32, and their bf16 log, as log-mel computes them."""
+    magnitude = Magnitude(rows=rows, width=width, num_aie_columns=1)
+    log = Log(size=rows * width // 2, tile_size=width // 2, num_aie_columns=1)
+    return magnitude, log
+
+
+def magnitude_log_recording(name: str, magnitude: Magnitude, log: Log) -> Recording:
+    """Return the recording of ``magnitude``'s ``y`` feeding ``log``'s ``x``."""
+    steps = sequences.steps((magnitude, "x", "mid"), (log, "mid", "out"))
+    return Recording.of_steps(name, steps, ["x"], ["out"])
+
+
 PAIR_TOYS = {
     "gemv_silu": (gemv_silu_pair, gemv_silu_recording, "C", "x"),
     "decode_gemv": (decode_gemv_pair, decode_gemv_recording, "out", "A"),
     "add_softmax": (add_softmax_pair, add_softmax_recording, "y", "x"),
     "rmsnorm_mul": (rmsnorm_mul_pair, rmsnorm_mul_recording, "y", "a"),
+    "add_clamp": (add_clamp_pair, add_clamp_recording, "y", "x"),
+    "magnitude_log": (magnitude_log_pair, magnitude_log_recording, "y", "x"),
 }
 
 
