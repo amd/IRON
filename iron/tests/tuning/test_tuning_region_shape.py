@@ -42,6 +42,7 @@ from iron.operators import (
     ElementwiseAdd,
     ReLU,
     RoPE,
+    Sigmoid,
     SiLU,
     Tanh,
 )
@@ -1187,6 +1188,74 @@ def test_an_entry_scoped_to_its_second_run_is_proposed_deeper_from_that_run(devi
         isinstance(edit, DepthEdge) and edit.entry == entry
         for edit in candidates([Timed(recording)], start, device)
     )
+
+
+def _two_layers_interleaved(lanes: int) -> tuple[Recording, Entry]:
+    """Return ``a -> d`` beside ``b -> c`` twice, recorded ``a, b, c, d`` then ``a, b, d, c``, and the entry nesting the two pairs, ``a`` at a whole-size tile.
+
+    The second layer's ``a`` spreads over ``lanes`` columns.
+    """
+    layers = [
+        (
+            ReLU(size=M, tile_size=32, num_aie_columns=columns, num_channels=1),
+            Tanh(size=M, tile_size=32),
+            SiLU(size=M, tile_size=32),
+            Sigmoid(size=M, tile_size=M),
+        )
+        for columns in (1, lanes)
+    ]
+    rows = []
+    for k, (a, b, c, d) in enumerate(layers):
+        pair = [(c, f"o_b{k}", f"o_c{k}"), (d, f"o_a{k}", f"o_d{k}")]
+        rows += [(a, f"x{k}", f"o_a{k}"), (b, f"y{k}", f"o_b{k}")]
+        rows += pair if k == 0 else pair[::-1]
+    recording = Recording.of_steps(
+        f"two_layers_{lanes}",
+        sequences.steps(*rows),
+        ["x0", "y0", "x1", "y1"],
+        ["o_c0", "o_d0", "o_c1", "o_d1"],
+    )
+    a, b, c, d = layers[0]
+    entry = Entry(
+        Region(
+            (
+                Region(
+                    (
+                        dataclasses.replace(member(a), tunables={"tile_size": M}),
+                        member(d),
+                    ),
+                    (Edge(0, "y", 1, "x"),),
+                ),
+                Region((member(b), member(c)), (Edge(0, "y", 1, "x"),)),
+            )
+        )
+    )
+    return recording, entry
+
+
+@pytest.mark.parametrize("lanes", [1, 2])
+def test_each_order_an_entry_s_matches_take_is_fitted_and_analysed(lanes, device):
+    """One nested entry over two layers, recorded ``a, b, c, d`` and ``a, b, d, c``: each order is fitted, and depths are proposed from both.
+
+    On two lanes the second layer's ``a`` takes no whole-size tile: fit
+    refuses it, and no depth is proposed from the first layer alone.
+    """
+    recording, entry = _two_layers_interleaved(lanes)
+    assert {(0, 3, 1, 2), (4, 6, 5, 7)} <= set(recording.occurrences(entry))
+    profile = Profile()
+    profile.add_entry(entry)
+    verdict = fit(profile, [Timed(recording)], device)
+    proposed = []
+    with pytest.raises(NotImplementedError, match="does not generate yet"):
+        proposed.extend(candidates([Timed(recording)], profile, device))
+    deeper = [e for e in proposed if isinstance(e, DepthEdge) and e.entry == entry]
+    if lanes == 1:
+        assert verdict.ok, verdict.why
+        assert {e.index for e in deeper} == {0, 1}
+    else:
+        assert not verdict.ok
+        assert "do not divide into whole" in (verdict.why or "")
+        assert not deeper
 
 
 def test_a_region_matching_no_step_raises_out_of_its_derivation(device):
