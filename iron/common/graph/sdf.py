@@ -28,7 +28,7 @@ import numpy as np
 from aie import ir
 from aie.dialects._aie_enum_gen import ObjectFifoLinkMode, ObjectFifoPort
 from aie.iron import Program, Worker
-from aie.iron.dataflow.objectfifo import ObjectFifo, ObjectFifoLink
+from aie.iron.dataflow.objectfifo import ObjectFifo, ObjectFifoHandle, ObjectFifoLink
 from aie.iron.device import Device
 from aie.iron.kernel import ExternalFunction
 from aie.iron.kernels import Param
@@ -795,6 +795,7 @@ class Derivation:
                 for b in arrays[j].op.buffers
                 if b.streamed
                 for h in b.lane_handles
+                if isinstance(h, ObjectFifoHandle)
             }
             for core in resolved.cores:
                 if id(core.owner) in owner:
@@ -819,7 +820,10 @@ class Derivation:
             sized: dict[ObjectFifo, list[int]] = {}
             per_call = any(t.elements is None for t in recorded.transfers)
             for b in array.op.buffers:
-                if not b.streamed or not b.lane_handles:
+                # A lane pinned to a shim channel or a route is no fifo.
+                if not b.streamed or not all(
+                    isinstance(h, ObjectFifoHandle) for h in b.lane_handles or [None]
+                ):
                     continue
                 lanes[b.name] = [h.object_fifo for h in b.lane_handles]
                 obj_elements[b.name] = math.prod(b.obj_shape)
@@ -1355,8 +1359,12 @@ class Derivation:
         streams = []
         for lane, handle in enumerate(operand.lane_handles):
             stream = taps[lane].gather(index)
+            # A lane pinned to a shim channel or a route moves its walk whole.
+            if whole or not isinstance(handle, ObjectFifoHandle):
+                streams.append(stream)
+                continue
             fifo = handle.object_fifo
-            objects = None if whole else self.objects.get(fifo)
+            objects = self.objects.get(fifo)
             streams.append(
                 stream if objects is None else stream[: objects * math.prod(fifo.shape)]
             )
@@ -1764,12 +1772,17 @@ class Derivation:
                     + (f" from its element {at}" if sliced else "")
                     + " are not one buffer"
                 )
-            unstreamed = [b.name for b in (source, sink) if not b.streamed]
+            unstreamed = [
+                b.name
+                for b in (source, sink)
+                if not b.streamed
+                or not all(isinstance(h, ObjectFifoHandle) for h in b.lane_handles)
+            ]
             if unstreamed:
                 raise NotImplementedError(
                     f"{edge}: {unstreamed[0]} streams on no fifo of its own (it "
-                    f"rides another's or is held whole); an edge with it is not "
-                    f"modelled yet"
+                    f"rides another's, is held whole, or moves on shim channels "
+                    f"or a route); an edge with it is not modelled yet"
                 )
             # More objects than its own buffer holds; a call bounded short of
             # it moves fewer.
