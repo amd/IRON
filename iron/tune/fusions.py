@@ -56,6 +56,7 @@ from iron.common.graph.compiled import (
 from iron.common.graph.fusion import admits, candidates
 from iron.common.graph.record import Recording
 from iron.common.image.compose import (
+    PLACERS,
     SEQUENTIAL,
     Packing,
     fused_configuration,
@@ -405,7 +406,7 @@ def group_fit_verdict(
     cascades: Sequence[tuple[int, str, int, str]] = (),
     phases: Sequence[int] | None = None,
     packet_fills: bool = True,
-    placers: Sequence[str] = (SEQUENTIAL,),
+    placers: Sequence[str] = PLACERS,
     slices: Sequence[tuple[int, str, int]] = (),
     filled: Sequence[tuple[int, str, int]] = (),
     inflows: Sequence[tuple[int, str, int, str]] = (),

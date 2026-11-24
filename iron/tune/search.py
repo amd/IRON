@@ -66,7 +66,7 @@ from ..common.graph.fold import apply_folds, composed_folds, fold_candidates
 from ..common.graph.fusion import composed, in_turn, narrowed
 from ..common.graph.record import Limit, NotLegalAtCapacity, Recording, rows_apart
 from ..common.graph.sdf import Derivation
-from ..common.image.compose import ANNEALED, SEQUENTIAL, call_ends
+from ..common.image.compose import PLACERS, call_ends
 from ..common.image.packaging import SCRATCHPAD_WORDS, attached_part
 from ..common.image.step import Edge, EdgeKind, FusionKind, HandOff
 from .autotune import Point, Timed, refusal, settings
@@ -468,9 +468,10 @@ class Measured:
 
 PLACEMENTS: Sequence[str] = ("sequential", "sa:1", "sa:2", "sa:3")
 
-# The placer settings a build takes: the sequential placer, else the annealing
-# one at mlir-aie's default seed (``Composition.placed``). ``sa:N`` is seed N.
-BUILT_PLACERS: Mapping[str, str] = {"sequential": SEQUENTIAL, "sa:1": ANNEALED}
+# The placer settings a build takes, whatever its packaging (``compose.PLACERS``):
+# the sequential placer, else the annealing one at mlir-aie's default seed.
+# ``sa:N`` is seed N.
+BUILT_PLACERS: Mapping[str, str] = dict(zip(("sequential", "sa:1"), PLACERS))
 
 
 def candidates(

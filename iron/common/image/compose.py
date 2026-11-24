@@ -77,6 +77,11 @@ _FIT_PIPELINE = "builtin.module(aie-resource-stages{{placer={placer}}})"
 
 
 SEQUENTIAL, ANNEALED = "sequential_placer", "sa_placer"
+# The placers every build tries in turn, whatever its packaging, and fit with
+# it (``placement``): aiecc places with its default, so a device only the
+# annealing placer places is placed before it (an xclbin's module, a full
+# ELF's annealed devices).
+PLACERS = (SEQUENTIAL, ANNEALED)
 
 # The sequential placer's diagnostic where no shim tile has a channel left.
 SHIM_SHORT = "DMA channel(s) free"
@@ -266,7 +271,7 @@ def placement(
     tries: Iterable[tuple[bool, int]],
     refusal: Callable[[str, bool, int], str | None],
     dev: Device,
-    placers: Sequence[str] = (SEQUENTIAL, ANNEALED),
+    placers: Sequence[str] = PLACERS,
 ) -> tuple[str, bool, int] | str:
     """Return the first ``(placer, packets, drains)`` a design places under, else why the first placer refuses it.
 
@@ -299,7 +304,7 @@ def placer_and_transport(
     designs: Sequence[OperatorDesign],
     words: Mapping[str, str] | None = None,
     beside: Mapping[str, OperatorDesign] | None = None,
-    placers: Sequence[str] = (SEQUENTIAL, ANNEALED),
+    placers: Sequence[str] = PLACERS,
 ) -> tuple[str, Fusion, str | None]:
     """Return the placer the build places ``fusion`` with, ``fusion`` under the transport it takes, and why none places it, or None.
 

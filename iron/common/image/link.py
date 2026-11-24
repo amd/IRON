@@ -18,6 +18,7 @@ from pathlib import Path
 import aie.utils as aie_utils
 from aie import ir
 from aie.iron import CompileTime, DispatchTime, Program
+from aie.passmanager import PassManager
 from aie.utils.compile.jit.compilabledesign import CompilableDesign
 from aie.utils.npukernel import NPUKernel
 
@@ -26,7 +27,7 @@ from ..design import OperatorDesign
 from .artifacts import Design
 from .callable import FullELFCallable, PerStepCallable
 from .compose import (
-    SEQUENTIAL,
+    ANNEALED,
     Composition,
     Packing,
     fused_configuration,
@@ -221,19 +222,25 @@ class FusedDesign:
         configuration and sequence (``fused_configuration``).
 
         """
+        placer, fusion, _ = placer_and_transport(self.fusion, self.designs)
         configured, _ = fused_configuration(
             self.name,
-            # Its xclbin is placed by aiecc's default placer.
-            placer_and_transport(self.fusion, self.designs, placers=(SEQUENTIAL,))[1],
+            fusion,
             self.designs,
             dispatch=[
                 {v.symbol: dispatch[f"{v.symbol}_{pos}"] for v in design.op.values}
                 for pos, design in enumerate(self.designs)
             ],
         )
-        return Program.compose(
+        module = Program.compose(
             [configured], entry=configured.runtimes[0]
         ).resolve_program()
+        # aiecc places with its default placer, which keeps a placed tile.
+        if placer == ANNEALED:
+            PassManager.parse(
+                f"builtin.module(aie-place-tiles{{placer={ANNEALED}}})", module.context
+            ).run(module.operation)
+        return module
 
     @functools.cached_property
     def identity(self) -> str:
