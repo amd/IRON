@@ -1720,10 +1720,10 @@ def fit(
                                 f"before its data leaves the shim, not a sure await",
                             )
             unplaceable = []
-            for edge, p, _ in derivation.wired:
+            for edge, p, c in derivation.wired:
                 if edge.depth is None:
                     continue
-                why = _held_past(derivation, edge, p, edge.depth, held_in, locks)
+                why = _held_past(derivation, edge, (p, c), edge.depth, held_in, locks)
                 if why is not None:
                     return Fit(False, "counts", why)
             # An edge with no chosen depth is built at least one object deep.
@@ -1849,12 +1849,13 @@ def fit(
                 )
                 if why is not None:
                     return Fit(False, "analysis", f"at its chosen depths, it {why}")
-                # An edge with no chosen depth is built at the analysis's least.
-                for edge, p, _ in derivation.wired:
+                # An edge with no chosen depth runs at no less than the
+                # analysis's least: what it is built at must hold that.
+                for edge, p, c in derivation.wired:
                     least = analysis.min_depth.get(edge)
                     if edge.depth is not None or least is None:
                         continue
-                    why = _held_past(derivation, edge, p, least, held_in, locks)
+                    why = _held_past(derivation, edge, (p, c), least, held_in, locks)
                     if why is not None:
                         return Fit(
                             False, "analysis", f"at the least depth it runs at, {why}"
@@ -2377,7 +2378,7 @@ def _balanced_at(
 def _held_past(
     derivation: Derivation,
     edge: Edge,
-    producer: int,
+    ends: tuple[int, int],
     depth: int,
     held_in: Mapping[EdgeKind, tuple[str, int, int | None]],
     locks: int,
@@ -2386,11 +2387,21 @@ def _held_past(
 
     A fifo end of ``depth`` objects starts its producer's lock at that many
     free ones, so a lock's range bounds it as a tile's memory does. A staged
-    edge's memtile pools ``Staging``'s rounds, each taking a slot of whole
-    objects from every producer lane it joins: ``depth`` objects a lane are
-    as many rounds as it takes to hold them, a buffer descriptor and a lock
-    count each. A slot of one object is a round an object.
+    edge's memtile pools ``Staging``'s rounds (``Staging.pooled``): the
+    rounds its chosen depth takes, else its default, which must hold the
+    ``depth`` the analysis needs. Each pool's round takes a lock count, and
+    a buffer descriptor for each end it joins in and each it sends out.
+
+    Args:
+        derivation: The region's derivation.
+        edge: The edge.
+        ends: Its producer's and consumer's steps in ``derivation``.
+        depth: The objects in flight from its producer.
+        held_in: Per edge kind, the tile that holds it, its memory and its
+            buffer descriptors (None where not counted).
+        locks: A lock's most count.
     """
+    producer, consumer = ends
     # Spliced, an edge holds each core's own tile.
     elements = (
         int(np.prod(derivation.spliced[edge][0][2].shape))
@@ -2402,11 +2413,8 @@ def _held_past(
     tile, memory, bds = held_in[edge.kind]
     (source,) = [b for b in derivation.ops[producer].buffers if b.name == edge.output]
     held = depth * elements * np.dtype(source.dtype).itemsize
-    if held > memory:
-        return f"{edge} holds {depth} objects, {held} bytes; {tile} holds {memory}"
-    pooled = depth
+    pooled = descriptors = depth
     if edge.kind is EdgeKind.STAGED and edge not in derivation.spliced:
-        (consumer,) = [c for e, _, c in derivation.wired if e == edge]
         (made,) = [
             b
             for b in derivation.recorded[producer][0].op.buffers
@@ -2424,16 +2432,38 @@ def _held_past(
             # Its refusals are fit's Staging counts' and the composer's.
             staging = None
         if staging is not None:
-            pooled = max(
-                -(-depth * elements // slot)
-                for _, slots, _, _ in staging.groups
-                for slot in slots
+            built = staging.pooled(edge.depth)
+            for needs, pool in zip(staging.pooled(depth), built, strict=True):
+                if needs > pool:
+                    return (
+                        f"{edge} holds {depth} objects, {needs} rounds; with no "
+                        f"chosen depth {tile} pools {pool}"
+                    )
+            pooled = max(built)
+            held = staging.item * max(
+                pool * sum(slots)
+                for pool, (_, slots, _, _) in zip(built, staging.groups, strict=True)
+            )
+            descriptors = max(
+                pool
+                * (
+                    1
+                    + max(
+                        min(len(ins), staging.fan_in), min(len(outs), staging.fan_out)
+                    )
+                )
+                for pool, (ins, _, outs, _) in zip(built, staging.groups, strict=True)
             )
     held_as = f"{depth} objects" + (
-        "" if pooled == depth else f" in {pooled} of its memtile's rounds"
+        "" if pooled == depth else f" in {pooled} rounds of {tile}'s pool"
     )
-    if bds is not None and pooled > bds:
-        return f"{edge} holds {held_as}, a buffer descriptor each; {tile} has {bds}"
+    if held > memory:
+        return f"{edge} holds {held_as}, {held} bytes; {tile} holds {memory}"
+    if bds is not None and descriptors > bds:
+        return (
+            f"{edge} holds {held_as}, {descriptors} buffer descriptors; {tile} has "
+            f"{bds}"
+        )
     if pooled > locks:
         return f"{edge} holds {held_as}, more than a lock counts ({locks})"
     return None

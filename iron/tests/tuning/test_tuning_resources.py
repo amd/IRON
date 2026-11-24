@@ -50,26 +50,52 @@ def test_a_deep_buffer_within_the_memtile_budget_is_counted_and_fits(device):
     assert result.ok
 
 
-def test_a_staged_edge_counts_the_rounds_its_memtile_pools(device):
-    """GEMV's two-element objects into an add's 256-element tile, held a call's 128 objects deep, fit.
-
-    The memtile pools the add's 256-element rounds, a buffer descriptor
-    each, not the GEMV's objects: 128 of them are one round, well inside a
-    memtile's descriptors.
-    """
-    gemv = GEMV(M=256, K=256, num_aie_columns=1)
-    add = ElementwiseAdd(size=256, tile_size=256)
+def _pooled(rounds: int) -> tuple[Profile, Recording]:
+    """Return GEMV's two-element objects staged into an add's 256-element tiles, ``rounds`` of its tiles deep, and its recording."""
+    gemv = GEMV(M=2048, K=256, num_aie_columns=1)
+    add = ElementwiseAdd(size=2048, num_aie_columns=1, tile_size=256)
     region = Region(
         parts=(
             Member(cls=GEMV, dims={"M": gemv.M, "K": gemv.K}),
             Member(cls=ElementwiseAdd, dims={"size": add.size}),
         ),
-        edges=(Edge(0, "C", 1, "b", kind=EdgeKind.STAGED, depth=128),),
+        edges=(Edge(0, "C", 1, "b", kind=EdgeKind.STAGED, depth=128 * rounds),),
     )
     profile = Profile()
     profile.add_entry(Entry(root=region))
-    recording = gemv_add_recording("rounds", gemv, add)
+    return profile, gemv_add_recording("pooled", gemv, add)
+
+
+def _memtile_bds(device) -> int:
+    target = get_target_model(device.resolve())
+    row = next(r for r in range(target.rows()) if target.is_mem_tile(0, r))
+    return target.get_num_bds(0, row)
+
+
+def test_a_staged_edge_counts_the_rounds_its_memtile_pools(device):
+    """GEMV's two-element objects into an add's 256-element tiles: the memtile pools as many of the add's tiles as the edge's depth takes.
+
+    A round is 128 of GEMV's objects, two buffer descriptors. As many rounds
+    as half a memtile's descriptors fit; one more is refused, naming its
+    descriptors.
+    """
+    rounds = _memtile_bds(device) // 2
+    profile, recording = _pooled(rounds)
     result = fit(profile, [Timed(recording)], device)
+    assert result.ok, result.why
+    profile, recording = _pooled(rounds + 1)
+    result = fit(profile, [Timed(recording)], device)
+    assert not result.ok
+    assert result.stage == "counts"
+    assert f"{2 * (rounds + 1)} buffer descriptors" in (result.why or "")
+
+
+@pytest.mark.parametrize("rounds", ["eight", "every_descriptor"])
+@pytest.mark.supported_devices("npu2")
+def test_a_staged_edge_its_memtile_pools_deep_is_bit_identical(rounds, device):
+    """The staged edge held eight rounds deep, and as deep as a memtile's descriptors hold, pools that many rounds: bit-identical to the steps run apart."""
+    profile, recording = _pooled(8 if rounds == "eight" else _memtile_bds(device) // 2)
+    result = check(profile, Profile(), [Timed(recording)], device, Refinement.EXACT)
     assert result.ok, result.why
 
 

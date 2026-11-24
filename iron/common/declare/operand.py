@@ -1315,10 +1315,12 @@ class Staging:
             return self.held_fifos()
         source, sink = self.source, self.sink
         fifos: list[Any] = [None] * sink.lanes
-        for (ins, taken, outs, given), walk in zip(self.groups, self.walks):
+        for (ins, taken, outs, given), walk, pool in zip(
+            self.groups, self.walks, self.pooled(sink.chosen_depth), strict=True
+        ):
             ends = [source.reader(k) for k in ins]
             if len(outs) == 1:
-                fifos[outs[0]] = self.joined(ends, taken, sink.obj_type, walk)
+                fifos[outs[0]] = self.joined(ends, taken, pool, sink.obj_type, walk)
                 continue
             if (
                 walk is None
@@ -1327,7 +1329,7 @@ class Staging:
             ):
                 end = ends[0]
             else:
-                end = self.joined(ends, taken, None, walk).cons()
+                end = self.joined(ends, taken, pool, None, walk).cons()
             for k, out in zip(outs, self.split(end, given)):
                 fifos[k] = out
         return fifos
@@ -1505,30 +1507,53 @@ class Staging:
             obj_types=[self.sink.obj_type] * len(given),
         )
 
+    def pooled(self, depth: int | None) -> list[int]:
+        """Return the rounds each group's memtile pool holds, ``source``'s lanes ``depth`` objects deep each.
+
+        Two where two rounds fit a memtile, else one: a round is a slot of
+        whole objects from each lane it joins, so ``depth`` objects a lane
+        take as many rounds as hold them, where that is more.
+        """
+        produce = math.prod(self.source.obj_shape)
+        pools = []
+        for _, taken, _, _ in self.groups:
+            pool = 2 if 2 * sum(taken) * self.item <= self.capacity else 1
+            if depth is not None:
+                pool = max(pool, *(-(-depth * produce // slot) for slot in taken))
+            pools.append(pool)
+        return pools
+
     def joined(
         self,
         ends: list,
         slots: list[int],
+        pool: int,
         read_as: Any,
         walk: TensorAccessPattern | None = None,
     ) -> ObjectFifo:
-        """Return a memtile fifo whose objects join ``ends``' objects.
+        """Return a memtile fifo whose objects join ``ends``' objects, ``pool`` of them in its memtile.
 
         More ends than a memtile takes join in parts first, each part one
         link's output and the next's input, on another memtile. A join's
         output moves one end's slot at a time, so a walk across slots reads
-        the joined object out of one more memtile, forwarded whole.
+        the joined object out of one more memtile, forwarded whole. Its
+        consumers' ends keep the depths they take.
 
         Args:
             ends: The producer ends joined into one fifo's objects.
             slots: Each end's slot of the joined object, in elements.
+            pool: The objects the memtile holds (``pooled``).
             read_as: The type its consumers read objects as, where given.
             walk: How the memtile reads each joined object out, where not
                 in order.
         """
         if walk is not None and len(ends) > 1:
             return self.joined(
-                [self.joined(ends, slots, None).cons()], [sum(slots)], read_as, walk
+                [self.joined(ends, slots, pool, None).cons()],
+                [sum(slots)],
+                pool,
+                read_as,
+                walk,
             )
         if len(ends) > self.fan_in:
             size = math.ceil(len(ends) / math.ceil(len(ends) / self.fan_in))
@@ -1536,18 +1561,19 @@ class Staging:
             return self.joined(
                 [
                     self.joined(
-                        ends[at : at + size], slots[at : at + size], None
+                        ends[at : at + size], slots[at : at + size], pool, None
                     ).cons()
                     for at in starts
                 ],
                 [sum(slots[at : at + size]) for at in starts],
+                pool,
                 read_as,
                 walk,
             )
         obj = np.ndarray[(sum(slots),), np.dtype[self.sink.dtype]]
         fifo = ObjectFifo(
             obj,
-            depth=2 if 2 * sum(slots) * self.item <= self.capacity else 1,
+            depth=pool,
             consumer_obj_type=None if read_as in (None, obj) else read_as,
             to_stream=walk,
         )
@@ -1702,7 +1728,12 @@ class Slicing(Staging):
         if source.keeps_host:
             # The host's drain keeps each lane's bound end.
             source.read_lanes.update(range(source.lanes))
-        whole = self.joined([source.reader(k) for k in self.lanes], self.slots, None)
+        whole = self.joined(
+            [source.reader(k) for k in self.lanes],
+            self.slots,
+            2 if 2 * sum(self.slots) * self.item <= self.capacity else 1,
+            None,
+        )
         fifos = whole.cons().split(
             [at for _, at in self.sinks],
             obj_types=[s.obj_type for s, _ in self.sinks],
