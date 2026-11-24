@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import math
+import time
 
 import pytest
 
@@ -320,6 +321,31 @@ def test_state_resident_across_a_teardown_is_refused(device):
     assert not result.ok
     assert result.stage == "analysis"
     assert "teardown" in (result.why or "")
+
+
+def test_a_command_of_many_calls_is_fitted_in_seconds_with_no_step_time_to_hold_it(
+    device,
+):
+    """A command of 16 x 1024 calls, with no step time cached to hold it to the driver's watchdog, is fitted in seconds, not hung.
+
+    Its schedule's relations grow with its calls, not their square: about
+    4 s on host 220, the bound leaving room for a loaded host.
+    """
+    recording = _decode_recording()
+    profile = Profile()
+    profile.add_schedule(
+        Schedule(version=recording.version, calls_per_command=_DECODE_STEPS * 1024)
+    )
+    start = time.perf_counter()
+    try:
+        result = fit(profile, [Timed(recording)], device)
+    except NotImplementedError as e:
+        # Where an xclbin a step builds no command of several calls, fit
+        # waits on that instead, as quickly.
+        assert "several calls a command" in str(e)
+    else:
+        assert result.ok or "the driver's watchdog" in (result.why or "")
+    assert time.perf_counter() - start < 60
 
 
 @unbuilt
