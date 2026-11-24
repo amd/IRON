@@ -16,11 +16,13 @@ import dataclasses
 
 import pytest
 from aie.dialects.aie import WireBundle, get_target_model
+from aie.iron import Program
 
 from iron.common.declare import Profile
 from iron.common.declare.composition import Entry, Hold, Refinement, Region
 from iron.common.design import OperatorDesign
 from iron.common.graph.fusion import composed
+from iron.common.graph.record import Recording
 from iron.common.graph.sdf import analyze
 from iron.common.image.compose import fits, fused_configuration, placer_and_transport
 from iron.common.image.step import Edge, EdgeKind, Fusion, FusionKind, HandOff
@@ -522,6 +524,44 @@ def test_a_split_held_in_l1_of_an_output_read_elsewhere_too_is_its_lanes_pool(
         w for w in arrays[0].workers if any(h.object_fifo is lane for h in w.fifos)
     ]
     assert lane.delegate_tile is writer.tile
+
+
+def _read_elsewhere_all_held() -> tuple[Recording, Region]:
+    """Return the split read elsewhere with both edges held in L1: the three steps on one worker."""
+    recording, region = split_into_rows_read_elsewhere()
+    return recording, region.held(0, Hold.L1).deepened(0, 2).held(1, Hold.L1).deepened(
+        1, 2
+    )
+
+
+def test_a_split_read_elsewhere_on_one_worker_with_its_reader_builds(device):
+    """Every edge of the read-elsewhere split held in L1 puts the reading SiLU on the split's core.
+
+    It reads the lane through its own end there, beside the split's.
+    """
+    recording, region = _read_elsewhere_all_held()
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    verdict = fit(profile, [Timed(recording)], device)
+    assert verdict.ok, verdict.why
+    _, (fusion,) = composed(recording, profile)
+    designs = [OperatorDesign(recording.steps[s].op.resolved()) for s in fusion.steps]
+    _, chosen, refused = placer_and_transport(fusion, designs)
+    assert refused is None, refused
+    configured, _ = fused_configuration("l1", chosen, designs)
+    Program.compose([configured], entry=configured.runtimes[0]).resolve_program()
+
+
+@pytest.mark.supported_devices("npu2")
+def test_a_split_read_elsewhere_on_one_worker_with_its_reader_is_bit_identical(
+    device,
+):
+    """The read-elsewhere split with every edge held in L1, three steps on one worker, is bit-identical to the steps run apart."""
+    recording, region = _read_elsewhere_all_held()
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    result = check(profile, Profile(), [Timed(recording)], device, Refinement.EXACT)
+    assert result.ok, result.why
 
 
 @pytest.mark.supported_devices("npu2")
