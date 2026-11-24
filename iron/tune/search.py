@@ -2773,11 +2773,36 @@ def fit(
                     # A broadcast's lanes meet as they are, each read by
                     # several: a cascade's relay is one of them.
                     shape = analysis.hand_off[edge]
-                    if shape in (HandOff.EQUAL, HandOff.BROADCAST):
-                        continue
-                    if edge.kind is EdgeKind.STREAM and any(
+                    held = edge.kind is EdgeKind.STREAM and any(
                         {p, c} <= set(group) for group in region.workers
-                    ):
+                    )
+                    # Lanes meeting in order, object for object, but in objects
+                    # of another shape, held on one worker, are restaged all the
+                    # same (compose.fused_configuration).
+                    if shape in (HandOff.EQUAL, HandOff.BROADCAST):
+                        if (
+                            not held
+                            or edge in derivation.spliced
+                            or (p, edge.output) in derivation.per_core
+                        ):
+                            continue
+                        (made,) = [
+                            b
+                            for b in derivation.recorded[p][0].op.buffers
+                            if b.name == edge.output
+                        ]
+                        (read,) = [
+                            b
+                            for b in derivation.recorded[c][0].op.buffers
+                            if b.name == edge.input
+                        ]
+                        if (
+                            made.lanes != read.lanes
+                            or math.prod(made.obj_shape) != math.prod(read.obj_shape)
+                            or read.mismatch(made) is None
+                        ):
+                            continue
+                    if held:
                         on_cores.append((edge, p, c))
                         continue
                     return Fit(
@@ -3706,6 +3731,22 @@ def _restaged_on_cores(
             locks[k] += 2
         elif taking[j] == 1:
             held[core[j]] += deep * size * item
+            locks[core[j]] += 2
+    # A sink lane whose objects are not of rank 1 reads its pool as its own
+    # type, by DMA on its core: a channel each way, the pool's descriptors
+    # out, and its own end in, as deep as its build reads it.
+    if len(sink.obj_shape) != 1:
+        for j in joins:
+            (end,) = {
+                h.depth
+                for w in derivation.recorded[c][1].cores
+                for h in w.owner.fifos
+                if h.object_fifo is lanes[1][j] and h.handle_type == "cons"
+            }
+            taken[core[j]] += 1
+            sent[core[j]] += 1
+            bds[core[j]] += deep + end
+            held[core[j]] += end * consume * item
             locks[core[j]] += 2
     col, row = 0, next(r for r in range(model.rows()) if model.is_core_tile(0, r))
     most_in = model.get_num_dest_switchbox_connections(col, row, WireBundle.DMA)

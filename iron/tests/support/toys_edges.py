@@ -34,6 +34,7 @@ from iron.operators.log import Log
 from iron.operators.magnitude import Magnitude
 from iron.operators.resample.op import SIDE, PatchPositions, Resample, ResampleTaps
 from iron.operators.rms_norm import RMSNorm
+from iron.operators.rope import RoPE
 from iron.operators.sample import Sample
 from iron.operators.selective_scan import SelectiveScan
 from iron.operators.silu import SiLU
@@ -879,6 +880,28 @@ def join_rows_after_rows(size=256):
         (Edge(0, "y", 1, "x"), Edge(1, "y", 2, "x")),
     )
     return recording, region
+
+
+def rows_into_rope(cols=256, streamed=False):
+    """Return a SiLU's line read by RoPE as one row of ``cols``: one lane each, in order, in RoPE's rank-2 objects.
+
+    ``streamed`` makes the SiLU read a first SiLU's output on chip rather
+    than from the host. Held in L1 the line is still restaged, its pool read
+    by DMA as RoPE's own type.
+    """
+    silu = SiLU(size=cols, num_aie_columns=1, tile_size=cols)
+    rope = RoPE(rows=1, cols=cols, num_aie_columns=1)
+    named = [(silu, "x", "mid"), (rope, "mid", "angles", "out")]
+    if streamed:
+        first = SiLU(size=cols, num_aie_columns=1, tile_size=cols)
+        named = [(first, "x", "h"), (silu, "h", "mid"), (rope, "mid", "angles", "out")]
+    steps = sequences.steps(*named)
+    recording = Recording.of_steps(
+        "toy_rows_into_rope", steps, ["x", "angles"], ["out"]
+    )
+    ops = [n[0] for n in named]
+    edges = tuple(Edge(k, "y", k + 1, "x") for k in range(len(ops) - 1))
+    return recording, Region(tuple(member(op) for op in ops), edges)
 
 
 def join_of_sums_into_one(size=256):
