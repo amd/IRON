@@ -303,7 +303,9 @@ def fused_configuration(
         made = designs[fusion.steps.index(e.producer)].op
         (source,) = [b for b in made.buffers if b.name == e.output]
         per_object = math.prod(source.obj_shape)
-        objects = max(-(-n // per_object) for n in source.moved_per_lane().values())
+        objects = max(
+            -(-n // per_object) for n in source.moved_per_lane(source.op.dev).values()
+        )
         passes[(e.producer, e.output)] = objects
         chosen.setdefault(e, max(objects, least.get(e, 0)))
     # A lane's first reader of several objects run a phase after its producer
@@ -330,16 +332,21 @@ def fused_configuration(
         ]
         per_object = math.prod(sink.obj_shape)
         if e.kind is EdgeKind.CASCADE or all(
-            n <= per_object for n in sink.moved_per_lane().values()
+            n <= per_object for n in sink.moved_per_lane(sink.op.dev).values()
         ):
             continue
         # Whatever depth is chosen: a restage's pools hold the call, as the
         # lanes' end does where they meet.
-        if fusion.kind is FusionKind.STAGED and sink.mismatch(source) is not None:
+        if (
+            fusion.kind is FusionKind.STAGED
+            and sink.mismatch(source, sink.op.dev) is not None
+        ):
             later.add(e)
             continue
         per_object = math.prod(source.obj_shape)
-        call = max(-(-n // per_object) for n in source.moved_per_lane().values())
+        call = max(
+            -(-n // per_object) for n in source.moved_per_lane(source.op.dev).values()
+        )
         chosen[e] = max(chosen.get(e, 0), call)
     # A stream whose ends' objects are each a whole number of the other's:
     # one fifo, each end at its own object size.
@@ -465,7 +472,7 @@ def fused_configuration(
             if (
                 e in joined_in
                 and (j, e.input) not in slice_at
-                and sink.mismatch(source) is not None
+                and sink.mismatch(source, sink.op.dev) is not None
             ):
                 if (
                     (e.producer, e.output) in kept
@@ -582,7 +589,7 @@ def fused_configuration(
             )
             continue
         per_object = math.prod(source.obj_shape)
-        moved = source.moved_per_lane()
+        moved = source.moved_per_lane(source.op.dev)
         for lane, (reading, writing) in enumerate(source.cascade_to(sink)):
             objects = -(-moved.get(lane, 0) // per_object)
             pair = (
@@ -794,7 +801,7 @@ def splice(
     names = [b.name for b in op.inputs]
     step = FinishStep.of(op, names.index(edge.input))
     (out,) = op.outputs
-    moved = source.moved_per_lane()
+    moved = source.moved_per_lane(source.op.dev)
     per_object = math.prod(source.obj_shape)
     hosts: dict[str, list] = {
         b.name: []
@@ -955,7 +962,7 @@ def cascade_cores(
                 f"{writing.obj_type} is not built yet"
             )
         (fed,) = [b for b in stage.op.inputs if b.name == edge.input]
-        objects = -(-fed.moved_per_lane()[0] // math.prod(fed.obj_shape))
+        objects = -(-fed.moved_per_lane(fed.op.dev)[0] // math.prod(fed.obj_shape))
         pair = (
             cascade_relay(reading, objects, True),
             cascade_relay(writing, objects, False),
@@ -1170,7 +1177,9 @@ def phases(fusion: Fusion, arrays: Mapping[int, BuiltArray]) -> dict[int, int]:
         for e in incoming.get(j, ()):
             (sink,) = [b for b in arrays[j].op.buffers if b.name == e.input]
             per_object = math.prod(sink.obj_shape)
-            whole = all(n <= per_object for n in sink.moved_per_lane().values())
+            whole = all(
+                n <= per_object for n in sink.moved_per_lane(sink.op.dev).values()
+            )
             later = (e.producer, e.output) in seen
             seen.add((e.producer, e.output))
             (starts if whole else holds if later else joins).append(e)

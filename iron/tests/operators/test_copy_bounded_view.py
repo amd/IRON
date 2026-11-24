@@ -264,7 +264,7 @@ def test_bounded_rows_past_a_wrap_halve_the_run():
     recording = graph.record(x=(ROWS, 32), y=(ROWS, 32))
     into = [s.op for s in recording.steps][:2]
     for op in into:
-        ((tap, unit),) = op._taps(op.dst, op.dst_bound, op.y)
+        ((tap, unit),) = op._taps(op.dst, op.dst_bound, op.y, op.dev)
         assert (list(tap.sizes), unit) == ([1, ROWS, 2, 16], 32)
     x = np.arange(ROWS * 32, dtype=np.float32).reshape(-1, 32)
     x, y = x.astype(bfloat16), (x + 0.5).astype(bfloat16)
@@ -293,5 +293,5 @@ def test_a_bounded_view_s_contiguous_axes_are_one_run(npu2):
     """Below the bounded axis, ``(1, 2, d)`` is one run of ``2 d``, so the bound takes D2."""
     (step,) = Stage().record().steps
     op = step.op.resolved(npu2)
-    ((tap, unit),) = op._taps(op.src, op.src_bound, op.x)
+    ((tap, unit),) = op._taps(op.src, op.src_bound, op.x, op.dev)
     assert (list(tap.sizes), unit) == ([1, RING // 2, 1, PAIR], PAIR)

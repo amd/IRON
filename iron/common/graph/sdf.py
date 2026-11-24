@@ -885,7 +885,7 @@ class Derivation:
                 # One its own sequence moves under a bound, in no declared
                 # order, is sized by the words it issues (below), or waits.
                 try:
-                    described = b.transfers() if per_call else []
+                    described = b.transfers(device) if per_call else []
                 except ValueError:
                     described = []
                 for lane, _, length, unit in described:
@@ -929,7 +929,7 @@ class Derivation:
         for array, _ in self.recorded:
             for b in array.op.buffers:
                 if b.splices and b.join is not None:
-                    each = b.moved_per_lane()
+                    each = b.moved_per_lane(self.device)
                     per_object = math.prod(b.obj_shape)
                     ends = sorted([*b.join.offsets, per_object])
                     for lane, fifos in enumerate(b.core_fifos):
@@ -1081,7 +1081,7 @@ class Derivation:
                 for b in array.op.buffers:
                     if not b.streamed or not b.lane_handles:
                         continue
-                    for _, _, length, unit in b.transfers():
+                    for _, _, length, unit in b.transfers(self.device):
                         if length is not None and length.name in words:
                             row.append(
                                 -(-words[length.name] * unit // math.prod(b.obj_shape))
@@ -1870,7 +1870,7 @@ class Derivation:
         elements, its objects this call's worth; ``whole`` takes every
         lane's walk whole.
         """
-        taps = {lane: tap for lane, tap, _, _ in operand.transfers()}
+        taps = {lane: tap for lane, tap, _, _ in operand.transfers(self.device)}
         index = np.arange(operand.elements)
         streams = []
         for lane, handle in enumerate(operand.lane_handles):

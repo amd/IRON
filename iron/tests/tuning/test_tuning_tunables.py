@@ -99,7 +99,7 @@ def test_declared_domains_are_resolvable_candidates(cls, case, tmp_path, device)
             moved = op._with_tunables(**dict(zip(domains, combo))).resolved(device)
             if not moved.has_sequence_override():
                 for buf in moved.buffers:
-                    buf.transfers()
+                    buf.transfers(device)
         except ValueError:
             continue
         designs.add(OperatorDesign(moved).identity)
@@ -225,9 +225,33 @@ def test_each_lane_walk_of_an_8192_wide_window_fits_a_descriptor():
         window = next(
             s.op for s in recording.substituted(profile).steps if isinstance(s.op, GEMV)
         ).resolved(device)
-        walks = [tap for _, tap, _, _ in window.A.transfers()]
-        assert all(window.A.fits(tap) for tap in walks)
+        walks = [tap for _, tap, _, _ in window.A.transfers(device)]
+        assert all(window.A.fits(tap, device) for tap in walks)
     assert max(tap.sizes[-1] for tap in walks) < 8192
+
+
+@pytest.mark.parametrize("bound", [None, "npu1"], ids=["none_bound", "npu1_bound"])
+def test_a_k_split_composed_fits_on_the_device_given_whatever_is_bound(bound):
+    """Each K split composed over its windows, fitted on npu2, walks its views by npu2's descriptors, whatever device is bound."""
+    held = GEMV(M=256, K=32768)
+    recording = Recording.of_steps(
+        "split_composed", sequences.steps((held, "A", "B", "C")), ["A", "B"], ["C"]
+    )
+    npu2 = DEVICES["npu2"]()
+    with aie_utils.set_current_device(npu2):
+        composed = [
+            edit
+            for edit in _substitutes_until_configurations(recording)
+            if edit.entries and edit.substitution.by == "k_split_4"
+        ]
+        want = [fit(e.apply(Profile()), [Timed(recording)], npu2) for e in composed]
+    assert any(verdict.ok for verdict in want)
+    other = None if bound is None else DEVICES[bound]()
+    with aie_utils.set_current_device(other):
+        got = [fit(e.apply(Profile()), [Timed(recording)], npu2) for e in composed]
+    assert [(v.ok, v.stage, v.why) for v in got] == [
+        (v.ok, v.stage, v.why) for v in want
+    ]
 
 
 def test_a_step_substituted_in_an_ordered_recording_keeps_its_place():

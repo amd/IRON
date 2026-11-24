@@ -2510,7 +2510,7 @@ class MHA(Operator):
             return self.KV, p * self.kv_streams + (1 + h if x else 0)
         return (self.K, self.V)[x], (p * self.pv_cores + h if x else p)
 
-    def lane_transfers(self, operand: Operand) -> LaneTransfers | None:
+    def lane_transfers(self, operand: Operand, dev: Device) -> LaneTransfers | None:
         """Q and O stream every row whatever ``kv_valid`` bounds (the rationale in AGENTS.md: a bound limits compute, not their DMA).
 
         So their order follows only the static shape; K and V move only the blocks a

@@ -20,7 +20,7 @@ from aie.dialects.aie import DMAChannelDir, WireBundle, get_target_model
 from aie.helpers.taplib import TensorAccessPattern
 from aie.iron import DmaEndpoint, ObjectFifo, Packet, Port, TaskGroup, Transport
 from aie.iron.dataflow.objectfifo import ObjectFifoLink
-from aie.iron.device import AnyMemTile
+from aie.iron.device import AnyMemTile, Device
 from aie.utils import bfp, coded
 from aie.utils.compile.jit.operator import Unresolvable
 from aie.utils.compile.jit.params import OperatorParam, PerCallMember, Select, resolve
@@ -560,7 +560,7 @@ class Operand:
                 f"{source.name} is pinned to shim channels, not a fifo: it "
                 f"cannot feed {self.name} on-chip"
             )
-        mismatch = self.mismatch(source)
+        mismatch = self.mismatch(source, self.op.dev)
         if mismatch is not None and not (staged or held):
             raise ValueError(mismatch)
         if source.keeps_host:
@@ -572,11 +572,12 @@ class Operand:
         self.fed_from = source
         source.feeds.append(self)
 
-    def mismatch(self, source: Operand) -> str | None:
+    def mismatch(self, source: Operand, dev: Device) -> str | None:
         """Return how ``source``'s lanes fail to meet this input's as they are, or None where each lane carries the same elements in order.
 
         In this input's objects: the source's own, or those it ``delivers``.
-        Read off both declarations, so either may be unbuilt.
+        Read off both declarations, so either may be unbuilt, their lanes'
+        transfers as ``dev``'s descriptors take them.
         """
         delivered = source.obj_type if source.delivers is None else source.delivers
         if source.lanes != self.lanes or delivered != self.obj_type:
@@ -585,8 +586,8 @@ class Operand:
                 f"{delivered}, but {self.name} reads {self.lanes} lanes of "
                 f"{self.obj_type}"
             )
-        mine = {lane: tap for lane, tap, _, _ in self.transfers()}
-        theirs = {lane: tap for lane, tap, _, _ in source.transfers()}
+        mine = {lane: tap for lane, tap, _, _ in self.transfers(dev)}
+        theirs = {lane: tap for lane, tap, _, _ in source.transfers(dev)}
         lane = next(
             (k for k in sorted(mine) if not theirs[k].compare_access_orders(mine[k])),
             None,
@@ -628,7 +629,7 @@ class Operand:
                 f"a streamed input of its own, each on fifos rather than pinned "
                 f"to shim channels"
             )
-        mismatch = sink.mismatch(self)
+        mismatch = sink.mismatch(self, sink.op.dev)
         if mismatch is not None:
             raise ValueError(mismatch)
         if self.keeps_host:
@@ -657,14 +658,14 @@ class Operand:
             )
         return [list(range(k, k + g)) for k in range(0, self.lanes, g)]
 
-    def moved_per_lane(self) -> dict[int, int]:
-        """Return the elements each lane moves in a call, by lane.
+    def moved_per_lane(self, dev: Device) -> dict[int, int]:
+        """Return the elements each lane moves in a call, by lane, as ``dev``'s descriptors take its transfers.
 
         Raises:
             ValueError: A transfer's count is staged, known only to the sequence.
         """
         moved: dict[int, int] = {}
-        for lane, tap, _, _ in self.transfers():
+        for lane, tap, _, _ in self.transfers(dev):
             n = tap.numel
             if not isinstance(n, int | np.integer):
                 raise ValueError(
@@ -715,7 +716,7 @@ class Operand:
         own = fifo.depth if depth is None else depth
         if least is not None:
             return fifo.cons(max(least, own or 1))
-        moved = self.moved_per_lane().get(lane, 0)
+        moved = self.moved_per_lane(self.op.dev).get(lane, 0)
         whole = -(-moved // math.prod(self.obj_shape))
         return fifo.cons(max(whole, own or 1))
 
@@ -879,28 +880,20 @@ class Operand:
             return None
         return axis_of(self.dims, extent.bounds.name, self.op)
 
-    def fits(self, tap: TensorAccessPattern) -> bool:
-        """Whether one buffer descriptor of a lane's shim tile holds ``tap``.
+    def fits(self, tap: TensorAccessPattern, dev: Device) -> bool:
+        """Whether one buffer descriptor of a lane's shim tile on ``dev`` holds ``tap``.
 
         ``tap`` is a pattern over this operand.
         """
-        dev = self.op.dev
-        assert (
-            dev is not None
-        ), "fits() is read during sequence derivation, with a device bound"
         # Every shim tile's descriptor is alike; column 0's stands for a lane's.
         return dev.dma_bd_fits(0, 0, tap, self.dtype)
 
-    def split(self, elements: int) -> tuple[int, int] | None:
+    def split(self, elements: int, dev: Device) -> tuple[int, int] | None:
         """Return a contiguous run of ``elements`` of this operand as ``(d1, d0)``.
 
-        ``d0`` is the largest a lane's shim descriptor holds as its
+        ``d0`` is the largest a lane's shim descriptor on ``dev`` holds as its
         innermost dimension with ``d1`` beside it, or None where no ``d0`` does.
         """
-        dev = self.op.dev
-        assert (
-            dev is not None
-        ), "split() is read during sequence derivation, with a device bound"
         for d0 in range(elements, 0, -1):
             if elements % d0:
                 continue
@@ -951,9 +944,9 @@ class Operand:
         return None
 
     def transfers(
-        self,
+        self, dev: Device
     ) -> list[tuple[int, TensorAccessPattern, Value | None, int | None]]:
-        """Return the ``(lane, tap, length_parameter, length_unit)`` transfers.
+        """Return the ``(lane, tap, length_parameter, length_unit)`` transfers, as ``dev``'s descriptors take them.
 
         Moving ``along`` another output's lanes, that output's. Else what an operator
         writing its own sequence describes (``lane_transfers``), else derived: the
@@ -981,7 +974,7 @@ class Operand:
                     word,
                     unit,
                 )
-                for lane, tap, word, unit in along.transfers()
+                for lane, tap, word, unit in along.transfers(dev)
             ]
         if not self.streamed:
             raise ValueError(
@@ -989,12 +982,13 @@ class Operand:
                 f"obj_shape= or override sequence(rt)"
             )
         if self.drains and self.drain_join > 1:
-            return self._joined_transfers(self._lane_transfers())
-        return self._lane_transfers()
+            return self._joined_transfers(self._lane_transfers(dev), dev)
+        return self._lane_transfers(dev)
 
     def _joined_transfers(
         self,
         lanes: list[tuple[int, TensorAccessPattern, Value | None, int | None]],
+        dev: Device,
     ) -> list[tuple[int, TensorAccessPattern, Value | None, int | None]]:
         """Return ``lanes``' transfers as its joined drains take them: a host lane a run, each round an object of each lane.
 
@@ -1029,7 +1023,7 @@ class Operand:
             if (
                 joined is None
                 or not np.array_equal(joined.gather(index), want)
-                or not self.fits(joined)
+                or not self.fits(joined, dev)
             ):
                 raise ValueError(
                     f"{self.name}'s lanes {run}, joined an object of each a round, "
@@ -1039,11 +1033,11 @@ class Operand:
         return out
 
     def _lane_transfers(
-        self,
+        self, dev: Device
     ) -> list[tuple[int, TensorAccessPattern, Value | None, int | None]]:
         """Return each lane's transfers as its cores move them (``transfers``, before any drain join)."""
         name = f"{type(self.op).__name__}.{self.name}"
-        described = self.op.lane_transfers(self)
+        described = self.op.lane_transfers(self, dev)
         if described is not None:
             return described
         view = self.view
@@ -1065,12 +1059,12 @@ class Operand:
                 walk = viewed(view, part)
                 # A run past a descriptor's innermost wrap, split as a
                 # bounded lane's is.
-                if not self.fits(walk):
+                if not self.fits(walk, dev):
                     run = concrete(walk.sizes, walk)[-1]
-                    halves = self.split(run)
+                    halves = self.split(run, dev)
                     if halves is not None:
                         walk = walk.split(len(walk.sizes) - 1, halves[1])
-                if not self.fits(walk):
+                if not self.fits(walk, dev):
                     raise NotImplementedError(
                         f"{name}: lane {i}'s walk of its view, {walk}, fits no "
                         f"one descriptor; splitting it over several is not "
@@ -1120,15 +1114,11 @@ class Operand:
             )
         tiles = shape[axis] // (lanes * tile_rows)
         run = tile_rows * inner
-        halves = self.split(run)
+        halves = self.split(run, dev)
         if halves is None:
             raise ValueError(
                 f"{self.name}: a {run}-element tile does not fit one descriptor"
             )
-        dev = self.op.dev
-        assert (
-            dev is not None
-        ), "transfers() is read during sequence derivation, with a device bound"
         # A unit D1 is stripped, which would drop the tile count into D1's
         # wrap; past it, a tile split in two keeps the count on D2, which has
         # none (and a half of no whole granules fits no descriptor below).
@@ -1140,7 +1130,7 @@ class Operand:
         out = []
         for lane in range(lanes):
             tap = tiled[:, :, lane].split(2, halves[1])
-            if not self.fits(tap):
+            if not self.fits(tap, dev):
                 raise ValueError(
                     f"{self.name} {shape}: the round-robin split over {lanes} "
                     f"lanes does not fit one descriptor per lane"
@@ -1228,7 +1218,7 @@ class Staging:
         # elements per tile, and length unit.
         bounds: list[tuple[Any, int, int, int | None] | None] = []
         for side in (source, sink):
-            transfers = side.transfers()
+            transfers = side.transfers(side.op.dev)
             bounded = side.bounded
             if bounded is None and any(w is not None for _, _, w, _ in transfers):
                 # A per-call length with no declared bound: no round count to compare.
@@ -1747,7 +1737,7 @@ class Slicing(Staging):
         self.sink = self.sinks[0][0]
         streams = []
         for side in (source, *(s for s, _ in self.sinks)):
-            transfers = side.transfers()
+            transfers = side.transfers(side.op.dev)
             if any(w is not None for _, _, w, _ in transfers):
                 raise ValueError(
                     f"{edge}: {side.name}'s lanes move a per-call length; a slice "
