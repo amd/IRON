@@ -7,7 +7,7 @@ import numpy as np
 from aie.extras.dialects import arith
 from aie.helpers.util import np_dtype_to_mlir_type
 from aie.iron import Buffer, In, Out, Worker
-from aie.iron.controlflow import range_
+from aie.iron.controlflow import range_, yield_
 from aie.iron.kernels import datamovement
 from aie.utils.compile.jit.params import param, per_call, tunable, widths
 from ml_dtypes import bfloat16
@@ -37,11 +37,14 @@ class Rows(Operator):
 class Triangle(Operator):
     """Float32 tiles rounded to bf16 in ``runs`` runs, run ``r`` of ``r + 1`` tiles.
 
-    A loop whose trips follow the index of the loop around it.
+    A loop whose trips follow the loop around it: its index (``count``
+    ``"index"``), a value it carries from run to run (``"carried"``), or its
+    index through float32 and back (``"floated"``).
     """
 
     runs: int = param(array=True)
     tile: int = param(default=64, array=True)
+    count: str = param(default="index", array=True)
     tiles: int = param(derive=lambda op: op.runs * (op.runs + 1) // 2, repr=False)
     x = In(tiles, tile, dtype=np.float32, obj_shape=(tile,))
     y = Out(tiles, tile, dtype=bfloat16, obj_shape=(tile,))
@@ -50,13 +53,28 @@ class Triangle(Operator):
         (x_end,) = self.x.fifos(2)
         (y_end,) = self.y.fifos(2)
 
+        def converted(of_in, of_out, convert, n):
+            for _ in range_(n):
+                a, o = of_in.acquire(1), of_out.acquire(1)
+                convert(a, o, self.tile)
+                of_in.release(1)
+                of_out.release(1)
+
         def core_fn(of_in, of_out, convert):
+            if self.count == "carried":
+                first = arith.constant(1, index=True)
+                for _, (n,), _ in range_(self.runs, iter_args=[first]):
+                    converted(of_in, of_out, convert, n)
+                    yield_([n + 1])
+                return
             for run in range_(self.runs):
-                for _ in range_(run + 1):
-                    a, o = of_in.acquire(1), of_out.acquire(1)
-                    convert(a, o, self.tile)
-                    of_in.release(1)
-                    of_out.release(1)
+                n = run + 1
+                if self.count == "floated":
+                    i32 = np_dtype_to_mlir_type(np.int32)
+                    f32 = np_dtype_to_mlir_type(np.float32)
+                    whole = arith.index_cast(n, to=i32)
+                    n = arith.fptosi(i32, arith.sitofp(f32, whole))
+                converted(of_in, of_out, convert, n)
 
         kernel = datamovement.convert_copy(self.tile)
         return Built([Worker(core_fn, [x_end, y_end, kernel])])

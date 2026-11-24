@@ -551,6 +551,23 @@ class Analysis:
         return knees
 
 
+def _bits(kind: ir.Type) -> int | None:
+    """Return the bits a word of integer type ``kind`` holds (an index's 64), None where it is no integer."""
+    if isinstance(kind, ir.IntegerType):
+        return kind.width
+    if isinstance(kind, ir.IndexType):
+        return 64
+    return None
+
+
+def _wrapped(word: int, bits: int | None, signed: bool = True) -> int:
+    """Return ``word`` wrapped to ``bits`` bits, read signed or unsigned; as it is where ``bits`` is None."""
+    if bits is None:
+        return word
+    word %= 1 << bits
+    return word - (1 << bits) if signed and word >= 1 << (bits - 1) else word
+
+
 class Derivation:
     """A region's steps, built with their cores recorded, as one call's actors and channels.
 
@@ -1081,10 +1098,11 @@ class Derivation:
                         None,
                     )
                 )
-            # Each loop's entries in program order, by the indices of the loops
-            # around it: built only for a loop whose bound reads an index, and
-            # for the loops around it.
-            entries: dict[int, list[tuple[tuple[ir.Value, int], ...]] | None] = {}
+            # Each loop's entries in program order, by the indices and the
+            # carried values (``iter_args``) of the loops around it: built only
+            # for a loop whose bound reads one, and for the loops around it.
+            entries: dict[int, list[tuple[tuple[ir.Value, int | None], ...]] | None]
+            entries = {}
             for k, (scope, loop) in enumerate(zip(scopes, loops)):
                 # A bound no loop index moves is read once.
                 bounds = [self._word(v, written, words) for v in loop.operands[:3]]
@@ -1096,11 +1114,13 @@ class Derivation:
                 while outer is not None:
                     around.append(outer)
                     outer = enclosing[outer]
-                indices = [loops[o].regions[0].blocks[0].arguments[0] for o in around]
+                carried = [
+                    a for o in around for a in loops[o].regions[0].blocks[0].arguments
+                ]
                 reads, stack = False, list(loop.operands[:3])
                 while stack and not reads:
                     value = stack.pop()
-                    reads = any(ir.Value.__eq__(i, value) is True for i in indices)
+                    reads = any(ir.Value.__eq__(a, value) is True for a in carried)
                     if isinstance(value.owner, ir.OpView):
                         stack += list(value.owner.operation.operands)
                 # One no index moves is solved from the objects it moves.
@@ -1110,11 +1130,13 @@ class Derivation:
                     if o in entries:
                         continue
                     outer = enclosing[o]
-                    at: list[tuple[tuple[ir.Value, int], ...]] | None = [()]
+                    at: list[tuple[tuple[ir.Value, int | None], ...]] | None = [()]
                     if outer is not None and entries[outer] is None:
                         at = None
                     elif outer is not None:
-                        index = loops[outer].regions[0].blocks[0].arguments[0]
+                        block = loops[outer].regions[0].blocks[0]
+                        index, *args = block.arguments
+                        (step,) = [op for op in block.operations][-1:]
                         at = []
                         for env in entries[outer]:
                             spans = [
@@ -1124,23 +1146,41 @@ class Derivation:
                             if None in spans:
                                 at = None
                                 break
-                            at += [(*env, (index, i)) for i in range(*spans)]
+                            # Each trip's carried values: the loop's own at the
+                            # first, then what the trip before yields.
+                            held = [
+                                self._word(v, written, words, env)
+                                for v in loops[outer].operands[3:]
+                            ]
+                            for i in range(*spans):
+                                trip = (*env, (index, i), *zip(args, held))
+                                at.append(trip)
+                                held = [
+                                    self._word(v, written, words, trip)
+                                    for v in step.operation.operands
+                                ]
                     entries[o] = at
-                trips = []
+                trips, missing = [], []
                 for env in entries[k] or ():
                     bounds = [
-                        self._word(v, written, words, env) for v in loop.operands[:3]
+                        self._word(v, written, words, env, missing)
+                        for v in loop.operands[:3]
                     ]
                     if None in bounds:
                         break
                     trips.append(len(range(*bounds)))
                 # Solved as one count for every entry, it could settle wrongly.
                 if entries[k] is None or len(trips) < len(entries[k]):
+                    why = (
+                        f"through {missing[0]}, which the analysis does not "
+                        f"evaluate"
+                        if missing
+                        else "at entries whose counts the program does not fix"
+                    )
                     raise NotImplementedError(
                         f"the loop at {scope.site.filename}:{scope.site.line} "
-                        f"reads the index of a loop around it, at entries whose "
-                        f"counts the program does not fix: analysing it is not "
-                        f"modelled yet"
+                        f"reads the index or a carried value of a loop around "
+                        f"it {why}: analysing it is not modelled yet"
                     )
                 # One count where every entry runs alike, else one an entry.
                 self.read[id(scope)] = (
@@ -1236,12 +1276,23 @@ class Derivation:
         value: ir.Value,
         written: Mapping[tuple[str, int], int | None],
         words: Mapping[str, int],
-        env: Sequence[tuple[ir.Value, int]] = (),
+        env: Sequence[tuple[ir.Value, int | None]] = (),
+        missing: list[str] | None = None,
     ) -> int | None:
         """Return ``value`` at this call as the program computes it, None where a word it reads is not known.
 
-        ``env`` gives the loops' indices it may read: each index and its
-        value at this entry.
+        A word is its type's width of bits, read signed (an index as 64): an
+        op reads its operands signed, or unsigned where it is an unsigned op,
+        and wraps its result to its own width; a division by zero, a signed
+        one past its range or a shift past its width is poison, None.
+
+        Args:
+            value: The value.
+            written: The words the sequence writes to a buffer.
+            words: The scratchpad parameters' words, by symbol.
+            env: The loops' indices and carried values it may read: each and
+                its value at this entry, None where not known.
+            missing: Where each op the analysis does not evaluate is noted.
         """
         # The values' own identity: an arith value's == builds a comparison.
         given = [i for index, i in env if ir.Value.__eq__(index, value) is True]
@@ -1252,13 +1303,20 @@ class Derivation:
             return None  # a block argument: another loop's index
         operation = owner.operation
         name = operation.name
+        out = _bits(operation.results[0].type) if len(operation.results) == 1 else None
         if name == "arith.constant":
             attribute = operation.attributes["value"]
-            return attribute.value if isinstance(attribute, ir.IntegerAttr) else None
+            # An i1 true is all its one bit set: -1, read signed.
+            if isinstance(attribute, ir.BoolAttr):
+                return -1 if attribute.value else 0
+            if not isinstance(attribute, ir.IntegerAttr):
+                return None
+            return _wrapped(attribute.value, out)
         if name == "aiex.read_scratchpad_parameter":
-            return words.get(
+            word = words.get(
                 ir.FlatSymbolRefAttr(operation.attributes["parameter"]).value
             )
+            return None if word is None else _wrapped(word, out)
         if name == "memref.load":
             buffer = operation.operands[0].owner
             # An unnamed buffer holds no word the sequence writes.
@@ -1268,78 +1326,99 @@ class Derivation:
                 or "sym_name" not in buffer.operation.attributes
             ):
                 return None
-            index = [self._word(v, written, words, env) for v in operation.operands[1:]]
+            index = [
+                self._word(v, written, words, env, missing)
+                for v in operation.operands[1:]
+            ]
             if len(index) != 1 or index[0] is None:
                 return None
-            return written.get(
+            word = written.get(
                 (ir.StringAttr(buffer.operation.attributes["sym_name"]).value, index[0])
             )
-        args = [self._word(v, written, words, env) for v in operation.operands]
+            return None if word is None else _wrapped(word, out)
+        args = [self._word(v, written, words, env, missing) for v in operation.operands]
         if None in args:
             return None
-        # An unsigned op reads a negative word as a large one: not modelled.
-        if name.endswith("ui") and min(args) < 0:
-            return None
-        if name in (
-            "arith.index_cast",
-            "arith.index_castui",
-            "arith.extsi",
-            "arith.extui",
+        widths = [_bits(v.type) for v in operation.operands]
+        # Each operand's bits read unsigned, as an unsigned op reads them.
+        bits = [_wrapped(a, w, signed=False) for a, w in zip(args, widths)]
+        if name in ("arith.index_cast", "arith.extsi", "arith.trunci"):
+            result = args[0]
+        elif name in ("arith.index_castui", "arith.extui"):
+            result = bits[0]
+        elif name == "arith.addi":
+            result = args[0] + args[1]
+        elif name == "arith.subi":
+            result = args[0] - args[1]
+        elif name == "arith.muli":
+            result = args[0] * args[1]
+        elif name in (
+            "arith.divsi",
+            "arith.divui",
+            "arith.ceildivsi",
+            "arith.ceildivui",
+            "arith.floordivsi",
+            "arith.remsi",
+            "arith.remui",
+        ) and (
+            args[1] == 0
+            # The least signed word over -1 overflows.
+            or name.endswith("si")
+            and args[1] == -1
+            and args[0] == -(1 << (widths[0] - 1))
         ):
-            return args[0]
-        if name == "arith.addi":
-            return args[0] + args[1]
-        if name == "arith.subi":
-            return args[0] - args[1]
-        if name == "arith.muli":
-            return args[0] * args[1]
-        if (
-            name
-            in (
-                "arith.divsi",
-                "arith.divui",
-                "arith.ceildivsi",
-                "arith.ceildivui",
-                "arith.floordivsi",
-            )
-            and args[1] == 0
-        ):
             return None
-        if name in ("arith.divsi", "arith.divui"):
+        elif name == "arith.divsi":
             quotient = abs(args[0]) // abs(args[1])
-            return quotient if (args[0] < 0) == (args[1] < 0) else -quotient
-        if name in ("arith.ceildivsi", "arith.ceildivui"):
-            return -(-args[0] // args[1])
-        if name == "arith.floordivsi":
-            return args[0] // args[1]
-        if name in ("arith.minsi", "arith.minui"):
-            return min(args)
-        if name in ("arith.maxsi", "arith.maxui"):
-            return max(args)
-        if name in ("arith.remsi", "arith.remui") and args[1] != 0:
+            result = quotient if (args[0] < 0) == (args[1] < 0) else -quotient
+        elif name == "arith.divui":
+            result = bits[0] // bits[1]
+        elif name == "arith.ceildivsi":
+            result = -(-args[0] // args[1])
+        elif name == "arith.ceildivui":
+            result = -(-bits[0] // bits[1])
+        elif name == "arith.floordivsi":
+            result = args[0] // args[1]
+        elif name == "arith.remsi":
             remainder = abs(args[0]) % abs(args[1])
-            return -remainder if args[0] < 0 else remainder
-        if name == "arith.shrsi":
-            return args[0] >> args[1]
-        if name == "arith.andi":
-            return args[0] & args[1]
-        if name == "arith.ori":
-            return args[0] | args[1]
-        if name == "arith.select":
-            return args[1] if args[0] else args[2]
-        if name == "arith.cmpi":
-            predicate = ir.IntegerAttr(operation.attributes["predicate"]).value
-            # arith's CmpIPredicate: eq, ne, then slt, sle, sgt, sge, then
-            # their unsigned forms, which read a negative word as large.
-            if predicate >= 6 and min(args) < 0:
+            result = -remainder if args[0] < 0 else remainder
+        elif name == "arith.remui":
+            result = bits[0] % bits[1]
+        elif name in ("arith.minsi", "arith.maxsi"):
+            result = (min if name.startswith("arith.min") else max)(args)
+        elif name in ("arith.minui", "arith.maxui"):
+            result = (min if name.startswith("arith.min") else max)(bits)
+        elif name in ("arith.shli", "arith.shrsi", "arith.shrui"):
+            if bits[1] >= widths[0]:
                 return None
-            a, b = args
-            return int(
-                (a == b, a != b, a < b, a <= b, a > b, a >= b)[
-                    predicate if predicate < 6 else predicate - 4
-                ]
+            result = (
+                args[0] << bits[1]
+                if name == "arith.shli"
+                else args[0] >> bits[1] if name == "arith.shrsi" else bits[0] >> bits[1]
             )
-        return None
+        elif name == "arith.andi":
+            result = args[0] & args[1]
+        elif name == "arith.ori":
+            result = args[0] | args[1]
+        elif name == "arith.xori":
+            result = args[0] ^ args[1]
+        elif name == "arith.select":
+            result = args[1] if args[0] else args[2]
+        elif name == "arith.cmpi":
+            predicate = ir.IntegerAttr(operation.attributes["predicate"]).value
+            # arith's CmpIPredicate: eq, ne, slt, sle, sgt, sge, then ult,
+            # ule, ugt, uge, which read the bits unsigned.
+            a, b = bits if predicate >= 6 else args
+            held = (a == b, a != b, a < b, a <= b, a > b, a >= b)[
+                predicate if predicate < 6 else predicate - 4
+            ]
+            # i1's true, all its one bit set, reads -1 signed.
+            result = -1 if held else 0
+        else:
+            if missing is not None:
+                missing.append(name)
+            return None
+        return _wrapped(result, out)
 
     def _through_links(self, links: Sequence[ObjectFifoLink]) -> None:
         """Carry the objects a call moves across ``links``, from the fifos that know them to those that do not."""

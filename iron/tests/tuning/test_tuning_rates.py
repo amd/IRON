@@ -6,6 +6,7 @@
 import math
 
 import pytest
+from aie import ir
 from aie.dialects._aie_enum_gen import ObjectFifoPort
 from aie.iron.trace import Scope
 
@@ -137,17 +138,18 @@ def test_a_bounded_gemms_loops_are_read_off_its_words(n, device):
     assert loops == [blocks, 1, 1, 3 - blocks, 1]
 
 
+@pytest.mark.parametrize("count", ["index", "carried"])
 @pytest.mark.parametrize("runs", [1, 4, 6])
 def test_a_loop_whose_trips_follow_the_loop_around_it_is_read_at_each_entry(
-    runs, device
+    runs, count, device
 ):
-    """``Triangle``'s run ``r`` converts ``r + 1`` tiles: its inner loop's bound reads the outer loop's index.
+    """``Triangle``'s run ``r`` converts ``r + 1`` tiles: its inner loop's bound reads the outer loop's index, or a value it carries from run to run.
 
     The program's own count at each entry, in program order (one count
     where every entry runs alike), and the analysis settles every tile a
     call moves.
     """
-    op = Triangle(runs=runs)
+    op = Triangle(runs=runs, count=count)
     recording = Recording.of_steps(
         "triangle", sequences.steps((op, "x", "y")), ["x"], ["y"]
     )
@@ -160,6 +162,84 @@ def test_a_loop_whose_trips_follow_the_loop_around_it_is_read_at_each_entry(
     analysis = analyze(region, recording, device)
     assert analysis.consistent and analysis.why is None
     assert analysis.repetition == {0: runs}
+
+
+def test_a_bound_through_an_op_the_analysis_does_not_evaluate_waits_naming_it(
+    device,
+):
+    """``Triangle``'s run count through float32 and back: the analysis waits, naming the op it does not evaluate."""
+    op = Triangle(runs=4, count="floated")
+    recording = Recording.of_steps(
+        "triangle", sequences.steps((op, "x", "y")), ["x"], ["y"]
+    )
+    with pytest.raises(NotImplementedError, match="through arith.sitofp"):
+        Derivation(Region((toys_edges.member(op),)), recording, device)
+
+
+# Each word read at its type's width: an i1's true sign-extends to -1, an
+# unsigned compare reads -1 as the largest word, a host word of 2^31 reads
+# negative as the i32 it is, a shift past the width (or by a negative
+# amount) is poison, and shli, shrui, trunci and xori evaluate.
+WORDS = """
+module {
+  aiex.scratchpad_parameter @word : i32
+  aie.device(npu2) {
+    %tile = aie.tile(0, 2)
+    %core = aie.core(%tile) {
+      %true = arith.constant true
+      %sext = arith.extsi %true : i1 to i32
+      %zext = arith.extui %true : i1 to i32
+      %m1 = arith.constant -1 : i32
+      %five = arith.constant 5 : i32
+      %ult = arith.cmpi ult, %m1, %five : i32
+      %slt = arith.cmpi slt, %m1, %five : i32
+      %word = aiex.read_scratchpad_parameter @word : i32
+      %wlt = arith.cmpi slt, %word, %five : i32
+      %wshr = arith.shrsi %word, %five : i32
+      %neg = arith.constant -2 : i32
+      %bad = arith.shrsi %five, %neg : i32
+      %shl = arith.shli %five, %five : i32
+      %c28 = arith.constant 28 : i32
+      %shrui = arith.shrui %m1, %c28 : i32
+      %big = arith.constant 300 : i32
+      %trunc = arith.trunci %big : i32 to i8
+      %xor = arith.xori %five, %m1 : i32
+      aie.end
+    }
+  }
+}
+"""
+
+
+def test_a_word_is_read_at_its_types_width(device):
+    """Each word is its type's bits, read signed or, by an unsigned op, unsigned, and wrapped to its result's width."""
+    op = Triangle(runs=1)
+    recording = Recording.of_steps(
+        "words", sequences.steps((op, "x", "y")), ["x"], ["y"]
+    )
+    derivation = Derivation(Region((toys_edges.member(op),)), recording, device)
+    with ir.Context(), ir.Location.unknown():
+        module = ir.Module.parse(WORDS)
+        (device_op,) = [
+            o for o in module.body.operations if o.operation.name == "aie.device"
+        ]
+        (core,) = [
+            o
+            for o in device_op.regions[0].blocks[0].operations
+            if o.operation.name == "aie.core"
+        ]
+        results = [
+            o.results[0]
+            for o in core.regions[0].blocks[0].operations
+            if len(o.results) == 1
+        ]
+        read = [derivation._word(v, {}, {"word": 1 << 31}) for v in results]
+    # true, sext, zext, -1, 5, ult, slt, word, wlt, wshr, -2, bad, shl, 28,
+    # shrui, 300, trunc, xor
+    assert read == [
+        -1, -1, 1, -1, 5, 0, -1, -(1 << 31), -1, -(1 << 26), -2, None, 160, 28,
+        15, 300, 44, -6,
+    ]  # fmt: skip
 
 
 def test_a_loop_count_decoded_by_selects_and_shifts_is_read_at_each_entry(device):
@@ -216,7 +296,8 @@ def test_a_loop_reading_an_index_the_program_does_not_fix_waits(device):
     """
     recording, region = _ramp(hidden=True)
     with pytest.raises(
-        NotImplementedError, match="reads the index of a loop around it"
+        NotImplementedError,
+        match="reads the index or a carried value of a loop around it at entries",
     ):
         Derivation(region, recording, device)
 
