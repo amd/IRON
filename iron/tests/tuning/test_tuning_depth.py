@@ -12,18 +12,21 @@ from aie.dialects.aie import get_target_model
 from aie.utils import set_current_device
 
 from iron.common.declare import Profile
-from iron.common.declare.composition import Entry, Hold, Refinement
+from iron.common.declare.composition import Edge, Entry, Hold, Refinement, Region
 from iron.common.design import OperatorDesign
 from iron.common.graph.fusion import composed
+from iron.common.graph.record import Recording
 from iron.common.graph.sdf import analyze
 from iron.common.image.compose import fused_configuration
-from iron.common.image.step import HandOff
+from iron.common.image.step import EdgeKind, FusionKind, HandOff
+from iron.operators import ElementwiseAdd, RMSNorm
+from iron.tests.support import sequences, toys_edges
 from iron.tests.support import toys_dataflow as toys
-from iron.tests.support import toys_edges
 from iron.tests.support.tools import DEVICES
+from iron.tests.support.toys_edges import member
 from iron.tests.support.tuning import unbuilt
 from iron.tune.autotune import Timed
-from iron.tune.fusions import Applied
+from iron.tune.fusions import Applied, _composed_module
 from iron.tune.search import GAINS, check, fit, measure, search
 
 pytestmark = pytest.mark.usefixtures("device")
@@ -421,6 +424,59 @@ def test_a_rate_skip_with_no_chosen_depth_is_built_at_its_least(device):
     assert fitted.ok, fitted.why
     (fusion,) = Applied.of(calls[0], profile, device).fused
     assert dict(zip(fusion.edges, fusion.least))[fusion.edges[1]] == least == 4
+
+
+def _entry_tiled_skip() -> tuple[Region, Recording]:
+    """Return the rate skip with its adds' tiles left to a tunable entry."""
+    first = ElementwiseAdd(size=2048, num_aie_columns=1)
+    norm = RMSNorm(rows=8, tile_size=256, num_aie_columns=1)
+    second = ElementwiseAdd(size=2048, num_aie_columns=1)
+    recording = Recording.of_steps(
+        "entry_skip",
+        sequences.steps(
+            (first, "a", "r", "h"), (norm, "h", "n"), (second, "n", "h", "out")
+        ),
+        ["a", "r"],
+        ["out"],
+    )
+    region = Region(
+        tuple(member(s.op) for s in recording.steps),
+        (
+            Edge(0, "y", 1, "x", kind=EdgeKind.STAGED),
+            Edge(0, "y", 2, "b"),
+            Edge(1, "y", 2, "a", kind=EdgeKind.STAGED),
+        ),
+    )
+    return region, recording
+
+
+def test_a_least_depth_reads_the_steps_as_tunable_entries_set_them(device):
+    """The skip's least as the build carries it is the analysis's of the adds at a tunable entry's tile: four, where their untuned tile gives one."""
+    region, recording = _entry_tiled_skip()
+    profile = Profile()
+    profile.add(ElementwiseAdd, size=2048, tile_size=64)
+    profile.add_entry(Entry(region))
+    (fusion,) = Applied.of(Timed(recording), profile, device).fused
+    assert dict(zip(fusion.edges, fusion.least))[fusion.edges[1]] == 4
+    assert analyze(region, recording, device).min_depth[region.edges[1]] == 1
+
+
+def test_a_chosen_depth_names_its_own_edge_in_what_fit_places(device):
+    """Fit places the rate skip with its staged edge chosen two deep and the skip at its least, four, though both read one output."""
+    _, recording = toys.rate_skip()
+    designs = {
+        str(i): OperatorDesign(step.op.resolved(device))
+        for i, step in enumerate(recording.steps)
+    }
+    with set_current_device(device):
+        module = _composed_module(
+            designs,
+            FusionKind.STAGED,
+            edges=[(0, "y", 1, "x"), (0, "y", 2, "b"), (1, "y", 2, "a")],
+            depths={(0, "y", 1, "x"): 2},
+            least={(0, "y", 2, "b"): 4},
+        )
+    assert "[2 : i32, 2 : i32, 4 : i32]" in str(module)
 
 
 @pytest.mark.supported_devices("npu1", "npu2")

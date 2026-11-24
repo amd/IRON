@@ -8,7 +8,7 @@ from __future__ import annotations
 import dataclasses
 import logging
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import numpy as np
@@ -436,7 +436,10 @@ def in_turn(
 
 
 def composed(
-    recording: Recording, profile: Profile, device: Device | None = None
+    recording: Recording,
+    profile: Profile,
+    device: Device | None = None,
+    values: Mapping[str, int] | None = None,
 ) -> tuple[dict[int, dict[str, Any]], tuple[Fusion, ...]]:
     """Return what ``profile``'s composition entries build in ``recording``: each step's tunables, by index, and each region of two or more steps as a fusion.
 
@@ -468,7 +471,8 @@ def composed(
     where one does, they give way to it, logged.
 
     Given ``device``, a region's fusion carries each edge's least depth on it
-    (``Fusion.least``) where the dataflow analysis models the region; the
+    (``Fusion.least``), the dataflow analysis's for a call at ``values``
+    (``analyze``), which ``fit`` places and the composer builds alike; the
     analysis itself composes without one.
 
     Raises:
@@ -491,13 +495,15 @@ def composed(
             phases or a runtime plan (``Region.flattened``), an edge
             across calls held on chip (the carry resident between calls),
             cascades beside staged or DDR edges, matching steps that are not
-            consecutive, or
-            an edge the composer does not build as its kind (``admits``). An edge out of a buffer steps past
-            the region, a DDR edge or the host also read keeps its drain to
-            host (a tee, ``Fusion.kept``).
+            consecutive, an edge the composer does not build as its kind
+            (``admits``), or, given ``device``, a region with an edge of no
+            chosen depth the analysis does not model (``analyze``). An edge
+            out of a buffer steps past the region, a DDR edge or the host
+            also read keeps its drain to host (a tee, ``Fusion.kept``).
         ValueError: An edge across calls names a buffer the recording does
             not carry, or one other than its consumer reads, or an inflow is
-            held other than on chip.
+            held other than on chip; given ``device``, a per-call value
+            ``values`` leaves out bounds nothing (``analyze``).
     """
     for kind, kept in (
         (
@@ -836,12 +842,8 @@ def composed(
                     # sdf imports this module's composed: a cycle.
                     from .sdf import analyze
 
-                    try:
-                        analysis = analyze(region, recording, device)
-                    except (NotImplementedError, ValueError):
-                        pass  # not modelled: the composer's own depths
-                    else:
-                        leasts[key] = tuple(analysis.min_depth.get(e) for e in on_chip)
+                    analysis = analyze(region, recording, device, values)
+                    leasts[key] = tuple(analysis.min_depth.get(e) for e in on_chip)
             if len(match) > 1:
                 fused.append(
                     Fusion(

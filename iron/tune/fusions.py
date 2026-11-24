@@ -330,7 +330,7 @@ def _composed_module(
     kind: FusionKind | None = None,
     edges: Sequence[tuple[int, str, int, str]] = (),
     kept: Sequence[tuple[int, str]] = (),
-    depths: Mapping[tuple[int, str], int] | None = None,
+    depths: Mapping[tuple[int, str, int, str], int] | None = None,
     waits: Sequence[tuple[int, int]] = (),
     workers: Sequence[tuple[int, ...]] = (),
     cascades: Sequence[tuple[int, str, int, str]] = (),
@@ -368,7 +368,7 @@ def _composed_module(
             kind,
             tuple(range(len(designs))),
             tuple(
-                Edge(p, out, c, inp, depth=(depths or {}).get((p, out)))
+                Edge(p, out, c, inp, depth=(depths or {}).get((p, out, c, inp)))
                 for p, out, c, inp in edges
             )
             + tuple(
@@ -407,7 +407,7 @@ def group_fit_verdict(
     edges: Sequence[tuple[int, str, int, str]] = (),
     ledger: Ledger | None = None,
     kept: Sequence[tuple[int, str]] = (),
-    depths: Mapping[tuple[int, str], int] | None = None,
+    depths: Mapping[tuple[int, str, int, str], int] | None = None,
     waits: Sequence[tuple[int, int]] = (),
     workers: Sequence[tuple[int, ...]] = (),
     cascades: Sequence[tuple[int, str, int, str]] = (),
@@ -422,7 +422,7 @@ def group_fit_verdict(
     """Why ``placer`` refuses ``ops``' resolved designs sharing one device configuration (plain, or as ``kind``'s fusion wires ``edges``).
 
     Each output ``kept`` drains to the host too (``Fusion.kept``), each
-    output ``depths`` names is built at that depth, and each of ``waits``
+    edge ``depths`` names is built at that depth, and each of ``waits``
     runs its consumer a phase after its producer (``Fusion.waits``); each of
     ``workers`` shares its members' cores (``Fusion.workers``); each of
     ``cascades`` carries an output to an input over the cascade. A fusion whose
@@ -532,7 +532,7 @@ def _fit_record(
     kind: FusionKind | None,
     edges: Sequence[tuple[int, str, int, str]],
     kept: Sequence[tuple[int, str]] = (),
-    depths: Mapping[tuple[int, str], int] | None = None,
+    depths: Mapping[tuple[int, str, int, str], int] | None = None,
     waits: Sequence[tuple[int, int]] = (),
     workers: Sequence[tuple[int, ...]] = (),
     cascades: Sequence[tuple[int, str, int, str]] = (),
@@ -1045,7 +1045,7 @@ class Applied:
             profile, call.values, [values for _, values in call.timed_points()]
         )
         recording, fused, packing = apply_profile(
-            selected.substituted(profile).scheduled(profile), profile, dev
+            selected.substituted(profile).scheduled(profile), profile, dev, call.values
         )
         out = cls(
             recording,
