@@ -683,9 +683,8 @@ def test_a_member_given_more_columns_than_its_configuration_is_refused(device):
     assert "columns" in (result.why or "")
 
 
-def test_residency_across_a_teardown_is_refused(device):
-    """A buffer named resident into a configuration torn down before it is refused before any build."""
-    gemv, silu, mul = gemv_silu_mul(M=256, cols=4, tile=64)
+def _kept_through_a_teardown(gemv, mul) -> Profile:
+    """Return GEMV's configuration keeping ``A`` on chip and torn down after use, then the multiply's."""
     profile = Profile()
     profile.add_entry(
         Entry(
@@ -699,11 +698,57 @@ def test_residency_across_a_teardown_is_refused(device):
     profile.add_entry(
         Entry(root=Configuration(parts=(Member(type(mul), {"size": mul.size}),)))
     )
+    return profile
+
+
+@pytest.mark.parametrize(
+    "device", [pytest.param("npu1", id="device_npu1")], indirect=True
+)
+def test_residency_across_a_teardown_is_refused(device):
+    """A buffer named resident into a configuration torn down before it is refused before any build, where the device's reset clears data memory (npu1)."""
+    gemv, silu, mul = gemv_silu_mul(M=256, cols=4, tile=64)
     recording = gemv_silu_mul_recording("config_resident_teardown", gemv, silu, mul)
-    result = fit(profile, [Timed(recording)], device)
+    result = fit(_kept_through_a_teardown(gemv, mul), [Timed(recording)], device)
     assert not result.ok
     assert result.stage == "analysis"
     assert "teardown" in (result.why or "")
+
+
+@_FULL_ELF
+def test_residency_across_a_teardown_fits_where_the_reset_keeps_data(device):
+    """npu2's reset keeps data memory (its target model's ``reset_keeps_data_memory``): a buffer kept on chip through a teardown fits."""
+    gemv, silu, mul = gemv_silu_mul(M=256, cols=4, tile=64)
+    recording = gemv_silu_mul_recording("config_resident_teardown", gemv, silu, mul)
+    result = fit(_kept_through_a_teardown(gemv, mul), [Timed(recording)], device)
+    assert result.ok, result.why
+
+
+@_FULL_ELF
+@pytest.mark.supported_devices("npu2")
+def test_residency_through_a_teardown_is_bit_identical(device):
+    """GEMV's ``A`` kept on chip through its configuration's teardown is bit-identical to reloading it."""
+    gemv, silu, mul = gemv_silu_mul(M=256, cols=4, tile=64)
+    base = Profile()
+    base.add_entry(
+        Entry(
+            root=Configuration(
+                parts=(Member(type(gemv), {"M": gemv.M, "K": gemv.K}),),
+                teardown=True,
+            )
+        )
+    )
+    base.add_entry(
+        Entry(root=Configuration(parts=(Member(type(mul), {"size": mul.size}),)))
+    )
+    recording = gemv_silu_mul_recording("config_resident_teardown", gemv, silu, mul)
+    result = check(
+        _kept_through_a_teardown(gemv, mul),
+        base,
+        [Timed(recording)],
+        device,
+        Refinement.EXACT,
+    )
+    assert result.ok, result.why
 
 
 def _kept_on_chip(gemv, mul, buffer="A", tunables=None) -> Profile:
@@ -851,11 +896,11 @@ def test_a_weight_kept_on_chip_over_a_commands_calls_is_bit_identical(device):
 @pytest.mark.parametrize(
     "device", [pytest.param("npu1", id="device_npu1")], indirect=True
 )
-def test_a_buffer_kept_on_chip_where_no_full_elf_dispatches_waits(device):
-    """npu1 dispatches an xclbin per step, whose steps each load their own: keeping ``A`` on chip waits."""
+def test_a_buffer_kept_on_chip_where_the_reset_clears_data_memory_waits(device):
+    """npu1's reset clears data memory (its target model's ``reset_keeps_data_memory``): keeping ``A`` on chip waits."""
     gemv, silu, mul = gemv_silu_mul(M=256, cols=4, tile=64)
     recording = gemv_silu_mul_recording("config_kept_npu1", gemv, silu, mul)
-    with pytest.raises(NotImplementedError, match="dispatches no full ELF"):
+    with pytest.raises(NotImplementedError, match="whose reset clears data memory"):
         fit(_kept_on_chip(gemv, mul), [Timed(recording)], device)
 
 
