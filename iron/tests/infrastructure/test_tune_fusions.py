@@ -1227,3 +1227,17 @@ def test_a_spent_budget_prices_one_fusion_and_takes_none_unpriced(tmp_path):
     assert profile is not None
     assert f"{len(found) - 1} group(s) left unpriced: the budget ended" in logged
     assert len(profile.fusions()) <= 1
+
+
+class _UnnamedLane(ElementwiseAdd):
+    """ElementwiseAdd whose sequence fills its two-lane ``a`` naming no lane: a bug in an operator's own sequence."""
+
+    def sequence(self, rt):
+        self.a.fill()
+
+
+def test_a_sequence_bug_composing_a_group_raises_rather_than_refuses(tmp_path):
+    """Composing a group, an operator's ValueError escapes ``group_fit_verdict``; only the placer's MLIRError and the typed refusals are its verdicts."""
+    op = _UnnamedLane(size=2048, tile_size=256, num_aie_columns=2)
+    with pytest.raises(ValueError, match="name a lane"):
+        group_fit_verdict([op], fit_cache=tmp_path)

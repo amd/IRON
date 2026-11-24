@@ -45,6 +45,7 @@ from aie.iron import Program
 from aie.iron.device import Device
 
 from iron.common.declare import Operator, Profile
+from iron.common.declare.operand import DescriptorRefused, PastMemtile
 from iron.common.declare.profile import Version
 from iron.common.design import BuiltArray, OperatorDesign, configuration
 from iron.common.graph.compiled import (
@@ -59,6 +60,7 @@ from iron.common.image.compose import (
     CORE_SHORT,
     SEQUENTIAL,
     SHIM_SHORT,
+    CoResidenceError,
     Packing,
     fused_configuration,
     transports,
@@ -535,6 +537,10 @@ def _fit_record(
 ) -> tuple[str, Path] | str:
     """``ops`` composed into one module, its text and its verdict's file under ``fit_cache``; or why composing them refused.
 
+    A refusal is the module's own (``MLIRError``) or a typed one: a walk no
+    descriptor takes, designs that cannot share a configuration, a restage
+    past a memtile. Any other error is a bug, and raises.
+
     Raises:
         NotImplementedError: Composing them is not built yet.
     """
@@ -556,9 +562,7 @@ def _fit_record(
             filled,
             inflows,
         )
-    except NotImplementedError:
-        raise
-    except (ValueError, RuntimeError, ir.MLIRError) as e:
+    except (ir.MLIRError, DescriptorRefused, CoResidenceError, PastMemtile) as e:
         return str(e)
     text = str(module)
     key = hashlib.sha256(
