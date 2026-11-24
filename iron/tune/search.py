@@ -2243,6 +2243,7 @@ def fit(
                     core_bds,
                     core_channels,
                     model.get_local_memory_size(),
+                    (model.get_mem_tile_size(), model.get_num_bds(0, mem_row)),
                 )
             except NotImplementedError as e:
                 why = None
@@ -3229,24 +3230,30 @@ def _bds_past(
     bds: int,
     channels: tuple[int, int],
     memory: int,
+    memtile: tuple[int, int],
 ) -> str | None:
     """Return why a core of ``derivation``'s fused region moves more by DMA than a core tile can; else None.
 
     Each object of a fifo end a core moves by DMA is a buffer descriptor of
-    its tile, and each such end a channel, input or output. An end is
-    counted where every other end of its fifo is off the core array (a
-    memtile link or the host): one meeting another core may share its
-    memory, free of the DMA, so it is not counted, nor is a carry kept on
-    chip across calls, a fifo in its core's own memory. A stream's consumer
-    reads its producer's lane fifo at the edge's depth in ``depths``,
-    counted where no core produces that fifo; a stream's producer and a
-    cascade's ends are on-chip. Steps sharing a worker run a consumer's lane
-    on the producer's core its first element pairs it with
-    (``Staging.pairs``), else on a core of its own, the ends on each core
-    summed. Ends on one side past a core's channels may share one by
-    packets, out of order, where each fifo on it holds a call: refused only
-    where the fewest that must share cannot hold their calls within a core
-    tile's memory. A lower bound: what the placer adds it counts itself.
+    its tile. An end is counted where every other end of its fifo is off the
+    core array (a memtile link or the host): one meeting another core may
+    share its memory, free of the DMA, so it is not counted. A stream's
+    consumer reads its producer's lane fifo at the edge's depth in
+    ``depths``, counted where no core produces that fifo; a stream's
+    producer and a cascade's ends are on-chip. Steps sharing a worker run a
+    consumer's lane on the producer core its first element pairs it with
+    (``Staging.pairs``), else on a core of its own.
+
+    On a core several steps share, the ends summed, each end whose fifo's
+    other end is the host or a memtile link takes a channel, as does a
+    reader beside its writer of an output the host keeps too. Past a core
+    tile's channels on a side, the composer shares one among the ends that
+    move the fewest bytes a call, as many as bring it within them: host
+    fills that one core reads, or outputs only the host drains, each a
+    static count a call. A shared end holds a pool of a call's objects (its
+    depth at least) on the core, an object and a buffer descriptor each,
+    and a shared fill as many on a memtile, a descriptor each way. A lower
+    bound: what the placer adds it counts itself.
 
     Args:
         derivation: The region's derivation, each step built alone.
@@ -3254,15 +3261,18 @@ def _bds_past(
         bds: The buffer descriptors a core tile has.
         channels: The input and output DMA channels a core tile has.
         memory: A core tile's memory, in bytes.
+        memtile: A memtile's memory, in bytes, and its buffer descriptors.
 
     Returns:
-        The first core past ``bds``, or past ``channels`` with no sharing
-        that fits, named by its steps and lane; or None.
+        The first core, or memtile a shared fill takes, past its buffer
+        descriptors, channels or memory, named by its steps and lane; or
+        None.
 
     Raises:
-        NotImplementedError: A core whose ends on one side outnumber its
-            channels and could share one: sharing a core's channel by
-            packets is not built yet.
+        NotImplementedError: A core whose ends on a side outnumber its
+            channels, sharing one among ends the composer does not share
+            yet (a fill several cores read or not from the host, an output
+            read on chip or joined, a count only the call knows).
     """
     region = derivation.region
     group = {s: min(worker) for worker in region.workers for s in worker}
@@ -3317,14 +3327,12 @@ def _bds_past(
         for h in w.fifos
         if isinstance(h, ObjectFifoHandle) and h.handle_type == "prod"
     }
+    readers, _ = derivation.recording.users()
+    within = set(derivation.match)
+    kept: set[ObjectFifo] = set()
     on_chip: set[ObjectFifo] = set()
     read_at: dict[ObjectFifo, int] = {}
     for edge, p, c in derivation.wired:
-        made = derivation.lanes[p].get(edge.output, [])
-        taken = derivation.lanes[c].get(edge.input, [])
-        if edge.across_calls and edge.kind is not EdgeKind.DDR:
-            on_chip.update(made, taken)
-            continue
         # A step dissolved into its neighbour's DMA leaves that DMA's ends off
         # the array.
         if (
@@ -3333,6 +3341,11 @@ def _bds_past(
             or edge in derivation.dissolved
         ):
             continue
+        made = derivation.lanes[p].get(edge.output, [])
+        taken = derivation.lanes[c].get(edge.input, [])
+        root = derivation.refs[p][edge.output].root
+        if set(readers.get(root, [])) - within or root in derivation.recording.held:
+            kept.update(made)
         on_chip.update(made)
         if (
             edge.kind is EdgeKind.CASCADE
@@ -3342,10 +3355,21 @@ def _bds_past(
             on_chip.update(taken)
         else:
             read_at |= {f: depths[edge] for f in taken}
+    hosted = {t.fifo for _, recorded in derivation.recorded for t in recorded.transfers}
     moved: dict[tuple[int, int], int] = {}
-    calls: dict[tuple[tuple[int, int], str], list[int]] = {}
     steps: dict[tuple[int, int], set[int]] = {}
+    # Per core and side, each end taking a channel: its bytes a call, the
+    # objects and bytes its pool would hold shared, the descriptors counted
+    # for it already, and why it may not share (None where it may).
+    ends: dict[
+        tuple[tuple[int, int], str], list[tuple[int, int, int, int, str | None]]
+    ] = {}
     for s, ws in enumerate(workers):
+        operands = {
+            fifo: b
+            for b in derivation.recorded[s][0].op.buffers
+            for fifo in derivation.lanes[s].get(b.name, [])
+        }
         for worker in ws:
             key = core[id(worker)]
             steps.setdefault(key, set()).add(s)
@@ -3353,20 +3377,100 @@ def _bds_past(
                 if not isinstance(h, ObjectFifoHandle):
                     continue
                 fifo = h.object_fifo
-                if fifo in read_at:
-                    moved[key] = moved.get(key, 0) + read_at[fifo]
-                elif fifo not in on_chip and not any(
-                    isinstance(e, Worker)
+                cores = [
+                    e
                     for e in h.all_of_endpoints()
-                    if e is not worker
+                    if isinstance(e, Worker) and e is not worker
+                ]
+                counted = 0
+                if fifo in read_at:
+                    counted = read_at[fifo]
+                elif fifo not in on_chip and not cores:
+                    counted = h.depth
+                # A reader beside its writer of an output the host keeps too
+                # receives it by DMA.
+                elif fifo not in kept or (
+                    h.handle_type == "cons"
+                    and not any(core[id(e)] == key for e in cores if id(e) in core)
                 ):
-                    moved[key] = moved.get(key, 0) + h.depth
-                else:
                     continue
-                calls.setdefault((key, h.handle_type), []).append(
-                    derivation.objects.get(fifo, 0)
-                    * math.prod(h.shape)
-                    * bfp.itemsize(h.dtype)
+                moved[key] = moved.get(key, 0) + counted
+                operand = operands.get(fifo)
+                try:
+                    count = (
+                        None
+                        if operand is None
+                        else operand.moved_per_lane().get(
+                            derivation.lanes[s][operand.name].index(fifo), 0
+                        )
+                    )
+                except ValueError:
+                    count = None
+                if count is None:
+                    gap = "a count only the call knows"
+                elif h.handle_type == "cons":
+                    gap = (
+                        "a fill not from the host"
+                        if fifo not in hosted or fifo in kept
+                        else "a fill several cores read" if cores else None
+                    )
+                else:
+                    gap = (
+                        "an output read on chip or kept"
+                        if fifo in on_chip or fifo in kept
+                        else (
+                            "a joined drain"
+                            if operand is not None and operand.drain_join > 1
+                            else None
+                        )
+                    )
+                item = bfp.itemsize(h.dtype)
+                pool = max(h.depth, -(-(count or 0) // math.prod(h.shape)))
+                ends.setdefault((key, h.handle_type), []).append(
+                    (
+                        (count or 0) * item,
+                        pool,
+                        pool * math.prod(h.shape) * item,
+                        counted,
+                        gap,
+                    )
+                )
+    shared_bytes: dict[tuple[int, int], int] = {}
+    waits = []
+    for (key, side), taking in ends.items():
+        most, what = (
+            (channels[1], "output") if side == "prod" else (channels[0], "input")
+        )
+        if len(steps[key]) < 2 or len(taking) <= most:
+            continue
+        names = ", ".join(
+            f"{t} ({type(derivation.ops[t]).__name__})" for t in sorted(steps[key])
+        )
+        where = (
+            f"steps {names}'s core {key[1]} takes {len(taking)} {what} channels "
+            f"by DMA; a core tile has {most}"
+        )
+        need = len(taking) - most + 1
+        shareable = sorted(t for t in taking if t[4] is None)
+        if need > len(shareable):
+            # The fewest ends that must share one channel, their calls held.
+            least = sum(sorted(t[2] for t in taking)[:need])
+            if least > memory:
+                return (
+                    f"{where}, and sharing one by packets holds each fifo's call, "
+                    f"{least} bytes at the least; a core tile holds {memory}"
+                )
+            gaps = sorted({t[4] for t in taking if t[4] is not None})
+            waits.append(f"{where}: sharing a core's channel with {gaps[0]}")
+            continue
+        for _, pool, pooled, counted, _ in shareable[:need]:
+            moved[key] = moved.get(key, 0) + pool - counted
+            shared_bytes[key] = shared_bytes.get(key, 0) + pooled
+            if side == "cons" and (pooled > memtile[0] or 2 * pool > memtile[1]):
+                return (
+                    f"{where}, and a fill sharing one holds its call on a memtile, "
+                    f"{pool} objects, {pooled} bytes, two buffer descriptors each; "
+                    f"a memtile holds {memtile[0]} bytes and has {memtile[1]}"
                 )
     for key, n in moved.items():
         if n > bds:
@@ -3378,33 +3482,18 @@ def _bds_past(
                 f"moves {n} objects by DMA, a buffer descriptor each; a core tile "
                 f"has {bds}"
             )
-    waits = []
-    for (key, side), held in calls.items():
-        most, what = (
-            (channels[1], "output") if side == "prod" else (channels[0], "input")
-        )
-        if len(held) <= most:
-            continue
-        names = ", ".join(
-            f"{t} ({type(derivation.ops[t]).__name__})" for t in sorted(steps[key])
-        )
-        where = (
-            f"step{'s' if len(steps[key]) > 1 else ''} {names}'s core {key[1]} takes "
-            f"{len(held)} {what} channels by DMA; a core tile has {most}"
-        )
-        # The fewest ends that must share one channel, their calls held.
-        shared = sum(sorted(held)[: len(held) - most + 1])
-        if shared > memory:
-            return (
-                f"{where}, and sharing one by packets holds each fifo's call, "
-                f"{shared} bytes at the least; a core tile holds {memory}"
+    for key, held in shared_bytes.items():
+        if held > memory:
+            names = ", ".join(
+                f"{t} ({type(derivation.ops[t]).__name__})" for t in sorted(steps[key])
             )
-        waits.append(where)
+            return (
+                f"steps {names}'s core {key[1]} shares a channel by packets, each "
+                f"fifo on it holding a call, {held} bytes; a core tile holds "
+                f"{memory}"
+            )
     if waits:
-        raise NotImplementedError(
-            f"{waits[0]}: sharing a core's channel by packets, each fifo on it "
-            f"holding a call, is not built yet"
-        )
+        raise NotImplementedError(f"{waits[0]} is not built yet")
     return None
 
 
