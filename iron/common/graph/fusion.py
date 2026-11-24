@@ -509,8 +509,8 @@ def composed(
             (``compose.phases``, at build), or an entry rooted at a step,
             with nested regions, inflows, shared workers, fission, an edge
             across calls held on chip (the carry resident between calls),
-            cascades beside staged or DDR edges, a DDR
-            edge's chosen depth, matching steps that are not consecutive, or
+            cascades beside staged or DDR edges, matching steps that are not
+            consecutive, or
             an edge the composer does not build as its kind (``admits``). An edge out of a buffer steps past
             the region, a DDR edge or the host also read keeps its drain to
             host (a tee, ``Fusion.kept``).
@@ -638,10 +638,6 @@ def composed(
             raise NotImplementedError(
                 f"building {entry} is not built yet: cascades beside staged or "
                 f"DDR edges"
-            )
-        if any(e.kind is EdgeKind.DDR and e.depth is not None for e in root.edges):
-            raise NotImplementedError(
-                f"building {entry} is not built yet: a DDR edge's chosen depth"
             )
         on_chip = [e for e in within if e.kind is not EdgeKind.DDR]
         through_memory = [e for e in within if e.kind is EdgeKind.DDR]
@@ -838,6 +834,11 @@ def composed(
                         ),
                         phases=chosen,
                         slices=tuple(slices),
+                        filled=tuple(
+                            (match[e.consumer], e.input, e.depth)
+                            for e in through_memory
+                            if e.depth is not None
+                        ),
                     )
                 )
                 taken.update(match)

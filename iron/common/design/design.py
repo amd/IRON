@@ -165,7 +165,8 @@ class BuiltArray:
         depths: Operand name -> the depth a composition chose for an edge's
             reading end (``Operand.chosen_depth``): a fed input's own end,
             the end an output's lanes bind for their first on-chip reader, or
-            an unfed input's fifos (the cascade fills it).
+            an unfed input's fifos (the cascade fills it, or the host a DDR
+            edge's).
         packeted: Operand names whose host fills, or a held restage's
             pieces, ride packet flows (``Operand.packeted``).
         splices: Output names a composition splices a stage into, where

@@ -12,7 +12,10 @@ from aie.utils import set_current_device
 
 from iron.common.declare import Profile
 from iron.common.declare.composition import Entry, Hold, Refinement
+from iron.common.design import OperatorDesign
+from iron.common.graph.fusion import composed
 from iron.common.graph.sdf import analyze
+from iron.common.image.compose import fused_configuration
 from iron.common.image.step import HandOff
 from iron.tests.support import toys_dataflow as toys
 from iron.tests.support import toys_edges
@@ -232,6 +235,23 @@ def test_least_depths_do_not_depend_on_measured_ddr_rates(role, held, rate, devi
     )
     assert measured.why == plain.why
     assert measured.min_depth == plain.min_depth
+
+
+def test_a_ddr_edges_chosen_depth_is_its_readers_own_fill(device):
+    """``add -> SiLU`` through host memory, held 3 deep: the SiLU fills its input from host memory into a fifo 3 objects deep."""
+    add, silu, mul = toys.add_silu_mul()
+    region = toys.add_silu_mul_region(add, silu, mul).held(0, Hold.DDR)
+    recording = toys.add_silu_mul_recording("ddr_depth", add, silu, mul)
+    profile = Profile()
+    profile.add_entry(Entry(root=region.deepened(0, 3)))
+    _, (fusion,) = composed(recording, profile)
+    assert fusion.filled == ((1, "x", 3),)
+    designs = [
+        OperatorDesign(recording.steps[s].op.resolved(device)) for s in fusion.steps
+    ]
+    _, arrays = fused_configuration("ddr_depth", fusion, designs)
+    (filled,) = [b for b in arrays[1].op.buffers if b.name == "x"]
+    assert [f.depth for f in filled.lane_fifos] == [3]
 
 
 @pytest.mark.parametrize("role", toys_edges.ROLES)

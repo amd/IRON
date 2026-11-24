@@ -450,6 +450,9 @@ def fused_configuration(
                     for e in incoming.get(j, ())
                     if e in chosen and (e.producer, e.output) not in delivered
                 },
+                # A DDR edge's reader fills its input from host memory at the
+                # edge's chosen depth.
+                **{name: depth for s, name, depth in fusion.filled if s == j},
             },
             packeted=(
                 [
