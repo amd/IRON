@@ -529,6 +529,8 @@ class _Matcher:
         names: Each recorded step's buffer root by operand name.
         before: Each pair of entry steps whose first runs before the second
             in recorded order (``_in_recorded_order``).
+        places: Each recorded step's place in recorded order
+            (``Recording.places``).
     """
 
     fits: list[list[int]]
@@ -536,6 +538,7 @@ class _Matcher:
     inflows: list[tuple[str, int, str]]
     names: list[dict[str, str]]
     before: list[tuple[int, int]]
+    places: Sequence[int]
     # Each entry step's fits by the root one of its operands names, built
     # as an edge first asks for it.
     _by_root: dict[tuple[int, str], dict[str, list[int]]] = dataclasses.field(
@@ -556,7 +559,7 @@ class _Matcher:
             self._later[a] |= self._later[b] | {b}
 
     def matches(self) -> list[tuple[int, ...]]:
-        """Return every match, in ascending (lexicographic) order.
+        """Return every match, in ascending (lexicographic) order of its steps' places.
 
         A match puts each entry step on one of its fits, a step apiece, in
         the recorded order ``before`` names, each edge's producer writing
@@ -591,7 +594,7 @@ class _Matcher:
                 found.append(tuple(placed[i] for i in range(count)))
             else:
                 levels.append(iter(self.candidates(order[k + 1], placed)))
-        return sorted(found)
+        return sorted(found, key=lambda match: [self.places[s] for s in match])
 
     def candidates(self, i: int, placed: Mapping[int, int]) -> list[int]:
         """Return the steps entry step ``i`` may take beside those ``placed``.
@@ -610,16 +613,19 @@ class _Matcher:
                 root = self.names[placed[c]].get(input)
                 pool = [] if root is None else self._rooted(i, output).get(root, [])
                 break
-        lo = max((s for j, s in placed.items() if j in self._earlier[i]), default=-1)
+        lo = max(
+            (self.places[s] for j, s in placed.items() if j in self._earlier[i]),
+            default=-1,
+        )
         hi = min(
-            (s for j, s in placed.items() if j in self._later[i]),
+            (self.places[s] for j, s in placed.items() if j in self._later[i]),
             default=len(self.names),
         )
         taken = set(placed.values())
         at = dict(placed)
         kept = []
         for s in pool:
-            if not lo < s < hi or s in taken:
+            if not lo < self.places[s] < hi or s in taken:
                 continue
             at[i] = s
             if all(
@@ -706,6 +712,9 @@ class Recording:
     calls: int = 1
     derived_from: Version | None = None
     stacked: bool = False
+    # Each step's place in recorded order, where ``ordered`` moved steps out
+    # of it; empty where they run as recorded.
+    recorded_order: tuple[int, ...] = ()
     # The graph that recorded it, which records it again at other shapes
     # (``recorded_at``); None for one built of steps. Never part of a key.
     graph: Graph | None = dataclasses.field(default=None, compare=False, repr=False)
@@ -716,6 +725,16 @@ class Recording:
         if self.derived_from is not None:
             return self.derived_from
         return version_key({h.name: (h.shape, h.dtype) for h in self.inputs})
+
+    def places(self, steps: Iterable[int]) -> tuple[int, ...]:
+        """Return each of ``steps``' place in recorded order: where it was recorded, before ``ordered`` moved it.
+
+        An entry's steps match in recorded order (``occurrences``), and a
+        match's steps follow it there (``Region.flattened``).
+        """
+        if not self.recorded_order:
+            return tuple(steps)
+        return tuple(self.recorded_order[s] for s in steps)
 
     def repeated(self, calls: int) -> Recording:
         """Return the derived version running ``calls`` of this one's calls back to back, one command.
@@ -898,6 +917,11 @@ class Recording:
             limits=limits,
             calls=calls,
             derived_from=self.version,
+            recorded_order=tuple(
+                j * len(self.steps) + p
+                for j in range(calls)
+                for p in self.recorded_order
+            ),
         )
 
     def scheduled(self, profile: Profile) -> Recording:
@@ -1846,7 +1870,9 @@ class Recording:
         order (the composer runs a phase's sequence after the one before),
         unless a dependence among them runs back: so steps move only where a
         region or the schedule needs them to. A match no order gathers stays as it is,
-        for ``fit`` to refuse or the composer to wait on.
+        for ``fit`` to refuse or the composer to wait on. Each step keeps its
+        place in recorded order (``places``), where entries match as they do
+        here.
 
         Raises:
             ValueError: Two regions each depend on the other through their
@@ -1951,7 +1977,9 @@ class Recording:
                             f"contraction is cyclic, so no order runs each one's "
                             f"steps together"
                         )
-                chosen = root.flattened(match).step_phases()
+                places = self.places(match)
+                chosen = root.flattened(places).step_phases()
+                place = dict(zip(match, places, strict=True))
                 match = tuple(sorted(match))
                 if len(match) > 1 and self.gatherable(match):
                     regions.append(match)
@@ -1961,13 +1989,17 @@ class Recording:
                 # in phase order, where no dependence among them runs back.
                 if dependences is None:
                     dependences = self.dependences()
-                phase = dict(zip(match, chosen, strict=True))
+                phase = dict(
+                    zip(sorted(match, key=place.__getitem__), chosen, strict=True)
+                )
                 if all(
                     phase[i] <= phase[j]
                     for i, j in dependences
                     if i in phase and j in phase
                 ):
-                    phased[match] = tuple(sorted(match, key=lambda s: (phase[s], s)))
+                    phased[match] = tuple(
+                        sorted(match, key=lambda s: (phase[s], place[s]))
+                    )
         # Configurations run at once are the composer's one pack.
         for together in at_once.values():
             steps = tuple(sorted(together))
@@ -2044,6 +2076,7 @@ class Recording:
                 dataclasses.replace(h, at=host_at[len(self.steps) + k])
                 for k, h in enumerate(self.host)
             ],
+            recorded_order=self.places(order),
         )
 
     def spanned(self, entry: Entry) -> tuple[Region, tuple[int, ...]] | None:
@@ -2081,7 +2114,7 @@ class Recording:
         found = self.occurrences(within)
         matches = []
         for j in range(self.calls):
-            mine = [m for m in found if j * n <= m[0] and m[-1] < (j + 1) * n]
+            mine = [m for m in found if j * n <= min(m) and max(m) < (j + 1) * n]
             if not mine:
                 raise NotImplementedError(
                     f"{self.name}: call {j} holds no match of {entry}: carrying "
@@ -2193,7 +2226,8 @@ class Recording:
         """Return each match of ``entry`` in this recording: the step each of its steps is, depth-first.
 
         A match puts the entry's steps, in recorded order (a region's
-        nested regions each in it, siblings by their first steps), on steps
+        nested regions each in it, siblings by their first steps; each
+        step's place before ``ordered`` moved it, ``places``), on steps
         of their classes whose dims they name (their tunables are what the entry sets,
         not what it matches); each edge's producer writes, through its output,
         the buffer its consumer reads through its input; and each inflow's
@@ -2249,7 +2283,12 @@ class Recording:
                         f"{members[i].cls.__name__} has no operand {name!r}"
                     )
         found = _Matcher(
-            fits, edges, inflows, names, _in_recorded_order(entry.root)
+            fits,
+            edges,
+            inflows,
+            names,
+            _in_recorded_order(entry.root),
+            self.places(range(len(self.steps))),
         ).matches()
         if entry.scope.occurrences is None:
             return tuple(found)
