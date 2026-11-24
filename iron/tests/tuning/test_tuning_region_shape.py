@@ -31,7 +31,15 @@ from iron.common.graph.record import HostStep, Recording
 from iron.common.image.link import FullELF
 from iron.common.image.sequence import Image
 from iron.common.image.step import BufferRef, SequenceStep
-from iron.operators import GEMV, ElementwiseAdd, ReLU, SiLU, Tanh
+from iron.operators import (
+    GEMV,
+    MHA,
+    DepthwiseConv1d,
+    ElementwiseAdd,
+    ReLU,
+    SiLU,
+    Tanh,
+)
 from iron.tests.support import sequences, toys_dataflow, toys_settings
 from iron.tests.support import toys_composition as toys
 from iron.tests.support.llama_model import small
@@ -836,3 +844,38 @@ def test_fission_refuses_a_gather(device):
         for e in _fissions(recording, device)
         for p in e.root.parts
     )
+
+
+def test_fission_refuses_rows_that_read_each_other(device):
+    """A causal depthwise convolution's row reads the four before it: neither split nor proposed.
+
+    Its halves apart compute other rows than together, as its reference says.
+    """
+    conv = DepthwiseConv1d(rows=64, channels=64, num_aie_columns=1)
+    recording = Recording.of_steps(
+        "causal_rows",
+        sequences.steps((conv, "x", "weight", "y")),
+        ["x", "weight"],
+        ["y"],
+    )
+    with pytest.raises(ValueError, match="a row reads another"):
+        recording.fissioned(_halves(conv, "rows", 64))
+    assert not _fissions(recording, device)
+
+
+def test_fission_refuses_a_dimension_sizing_no_buffer(device):
+    """Attention's ``seq_len`` sizes none of its buffers: neither split nor proposed.
+
+    Its queries are padded to its blocks, so its derived ``seq_pad`` sizes
+    them: no part along ``seq_len`` takes a share of its work.
+    """
+    mha = MHA(num_heads=2, num_KV_heads=2, seq_len=256, kv_len=256, num_pipelines=1)
+    recording = Recording.of_steps(
+        "attention_rows",
+        sequences.steps((mha, "Q", "K", "V", "O")),
+        ["Q", "K", "V"],
+        ["O"],
+    )
+    with pytest.raises(ValueError, match="sizes none of its buffers"):
+        recording.fissioned(_halves(mha, "seq_len", 256))
+    assert not _fissions(recording, device)
