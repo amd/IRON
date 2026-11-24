@@ -283,14 +283,13 @@ def test_feed_refuses_a_held_input_broadcast_flips_it(device):
 # Hand-off shapes held in L1, restaged on the cores their two steps share,
 # each step taking one input, so each restage fits a core. GEMM's tiles join
 # their cores in a memtile, so its layout held in L1 is RMSNorm spliced into
-# GEMM's cores; QKV's slices held in L1 are views of one core's buffer.
+# GEMM's cores; slices held in L1 are views of one core's buffer.
 HELD_IN_L1 = {
     "halves_in_one_object": halves_in_one_object,
     "join_rows_into_one": join_rows_into_one,
     "split_into_rows": split_into_rows,
     "ratio_two_into_three_rows": ratio_two_into_three_rows,
     "layout_transpose": layout_transpose,
-    "slices_qkv": slices_qkv,
 }
 
 # Each device's L1-held shapes the composer builds bit-identical there.
@@ -341,6 +340,23 @@ def _refused_in_l1(recording, region, device, past):
     assert result.stage == "counts"
     assert "restaged in L1" in (result.why or "")
     assert past in (result.why or "")
+
+
+def test_slices_held_in_l1_sharing_a_core_s_output_channel_are_refused_by_its_descriptors(
+    device,
+):
+    """GEMV's ``[q|k|v]`` held in L1 drains q, k and v from one core: refused by its buffer descriptors.
+
+    Two of the drains share its output channel, each holding a call, past a
+    core tile's descriptors.
+    """
+    recording, region = held_in_l1(*slices_qkv())
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    result = fit(profile, [Timed(recording)], device)
+    assert not result.ok
+    assert result.stage == "counts"
+    assert "a buffer descriptor each" in (result.why or "")
 
 
 def test_a_restage_held_in_l1_past_a_cores_input_channels_is_refused_before_any_build(
