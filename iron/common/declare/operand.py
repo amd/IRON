@@ -890,12 +890,70 @@ class Operand:
         Moving ``along`` another output's lanes, that output's. Else what an operator
         writing its own sequence describes (``lane_transfers``), else derived: the
         whole buffer (one lane or replicated) or one block of the first non-batch axis
-        per lane; under a bound, round-robin by tile instead.
+        per lane; under a bound, round-robin by tile instead. Moving ``through`` a
+        dissolved step's walk of another buffer, each lands there (``landing``).
 
         Raises:
             ValueError: ``along`` moves another count of elements, no ``obj_shape=``, or the split does not divide, cannot
                 bound that axis, or does not fit a descriptor.
+            NotImplementedError: ``landing`` does not build the walk.
         """
+        if self.through is not None:
+            return self.landing(self.through)
+        return self._own_transfers()
+
+    def landing(
+        self, through: tuple[TensorAccessPattern, Value | None]
+    ) -> list[tuple[int, TensorAccessPattern, Value | None, int | None]]:
+        """Return this operand's transfers moved ``through`` a dissolved step's walk of another buffer.
+
+        Each element lands where the walk takes the step's element of that
+        place: a lane's tap mapped element for element onto the walk and found
+        again as one descriptor's walk, over the walk's buffer. Its own taps
+        where the walk is its buffer whole, in order.
+
+        Args:
+            through: The walk and the per-call value offsetting it
+                (``Operator.moved_through``).
+
+        Raises:
+            NotImplementedError: A lane bounded per call, or one no walk of at
+                most four dimensions takes.
+        """
+        found = self._own_transfers()
+        far, _ = through
+        if far == TensorAccessPattern.full(far.tensor_dims):
+            return found
+        sizes = concrete(far.sizes, far)
+        strides = concrete(far.strides, far)
+        (start,) = concrete((far.offset,), far)
+        landed = []
+        for lane, tap, word, _ in found:
+            # The walk's k-th element's place, for the elements the lane moves.
+            at = np.unravel_index(tap.gather(np.arange(self.elements)), sizes)
+            walk = _walk(start + sum(i * stride for i, stride in zip(at, strides)))
+            if word is not None or walk is None or len(walk[1]) > 4:
+                raise NotImplementedError(
+                    f"{type(self.op).__name__}.{self.name}'s lane {lane} through "
+                    f"{far}: a lane "
+                    + ("bounded per call" if word is not None else "no one walk takes")
+                    + " moved through a dissolved step's view is not built yet"
+                )
+            offset, shape, steps = walk
+            landed.append(
+                (
+                    lane,
+                    TensorAccessPattern(far.tensor_dims, offset, shape, steps),
+                    None,
+                    None,
+                )
+            )
+        return landed
+
+    def _own_transfers(
+        self,
+    ) -> list[tuple[int, TensorAccessPattern, Value | None, int | None]]:
+        """Return ``transfers()`` over this operand's own buffer, before a dissolved step's walk."""
         name = f"{type(self.op).__name__}.{self.name}"
         along = self.along
         if along is not None:
@@ -922,33 +980,7 @@ class Operand:
             )
         if self.drains and self.drain_join > 1:
             return self._joined_transfers(self._lane_transfers())
-        found = self._lane_transfers()
-        if self.through is None:
-            return found
-        far, _ = self.through
-        if far == TensorAccessPattern.full(far.tensor_dims):
-            return found
-        # Where each element lands in the buffer a dissolved step moves it to.
-        landing = far.gather(np.arange(math.prod(far.tensor_dims)))
-        composed = []
-        for lane, tap, word, _ in found:
-            walk = _walk(landing[tap.gather(np.arange(self.elements))])
-            if word is not None or walk is None or len(walk[1]) > 4:
-                raise NotImplementedError(
-                    f"{name}'s lane {lane} through {far}: a lane "
-                    + ("bounded per call" if word is not None else "no one walk takes")
-                    + " moved through a dissolved step's view is not built yet"
-                )
-            offset, sizes, strides = walk
-            composed.append(
-                (
-                    lane,
-                    TensorAccessPattern(far.tensor_dims, offset, sizes, strides),
-                    None,
-                    None,
-                )
-            )
-        return composed
+        return self._lane_transfers()
 
     def _joined_transfers(
         self,

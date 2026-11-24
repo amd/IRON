@@ -11,9 +11,12 @@ composition contract before any compile, build or device use; a test is ``@unbui
 
 from __future__ import annotations
 
+import dataclasses
+
 import numpy as np
 import pytest
 from aie import ir
+from ml_dtypes import bfloat16
 
 import iron
 from iron import Scratchpad
@@ -27,6 +30,7 @@ from iron.common.declare.composition import (
 )
 from iron.common.graph.fusion import composed
 from iron.common.graph.record import Recording
+from iron.common.graph.sdf import Derivation
 from iron.common.image.compose import Composition, places
 from iron.common.image.link import FullELF
 from iron.common.image.sequence import Image
@@ -347,3 +351,51 @@ def test_a_rope_row_written_into_the_cache_dissolved_is_bit_identical(position, 
     call = Timed(recording, values={"position": POSITIONS[position]})
     result = check(profile, Profile(), [call], device, Refinement.EXACT)
     assert result.ok, result.why
+
+
+def _row_into_cache(groups: int, step) -> tuple[Recording, Region]:
+    """Return ``step``'s row written into each head's key slot of a cache at a per-call position, and the region holding the write in L1 beside it."""
+    cache = iron.state((8, groups, 2, 64), bfloat16, name="cache")
+
+    class _Row(iron.Graph):
+        def body(self, x, *, position: Scratchpad[np.int32]):
+            cache[position, :, 0] = step(x).reshape(groups, 64)
+            return Copy.step(cache[: position + 1])
+
+    recording = _Row().record(x=(groups * 64,))
+    region = Region(
+        tuple(member(s.op) for s in recording.steps[:2]),
+        (CompositionEdge(0, "y", 1, "x"),),
+    ).held(0, Hold.L1)
+    return recording, region
+
+
+def test_a_joined_drain_lands_through_a_dissolved_write(device):
+    """A SiLU's two lanes joined into one host lane land through the cache write's view: each object at its head's row, a position's stride apart."""
+    recording, region = _row_into_cache(
+        4, lambda x: SiLU.step(x, size=256, num_aie_columns=2, tile_size=64)
+    )
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    _, (fusion,) = composed(recording, profile)
+    image = Image(
+        recording, FullELF(), fusions=(dataclasses.replace(fusion, drains=2),)
+    )
+    image._prepare()
+    (drain,) = [
+        line
+        for line in Composition(image).text().splitlines()
+        if "dma_bd" in line and "out_offset_position" in line
+    ]
+    assert "strides = [0, 128, 256, 1]" in drain
+
+
+def test_a_drain_no_one_walk_lands_through_a_dissolved_write_is_refused_by_the_analysis(
+    device,
+):
+    """A SiLU lane of 96 elements written into rows of 64 a position's stride apart lands in no one walk: the dataflow analysis refuses it, before any build."""
+    recording, region = _row_into_cache(
+        3, lambda x: SiLU.step(x, size=192, num_aie_columns=2, tile_size=96)
+    )
+    with pytest.raises(NotImplementedError, match="no one walk takes"):
+        Derivation(region, recording, device, {"position": 3})

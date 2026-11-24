@@ -832,11 +832,21 @@ class Derivation:
                 step = fifo_step.get(transfer.fifo, steps[0])
                 self.recorded[step][1].transfers.append(transfer)
             self.recorded[steps[0]][1].links.extend(resolved.links)
-        for j in self.dissolved.values():
+        for e, j in self.dissolved.items():
             recorded = self.recorded[j][1]
             recorded.cores.clear()
             recorded.links.clear()
             recorded.transfers.clear()
+            # Its neighbour's lanes land through its walk as the build moves them.
+            neighbour, name = (
+                (e.producer, e.output) if j == e.consumer else (e.consumer, e.input)
+            )
+            (moved,) = [
+                b for b in self.recorded[neighbour][0].op.buffers if b.name == name
+            ]
+            through = self.recorded[j][0].op.moved_through(moved)
+            assert through is not None, "dissolves() found it moved through"
+            moved.landing(through)
         self.carried = set(recording.feedback) | {
             h.ref().root for _, h in recording.states.values()
         }
