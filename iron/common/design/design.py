@@ -9,6 +9,7 @@ import dataclasses
 import functools
 import hashlib
 import inspect
+import math
 import re
 from collections.abc import Collection, Hashable, Mapping, Sequence
 from typing import Any
@@ -168,6 +169,9 @@ class BuiltArray:
             an unfed input's fifos (the cascade fills it).
         packeted: Operand names whose host fills, or a held restage's
             pieces, ride packet flows (``Operand.packeted``).
+        shared: Operand names whose ends on their cores share a channel
+            there with other fifos', each lane's pool a call's objects deep
+            (``Operand.shared_depths``).
         splices: Output names a composition splices a stage into, where
             their build joins their cores' fifos (``Operand.splices``).
         joined_drains: Output name -> the lanes each host lane joins in a
@@ -195,6 +199,7 @@ class BuiltArray:
         held: Collection[str] = (),
         depths: Mapping[str, int] | None = None,
         packeted: Collection[str] = (),
+        shared: Collection[str] = (),
         splices: Collection[str] = (),
         joined_drains: Mapping[str, int] | None = None,
         delivers: Mapping[str, Any] | None = None,
@@ -236,6 +241,12 @@ class BuiltArray:
             built.fed_from, built.staged = mine.fed_from, mine.staged
             built.chosen_depth = (depths or {}).get(mine.name)
             built.packeted = mine.name in packeted
+            if mine.name in shared:
+                moved = mine.moved_per_lane()
+                per_object = math.prod(mine.obj_shape)
+                mine.shared_depths = built.shared_depths = [
+                    -(-moved.get(lane, 0) // per_object) for lane in range(mine.lanes)
+                ]
             built.splices = mine.name in splices
             mine.drain_join = built.drain_join = (joined_drains or {}).get(mine.name, 1)
             mine.delivers = built.delivers = (delivers or {}).get(mine.name)

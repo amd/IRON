@@ -85,7 +85,13 @@ class Operand:
     on-chip reader takes other objects than its own, either a whole number
     of the other, ``delivers`` that reader's object type: each lane's fifo
     sends its own objects and its reader receives its own (the dialect's
-    asymmetric fifo).
+    asymmetric fifo). An operand whose ends share their core's channel with
+    other fifos' holds each lane's ``shared_depths`` in its pool, a call's
+    objects at least, so no packet on the channel waits on a full pool while
+    its core waits on another fifo: a host fill lands in a memtile that
+    forwards it out of order (a fill names no receiving slot itself) onto
+    the core's input channel 0, and a host drain leaves the core's output
+    channel 0 as a packet flow, each object pushed as the core releases it.
     """
 
     def __init__(self, member: Any, op: Operator) -> None:
@@ -100,6 +106,7 @@ class Operand:
         # Its host transfers ride packet flows, sharing the shim's channels; a
         # held restage's pieces into a join share the joining core's.
         self.packeted = False
+        self.shared_depths: list[int] | None = None
         self.chosen_depth: int | None = None
         self.cascade: Operand | None = None
         self.join: Join | None = None
@@ -307,6 +314,36 @@ class Operand:
         port = Port.dma(0) if self.packeted else None
         if self.packeted:
             objectfifo_kwargs.setdefault("transport", Transport.dma(packet=Packet()))
+        shared = self.shared_depths
+        if shared is not None and readers is None and tiles is None and join is None:
+            held = [max(depth, d) for d in shared]
+            if self.drains:
+                made = [
+                    ObjectFifo(
+                        obj_type,
+                        depth=d,
+                        transport=Transport.dma(packet=Packet()),
+                        **objectfifo_kwargs,
+                    )
+                    for d in held
+                ]
+                self.lane_fifos = made
+                self.bind([f.cons(d) for f, d in zip(made, held)])
+                return [f.prod(port=Port.dma(0)) for f in made]
+            hops = [ObjectFifo(obj_type, depth=d, **objectfifo_kwargs) for d in held]
+            made = [
+                ObjectFifo(
+                    obj_type,
+                    depth=d,
+                    transport=Transport.dma(packet=Packet(), out_of_order=True),
+                )
+                for d in held
+            ]
+            for hop, fifo in zip(hops, made):
+                ObjectFifoLink(hop.cons(), fifo.prod(), AnyMemTile, [], [])
+            self.lane_fifos = made
+            self.bind([hop.prod(port=port) for hop in hops])
+            return [f.cons(port=Port.dma(0)) for f in made]
         if self.drains and self.drain_join > 1 and join is None and tiles is None:
             # Each run of lanes a memtile joins, an object of each a round, into
             # one host lane; the cores write the runs' own fifos.
