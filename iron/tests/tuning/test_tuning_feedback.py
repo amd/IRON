@@ -4,10 +4,11 @@
 """Feedback loops: cycles carried by initial values.
 
 Token-level loop-carried values within a call (``SelectiveScan``'s running
-state, ``Sample``'s drawn token) and cycles across calls (``Trail``'s walk).
-A cycle's initial tokens are the recording's and the operators' own, which
-the dataflow analysis derives; the edge that carries a cycle names only the
-self-loop (its ``producer`` and ``consumer`` the same part). Every check
+state) and cycles across calls (``Trail``'s walk, ``Sample``'s drawn token
+carried as a decode step carries it). A cycle's initial tokens are the
+recording's and the operators' own, which the dataflow analysis derives; the
+edge that carries a cycle within a call names only the self-loop (its
+``producer`` and ``consumer`` the same part). Every check
 calls the composition contract before any compile, build or device use;
 a test is ``@unbuilt`` while what it calls raises ``NotImplementedError`` (not built yet).
 """
@@ -39,7 +40,7 @@ from iron.tests.support.toys_edges import (
     sample_token_cycle,
     scan_state_cycle,
 )
-from iron.tests.support.tuning import reached_by_candidates, unbuilt
+from iron.tests.support.tuning import reached_by_candidates
 from iron.tune.autotune import Timed
 from iron.tune.search import BUILT_PLACERS, check, fit, search
 
@@ -53,8 +54,8 @@ def _scan_region():
 
 
 def _sample_region():
-    recording, members, forward, cycle = sample_token_cycle()
-    return recording, Region(members, forward + (cycle,))
+    recording, members, forward = sample_token_cycle()
+    return recording, Region(members, forward)
 
 
 def _running_accumulator(carried: bool):
@@ -107,15 +108,7 @@ CARRIED = {
 }
 
 
-@pytest.mark.parametrize(
-    "cycle",
-    [
-        # The drawn token's carry into tokens is no recorded buffer, so no
-        # candidate edit reaches the cycle.
-        (pytest.param(c, marks=unbuilt) if c == "sample_drawn_token" else c)
-        for c in sorted(CYCLES)
-    ],
-)
+@pytest.mark.parametrize("cycle", sorted(CYCLES))
 def test_a_cycle_with_its_initial_values_round_trips(cycle, tmp_path, device):
     """A cycle with its initial values round-trips through the profile, and composing ``candidates``' edits reaches it."""
     recording, region = CYCLES[cycle]()
@@ -131,25 +124,8 @@ def test_a_cycle_with_its_initial_values_round_trips(cycle, tmp_path, device):
 
 @pytest.mark.parametrize(
     "cycle",
-    [
-        (
-            pytest.param(
-                c,
-                marks=pytest.mark.xfail(
-                    strict=True,
-                    raises=ValueError,
-                    reason="Sample's token reaches the next call's tokens through "
-                    "a carry no step-level recording names, so its self-loop "
-                    "matches no recorded buffer",
-                ),
-            )
-            if c == "sample_drawn_token"
-            else c
-        )
-        # Trail's carry is checked on its own below.
-        for c in sorted(CYCLES)
-        if c != "trail_across_calls"
-    ],
+    # Trail's carry is checked on its own below.
+    [c for c in sorted(CYCLES) if c != "trail_across_calls"],
 )
 @pytest.mark.supported_devices("npu1", "npu2")
 def test_a_cycle_is_bit_identical_to_the_steps_or_calls_run_apart(cycle, device):

@@ -13,10 +13,11 @@ from typing import Any, Mapping
 import numpy as np
 from aie.helpers.taplib import TensorAccessPattern
 from aie.iron.device import Device
+from aie.iron.kernels import sample as sample_kernels
 from ml_dtypes import bfloat16
 
 import iron
-from iron import Precision, Scratchpad
+from iron import Carried, Precision, Scratchpad
 from iron.common.declare import Profile
 from iron.common.declare.composition import Hold, Member, Region
 from iron.common.graph.record import Recording
@@ -419,24 +420,45 @@ def scan_bounded(rows=8, block_rows=2) -> tuple[Recording, Region]:
     return recording, Region((member(scan),))
 
 
-def sample_token_cycle(size=256, vocab=256):
-    """Return a projection into ``Sample``, the drawn token fed back as the next call's record: the token across decode steps.
+def sample_token_cycle(
+    size=256, vocab=256, positions=4
+) -> tuple[Recording, tuple[Member, ...], tuple[Edge, ...]]:
+    """Return a decode step as Llama's records it: the token drawn in a call is the next call's, through Sample.
 
-    ``Sample``'s own ``tokens``/``token`` is the cross-call carry; the edge's
-    ``producer`` and ``consumer`` are again the same part.
+    The carried ``token``'s embedding row is looked up and written to a
+    cache at the carried ``position`` (``Copy``), projected to logits
+    (``GEMV``), and ``Sample`` draws from them into its ``draws`` and
+    ``drawn`` states, the drawn token carried with the next position
+    (``iron.carry``). Returns the recording, the projection's and the
+    draw's members, and the edge staging the logits into the draw.
     """
-    proj = GEMV(M=vocab, K=size, feed_b=True, num_aie_columns=1)
-    sample = Sample(vocab=vocab, k_max=4, cores=1)
-    steps = sequences.steps(
-        (proj, "A", "x", "logits"), (sample, "logits", "draws", "tokens", "token")
-    )
-    recording = Recording.of_steps(
-        "toy_sample_cycle", steps, ["A", "x", "draws"], ["tokens", "token"]
-    )
-    members = (member(proj), member(sample))
-    cycle = Edge(1, "token", 1, "tokens")
-    forward = (Edge(0, "C", 1, "logits"),)
-    return recording, members, forward, cycle
+    rows = sample_kernels.ROW_WORDS
+
+    class _DecodeDraw(iron.Graph):
+        def __init__(self):
+            self.cache = iron.state((positions, size))
+            self.draws = iron.state((positions, rows), np.int32)
+            self.drawn = iron.state((positions,), np.int32)
+
+        def body(self, E, A, *, token: Carried[np.int32], position: Carried[np.int32]):
+            x = Copy.step(E[token])
+            Copy.step(x, self.cache[position])
+            logits = GEMV.step(A, x.reshape(size), num_aie_columns=1)
+            _, drawn = Sample.step(
+                logits,
+                self.draws,
+                self.drawn,
+                row=position * rows,
+                at=position,
+                k_max=4,
+                cores=1,
+            )
+            return iron.carry(token=drawn, position=position + 1)
+
+    recording = _DecodeDraw().record(E=(vocab, size), A=(vocab, size))
+    project, draw = (s.op for s in recording.steps[2:])
+    members = (member(project), member(draw))
+    return recording, members, (Edge(0, "C", 1, "logits", kind=EdgeKind.STAGED),)
 
 
 def cross_call_trail(successor_len=8, steps=4):
