@@ -1676,20 +1676,33 @@ class Derivation:
     def _streams(self, operand: Any, whole: bool = False) -> list[np.ndarray]:
         """Return each of ``operand``'s lanes' elements this call, in the order the lane moves them.
 
-        A lane a per-call length shortens moves the first of its walk's
+        A lane its sequence moves in several transfers moves each in turn. A
+        lane a per-call length shortens moves the first of its walk's
         elements, its objects this call's worth; ``whole`` takes every
         lane's walk whole.
+
+        Raises:
+            NotImplementedError: A lane's per-call length shortens a transfer
+                other than its last.
         """
-        taps = {lane: tap for lane, tap, _, _ in operand.transfers()}
+        transfers = operand.transfers()
         index = np.arange(operand.elements)
         streams = []
         for lane, handle in enumerate(operand.lane_handles):
-            stream = taps[lane].gather(index)
+            own = [(tap, length) for k, tap, length, _ in transfers if k == lane]
+            stream = np.concatenate([tap.gather(index) for tap, _ in own])
             fifo = handle.object_fifo
             objects = None if whole else self.objects.get(fifo)
-            streams.append(
-                stream if objects is None else stream[: objects * math.prod(fifo.shape)]
-            )
+            if objects is None or objects * math.prod(fifo.shape) >= len(stream):
+                streams.append(stream)
+                continue
+            if any(length is not None for _, length in own[:-1]):
+                raise NotImplementedError(
+                    f"{type(operand.op).__name__}.{operand.name}'s lane {lane} "
+                    f"moves {len(own)} transfers a per-call length shortens; "
+                    f"which of them it shortens is not modelled yet"
+                )
+            streams.append(stream[: objects * math.prod(fifo.shape)])
         return streams
 
     def _made(
@@ -1746,6 +1759,10 @@ class Derivation:
         run from the start, no sequence issuing them, so it takes what the
         producer writes in the producer's phase; only its channels into the
         consumer's cores wait for the consumer's.
+
+        Raises:
+            NotImplementedError: The producer's lanes move an element more
+                than once.
         """
         programs, _, writes, reads, _ = built
         made_in, phase = phases
@@ -1753,6 +1770,13 @@ class Derivation:
         produce, consume = sizes
         produced, consumed = streams
         outs, ins = lanes
+        moved = np.concatenate(produced)
+        if len(np.unique(moved)) != len(moved):
+            raise NotImplementedError(
+                f"{edge}: its producer's lanes move {len(moved)} elements, "
+                f"{len(moved) - len(np.unique(moved))} of them again; restaging "
+                f"an element written twice is not modelled yet"
+            )
         lane_of = np.empty(sum(len(s) for s in produced), dtype=np.int64)
         obj_of = np.empty_like(lane_of)
         for lane, stream in enumerate(produced):

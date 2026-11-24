@@ -201,6 +201,24 @@ def test_a_step_is_derived_as_its_resolved_operator(device):
     assert derivation.ops[0].B_kv == op.resolved(device).B_kv
 
 
+def test_an_output_its_lane_writes_twice_waits_to_be_restaged(device):
+    """The small decode's MHA into o_proj's GEMV: npu2's split MHA drains O on one lane, a transfer a KV group, each packing a head twice (``MHA.split_drain``).
+
+    The lane moves every group's transfer in turn, so it writes each of O's
+    elements twice, and restaging that into the GEMV's B waits by name.
+    """
+    if device.resolve().name != "npu2":
+        pytest.skip("the small model's profile splits MHA on npu2 only")
+    model = small()
+    decode, _ = model.shapes()
+    recording = model.record(**decode)
+    at = next(i for i, s in enumerate(recording.steps) if isinstance(s.op, MHA))
+    mha, gemv = (s.op for s in recording.steps[at : at + 2])
+    region = Region((member(mha), member(gemv)), (Edge(0, "O", 1, "B"),))
+    with pytest.raises(NotImplementedError, match="written twice"):
+        Derivation(region, recording, device).analysis()
+
+
 def test_each_channel_runs_in_the_phase_its_reader_runs_in(device):
     """Every channel is read in the phase its reader runs in, as the composer groups them.
 
