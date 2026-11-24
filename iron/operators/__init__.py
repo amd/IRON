@@ -7,6 +7,7 @@ from . import flm
 from .axpy import AXPY
 from .cast import Cast
 from .clamp import Clamp
+from .convert import Convert
 from .copy import Copy, Gather, GatherWords
 from .decode import Decode
 from .depthwise_conv1d import DepthwiseConv1d
@@ -37,6 +38,7 @@ __all__ = [
     "AXPY",
     "Cast",
     "Clamp",
+    "Convert",
     "Copy",
     "Decode",
     "DepthwiseConv1d",

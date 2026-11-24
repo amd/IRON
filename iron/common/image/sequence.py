@@ -94,9 +94,8 @@ class Image:
                     raise ValueError(f"step {s} is in two fusions")
             claimed |= set(fusion.steps)
             if fusion.kind is FusionKind.PACK:
-                uses = [(i, *self.steps[i].roots()) for i in fusion.steps]
-                for (i, ri, wi), (k, rk, wk) in itertools.combinations(uses, 2):
-                    if set(wi) & {*rk, *wk} or set(wk) & set(ri):
+                for i, k in itertools.combinations(fusion.steps, 2):
+                    if self.steps[i].conflicts(self.steps[k]):
                         raise ValueError(
                             f"pack {fusion.steps}: step {i} and step {k} are not "
                             f"independent, so issuing them concurrently is a hazard"
@@ -113,13 +112,12 @@ class Image:
                 direct = {(e.producer, e.consumer) for e in fusion.edges} | {
                     (e.consumer, e.producer) for e in fusion.edges
                 }
-                uses = [(i, *self.steps[i].roots()) for i in fusion.steps]
-                for (i, ri, wi), (k, rk, wk) in itertools.combinations(uses, 2):
+                for i, k in itertools.combinations(fusion.steps, 2):
                     if (i, k) in fusion.waits or (
                         (i in edged and k in edged) and (i, k) in direct
                     ):
                         continue
-                    if set(wi) & {*rk, *wk} or set(wk) & set(ri):
+                    if self.steps[i].conflicts(self.steps[k]):
                         raise ValueError(
                             f"{fusion.kind.value} {fusion.steps}: step {i} and "
                             f"step {k} share a root with no edge between them, "
@@ -284,6 +282,13 @@ class Image:
                 )
             for ref, b in zip(s.buffers, s.op.buffers):
                 if ref.nbytes is not None:
+                    # A part's bytes are its operator's buffer's, no fewer:
+                    # parts of one buffer are independent only by their runs.
+                    if ref.nbytes != b.nbytes:
+                        raise ValueError(
+                            f"{s.op!r} names {ref} as its {b.name}, {ref.nbytes} "
+                            f"bytes; it declares {b.nbytes}"
+                        )
                     parts.append(ref)
                     continue
                 seen = declared.setdefault(ref.root, b)

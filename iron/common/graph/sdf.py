@@ -27,7 +27,7 @@ from typing import Any, get_origin
 import numpy as np
 from aie import ir
 from aie.dialects._aie_enum_gen import ObjectFifoLinkMode, ObjectFifoPort
-from aie.iron import Program, Worker
+from aie.iron import DmaEndpoint, Program, Worker
 from aie.iron.dataflow.objectfifo import ObjectFifo, ObjectFifoHandle, ObjectFifoLink
 from aie.iron.device import Device
 from aie.iron.kernel import ExternalFunction
@@ -36,8 +36,9 @@ from aie.iron.trace import Access, Scope, record
 from aie.iron.trace import Recording as Recorded
 from aie.utils import bfp, set_current_device
 
-from ..declare import Operator
-from ..declare.composition import Entry, Region
+from ..declare import Operator, Value
+from ..declare.composition import Entry, Inflow, Region
+from ..declare.operand import sized_transfers
 from ..declare.profile import Profile
 from ..design import BuiltArray, OperatorDesign, configuration
 from ..elementwise import Elementwise
@@ -45,7 +46,7 @@ from ..image import compose
 from ..image.compose import Spliced, cascade_cores, splice
 from ..image.step import BufferRef, Edge, EdgeKind, HandOff
 from .clock import kernel_cycles
-from .fusion import composed
+from .fusion import composed, memory_waits
 from .record import Recording
 
 
@@ -344,7 +345,10 @@ class Analysis:
 
     Attributes:
         tokens: Per edge, the objects each firing moves at the producer and
-            at the consumer, one count where every firing moves the same.
+            at the consumer, one count where every firing moves the same. An
+            inflow (``Inflow``) is keyed as an edge is, its producer the host's
+            stream into its buffer's first reader, in this and every per-edge
+            field but ``dtype``.
         hand_off: Per edge, how the producer's lanes map onto the consumer's.
         dtype: Per edge, the type it carries.
         initial: Per edge, the objects on it before the first firing.
@@ -553,7 +557,11 @@ class Derivation:
     consumer's input lanes as searched channels; a step's own fifos keep the
     depth its build chose; a lane fed from or drained to outside the region
     is unbounded, unless the device's DDR rates are given: then a host
-    stream fills or drains it, an actor that takes time.
+    stream fills or drains it, an actor that takes time. A buffer the
+    region's inflows read once is one host stream a lane, an actor whatever
+    the rates, broadcast to its first reader's lanes and each other's (as
+    they are, or restaged where they differ), so a lagging reader holds the
+    rest back.
 
     A buffer the recording carries from one call to the next (its feedback,
     or a state the graph holds) arrives whole, so its edge starts the call
@@ -611,7 +619,7 @@ class Derivation:
         self.values = dict(values or {})
         # No rates measured are none given: the host streams wait on them.
         self.rates = dict(rates) if rates else None
-        self.wired, _ = region.wiring()
+        self.wired, self.fed = region.wiring()
         groups = [set(group) for group in region.workers]
         # A carry across calls is no splice within the call: its initial
         # objects model it.
@@ -743,6 +751,9 @@ class Derivation:
                     pass
         # A loop's trips the program reads off this call's words, by id of its scope.
         self.read: dict[int, int] = {}
+        # Each transfer a sequence sizes per call by a value of its own choosing
+        # (not a lane's declared length), as it issues them.
+        issued: list[tuple[ObjectFifo, Value, int]] = []
         part = {i: frozenset([i]) for i in range(len(self.recorded))}
         for p, c in [(p, c) for c, (p, _) in spliced_into.items()] + [
             (p, c) for _, p, c in relayed
@@ -753,12 +764,24 @@ class Derivation:
         for group in sorted(set(part.values()), key=min):
             steps = sorted(group)
             arrays = {j: self.recorded[j][0] for j in steps}
+            pinned = [
+                (type(arrays[j].op).__name__, b.name)
+                for j in steps
+                for b in arrays[j].op.buffers
+                if any(isinstance(h, DmaEndpoint) for h in b.lane_handles)
+            ]
+            if pinned:
+                raise NotImplementedError(
+                    f"{pinned[0][0]}.{pinned[0][1]} is pinned to shim channels its "
+                    f"build places itself; analysing it is not modelled yet"
+                )
             owner = {id(w): j for j in steps for w in arrays[j].workers}
             for c, (p, made) in spliced_into.items():
                 if c in group:
                     staged = [stage.workers[0] for _, stage in made.cores]
                     arrays[p].workers += staged
                     owner |= {id(w): c for w in staged}
+            listened = sized_transfers.set(issued)
             with set_current_device(device), record() as resolved:
                 for e, p, c in relayed:
                     if p not in group:
@@ -786,6 +809,7 @@ class Derivation:
                     module = Program.compose(
                         [configured], entry=configured.runtimes[0]
                     ).resolve_program()
+            sized_transfers.reset(listened)
             self._read_trips(module, resolved.cores, words)
             # A spliced step's host operands move along its producer's lanes:
             # their transfers are its own.
@@ -836,6 +860,12 @@ class Derivation:
                         else op.derived_at(length.name, **extents)
                     )
                     sized.setdefault(lanes[b.name][lane], []).append(tiles * unit)
+            # A sequence of its own sizes its transfers by values it names.
+            declared = set(sized)
+            own = {f for fifos in lanes.values() for f in fifos}
+            for fifo, value, unit in issued:
+                if fifo in own and fifo not in declared and value.symbol in words:
+                    sized.setdefault(fifo, []).append(words[value.symbol] * unit)
             moved: dict[ObjectFifo, int] = {}
             for transfer in recorded.transfers:
                 fifo = transfer.fifo
@@ -1053,9 +1083,11 @@ class Derivation:
             )
         if name == "memref.load":
             buffer = operation.operands[0].owner
+            # An unnamed buffer holds no word the sequence writes.
             if (
                 not isinstance(buffer, ir.OpView)
                 or buffer.operation.name != "aie.buffer"
+                or "sym_name" not in buffer.operation.attributes
             ):
                 return None
             index = [self._word(v, written, words) for v in operation.operands[1:]]
@@ -1968,6 +2000,94 @@ class Derivation:
                     writes.setdefault(out, []).append(e)
                     reads[(inp, actor)] = e
                     edge_channels.setdefault(edge, []).append(e)
+        # A buffer its readers read once a phase, as the composer groups them
+        # (inflows): one host stream a lane of its first reader's there,
+        # written to that reader and to each other one at once, as one
+        # broadcast; a reader whose lanes differ takes it restaged. A reader
+        # lagging holds the stream back from every other.
+        step_phases = grouped if grouped is not None else self.region.step_phases()
+        position = {s: i for i, s in enumerate(self.match)}
+        shared: dict[tuple[int, str], list[Inflow]] = {}
+        for s, into, inflow in self.region.shared_reads(
+            (position[a], position[b])
+            for a, b in memory_waits(self.recording, self.match, self.region.edges)
+        ):
+            shared.setdefault((s, into), []).append(inflow)
+        for (s, into), rest in shared.items():
+            first = Inflow(rest[0].buffer, s, into)
+            sources = self.lanes[s].get(first.input, [])
+            source = next(
+                b for b in self.recorded[s][0].op.buffers if b.name == first.input
+            )
+            if (
+                not sources
+                or any(f not in self.objects or not readers.get(f) for f in sources)
+                or any(f in writer for f in sources)
+            ):
+                raise NotImplementedError(
+                    f"{first}: an inflow into {source.name}, whose objects a call "
+                    f"moves, which an edge feeds or whose reader the build does "
+                    f"not settle, is not modelled yet"
+                )
+            phase = step_phases[s] if step_phases else 0
+            for lane, fifo in enumerate(sources):
+                actor = len(programs)
+                programs.append(
+                    [
+                        (fifo, True, acquire, 1)
+                        for _ in range(self.objects[fifo])
+                        for acquire in (True, False)
+                    ]
+                )
+                writer[fifo] = actor
+                hosted[actor] = fifo
+                for reader in readers[fifo]:
+                    channels.append(Channel(actor, reader, phase=phase))
+                    e = len(channels) - 1
+                    writes.setdefault(fifo, []).append(e)
+                    reads[(fifo, reader)] = e
+                    if fifo.depth is not None:
+                        fixed[e] = fifo.depth
+            for inflow in rest:
+                c = inflow.consumer
+                ins = self.lanes[c].get(inflow.input, [])
+                sink = next(
+                    b for b in self.recorded[c][0].op.buffers if b.name == inflow.input
+                )
+                if any(not readers.get(f) for f in ins):
+                    raise NotImplementedError(
+                        f"{inflow}: no core of {type(self.ops[c]).__name__} reads "
+                        f"{sink.name}'s lanes; an inflow into it is not modelled yet"
+                    )
+                produced, consumed = self._streams(source), self._streams(sink)
+                sizes = (
+                    self.obj_elements[s].get(first.input),
+                    self.obj_elements[c].get(inflow.input),
+                )
+                if (
+                    len(sources) != len(ins)
+                    or sizes[0] != sizes[1]
+                    or not all(np.array_equal(a, b) for a, b in zip(produced, consumed))
+                ):
+                    hand_off[inflow] = self._restaged(
+                        inflow,
+                        (sizes[0], sizes[1]),
+                        (produced, consumed),
+                        (sources, ins),
+                        # Its reader takes the fill in the fill's phase.
+                        (phase, phase),
+                        (programs, channels, writes, reads, edge_channels),
+                        (writer, readers),
+                    )
+                    continue
+                hand_off[inflow] = HandOff.BROADCAST
+                for fifo, inp in zip(sources, ins):
+                    for reader in readers[inp]:
+                        channels.append(Channel(writer[fifo], reader, phase=phase))
+                        e = len(channels) - 1
+                        writes[fifo].append(e)
+                        reads[(inp, reader)] = e
+                        edge_channels.setdefault(inflow, []).append(e)
         # Where the composer does not group the phases, a host stream's phase
         # is not known: its lanes stay unbounded, and the period waits.
         if self.rates is not None and grouped is not None:
