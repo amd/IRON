@@ -18,6 +18,7 @@ never tiles or channels.
 from __future__ import annotations
 
 import math
+from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Any, Literal
@@ -191,41 +192,109 @@ class Region:
         an input rides another's from the host, which an input fed on chip
         does not carry. So a stream or staged edge into a step sets each such
         tunable of its inputs so: the fed input's own, and its riders' (a fed
-        A streams GEMV's B as a fed B does). A tunable the member names stays
-        as it names it.
+        A streams GEMV's B as a fed B does). So does an inflow into each step
+        reading its buffer, the host's fill as its readers on chip. A tunable
+        the member names stays as it names it.
         """
         steps = self.steps()
         tunables = [dict(m.tunables or {}) for m in steps]
-        for e in self.edges:
-            if e.kind not in (EdgeKind.STREAM, EdgeKind.STAGED) or e.across_calls:
-                continue
-            declaration = steps[e.consumer].cls.declaration
-            for operand in declaration.operands:
-                dims = operand.obj_dims
-                if (
-                    not isinstance(operand, In)
-                    or dims is None
-                    or len(dims) != 1
-                    or not isinstance(dims[0], Select)
-                ):
-                    continue
-                shape = dims[0]
-                flag = shape.flag.name
-                streams = shape.when_true is not None
-                if (
-                    flag in declaration.tunables
-                    and (shape.when_false is None) == streams
-                ):
-                    tunables[e.consumer].setdefault(flag, streams)
+        fed = [
+            e.consumer
+            for e in self.edges
+            if e.kind in (EdgeKind.STREAM, EdgeKind.STAGED) and not e.across_calls
+        ] + [
+            i.consumer
+            for i in self.inflows
+            if i.kind in (EdgeKind.STREAM, EdgeKind.STAGED)
+        ]
+        for consumer in fed:
+            for flag, streams in streamed_flags(steps[consumer].cls).values():
+                tunables[consumer].setdefault(flag, streams)
         return tuple(tunables)
 
+    def shared_reads(
+        self, waits: Iterable[tuple[int, int]] = ()
+    ) -> tuple[tuple[int, str, Inflow], ...]:
+        """Return each inflow but its buffer's first in its phase, read from that first's host fill: ``(first, its input, inflow)``.
+
+        Its steps in recorded order, as a match and ``flattened`` place them.
+        A phase's sequence awaits its own fills, so readers in several phases
+        read the buffer once a phase: each step's chosen phase
+        (``step_phases``), else the least its DDR edges and ``waits`` leave
+        it.
+
+        Args:
+            waits: Pairs ``(earlier, later)`` of its steps, the later reading
+                in host memory what the earlier writes (``Fusion.waits``).
+        """
+        phase = self.step_phases()
+        if phase is None:
+            least = [0] * len(self.steps())
+            ordered = [*waits]
+            ordered += [
+                (e.producer, e.consumer)
+                for e in self.edges
+                if e.kind is EdgeKind.DDR and not e.across_calls
+            ]
+            # Each pair runs forward: by its later step, each earlier is final.
+            for earlier, later in sorted(ordered, key=lambda w: w[1]):
+                least[later] = max(least[later], least[earlier] + 1)
+            phase = tuple(least)
+        readers: dict[tuple[str, int], list[Inflow]] = {}
+        for inflow in self.inflows:
+            readers.setdefault((inflow.buffer, phase[inflow.consumer]), []).append(
+                inflow
+            )
+        pairs: list[tuple[int, str, Inflow]] = []
+        for group in readers.values():
+            first, *rest = sorted(group, key=lambda i: i.consumer)
+            pairs += [(first.consumer, first.input, i) for i in rest]
+        return tuple(pairs)
+
+    def read_deepened(self, index: int, depth: int | None) -> Region:
+        """Return this region with inflow ``index`` read ``depth`` objects deep; None, as its reader's later end takes it.
+
+        ``index`` counts inflows in ``wiring``'s order: past its own, a nested
+        region's, read so there.
+        """
+        if index >= len(self.inflows):
+            return self._in_part(
+                index - len(self.inflows), True, Region.read_deepened, depth
+            )
+        inflows = tuple(
+            replace(i, depth=depth) if k == index else i
+            for k, i in enumerate(self.inflows)
+        )
+        return replace(self, inflows=inflows)
+
     def deepened(self, index: int, depth: int | None) -> Region:
-        """Return this region with edge ``index`` held ``depth`` objects deep; None, the analysis's minimum."""
+        """Return this region with edge ``index`` (in ``wiring``'s order, through nested regions) held ``depth`` objects deep; None, the analysis's minimum."""
+        if index >= len(self.edges):
+            return self._in_part(index - len(self.edges), False, Region.deepened, depth)
         edges = tuple(
             replace(e, depth=depth) if i == index else e
             for i, e in enumerate(self.edges)
         )
         return replace(self, edges=edges)
+
+    def _in_part(self, index: int, inflow: bool, change: Any, *args: Any) -> Region:
+        """Return this region with ``change`` made to edge (or ``inflow``) ``index`` of its nested regions, counted in ``wiring``'s order.
+
+        Raises:
+            IndexError: Its nested regions have no such edge or inflow.
+        """
+        parts = list(self.parts)
+        for k, part in enumerate(parts):
+            if not isinstance(part, Region):
+                continue
+            count = len(part.wiring()[inflow])
+            if index < count:
+                parts[k] = change(part, index, *args)
+                return replace(self, parts=tuple(parts))
+            index -= count
+        raise IndexError(
+            f"its nested regions have no {'inflow' if inflow else 'edge'} {index}"
+        )
 
     def repeated(self, calls: int) -> Region:
         """Return this region over ``calls`` calls one command runs, as one region.
@@ -286,8 +355,11 @@ class Region:
         runs its consumer a phase after its producer, and every step
         downstream of it later with it: a step's phase is the largest of its
         producers', one more across each edge held a phase later. ``MEMORY`` drops the edge (and its phase), so the
-        edges after it move down one index.
+        edges after it move down one index. ``index`` counts edges in
+        ``wiring``'s order: past its own, a nested region's, held there.
         """
+        if index >= len(self.edges):
+            return self._in_part(index - len(self.edges), False, Region.held, place)
         if place is Hold.MEMORY:
             return replace(
                 self,
@@ -364,6 +436,77 @@ class Region:
             inflows += part_inflows
             at += len(part.steps())
         return edges, inflows
+
+    def nested(self) -> tuple[tuple[Region, int], ...]:
+        """Return each region under it, itself first, depth-first, with the index of its first step in the whole tree."""
+        found = [(self, 0)]
+        at = 0
+        for part in self.parts:
+            if isinstance(part, Region):
+                found += [(r, at + first) for r, first in part.nested()]
+            at += len(part.steps())
+        return tuple(found)
+
+    def flattened(self, at: tuple[int, ...] | None = None) -> Region:
+        """Return this region as one of steps: its nested regions' steps, edges, inflows and workers its own.
+
+        Nested regions' parts run at once with their siblings, so the one
+        region runs what the tree runs. Each edge keeps the phase its own
+        region chooses for it, the first where its region chooses none; the
+        one region's runtime plan is the one its regions choose.
+
+        Args:
+            at: The recorded step each of its steps is (a match, depth-first);
+                the flat region's steps follow it in recorded order. None
+                keeps them depth-first.
+
+        Raises:
+            ValueError: Its regions choose different runtime plans: one region
+                of steps runs one.
+        """
+        if all(isinstance(p, Member) for p in self.parts):
+            return self
+        tree = self.nested()
+        plans = list(dict.fromkeys(r.runtime for r, _ in tree if r.runtime is not None))
+        if len(plans) > 1:
+            raise ValueError(
+                f"its regions choose runtime plans {plans[0]} and {plans[1]}: one "
+                f"region of steps runs one plan"
+            )
+        steps = self.steps()
+        order = sorted(range(len(steps)), key=lambda i: (i if at is None else at[i], i))
+        to = {old: new for new, old in enumerate(order)}
+        wired, fed = self.wiring()
+        # Wiring lists each region's edges in turn, in the tree's order.
+        chosen = [
+            p
+            for r, _ in tree
+            for p in (r.phases if r.phases is not None else (0,) * len(r.edges))
+        ]
+        edges = sorted(
+            (
+                (replace(e, producer=to[p], consumer=to[c]), phase)
+                for (e, p, c), phase in zip(wired, chosen, strict=True)
+            ),
+            key=lambda ep: (ep[0].producer, ep[0].consumer, ep[0].output, ep[0].input),
+        )
+        groups = [
+            tuple(sorted(to[first + s] for s in group))
+            for r, first in tree
+            for group in r.workers
+        ]
+        return Region(
+            tuple(steps[i] for i in order),
+            tuple(e for e, _ in edges),
+            tuple(replace(i, consumer=to[c]) for i, c in fed),
+            workers=tuple(sorted(groups)),
+            phases=(
+                tuple(p for _, p in edges)
+                if any(r.phases is not None for r, _ in tree)
+                else None
+            ),
+            runtime=plans[0] if plans else None,
+        )
 
 
 @dataclass(frozen=True)
@@ -588,6 +731,33 @@ class StateLayout:
         for size, stride in zip(sizes, strides):
             index = index[..., None] + stride * np.arange(size, dtype=np.int64)
         return index.reshape(-1)
+
+
+def streamed_flags(cls: type) -> dict[str, tuple[str, bool]]:
+    """Return each input of ``cls`` whose stream a flag declares, by name: the flag and the value that streams it.
+
+    An input declared ``obj_shape=Select(flag, ...)`` with one branch no
+    stream (GEMV's ``B`` under ``feed_b``), its flag a tunable.
+    """
+    declaration = cls.declaration
+    found = {}
+    for operand in declaration.operands:
+        dims = operand.obj_dims
+        if (
+            not isinstance(operand, In)
+            or dims is None
+            or len(dims) != 1
+            or not isinstance(dims[0], Select)
+        ):
+            continue
+        shape = dims[0]
+        streams = shape.when_true is not None
+        if (
+            shape.flag.name in declaration.tunables
+            and (shape.when_false is None) == streams
+        ):
+            found[operand.name] = (shape.flag.name, streams)
+    return found
 
 
 def refinement(cls: type, tunable: str) -> Refinement:

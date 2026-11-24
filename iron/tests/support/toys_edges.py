@@ -18,14 +18,20 @@ from ml_dtypes import bfloat16
 import iron
 from iron import Precision, Scratchpad
 from iron.common.declare import Profile
-from iron.common.declare.composition import Hold, Member, Region
+from iron.common.declare.composition import Hold, Inflow, Member, Region
 from iron.common.graph.record import Recording
 from iron.common.image.step import BufferRef, Edge, EdgeKind, HandOff
+from iron.operators.clamp import Clamp
 from iron.operators.copy import Copy
-from iron.operators.elementwise_add import ElementwiseAdd
-from iron.operators.elementwise_mul import ElementwiseMul
+from iron.operators.elementwise_add import ElementwiseAdd, RowwiseAdd
+from iron.operators.elementwise_mul import ElementwiseMul, RowwiseMul
+from iron.operators.gelu import GELU
 from iron.operators.gemm import GEMM
 from iron.operators.gemv import GEMV
+from iron.operators.layer_norm import LayerNorm
+from iron.operators.log import Log
+from iron.operators.magnitude import Magnitude
+from iron.operators.resample.op import SIDE, PatchPositions, Resample, ResampleTaps
 from iron.operators.rms_norm import RMSNorm
 from iron.operators.sample import Sample
 from iron.operators.selective_scan import SelectiveScan
@@ -224,6 +230,175 @@ def shared_input_two_reads(size=256):
     )
     region = Region((member(add1), member(add2)), ())
     return recording, region
+
+
+def shared_input_read_once(size=256):
+    """``shared_input_two_reads``' outside input read once, its stream fed on chip to both members (``Inflow``)."""
+    recording, region = shared_input_two_reads(size)
+    inflows = (Inflow("x", 0, "a"), Inflow("x", 1, "a"))
+    return recording, dataclasses.replace(region, inflows=inflows)
+
+
+def shared_input_read_once_joined(size=256, depth=None):
+    """One outside input read once by an add and by the multiply reading the add's sum: readers a path joins, its stream fed on chip to both.
+
+    ``depth`` holds the multiply's end of the stream that deep (``Inflow.depth``).
+    """
+    add = ElementwiseAdd(size=size, num_aie_columns=1, tile_size=size // 4)
+    mul = ElementwiseMul(size=size, num_aie_columns=1, tile_size=size // 4)
+    steps = sequences.steps((add, "x", "b", "h"), (mul, "x", "h", "y"))
+    recording = Recording.of_steps("toy_shared_input_joined", steps, ["x", "b"], ["y"])
+    region = Region(
+        (member(add), member(mul)),
+        (Edge(0, "y", 1, "b"),),
+        (Inflow("x", 0, "a"), Inflow("x", 1, "a", depth=depth)),
+    )
+    return recording, region
+
+
+def shared_input_read_once_restaged(size=512):
+    """One outside input read once by an add over two columns and a multiply over one: the multiply's lanes take the add's stream restaged through a memtile."""
+    add = ElementwiseAdd(size=size, num_aie_columns=2, tile_size=size // 2)
+    mul = ElementwiseMul(size=size, num_aie_columns=1, tile_size=size)
+    steps = sequences.steps((add, "x", "b1", "o1"), (mul, "x", "b2", "o2"))
+    recording = Recording.of_steps(
+        "toy_shared_input_restaged", steps, ["x", "b1", "b2"], ["o1", "o2"]
+    )
+    region = Region(
+        (member(add), member(mul)),
+        inflows=(Inflow("x", 0, "a"), Inflow("x", 1, "a", EdgeKind.STAGED)),
+    )
+    return recording, region
+
+
+def _pair(name, first, second, kind=EdgeKind.STREAM):
+    """Return ``first`` -> ``second``, each ``(op, *buffers)``, recorded, and their region.
+
+    The recording is over the buffers ``first`` does not make; the region's
+    one edge is ``first``'s output into ``second``'s input of that buffer.
+    """
+    steps = sequences.steps(first, second)
+    made = first[-1]
+    inputs = sorted({b for s in (first, second) for b in s[1:-1]} - {made})
+    recording = Recording.of_steps(name, steps, inputs, [second[-1]])
+    (output,) = [b.name for b in first[0].buffers if b.drains]
+    (input,) = [
+        b.name for b, n in zip(second[0].buffers, second[1:]) if b.fills and n == made
+    ]
+    region = Region(
+        (member(first[0]), member(second[0])), (Edge(0, output, 1, input, kind=kind),)
+    )
+    return recording, region
+
+
+def add_into_clamp(size=2048):
+    """Return a residual add clamped: ``Clamp`` reading the add's sum on chip."""
+    return _pair(
+        "toy_add_clamp",
+        (ElementwiseAdd(size=size, tile_size=256, num_aie_columns=1), "a", "b", "h"),
+        (
+            Clamp(size=size, low=-1.0, high=1.0, tile_size=256, num_aie_columns=1),
+            "h",
+            "y",
+        ),
+    )
+
+
+def gemv_into_gelu(M=256):
+    """Return an MLP's up projection into its ``GELU``."""
+    gemv = GEMV(M=M, K=M, tile_size_input=4, tile_size_output=64, num_aie_columns=1)
+    return _pair(
+        "toy_gemv_gelu",
+        (gemv, "A", "x", "h"),
+        (GELU(size=M, tile_size=64, num_aie_columns=1), "h", "y"),
+    )
+
+
+def magnitude_into_log(rows=64, width=640):
+    """Return a spectrum's magnitudes into their ``Log``, float32 between, as log-mel computes them."""
+    return _pair(
+        "toy_magnitude_log",
+        (Magnitude(rows=rows, width=width, num_aie_columns=1), "x", "h"),
+        (
+            Log(size=rows * width // 2, tile_size=width // 2, num_aie_columns=1),
+            "h",
+            "y",
+        ),
+    )
+
+
+def layer_norm_into_gemv(size=256):
+    """Return a ``LayerNorm``'s row into the projection reading it (its ``B``, streamed when fed)."""
+    gemv = GEMV(
+        M=size, K=size, tile_size_input=4, tile_size_output=64, num_aie_columns=1
+    )
+    return _pair(
+        "toy_layer_norm_gemv",
+        (LayerNorm(rows=1, tile_size=size, num_aie_columns=1), "x", "h"),
+        (gemv, "A", "h", "y"),
+    )
+
+
+def rms_norm_into_rowwise_mul(rows=8, size=256):
+    """Return an ``RMSNorm``'s rows times its weight row (``RowwiseMul``), the norm's learned scale."""
+    return _pair(
+        "toy_rms_norm_rowwise_mul",
+        (RMSNorm(rows=rows, tile_size=size, num_aie_columns=1), "x", "h"),
+        (RowwiseMul(rows=rows, tile_size=size, num_aie_columns=1), "h", "w", "y"),
+    )
+
+
+def gemm_into_rowwise_add(M=64, K=64, N=256):
+    """Return a projection's rows plus its bias row (``RowwiseAdd``): the GEMM's tiles restaged into the add's rows."""
+    return _pair(
+        "toy_gemm_rowwise_add",
+        (GEMM(M=M, K=K, N=N, precision=Precision.MEDIUM), "A", "B", "h"),
+        (RowwiseAdd(rows=M, tile_size=N, num_aie_columns=1), "h", "bias", "y"),
+        kind=EdgeKind.STAGED,
+    )
+
+
+def _image_patches(columns=2):
+    """Return ``ImagePatches``' ``Resample`` at ``columns`` columns, its two ``ResampleTaps`` and its ``PatchPositions``, a 37x53 image to 96x144."""
+    resample = Resample(
+        height=37, width=53, out_height=96, out_width=144, num_aie_columns=columns
+    )
+    taps = dict(words=resample.words, slots=SIDE, num_aie_columns=columns)
+    return (
+        resample,
+        ResampleTaps(in_size=53, out_size=144, chunks=resample.width_chunks, **taps),
+        ResampleTaps(in_size=37, out_size=96, chunks=resample.height_chunks, **taps),
+        PatchPositions(rows=256, out_height=96, out_width=144),
+    )
+
+
+def resample_taps_at_once():
+    """Return ``ImagePatches``' width and height tables computed at once: two ``ResampleTaps`` beside each other, no data shared."""
+    _, taps_w, taps_h, _ = _image_patches()
+    steps = sequences.steps((taps_w, "taps_w"), (taps_h, "taps_h"))
+    recording = Recording.of_steps("toy_resample_taps", steps, [], ["taps_w", "taps_h"])
+    return recording, Region((member(taps_w), member(taps_h)))
+
+
+def resample_beside_patch_positions():
+    """Return ``ImagePatches``' resize and its patches' positions computed at once: ``Resample`` and ``PatchPositions``, no data shared.
+
+    Run at once, not fed: Resample's cores loop as many times as their own
+    kernel works out from the call's sizes, which the dataflow analysis of
+    an edge into or out of it cannot settle.
+    """
+    resample, _, _, positions = _image_patches()
+    steps = sequences.steps(
+        (resample, "image", "taps_w", "taps_h", "patches"),
+        (positions, "xy", "position_ids", "order"),
+    )
+    recording = Recording.of_steps(
+        "toy_resample_positions",
+        steps,
+        ["image", "taps_w", "taps_h"],
+        ["patches", "xy", "position_ids", "order"],
+    )
+    return recording, Region((member(resample), member(positions)))
 
 
 def scan_with_state_output(heads=2, head_dim=16, state_size=16):
