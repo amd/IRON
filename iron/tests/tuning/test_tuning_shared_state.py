@@ -29,7 +29,7 @@ from iron.tests.support.toys_settings import (
 from iron.tests.support.tuning import unbuilt
 from iron.tune.autotune import Timed
 from iron.tune.fusions import Applied
-from iron.tune.search import candidates, check, fit, measure, search
+from iron.tune.search import LayOutState, candidates, check, fit, measure, search
 
 pytestmark = pytest.mark.usefixtures("device")
 
@@ -107,8 +107,9 @@ def test_the_tuner_prices_both_versions_jointly_and_keeps_one_layout_for_both(de
     """The tuner, searching over the prefill and decode calls together, keeps one ``StateLayout`` for ``kv``.
 
     The joint search serves both versions, no worse than where it started.
+    ``kv`` holds four positions, so a layout can reorder it.
     """
-    graph = shared_kv_state()
+    graph = shared_kv_state(tile=32, positions=4)
     prefill = graph.record(x=(256,))
     decode = graph.record(x=(512,))
     start = Profile()
@@ -118,6 +119,24 @@ def test_the_tuner_prices_both_versions_jointly_and_keeps_one_layout_for_both(de
     assert len(kv_layouts) == 1
     assert check(tuned, start, calls, device, refinement=Refinement.NO_WORSE).ok
     assert measure(tuned, start, calls, device).ratio < 1.05
+
+
+def test_a_layout_is_proposed_once_for_both_versions_and_fits_both(device):
+    """Over prefill and decode together, ``candidates`` proposes each layout reordering ``kv`` once, one for both versions, and each fits both."""
+    graph = shared_kv_state(tile=32, positions=4)
+    calls = [Timed(graph.record(x=(256,))), Timed(graph.record(x=(512,)))]
+    proposed = []
+    try:
+        for edit in candidates(calls, Profile(), device):
+            if isinstance(edit, LayOutState):
+                proposed.append(edit)
+    except NotImplementedError:
+        pass  # raised after every edit: the kinds it does not generate yet
+    layouts = [edit.layout for edit in proposed]
+    assert layouts and all(layout.buffer == "kv" for layout in layouts)
+    assert len(set(layouts)) == len(layouts)
+    for edit in proposed:
+        assert fit(edit.apply(Profile()), calls, device).ok
 
 
 def test_a_reordering_layout_walks_each_lane_through_the_buffer_so_laid_out():
