@@ -33,7 +33,7 @@ from iron.common.elementwise import (
     finish_reference,
 )
 from iron.common.testing import Case, Testing
-from iron.operators.cast import Cast
+from iron.operators.convert import Convert
 from iron.operators.copy import Copy
 from iron.operators.elementwise_add import ElementwiseAdd
 from iron.operators.gemm import GEMM
@@ -487,7 +487,7 @@ class GEMV(Finishing):
             else:
                 total = ElementwiseAdd.step(total, part, dtype=np.float32)
         if np.dtype(C.dtype) != np.dtype(np.float32):
-            Cast.step(total, C.reshape(elements))
+            Convert.step(total, C.reshape(elements))
 
     def fold(self, consumer, at: int):
         # Finish steps run on bf16 tiles.
