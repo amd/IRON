@@ -2407,27 +2407,6 @@ def fit(
                     )
                 if (
                     xclbin
-                    and isinstance(part, Region)
-                    and (
-                        part.phases is not None
-                        or any(
-                            e.kind is EdgeKind.DDR and not e.across_calls
-                            for e in part.edges
-                        )
-                        or (
-                            part is region
-                            and recording.memory_waits(found[0], part.edges)
-                        )
-                    )
-                ):
-                    return Fit(
-                        False,
-                        "analysis",
-                        "a phased region on an xclbin per step: phases run in turn "
-                        "as a full ELF's sequences",
-                    )
-                if (
-                    xclbin
                     and part is region
                     and isinstance(part, Region)
                     and not part.edges

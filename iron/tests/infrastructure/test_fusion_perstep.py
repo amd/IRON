@@ -22,11 +22,12 @@ from iron.common.graph.record import Recording
 from iron.common.image.callable import PerStepCallable
 from iron.common.image.link import FusedDesign, PerStep
 from iron.common.image.sequence import Image
-from iron.common.image.step import BufferRef, Fusion, FusionKind
+from iron.common.image.step import BufferRef, Edge, Fusion, FusionKind
 from iron.common.testing import vectors
 from iron.lm.testing import require
 from iron.operators.copy import Copy
 from iron.operators.elementwise_mul import ElementwiseMul
+from iron.operators.gemv import GEMV
 from iron.operators.silu import SiLU
 from iron.tests.support import fusable, sequences
 from iron.tests.support.graphs import Chain
@@ -411,6 +412,31 @@ def test_gemv_fusions_build_an_xclbin_per_fused_step_on_npu1(npu1):
         fusable.gemv_silu_mul_recording,
         fusable.gemv_silu_mul(2048, 1, 2048),
     )
+
+
+def test_a_phased_fusion_builds_one_xclbin_and_a_stream_a_phase_on_npu1(npu1):
+    """The multiply into the down projection, a phase each: one xclbin, the later phase its own stream, dispatched after the first."""
+    mul = ElementwiseMul(size=8192, num_aie_columns=4, tile_size=1024)
+    down = GEMV(M=2048, K=8192, feed_b=True)
+    img = Image(
+        Recording.of_steps(
+            "npu1_phased",
+            sequences.steps((mul, "g", "u", "mid"), (down, "W", "mid", "out")),
+            ["g", "u", "W"],
+            ["out"],
+        ),
+        PerStep(),
+        fusions=(
+            Fusion(FusionKind.STAGED, (0, 1), (Edge(0, "y", 1, "B"),), phased=True),
+        ),
+    )
+    img.compile()
+    link = img.packaging.step_links[0]
+    (later,) = link.phases
+    assert later.xclbin_path == link.kernel.xclbin_path
+    assert later.kernel_name == link.kernel.kernel_name
+    first, second = (Path(k.insts_path).read_bytes() for k in (link.kernel, later))
+    assert first and second and first != second
 
 
 # ---------------------------------------------------------------------------

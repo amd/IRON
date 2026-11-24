@@ -140,7 +140,8 @@ class Link:
     """Where one design of an xclbin chain runs.
 
     Its own ``design``'s stream on ``configuration``'s xclbin (None on a
-    shipped image), as ``kernel``.
+    shipped image), as ``kernel``; a phased fusion's later phases as
+    ``phases``, each run once the one before it is done.
     """
 
     design: CompilableDesign
@@ -150,6 +151,7 @@ class Link:
     # A fused design's dispatch parameter -> the per-call symbol the host
     # writes it under; any other parameter is its symbol.
     symbols: Mapping[str, str] = field(default_factory=dict)
+    phases: tuple[NPUKernel, ...] = ()
 
 
 class FusedDesign:
@@ -158,7 +160,12 @@ class FusedDesign:
     Each member's array, fed where an edge feeds it on-chip, and one sequence, compiled
     as one xclbin, dispatched once with every member's per-call values as dispatch-time
     scalars, each member's its own (``symbols``) where two members of one design share a
-    symbol.
+    symbol. A phased fusion's sequences, a phase each, are the xclbin's entries, each
+    its own instruction stream, dispatched in turn (``phases``).
+
+    Raises:
+        ValueError: A member ships its xclbin or is exported by another tool.
+        NotImplementedError: A phased fusion's member reads a per-call value.
     """
 
     def __init__(self, fusion: Fusion, ops: Sequence[Operator]):
@@ -176,11 +183,13 @@ class FusedDesign:
                 f"exported by another tool, which a fusion cannot build into one"
             )
         # Here, not at generation: a cache hit never generates.
-        if fusion.phased:
-            raise ValueError(
-                f"{fusion.kind.value} fusion {fusion.steps}: a phased fusion runs a "
-                f"sequence a phase, which a full ELF dispatches in turn and an "
-                f"xclbin's one kernel cannot"
+        valued = [type(op).__name__ for op in ops if op.values]
+        if fusion.phased and valued:
+            raise NotImplementedError(
+                f"{fusion.kind.value} fusion {fusion.steps}: a phased fusion on an "
+                f"xclbin whose member {valued[0]} reads per-call values is not built "
+                f"yet: its phases are the xclbin's entries, which mlir-aie's jit "
+                f"builds without dispatch-time scalars"
             )
         self.fusion = fusion
         self.designs = [OperatorDesign(op, full_elf=False) for op in ops]
@@ -224,9 +233,18 @@ class FusedDesign:
                 for pos, design in enumerate(self.designs)
             ],
         )
+        # A phase each, which the host dispatches in turn.
         return Program.compose(
-            [configured], entry=configured.runtimes[0]
+            [configured], entry=list(configured.runtimes)
         ).resolve_program()
+
+    @functools.cached_property
+    def phases(self) -> tuple[str, ...]:
+        """Its sequences, a phase each, in the order they run: each an entry of its xclbin."""
+        configured, _ = fused_configuration(
+            self.name, transported(self.fusion, self.designs), self.designs
+        )
+        return tuple(r.name for r in configured.runtimes if r.name is not None)
 
     @functools.cached_property
     def identity(self) -> str:
@@ -396,8 +414,22 @@ class PerStep:
                     self.step_links[i] = links[idx]
                 continue
             design = fused_designs[id(fusion)]
+            compiled, image, label = chained[id(fusion)]
             base = replace(
-                linked(*chained[id(fusion)], design.name), symbols=design.symbols
+                linked(compiled, image, label, design.name),
+                symbols=design.symbols,
+                phases=(
+                    tuple(
+                        NPUKernel(
+                            image,
+                            compiled.entry_insts_path(phase),
+                            kernel_name=label,
+                        )
+                        for phase in design.phases[1:]
+                    )
+                    if fusion.phased
+                    else ()
+                ),
             )
             self.step_links[i] = base
             for j in fusion.steps:

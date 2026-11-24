@@ -35,7 +35,7 @@ from iron.operators.elementwise_mul import ElementwiseMul
 from iron.operators.gemv import GEMV
 from iron.operators.rms_norm import RMSNorm
 from iron.operators.silu import SiLU
-from iron.tests.support import hang, sequences, toys_composition, toys_edges
+from iron.tests.support import fusable, hang, sequences, toys_composition, toys_edges
 from iron.tests.support.llama_model import llama_1b
 from iron.tune.measure import Timing, time_interleaved
 
@@ -631,17 +631,30 @@ def test_a_phased_fusions_sequences_take_one_argument_list():
     assert [r.op for r in second.runtimes] == [arrays["1"].op]
 
 
-def test_a_phased_fusion_is_refused_on_an_xclbin():
-    """Refuse a phased fusion an xclbin per step would build, before any cache lookup.
+def test_a_phased_fusion_on_an_xclbin_is_an_entry_a_phase():
+    """Build a phased fusion an xclbin per step builds as the xclbin's entries, a phase each, taking one argument list.
 
     A pack has no phases at all.
     """
     with pytest.raises(ValueError, match="no phases to run apart"):
         Fusion(FusionKind.PACK, (0, 1), phased=True)
     mul, down = _mul_down()
-    with pytest.raises(ValueError, match="an xclbin's one kernel cannot"):
-        FusedDesign(_mul_down_fusion(True), [mul.resolved(), down.resolved()])
-    FusedDesign(_mul_down_fusion(False), [mul.resolved(), down.resolved()])
+    design = FusedDesign(_mul_down_fusion(True), [mul.resolved(), down.resolved()])
+    assert design.phases == ("sequence", "sequence_1")
+    text = str(design.module())
+    assert "iron.entries" in text
+    signatures = re.findall(r"aie\.runtime_sequence(?: @\w+)?(\([^)]*\))", text)
+    assert len(signatures) == 2 and signatures[0] == signatures[1], signatures
+
+
+def test_a_phased_fusion_reading_a_per_call_value_on_an_xclbin_is_not_built_yet():
+    """Wait on a phased fusion on an xclbin whose member reads a per-call value: its entries take no dispatch-time scalars yet."""
+    silu, mul = fusable.silu_mul(
+        2048, 1024, num_aie_columns=1, bound_values={"valid": None}
+    )
+    phased = Fusion(FusionKind.STREAM, (0, 1), (Edge(0, "y", 1, "a"),), phased=True)
+    with pytest.raises(NotImplementedError, match="reads per-call values is not built"):
+        FusedDesign(phased, [silu.resolved(), mul.resolved()])
 
 
 def test_a_phased_fusion_is_its_own_build():
@@ -1202,27 +1215,29 @@ def _phased_window(window: str):
     return rec, _residual_fusion(order), inputs, np.asarray(ref).reshape(-1), proj
 
 
-def _run_phased(window: str) -> list:
-    """Return the window's output run phased, then apart, in a full ELF."""
+def _run_phased(window: str, packaging) -> list:
+    """Return the window's output run phased, then apart, built by ``packaging``."""
     outs = []
     for fused in (True, False):
         rec, fusion, inputs, ref, _ = _phased_window(window)
-        image = Image(rec, FullELF(), fusions=(fusion,) if fused else ())
+        image = Image(rec, packaging(), fusions=(fusion,) if fused else ())
         image.compile()
         outs.append(_dispatch(image.get_callable(), inputs, {"out": ref.size})["out"])
     return outs
 
 
 @pytest.mark.supported_devices("npu2")
+@pytest.mark.parametrize("packaging", PACKAGINGS)
 @pytest.mark.parametrize("window", ["mul_down", "skip", "residual"])
-def test_a_phased_window_matches_reference_and_unfused(window):
+def test_a_phased_window_matches_reference_and_unfused(window, packaging):
     """Run a window a sequence a phase on the device, in a child a hang cannot outlive.
 
     The multiply into the down projection takes the shim's channels in turn; the skip
     window's second add reads the first two phases on; the residual add runs with its
-    only reader, a phase after the multiply. Each matches numpy and the steps apart.
+    only reader, a phase after the multiply. Each matches numpy and the steps apart,
+    in a full ELF and as an xclbin's entries, a dispatch a phase.
     """
-    fused, apart = hang.bounded(_MLP_TIMEOUT_S, _run_phased, window)
+    fused, apart = hang.bounded(_MLP_TIMEOUT_S, _run_phased, window, packaging)
     _, _, _, ref, gemv = _phased_window(window)
     verdict = compare(fused, ref, gemv.resolved().tolerance())
     assert verdict, verdict.detail
