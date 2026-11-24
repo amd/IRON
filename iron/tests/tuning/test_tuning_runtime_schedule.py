@@ -273,7 +273,6 @@ def test_a_burst_length_the_shim_dma_does_not_have_is_refused(device):
     assert "bursts" in (result.why or "")
 
 
-@unbuilt
 @pytest.mark.supported_devices("npu1", "npu2")
 def test_skip_phases_are_bit_identical_with_no_hang(device):
     """The skip toy at a phase boundary past its held edge is bit-identical to the steps run apart, and does not hang."""
@@ -368,13 +367,13 @@ def test_more_buffer_descriptors_than_a_tile_has_is_refused(device):
     assert "descriptor" in (result.why or "") or "BD" in (result.why or "")
 
 
-def test_a_skip_crossing_a_phase_boundary_unheld_waits_on_a_first_reader_a_phase_later(
-    device,
-):
-    """A skip edge on the stream, held in no memtile or DDR, crossing a phase boundary: not refused, its reader's end holds the add's call.
+@pytest.mark.supported_devices("npu1", "npu2")
+def test_a_skip_crossing_a_phase_boundary_unheld_is_bit_identical(device):
+    """A skip edge on the stream, held in no memtile or DDR, crossing a phase boundary: its reader's end holds the add's call.
 
-    Its first reader taking several objects a phase after its producer is
-    what the composer does not build yet, so fit waits, naming it.
+    The GEMV's first reader, the second add, runs a phase after it, its
+    restage's memtile pools holding the GEMV's call. Bit-identical to the
+    steps run apart, and no hang.
     """
     add, norm, proj, add2 = toys_schedule.skip()
     members = (
@@ -395,5 +394,8 @@ def test_a_skip_crossing_a_phase_boundary_unheld_waits_on_a_first_reader_a_phase
     )
     profile = Profile()
     profile.add_entry(Entry(root=region))
-    with pytest.raises(NotImplementedError, match="a lane's first reader of several"):
-        fit(profile, [Timed(recording)], device)
+    calls = [Timed(recording)]
+    verdict = fit(profile, calls, device)
+    assert verdict.ok, verdict.why
+    result = check(profile, Profile(), calls, device, Refinement.EXACT)
+    assert result.ok, result.why
