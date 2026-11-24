@@ -9,6 +9,7 @@ import dataclasses
 
 import numpy as np
 import pytest
+from aie.utils import set_current_device
 from ml_dtypes import bfloat16
 
 import iron
@@ -25,6 +26,7 @@ from iron.common.declare.composition import (
     Schedule,
     Scope,
 )
+from iron.common.declare.operand import Staging, Unstageable
 from iron.common.declare.profile import Profile
 from iron.common.elementwise import FinishStep
 from iron.common.graph.compiled import apply_profile
@@ -1277,6 +1279,27 @@ def test_each_order_an_entry_s_matches_take_is_fitted_and_analysed(lanes, device
         assert not verdict.ok
         assert "do not divide into whole" in (verdict.why or "")
         assert not deeper
+
+
+@pytest.mark.parametrize(
+    "device", [pytest.param("npu2", id="device_npu2")], indirect=True
+)
+def test_a_side_writing_its_own_sequence_is_unstageable(device):
+    """The small decode's RoPE into its one-query MHA on npu2: the MHA's Q has no obj_shape, so no restage is planned.
+
+    MHA writes its own sequence; a refusal, not an error.
+    """
+    model = small()
+    model.profile = Profile()
+    decode_shapes, _ = model.shapes()
+    recording = model.record(**decode_shapes)
+    rope = next(s.op for s in recording.steps if isinstance(s.op, RoPE))
+    mha = next(s.op for s in recording.steps if isinstance(s.op, MHA))
+    (y,) = [b for b in rope.resolved(device).buffers if b.name == "y"]
+    (q,) = [b for b in mha.resolved(device).buffers if b.name == "Q"]
+    with set_current_device(device):
+        with pytest.raises(Unstageable, match="writes its own sequence"):
+            Staging(y, q)
 
 
 def test_a_region_matching_no_step_raises_out_of_its_derivation(device):

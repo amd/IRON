@@ -1120,6 +1120,11 @@ class Staging:
         # elements per tile, and length unit.
         bounds: list[tuple[Any, int, int, int | None] | None] = []
         for side in (source, sink):
+            if side.along is None and not side.streamed:
+                raise Unstageable(
+                    f"{edge}: {side.name} has no obj_shape=: its operator writes "
+                    f"its own sequence, whose lanes Staging does not plan"
+                )
             transfers = side.transfers()
             bounded = side.bounded
             if bounded is None and any(w is not None for _, _, w, _ in transfers):
