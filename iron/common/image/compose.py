@@ -52,6 +52,7 @@ from aie.utils import bfp
 from aie.utils.compile.jit.compilabledesign import compile_context
 
 from ..declare.operand import Operand, Slicing, in_place
+from ..declare.rtp import Rtp
 from ..design import (
     BuiltArray,
     OperatorDesign,
@@ -654,6 +655,15 @@ def fused_configuration(
                 ) from e
             producer.workers = [core if w is writer else w for w in producer.workers]
             joined |= {id(w): core for w in bodies}
+    # A merge runs each member's sequence whole before the next writes its
+    # words, so its members keep their own barriers.
+    phase_of = (
+        None
+        if fusion.kind is FusionKind.MERGE
+        else (
+            phases(fusion, arrays) if fusion.phased else dict.fromkeys(fusion.steps, 0)
+        )
+    )
     for group in [*fusion.workers, *alone]:
         if any(j in spliced for j in group):
             if len(group) != 2 or group[1] not in spliced:
@@ -673,6 +683,7 @@ def fused_configuration(
             arrays,
             before,
             after,
+            phase_of,
         )
     # Each restage held in L1 links on the cores its lanes run on, joined;
     # a lane several cores read stays on its producer's, read in place by
@@ -724,7 +735,7 @@ def fused_configuration(
         CascadeFlow(joined[id(send)], joined[id(receive)])
     grouped: dict[int, list[str]] = {}
     if fusion.phased:
-        for j, p in phases(fusion, arrays).items():
+        for j, p in (phase_of or phases(fusion, arrays)).items():
             grouped.setdefault(p, []).append(str(j))
     configured = configuration(
         name,
@@ -987,8 +998,15 @@ def share(
     arrays: Mapping[int, BuiltArray],
     before: Mapping[int, Sequence[Worker]] | None = None,
     after: Mapping[int, Sequence[Worker]] | None = None,
+    phase: Mapping[int, int] | None = None,
 ) -> dict[int, Worker]:
     """Make ``group``'s members' cores one a lane (``Worker.join``): each lane's core runs the members' bodies in turn, in the group's (firing) order.
+
+    Members of one ``phase`` on a core read their words behind the first's
+    barrier (``Rtp.behind``): one lock a core a phase, which the phase's
+    sequence opens once it has written all their words
+    (``MergedRuntime.fuse``). A member whose sequence writes its own
+    (``own_preamble``) keeps its barrier.
 
     ``edges`` pair a producer's core with its consumer's, lane by lane: the
     one writing a lane's fifo with the one reading it, or for an edge
@@ -1004,6 +1022,9 @@ def share(
             core's ``id``: a cascade's receiving relays.
         after: Workers each core runs just after its own body, by the
             core's ``id``: a cascade's sending relays.
+        phase: Each member's phase, where its fused sequence writes the
+            words of a phase's members before it opens any barrier; else
+            each keeps its own barrier.
 
     Returns:
         Each worker joined, by its ``id``, mapped to the core it joined.
@@ -1080,6 +1101,22 @@ def share(
             cores.append(lead)
             into[id(lead)] = lead
             continue
+        gates: set[int] = set()
+        for j, w in ordered if phase is not None else ():
+            gated = [
+                a
+                for a in w.fn_args
+                if isinstance(a, Rtp)
+                and a.barrier is not None
+                and not arrays[j].op.own_preamble
+            ]
+            if gated and phase[j] not in gates:
+                gates.add(phase[j])
+                gated = gated[1:]
+            behind = {id(a): a.behind() for a in gated}
+            w.fn_args = [behind.get(id(a), a) for a in w.fn_args]
+            rtps = arrays[j].built.rtps
+            rtps[:] = [behind.get(id(r), r) for r in rtps]
         try:
             core = Worker.join(bodies)
         except ValueError as e:  # joining what mlir-aie does not join

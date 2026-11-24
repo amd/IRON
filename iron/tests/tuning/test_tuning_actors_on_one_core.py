@@ -11,7 +11,7 @@ import logging
 import pytest
 from aie import ir
 from aie.dialects.aie import WireBundle, get_target_model
-from aie.iron import Port
+from aie.iron import Port, Program
 from aie.iron.dataflow.objectfifo import ObjectFifoHandle
 from aie.utils import set_current_device
 
@@ -415,6 +415,33 @@ def test_fit_and_the_build_take_one_placer_and_transport(device):
         placer=placer,
     )
     assert built is None, built
+
+
+@pytest.mark.parametrize(
+    ("phases", "barriers"), [(None, 1), ((0, 1), 2)], ids=["one_phase", "two_phases"]
+)
+def test_steps_on_one_core_read_their_words_behind_one_barrier_a_phase(
+    phases, barriers, device
+):
+    """The RoPE pair on one core takes one barrier lock a phase, not a step, opened once the phase's words are all written."""
+    recording, producer, consumer = _rope_into_rope()
+    joined = Profile()
+    joined.add_entry(
+        Entry(root=_joined_region(member(producer), member(consumer), "y", "x"))
+    )
+    _, (fusion,) = composed(recording, joined)
+    if phases is not None:
+        fusion = dataclasses.replace(fusion, phased=True, phases=phases)
+    designs = [OperatorDesign(recording.steps[s].op.resolved()) for s in fusion.steps]
+    configured, _ = fused_configuration("joined", fusion, designs)
+    text = str(
+        Program.compose([configured], entry=configured.runtimes[0]).resolve_program()
+    )
+    sequence = text[text.index("aie.runtime_sequence") :]
+    assert sequence.count("aiex.set_lock") == barriers
+    assert sequence.index("aiex.npu.rtp_write(@buffer_1") < sequence.rindex(
+        "aiex.set_lock"
+    )
 
 
 @pytest.mark.supported_devices("npu2")
