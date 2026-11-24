@@ -13,9 +13,6 @@ output, a core writes those addresses in a step before the gather. Either
 runs in a full ELF or in an xclbin.
 """
 
-import re
-
-import aie.utils as aie_utils
 import numpy as np
 import pytest
 from aie.utils.benchmark import run_iters
@@ -23,10 +20,8 @@ from ml_dtypes import bfloat16
 
 import iron
 from iron import Profile, Scratchpad
-from iron.common.design import OperatorDesign
 from iron.operators import ElementwiseAdd
 from iron.operators.copy import Copy, Gather
-from iron.tests.support.tools import DEVICES
 
 # EmbeddingGemma 2's per-layer embedding table.
 VOCAB, WIDTH = 262144, 512
@@ -352,21 +347,6 @@ def test_a_graph_gathers_twice_from_a_weight_and_a_state(full_elf):
         expected = np.take(table, ids, axis=0)
         expected[start : start + k] = x[:k]
         assert_equal(graph(ids, x, merge), expected, f"call {call}")
-
-
-@pytest.mark.parametrize("name", sorted(DEVICES))
-def test_a_gather_reserves_the_descriptor_ids_its_packets_write(name):
-    """Each feed shim's two sets of a chain of descriptors, which control packets write, are reserved from every other task."""
-    device = DEVICES[name]()
-    with aie_utils.set_current_device(device):
-        case = next(iter(Gather.test.resolve(Gather, device)))
-        op = Gather(**case.kwargs).resolved(device)
-        text = str(OperatorDesign(op).module())
-    reserved = re.findall(r"aiex\.reserve_bd_ids\((%\w+)\) \[([\d, ]+)\]", text)
-    assert len({tile for tile, _ in reserved}) == op.feeds
-    assert {ids for _, ids in reserved} == {
-        ", ".join(str(i) for i in range(2 * Gather.chain))
-    }
 
 
 @pytest.mark.supported_devices("npu2")
