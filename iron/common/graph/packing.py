@@ -126,7 +126,10 @@ def merges(
     """Return each run of two or more consecutive steps outside ``fused`` whose designs ``packing`` groups together, as one ``MERGE``.
 
     An xclbin's form of a packing: the group configured once and its steps in a row
-    dispatched once, back to back. A host step between two ends a run, and so does a
+    dispatched once, back to back. A version running several calls a command
+    back to back (``Recording.repeated``) groups each design with itself, so a
+    step its calls repeat in a row (a one-step version's) is one dispatch a
+    command. A host step between two ends a run, and so does a
     step that would take the run past what one xclbin kernel carries: more host
     buffers than ``HOST_BUFFERS`` (a merged sequence passes each step's own), or a
     design that leaves its configuration unplaced, since one sequence keeps each shim
@@ -138,7 +141,8 @@ def merges(
         CoResidenceError: ``packing.required``, and a design leaves its group's
             run unplaced.
     """
-    if not packing.groups:
+    repeated = recording.calls > 1 and not recording.stacked
+    if not packing.groups and not repeated:
         return ()
     inside = {i for f in fused for i in f.steps}
     groups: list[tuple[str, ...] | None] = []
@@ -151,7 +155,11 @@ def merges(
             if i in inside or op.reference_only
             else packing.group_of(designs[i].name)
         )
-        groups.append(group if group is not None and len(group) > 1 else None)
+        # A dispatch parameter is one a dispatch: a merged run carries none.
+        alone = repeated and not op.values
+        groups.append(
+            group if group is not None and (len(group) > 1 or alone) else None
+        )
     hosted = [sum(not b.on_chip for b in s.op.buffers) for s in recording.steps]
     found: list[Fusion] = []
     # By the run's designs: each layer repeats the last one's.

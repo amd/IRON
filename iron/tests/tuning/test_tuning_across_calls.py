@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import aie.utils as aie_utils
 import pytest
 
 from iron.common.declare.composition import (
@@ -16,7 +17,9 @@ from iron.common.declare.composition import (
     Schedule,
 )
 from iron.common.declare.profile import Profile
-from iron.common.image.step import EdgeKind
+from iron.common.graph.packing import merges
+from iron.common.image.compose import Packing
+from iron.common.image.step import EdgeKind, FusionKind
 from iron.tests.support import toys_schedule
 from iron.tests.support.toys_edges import kv_write_then_read, member
 from iron.tests.support.toys_settings import shared_kv_state
@@ -257,6 +260,23 @@ def test_several_calls_a_command_are_priced_a_call_at_a_time(device):
         profile, Profile(), [Timed(recording)], device, timing=Timing(rounds=2, calls=8)
     )
     assert measured.ratio < 2, measured
+
+
+@pytest.mark.parametrize(
+    "device", [pytest.param("npu1", id="device_npu1")], indirect=True
+)
+def test_calls_a_command_on_an_xclbin_per_step_are_one_merged_dispatch(device):
+    """On npu1's xclbin per step, the projection toy's four calls a command fit, and its image runs the four as one merged run: one dispatch a command."""
+    recording = toys_schedule.projection_step_recording(
+        "across_calls_xclbin", toys_schedule.projection_step()
+    )
+    profile = Profile()
+    profile.add_schedule(Schedule(version=recording.version, calls_per_command=4))
+    assert fit(profile, [Timed(recording)], device).ok
+    with aie_utils.set_current_device(device):
+        four = recording.scheduled(profile)
+        merged = merges(four, (), Packing(), device)
+    assert [(f.kind, f.steps) for f in merged] == [(FusionKind.MERGE, (0, 1, 2, 3))]
 
 
 @pytest.mark.extensive

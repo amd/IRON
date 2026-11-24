@@ -3628,13 +3628,8 @@ def fit(
                 for what, kept in (
                     ("calls overlapped", schedule.calls_overlapped),
                     (
-                        "several calls a command, merged calls or commands in "
-                        "flight on an xclbin per step",
-                        (
-                            schedule.commands_in_flight != 1
-                            or schedule.calls_per_command != 1
-                            or schedule.size is not None
-                        )
+                        "commands in flight on an xclbin per step",
+                        schedule.commands_in_flight != 1
                         and (
                             schedule.packaging == "xclbin"
                             or not device.can_dispatch_full_elf
