@@ -57,7 +57,7 @@ from ..common.declare.composition import (
     refinement,
     streamed_flags,
 )
-from ..common.declare.operand import PastMemtile, Staging, axis_of
+from ..common.declare.operand import PastMemtile, Staging, Unstageable, axis_of
 from ..common.design import OperatorDesign
 from ..common.graph.carried import CarriedLoop
 from ..common.graph.coded import CodedWeight, encode_all
@@ -644,7 +644,7 @@ def candidates(
                     timed.values,
                     None if ceiling is None else ceiling.mixed,
                 ).analysis()
-            except (NotImplementedError, ValueError):
+            except (NotImplementedError, Unresolvable, Unschedulable):
                 continue  # depths wait on the analysis modelling the region
             for index, (edge, p, c) in enumerate(wired):
                 flat = dataclasses.replace(edge, producer=rank[p], consumer=rank[c])
@@ -747,7 +747,7 @@ def candidates(
                                 shape = pair_of.analysis().hand_off[edge]
                             except NotImplementedError:
                                 kinds[pair] = EdgeKind.STAGED
-                            except ValueError:
+                            except (Unresolvable, Unschedulable):
                                 kinds[pair] = None
                             else:
                                 sizes = (
@@ -1683,7 +1683,7 @@ def _chosen(calls: Sequence[Timed], profile: Profile, device: Device) -> Iterato
                         root, recording, device, timed.values, mixed
                     ).analysis()
                     period: Fraction | None = held.period
-                except (NotImplementedError, ValueError):
+                except (NotImplementedError, Unresolvable, Unschedulable):
                     period = None
                 for i in range(len(members)):
                     op = steps[match[i]].op
@@ -1739,7 +1739,7 @@ def _chosen(calls: Sequence[Timed], profile: Profile, device: Device) -> Iterato
                                     shape = pair_of.analysis().hand_off[pair]
                                 except NotImplementedError:
                                     kind = EdgeKind.STAGED
-                                except ValueError:
+                                except (Unresolvable, Unschedulable):
                                     kind = None
                                 else:
                                     if shape not in (
@@ -1781,7 +1781,7 @@ def _chosen(calls: Sequence[Timed], profile: Profile, device: Device) -> Iterato
                                     )
                                 except NotImplementedError:
                                     faster = True  # not priced: the search times it
-                                except ValueError:
+                                except (Unresolvable, Unschedulable):
                                     continue  # it cannot run at any depth
                                 # A tie runs no faster alone, which is how the
                                 # search times it: it would never keep one.
@@ -2397,7 +2397,7 @@ def fit(
                 matched.add(index)
                 waiting.append(str(e))
                 continue
-            except ValueError as e:
+            except Unschedulable as e:
                 return Fit(False, "analysis", str(e))
             if spanned is not None:
                 region, found = spanned[0], (spanned[1],)
@@ -2649,6 +2649,10 @@ def fit(
                     "analysis",
                     f"its region over steps {list(found[0])} does not resolve: {e}",
                 )
+            except Unschedulable as e:
+                return Fit(
+                    False, "analysis", f"its region over steps {list(found[0])}: {e}"
+                )
             cores = [len(recorded.cores) for _, recorded in derivation.recorded]
             shared = {s for worker in region.workers for s in worker}
             needed = sum(k for s, k in enumerate(cores) if s not in shared) + sum(
@@ -2725,7 +2729,7 @@ def fit(
                         Staging(source, sink)
                 except PastMemtile as e:
                     return Fit(False, "counts", str(e))
-                except ValueError:
+                except Unstageable:
                     # Staging's other refusals are the composer's, at the placer.
                     continue
             # Restages held in L1, on the cores their two steps share.
@@ -2738,6 +2742,12 @@ def fit(
                 except NotImplementedError as e:
                     waiting.append(str(e))
                     continue
+                except Unschedulable as e:
+                    return Fit(
+                        False,
+                        "analysis",
+                        f"its region over steps {list(found[0])}: {e}",
+                    )
                 if analysis.why is not None:
                     return Fit(False, "analysis", analysis.why)
                 # One image serves every call: its edges balance at each value
@@ -2936,7 +2946,7 @@ def fit(
                     try:
                         with set_current_device(derivation.device):
                             staging = Staging(source, sink, later=True)
-                    except ValueError:
+                    except Unstageable:
                         continue  # fit's Staging counts and the composer refuse it
                     pools = [
                         max(
@@ -3547,7 +3557,7 @@ def _held_past(
         try:
             with set_current_device(derivation.device):
                 staging = Staging(made, taken)
-        except ValueError:
+        except Unstageable:
             # Its refusals are fit's Staging counts' and the composer's.
             staging = None
         if staging is not None:
@@ -3653,7 +3663,7 @@ def _restaged_on_cores(
         try:
             with set_current_device(derivation.device):
                 staging = Staging(source, sink, held=True)
-        except ValueError as e:
+        except Unstageable as e:
             raise NotImplementedError(
                 f"{edge}: a restage held in L1 that Staging does not plan is not "
                 f"built yet: {e}"

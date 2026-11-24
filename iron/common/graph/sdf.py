@@ -37,7 +37,7 @@ from aie.iron.trace import Recording as Recorded
 from aie.utils import bfp, set_current_device
 
 from ..declare import Operator, Value
-from ..declare.composition import Entry, Inflow, Region
+from ..declare.composition import Entry, Inflow, Region, Unschedulable
 from ..declare.operand import sized_transfers
 from ..declare.profile import Profile
 from ..design import BuiltArray, OperatorDesign, configuration
@@ -413,10 +413,10 @@ class Analysis:
         """Return why the region deadlocks with ``depths`` on the edges it names and the minimum on every other, or None where it runs.
 
         Raises:
-            ValueError: The region cannot run at any depth (``why``).
+            Unschedulable: The region cannot run at any depth (``why``).
         """
         if self.why is not None:
-            raise ValueError(f"the region cannot run at any depth: {self.why}")
+            raise Unschedulable(f"the region cannot run at any depth: {self.why}")
         held = dict(self.fixed)
         for edge, es in self.channels.items():
             held.update((e, depths.get(edge, self.min_depth[edge])) for e in es)
@@ -507,12 +507,12 @@ class Analysis:
         A call in phases runs them end to end, once (``Flow.period``).
 
         Raises:
-            ValueError: The region cannot run at any depth (``why``).
+            Unschedulable: The region cannot run at any depth (``why``).
             NotImplementedError: An edge runs in a phase the composer does
                 not group, or ``costs`` does not price the call.
         """
         if self.why is not None:
-            raise ValueError(f"the region cannot run at any depth: {self.why}")
+            raise Unschedulable(f"the region cannot run at any depth: {self.why}")
         period = self.flow.period(self.flow.ceiling(self.fixed), self.costs)
         assert period is not None, "the ceiling depths run"
         return period
@@ -625,11 +625,12 @@ class Derivation:
             per call other than by a lane's length word, a slice, a
             restaging IRON's ``Staging`` cannot plan, or a loop no fifo's
             objects settle.
+        Unresolvable: A member's tunables do not resolve.
+        Unschedulable: An edge's two ends are not one buffer, or a per-call
+            value the call does not give is bounded by no limit of the
+            recording.
         ValueError: The region matches none of the recording's steps, or
-            not ``match``; a member's tunables do not resolve
-            (``Unresolvable``); an edge's two ends are not one buffer; or a
-            per-call value the call does not give is bounded by no limit of
-            the recording.
+            not ``match``: an error in its caller.
     """
 
     def __init__(
@@ -1020,7 +1021,7 @@ class Derivation:
         if name not in self.values:
             admitted = recording.value_range(name)
             if admitted is None:
-                raise ValueError(
+                raise Unschedulable(
                     f"{recording.name}: the call does not give {name}, and no limit "
                     f"of the recording bounds it"
                 )
@@ -1743,7 +1744,7 @@ class Derivation:
             (sink,) = [b for b in self.ops[c].buffers if b.name == edge.input]
             at, skew = divmod(read.start - made.start, bfp.itemsize(source.dtype))
             if skew or at < 0 or at + sink.elements > source.elements:
-                raise ValueError(
+                raise Unschedulable(
                     f"{edge}: {sink.name} reads {read}, which is not a run of "
                     f"whole elements of what {source.name} makes, {made}"
                 )
@@ -2257,7 +2258,7 @@ class Derivation:
             if source.dtype != sink.dtype or (
                 not sliced and source.elements != sink.elements
             ):
-                raise ValueError(
+                raise Unschedulable(
                     f"{edge}: {source.name}'s {source.elements} elements of "
                     f"{np.dtype(source.dtype).name} and {sink.name}'s "
                     f"{sink.elements} of {np.dtype(sink.dtype).name}"

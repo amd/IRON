@@ -2126,8 +2126,8 @@ class Recording:
         merged ones, or ``entry`` carries nothing across calls.
 
         Raises:
-            ValueError: A call's producer does not write what the next call's
-                consumer reads: a carry across calls is a buffer the
+            Unschedulable: A call's producer does not write what the next
+                call's consumer reads: a carry across calls is a buffer the
                 recording carries, read where it was written.
             NotImplementedError: A call holds no match of ``entry``.
         """
@@ -2174,7 +2174,7 @@ class Recording:
                     )
                 )
                 if wrote != read:
-                    raise ValueError(
+                    raise Unschedulable(
                         f"{e} carries {sorted(wrote)} into the next call, which "
                         f"reads {sorted(read)}: a carry across calls is a buffer "
                         f"the recording carries, read where it was written"

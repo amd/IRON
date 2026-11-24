@@ -1044,7 +1044,11 @@ class Operand:
         return repr(self._decl)
 
 
-class PastMemtile(ValueError):
+class Unstageable(ValueError):
+    """No memtile restage carries one side's lanes into the other's (``Staging``)."""
+
+
+class PastMemtile(Unstageable):
     """A round ``Staging`` plans is past a memtile's memory."""
 
 
@@ -1084,7 +1088,7 @@ class Staging:
     the reader taking any.
 
     Raises:
-        ValueError: The two are not one buffer, a side's lanes do not visit
+        Unstageable: The two are not one buffer, a side's lanes do not visit
             each element once or in whole objects, a bound is not honored as
             above, or no round holds ``sink``'s elements in an order one
             memtile walk reads. A join of more lanes than a memtile takes is
@@ -1102,7 +1106,7 @@ class Staging:
             f"{type(sink.op).__name__}.{sink.name}"
         )
         if source.nbytes != sink.nbytes or source.dtype != sink.dtype:
-            raise ValueError(
+            raise Unstageable(
                 f"{edge}: {source.shape} and {sink.shape} of "
                 f"{bfp.dtype_name(source.dtype)} and {bfp.dtype_name(sink.dtype)} "
                 f"are not one buffer"
@@ -1116,7 +1120,7 @@ class Staging:
             bounded = side.bounded
             if bounded is None and any(w is not None for _, _, w, _ in transfers):
                 # A per-call length with no declared bound: no round count to compare.
-                raise ValueError(
+                raise Unstageable(
                     f"{edge}: {side.name}'s lanes move a per-call length, but "
                     f"no bound of its operator names it"
                 )
@@ -1137,14 +1141,14 @@ class Staging:
                 )
             taps = {lane: tap for lane, tap, _, _ in transfers}
             if len(transfers) != side.lanes or sorted(taps) != list(range(side.lanes)):
-                raise ValueError(f"{edge}: {side.name} has not one transfer a lane")
+                raise Unstageable(f"{edge}: {side.name} has not one transfer a lane")
             obj = math.prod(side.obj_shape)
             index = np.arange(side.elements)
             stream = [taps[lane].gather(index) for lane in range(side.lanes)]
             if any(len(s) % obj for s in stream) or not np.array_equal(
                 np.sort(np.concatenate(stream)), index
             ):
-                raise ValueError(
+                raise Unstageable(
                     f"{edge}: {side.name}'s lanes do not visit each element once, "
                     f"in whole {side.obj_shape} objects"
                 )
@@ -1154,7 +1158,7 @@ class Staging:
         # A memtile's rounds are fixed at build: a short round would stall it,
         # so both sides must move whole rounds.
         if (bounds[0] is None) != (bounds[1] is None):
-            raise ValueError(
+            raise Unstageable(
                 f"{edge}: one side is bounded per call and the other moves its "
                 f"whole buffer"
             )
@@ -1174,7 +1178,7 @@ class Staging:
                 or graph_p.scale * rows_c != graph_c.scale * rows_p
                 or graph_p.bias * rows_c != graph_c.bias * rows_p
             ):
-                raise ValueError(
+                raise Unstageable(
                     f"{edge}: bounded per call by "
                     f"{None if graph_p is None else graph_p.name} in rounds of "
                     f"{round_p} elements and by "
@@ -1276,7 +1280,7 @@ class Staging:
                 if dev.dma_bd_fits(0, row, walk, sink.dtype):
                     break
             else:
-                raise ValueError(
+                raise Unstageable(
                     f"{edge}: no round of lanes {ins} of {source.name}, joined "
                     f"in turn, holds lanes {outs} of {sink.name} in an order "
                     f"one memtile walk reads in their host order"
@@ -1291,7 +1295,7 @@ class Staging:
             if tile_p is not None and any(
                 tile_p % s or tile_p // s * g != tile_c for s in taken for g in given
             ):
-                raise ValueError(
+                raise Unstageable(
                     f"{edge}: a call's bound moves {tile_p}-element tiles of "
                     f"{source.name} and {tile_c} of {sink.name}, not whole "
                     f"rounds of slots {taken} into {given}"
