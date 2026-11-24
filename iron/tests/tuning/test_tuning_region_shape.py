@@ -1117,7 +1117,7 @@ def test_a_half_its_operator_refuses_is_a_refusal_naming_its_steps(device):
 
 
 def test_a_region_whose_first_match_another_takes_is_fitted_where_it_runs(device):
-    """A GEMV -> SiLU entry whose first match's SiLU an entry before it takes: fitted at its second match, where the composer builds it.
+    """A GEMV -> SiLU entry whose first match's SiLU an entry before it takes: fitted and proposed deeper at its second match, where the composer builds it.
 
     The first GEMV spreads over four lanes, so the entry's whole-M tile
     resolves only at the second.
@@ -1164,6 +1164,54 @@ def test_a_region_whose_first_match_another_takes_is_fitted_where_it_runs(device
     profile.add_entry(window)
     verdict = fit(profile, [Timed(recording)], device)
     assert verdict.ok, verdict.why
+    assert any(
+        isinstance(edit, DepthEdge) and edit.entry == window
+        for edit in candidates([Timed(recording)], profile, device)
+    )
+
+
+def test_a_flat_entry_is_fitted_at_each_match_analysed_otherwise(device):
+    """A GEMV -> SiLU window run twice, its whole-M tile resolving at the first run and not at the second, where the GEMV spreads over four lanes: refused."""
+    narrow, wide = (
+        GEMV(
+            M=M,
+            K=M,
+            tile_size_input=4,
+            tile_size_output=16,
+            num_aie_columns=lanes,
+            num_channels=lanes,
+        )
+        for lanes in (1, 2)
+    )
+    first, second = (SiLU(size=M, tile_size=M) for _ in range(2))
+    recording = Recording.of_steps(
+        "two_runs",
+        sequences.steps(
+            (narrow, "A0", "B0", "mid0"),
+            (first, "mid0", "out0"),
+            (wide, "A1", "B1", "mid1"),
+            (second, "mid1", "out1"),
+        ),
+        ["A0", "B0", "A1", "B1"],
+        ["out0", "out1"],
+    )
+    profile = Profile()
+    profile.add_entry(
+        Entry(
+            Region(
+                (
+                    dataclasses.replace(
+                        member(narrow), tunables={"tile_size_output": M}
+                    ),
+                    member(first),
+                ),
+                (Edge(0, "C", 1, "x"),),
+            )
+        )
+    )
+    verdict = fit(profile, [Timed(recording)], device)
+    assert not verdict.ok
+    assert "exceeds M/lanes" in (verdict.why or "")
 
 
 def test_an_entry_scoped_to_its_second_run_is_proposed_deeper_from_that_run(device):
@@ -1213,10 +1261,13 @@ def test_an_entry_scoped_to_its_second_run_is_proposed_deeper_from_that_run(devi
     )
 
 
-def _two_layers_interleaved(lanes: int) -> tuple[Recording, Entry]:
-    """Return ``a -> d`` beside ``b -> c`` twice, recorded ``a, b, c, d`` then ``a, b, d, c``, and the entry nesting the two pairs, ``a`` at a whole-size tile.
+def _two_layers_interleaved(
+    lanes: int, swapped: bool = True
+) -> tuple[Recording, Entry]:
+    """Return ``a -> d`` beside ``b -> c`` twice, and the entry nesting the two pairs, ``a`` at a whole-size tile.
 
-    The second layer's ``a`` spreads over ``lanes`` columns.
+    Recorded ``a, b, c, d`` then ``a, b, d, c`` (``swapped``) or ``a, b, c,
+    d`` again; the second layer's ``a`` spreads over ``lanes`` columns.
     """
     layers = [
         (
@@ -1231,9 +1282,9 @@ def _two_layers_interleaved(lanes: int) -> tuple[Recording, Entry]:
     for k, (a, b, c, d) in enumerate(layers):
         pair = [(c, f"o_b{k}", f"o_c{k}"), (d, f"o_a{k}", f"o_d{k}")]
         rows += [(a, f"x{k}", f"o_a{k}"), (b, f"y{k}", f"o_b{k}")]
-        rows += pair if k == 0 else pair[::-1]
+        rows += pair[::-1] if k and swapped else pair
     recording = Recording.of_steps(
-        f"two_layers_{lanes}",
+        f"two_layers_{lanes}_{swapped}",
         sequences.steps(*rows),
         ["x0", "y0", "x1", "y1"],
         ["o_c0", "o_d0", "o_c1", "o_d1"],
@@ -1256,15 +1307,18 @@ def _two_layers_interleaved(lanes: int) -> tuple[Recording, Entry]:
     return recording, entry
 
 
+@pytest.mark.parametrize("swapped", [True, False], ids=["swapped", "same_order"])
 @pytest.mark.parametrize("lanes", [1, 2])
-def test_each_order_an_entry_s_matches_take_is_fitted_and_analysed(lanes, device):
-    """One nested entry over two layers, recorded ``a, b, c, d`` and ``a, b, d, c``: each order is fitted, and depths are proposed from both.
+def test_each_match_an_entry_is_built_at_is_fitted_and_analysed(lanes, swapped, device):
+    """One nested entry over two layers: each match analysed otherwise is fitted, and depths are proposed from each.
 
-    On two lanes the second layer's ``a`` takes no whole-size tile: fit
-    refuses it, and no depth is proposed from the first layer alone.
+    Recorded ``a, b, c, d`` and ``a, b, d, c``, or in one order. On two lanes the second layer's ``a`` takes no whole-size tile: fit
+    refuses it, and no depth is proposed from the first layer alone, in
+    either order.
     """
-    recording, entry = _two_layers_interleaved(lanes)
-    assert {(0, 3, 1, 2), (4, 6, 5, 7)} <= set(recording.occurrences(entry))
+    recording, entry = _two_layers_interleaved(lanes, swapped)
+    second = (4, 6, 5, 7) if swapped else (4, 7, 5, 6)
+    assert {(0, 3, 1, 2), second} <= set(recording.occurrences(entry))
     profile = Profile()
     profile.add_entry(entry)
     verdict = fit(profile, [Timed(recording)], device)

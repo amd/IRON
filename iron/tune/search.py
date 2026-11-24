@@ -597,12 +597,24 @@ def candidates(
     looked = False
     for timed in calls:
         recording = timed.recording
+        # As fit and the composer build them: a region at each match no entry
+        # before it took a step of.
+        gathered: set[int] = set()
         for entry in profile.entries():
             root = entry.root
-            if not isinstance(root, Region):
+            if isinstance(root, Member):
                 continue
             found = recording.occurrences(entry)
-            if not found:
+            if isinstance(root, Region) or not all(
+                isinstance(p, Member) for p in root.parts
+            ):
+                free = []
+                for match in found:
+                    if not gathered & set(match):
+                        free.append(match)
+                        gathered.update(match if len(match) > 1 else ())
+                found = tuple(free)
+            if not isinstance(root, Region) or not found:
                 continue
             touches = frozenset(s for match in found for s in match)
             # Every edge and inflow of the tree, nested regions' too, in
@@ -635,15 +647,19 @@ def candidates(
             if not looked:
                 ceiling, looked = Ceiling.stored(device.name), True
             # Analysed as built: one region of its steps, in recorded order at
-            # each match, each step at its rank there. Each order its matches
-            # take is analysed once, and a depth is the deepest any asks.
+            # each match, each step at its rank there. Each match analysed
+            # other than one before it (``_analysed_alike``) is analysed, and a
+            # depth is the deepest any asks.
             analyses: list[tuple[list[int], Analysis]] = []
+            alike: list[tuple[list[int], tuple]] = []
             analysed = True
             for each in found:
                 places = recording.places(each)
                 rank = [sorted(places).index(place) for place in places]
-                if any(rank == other for other, _ in analyses):
+                signature = _analysed_alike(recording, each)
+                if signature in alike:
                     continue
+                alike.append(signature)
                 try:
                     analysis = Derivation(
                         root.flattened(places),
@@ -2573,23 +2589,25 @@ def fit(
                         f"of it, in every version, so one width set must fit "
                         f"every run",
                     )
-            # Nested regions run at once beside their siblings: placed as the
-            # one region of their steps at each match, in its recorded order,
-            # as built. Each order its matches take is fitted.
-            variants = [(region, match, match)]
-            if not all(isinstance(part, Member) for part in region.parts):
-                variants, orders = [], []
-                for each in found:
-                    places = recording.places(each)
-                    order = sorted(range(len(each)), key=places.__getitem__)
-                    if order in orders:
-                        continue
-                    orders.append(order)
-                    try:
-                        flat = region.flattened(places)
-                    except Unschedulable as e:
-                        return Fit(False, "analysis", str(e))
-                    variants.append((flat, tuple(each[i] for i in order), each))
+            # Built at each of its matches: nested regions run at once beside
+            # their siblings, placed as the one region of their steps in the
+            # match's recorded order. Each match analysed other than one
+            # before it (its order, its steps' designs, buffers or per-call
+            # bindings) is fitted.
+            nested = not all(isinstance(part, Member) for part in region.parts)
+            variants, analysed = [], []
+            for each in found:
+                order, alike = _analysed_alike(recording, each)
+                if (order, alike) in analysed:
+                    continue
+                analysed.append((order, alike))
+                try:
+                    flat = (
+                        region.flattened(recording.places(each)) if nested else region
+                    )
+                except Unschedulable as e:
+                    return Fit(False, "analysis", str(e))
+                variants.append((flat, tuple(each[i] for i in order), each))
             for region, chosen, match in variants:
                 found = (chosen,)
                 if region.workers:
@@ -3481,6 +3499,34 @@ def _untiled(
     if held != whole:
         return f"they hold {held} of the {whole} values within {tuple(space)}"
     return None
+
+
+def _analysed_alike(
+    recording: Recording, match: Sequence[int]
+) -> tuple[list[int], tuple]:
+    """Return the order ``match``'s places give its steps, and what a region's analysis reads off them there.
+
+    Each step in that order: its design (``Operator.design_key``), the offset
+    and size of each buffer it names, and its per-call bindings. Two matches
+    alike in both analyse alike, so one stands for the other.
+    """
+    places = recording.places(match)
+    order = sorted(range(len(match)), key=places.__getitem__)
+    ops = [recording.steps[match[i]] for i in order]
+    return order, tuple(
+        (
+            step.op.design_key(),
+            tuple((ref.start, ref.nbytes) for ref in step.refs()),
+            tuple(
+                sorted(
+                    (b.member.name, repr(b.expression))
+                    for b in recording.bindings
+                    if b.op is step.op
+                )
+            ),
+        )
+        for step in ops
+    )
 
 
 def _balanced_at(
