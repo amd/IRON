@@ -252,6 +252,27 @@ def test_concurrency_at_once_of_consecutive_steps_is_bit_identical(device):
     assert result.ok, result.why
 
 
+def test_concurrent_configurations_a_region_holds_give_way(device):
+    """A GEMV and the SiLU reading it, concurrent: refused alone, as they depend; after the region of both, their pack gives way to it."""
+    recording = independent_regions_recording("config_concurrent_held")
+    gemv, silu = (member(step.op) for step in recording.steps[:2])
+    at_once = [
+        Entry(root=Configuration(parts=(m,), concurrent=1)) for m in (gemv, silu)
+    ]
+    alone = Profile()
+    for entry in at_once:
+        alone.add_entry(entry)
+    verdict = fit(alone, [Timed(recording)], device)
+    assert not verdict.ok and "must be independent" in (verdict.why or "")
+    profile = Profile()
+    profile.add_entry(
+        Entry(root=Region((gemv, silu), (CompositionEdge(0, "C", 1, "x"),)))
+    )
+    for entry in at_once:
+        profile.add_entry(entry)
+    assert fit(profile, [Timed(recording)], device).ok
+
+
 @pytest.mark.supported_devices("npu1", "npu2")
 def test_disjoint_columns_concurrency_is_bit_identical(device):
     """Two designs on disjoint columns at once (``Configuration.concurrent`` with a ``columns`` width each) are bit-identical to each alone."""

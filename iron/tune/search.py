@@ -2338,7 +2338,7 @@ def fit(
             return Fit(False, "counts", f"{single.name} as its schedule builds it: {e}")
         readers, writers = recording.users()
         applied: list[Configuration | Region | Member] = []
-        together: dict[int, list[tuple[tuple[int, ...], Entry]]] = {}
+        together: dict[int, list[tuple[tuple[tuple[int, ...], ...], Entry]]] = {}
         after = [
             {
                 r
@@ -2477,7 +2477,7 @@ def fit(
                 waiting.append("fitting an entry rooted at a Member is not built yet")
                 continue
             if isinstance(region, Configuration) and region.concurrent is not None:
-                together.setdefault(region.concurrent, []).append((found[0], entry))
+                together.setdefault(region.concurrent, []).append((found, entry))
             if isinstance(region, Configuration):
                 verdict = _configuration_fit(
                     region,
@@ -3141,8 +3141,11 @@ def fit(
                     ),
                 )
         for group, at_once in together.items():
+            # Their one pack gives way to a region over any of its steps.
+            if gathered & {s for matches, _ in at_once for m in matches for s in m}:
+                continue
             refused = _independent(
-                [span for span, _ in at_once],
+                [matches[0] for matches, _ in at_once],
                 after,
                 recording,
                 f"configurations concurrent as {group}",
