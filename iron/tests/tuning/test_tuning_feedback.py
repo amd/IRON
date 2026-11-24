@@ -95,7 +95,9 @@ def _accumulator_into_mul():
 
 CYCLES = {
     "scan_running_state": _scan_region,
-    "sample_drawn_token": _sample_region,
+    # The token Sample draws, carried through the recording into the next
+    # call's lookup as a decoder carries it: no on-chip edge closes it.
+    "sample_token_carried_to_the_next_call": _sample_region,
     "trail_across_calls": cross_call_trail,
 }
 
