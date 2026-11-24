@@ -36,7 +36,9 @@ from iron.tests.support.toys_edges import (
     join_rows_after_rows,
     join_rows_into_one,
     layout_transpose,
+    ratio_rows,
     ratio_three_into_two,
+    ratio_three_into_two_from_a_multiply,
     ratio_two_into_three,
     ratio_two_into_three_rows,
     slices_qkv,
@@ -349,11 +351,24 @@ def _refused_in_l1(recording, region, device, past):
     assert past in (result.why or "")
 
 
-def test_a_restage_held_in_l1_past_a_cores_input_channels_is_refused_before_any_build(
+def test_a_restage_held_in_l1_on_a_core_taking_three_inputs_shares_them_a_call_deep(
     device,
 ):
-    """A ratio held in L1 whose core already takes three inputs (GEMV's two, the multiply's other) is refused before any build, however it is placed."""
-    _refused_in_l1(*held_in_l1(*ratio_two_into_three(device)), device, "input channels")
+    """A ratio held in L1 whose joining core takes three inputs besides its pieces is not refused for its input channels.
+
+    GEMV's ``A`` and the multiply's ``b``, a call deep, share one with the
+    pieces, as the build shares them; GEMV's ``B``, read on every core,
+    keeps its own.
+    """
+    recording, region = held_in_l1(*ratio_two_into_three(device))
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    try:
+        result = fit(profile, [Timed(recording)], device)
+    except NotImplementedError as e:
+        assert "input channels" not in str(e)
+        return
+    assert "input channels" not in (result.why or "")
 
 
 def test_a_restage_held_in_l1_past_a_cores_memory_is_refused_before_any_build(
@@ -387,6 +402,43 @@ def test_a_split_held_in_l1_past_a_cores_output_channels_shares_one_by_packets(
     profile = Profile()
     profile.add_entry(Entry(region))
     result = fit(profile, [Timed(recording)], device)
+    assert result.ok, result.why
+
+
+# Ratios held in L1 whose circuits run a core short of channels: three
+# pieces leaving a producer core that runs no consumer lane, and a join on
+# a core reading the multiply's two inputs too.
+SHARING_IN_L1 = {
+    "three_into_five_rows": ratio_rows,
+    "three_into_two_from_a_multiply": ratio_three_into_two_from_a_multiply,
+}
+
+
+@pytest.mark.parametrize("device", WIDE, indirect=True)
+@pytest.mark.parametrize("shape", sorted(SHARING_IN_L1))
+def test_a_ratio_held_in_l1_past_a_cores_channels_fits_as_the_build_shares_them(
+    shape, device
+):
+    """Fit counts a core's channels as the build shares them, on any core.
+
+    The lone core's pieces are pushed on one output channel; the joining
+    core's inputs a call deep arrive out of order with its pieces on one.
+    """
+    recording, region = held_in_l1(*SHARING_IN_L1[shape]())
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    result = fit(profile, [Timed(recording)], device)
+    assert result.ok, result.why
+
+
+@pytest.mark.supported_devices("npu2")
+@pytest.mark.parametrize("shape", sorted(SHARING_IN_L1))
+def test_a_ratio_held_in_l1_sharing_a_cores_channel_is_bit_identical(shape, device):
+    """Each ratio held in L1 sharing a core's channel is bit-identical to the steps run apart."""
+    recording, region = held_in_l1(*SHARING_IN_L1[shape]())
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    result = check(profile, Profile(), [Timed(recording)], device, Refinement.EXACT)
     assert result.ok, result.why
 
 

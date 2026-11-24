@@ -56,7 +56,7 @@ from ..common.declare.composition import (
     refinement,
     streamed_flags,
 )
-from ..common.declare.operand import PastMemtile, Staging, axis_of
+from ..common.declare.operand import PastMemtile, Staging, axis_of, in_place
 from ..common.design import OperatorDesign
 from ..common.graph.carried import CarriedLoop
 from ..common.graph.coded import CodedWeight, encode_all
@@ -65,7 +65,7 @@ from ..common.graph.fold import apply_folds, composed_folds, fold_candidates
 from ..common.graph.fusion import composed, in_turn, memory_waits, narrowed
 from ..common.graph.record import Limit, NotLegalAtCapacity, Recording, rows_apart
 from ..common.graph.sdf import Derivation
-from ..common.image.compose import ANNEALED, SEQUENTIAL
+from ..common.image.compose import ANNEALED, SEQUENTIAL, call_ends
 from ..common.image.packaging import SCRATCHPAD_WORDS, attached_part
 from ..common.image.step import Edge, EdgeKind, FusionKind, HandOff
 from .autotune import Point, Timed, refusal, settings
@@ -3325,22 +3325,26 @@ def _restaged_on_cores(
     several joins them on its own core, on its source lane's where its first
     piece leads that lane's slot (``Staging.pairs``), else alone. Each pool
     is the edge's chosen depth in rounds, or the objects a source lane moves
-    a call as the composer chooses it, and a call's rounds at least. A piece
-    leading a pool, its sink lane's only one or its source lane whole, may
-    meet it in place (on the pool's core or a neighbour's); a distributed
-    piece a sink lane joins, and any other, takes a buffer descriptor a round
-    at each end and a channel, which the pieces into or out of one core share
-    out of order over packets, each pool holding a call. A core's own
-    outputs share one output channel, pushed as it releases them, its pieces
-    with them where it writes their pool in place; an output read elsewhere
-    too reaches each distribute by DMA, back into its own core, a pool of
-    its own, its pieces then a channel each. A pool holds a lock
-    pair a slot. Each core
+    a call as the composer chooses it, and a call's rounds at least. A
+    pair's leading piece (``Staging.pairs``) is a slot of its pool, in
+    place; any other piece takes a buffer descriptor a round at each end
+    and a channel. A source lane of rank 1 its step alone reads is kept in
+    its link's pool; any other reaches the link by DMA, back into its own
+    core, a pool of its own. A pool holds a lock pair a slot. Each core
     also holds its steps' other fifos, once where both ends are on it, a
     lock pair each, and a channel and descriptors for each with an end off
-    the array or in a memtile; one an on-chip stream or cascade carries, or
-    between two cores of a step, may be free in the fused build (in one
-    core, or a neighbour's memory), so it is not counted. These are lower bounds: what a placement adds the placer counts.
+    the array or in a memtile; one an on-chip stream or cascade carries,
+    or between two cores of a step, may be free in the fused build (in one
+    core, or a neighbour's memory), so it is not counted.
+
+    Channels are shared as the build shares them (``compose.short_channels``):
+    a core's ends a call deep (``compose.call_ends``) share one channel
+    each way, the pieces a join takes on it out of order over packets with
+    its inputs, and the pieces leaving it as it releases them (a whole
+    lane, or a piece of a lane kept in its pool) pushed with its outputs;
+    each pool holds a call, so no packet waits on a full pool and stalls
+    the others. These are lower bounds: what a placement adds the placer
+    counts.
 
     Args:
         derivation: The region's derivation.
@@ -3467,7 +3471,24 @@ def _restaged_on_cores(
                     if h.object_fifo not in on_chip
                     and h.object_fifo not in (*lanes[0], *lanes[1])
                 ]
+    # Each step's ends a call deep, by fifo and side, that a core's channel
+    # may share as the build shares them (``compose.call_ends``).
+    on_cores = Counter(
+        id(h.object_fifo)
+        for step in ends
+        for w in derivation.recorded[step][1].cores
+        for h in w.owner.fifos
+        if isinstance(h, ObjectFifoHandle)
+    )
+    calls = {
+        (id(fifo), side)
+        for step in ends
+        for _, fifo, side, _ in call_ends(derivation.recorded[step][0], on_cores)
+    }
+    # Per core, the channels its ends take each, and its ends a call deep
+    # sharing one, by way.
     inputs, outputs, held, bds, locks = ([0] * len(on_core) for _ in range(5))
+    calls_in, calls_out = [0] * len(on_core), [0] * len(on_core)
     for k, handles in enumerate(on_core):
         here = Counter(h.object_fifo for h in handles)
         for h in handles:
@@ -3478,20 +3499,34 @@ def _restaged_on_cores(
             locks[k] += 2
             if here[h.object_fifo] == 1 and h.object_fifo in off:
                 bds[k] += h.depth
-                inputs[k] += h.handle_type == "cons"
-                outputs[k] += h.handle_type == "prod"
+                way = calls_in if h.handle_type == "cons" else calls_out
+                if (id(h.object_fifo), h.handle_type) not in calls:
+                    way = inputs if h.handle_type == "cons" else outputs
+                way[k] += 1
+    # A source lane of rank 1 its step alone reads, moved by nothing that
+    # forces a DMA, is kept in its link's pool on its core
+    # (``Staging._shares``); any other reaches the link by DMA, back into
+    # its own core: a pool of its own, its end leaving a call deep where its
+    # output is one.
+    pooled = [
+        not fanned and not kept and len(source.obj_shape) == 1 and in_place(f)
+        for f in lanes[0]
+    ]
+    released = [(id(f), "prod") in calls for f in lanes[0]]
     cut = Counter(k for k, *_ in pieces)
     taking = Counter(j for _, j, *_ in pieces)
     for k in cut:
         if cut[k] > 1:
             held[k] += deep * produce * item
             locks[k] += 2 * cut[k]
-            if fanned:
-                held[k] += deep * produce * item
-                locks[k] += 2
-                bds[k] += 2 * deep
-                inputs[k] += 1
-                outputs[k] += 1
+    leads = {k for k, _ in pairs}
+    for k in range(len(lanes[0])):
+        if k in cut and (cut[k] > 1 or k in leads) and not pooled[k]:
+            held[k] += deep * produce * item
+            locks[k] += 2
+            bds[k] += 2 * deep
+            inputs[k] += 1
+            (calls_out if released[k] else outputs)[k] += 1
     # A sink lane joins its pieces, or forwards a whole source lane, into a
     # pool on its core; one distributed piece alone is the sink's fifo.
     joins = {j for k, j, *_ in pieces if taking[j] > 1 or cut[k] == 1}
@@ -3499,21 +3534,33 @@ def _restaged_on_cores(
         held[core[j]] += deep * consume * item
         locks[core[j]] += 2 * taking[j]
     # Pieces moved by DMA take a channel each on circuits. Out of order over
-    # packets, those into one core share one channel, and those out of one
-    # core share one too, a queue pushed as the core releases: each pool holds a
-    # call, so no packet waits on a full pool and stalls the others.
-    taken, sent = [0] * len(on_core), [0] * len(on_core)
+    # packets, those a join takes on one core share one channel, its core's
+    # inputs a call deep with them; those leaving a core as it releases
+    # them (a whole lane, or a piece of one kept in its pool) share one
+    # with its outputs a call deep, pushed: each pool holds a call, so no
+    # packet waits on a full pool and stalls the others.
+    taken, alone = [0] * len(on_core), [0] * len(on_core)
     # A join shares its channel only into a pool its core reads in place, of
     # pieces a distribute sends: a whole source lane's fifo is its producer's.
     shares = [True] * len(on_core)
     for k, j, at, to, size in pieces:
-        # In place at best: the leading piece of a distribute a sink lane
-        # reads whole, or a whole source lane leading a join.
         whole = cut[k] == 1
-        if (not whole and at == 0 and taking[j] == 1) or (whole and to == 0):
+        # A pair's leading piece is a slot of its pool, on one core: in
+        # place, but for a distribute's of a lane not of rank 1, which moves
+        # by DMA from the link's pool back into the core.
+        if at == 0 and to == 0:
+            if not whole and len(source.obj_shape) != 1:
+                held[k] += deep * size * item
+                locks[k] += 2
+                bds[k] += 2 * deep
+                inputs[k] += 1
+                outputs[k] += 1
             continue
-        sent[k] += 1
-        taken[core[j]] += 1
+        (calls_out if (released[k] if whole else pooled[k]) else outputs)[k] += 1
+        if taking[j] > 1:
+            taken[core[j]] += 1
+        else:
+            alone[core[j]] += 1
         if taking[j] > 1 and (whole or len(sink.obj_shape) != 1):
             shares[core[j]] = False
         bds[k] += deep
@@ -3529,13 +3576,10 @@ def _restaged_on_cores(
     most_out = model.get_num_source_switchbox_connections(col, row, WireBundle.DMA)
     waits = []
     for k in range(len(on_core)):
-        # A core's own outputs share one channel, pushed as it releases them,
-        # and the pieces it sends join them where it writes their pool in
-        # place; from a pool another DMA fills, each piece takes its own.
-        pushed = min(outputs[k] + (0 if fanned else sent[k]), 1)
+        own = inputs[k] + alone[k]
         for what, n, most in (
-            ("input channels", inputs[k] + min(taken[k], 1), most_in),
-            ("output channels", pushed + (sent[k] if fanned else 0), most_out),
+            ("input channels", own + (taken[k] + calls_in[k] > 0), most_in),
+            ("output channels", outputs[k] + min(calls_out[k], 1), most_out),
             ("bytes", held[k], model.get_local_memory_size()),
             ("buffer descriptors", bds[k], model.get_num_bds(col, row)),
             ("locks", locks[k], model.get_num_locks(col, row)),
@@ -3549,7 +3593,7 @@ def _restaged_on_cores(
                     f"of its steps' worker, however it is placed; a core tile has "
                     f"{most}"
                 )
-        if inputs[k] + taken[k] > most_in and not shares[k]:
+        if not shares[k] and own + taken[k] + (calls_in[k] > 0) > most_in:
             waits.append(f"{taken[k]} pieces joined on core {k} into one input channel")
     if waits:
         raise NotImplementedError(

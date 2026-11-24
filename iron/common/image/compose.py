@@ -1094,29 +1094,78 @@ def share(
     return into
 
 
+def call_ends(
+    array: BuiltArray, on_cores: Mapping[int, int]
+) -> Iterator[tuple[Operand, ObjectFifo, str, int]]:
+    """Yield each of ``array``'s lane fifo ends a core's DMA channel may share a call deep: its operand, fifo, side and bytes a call.
+
+    An input its step reads off the host (each lane read on one core),
+    another core or a memtile, or an output its core releases, each lane's
+    call count known (not ``Operator.repeated``): each pool may hold a
+    call, so none waits on another sharing its channel. ``short_channels``
+    shares a core's channel among them, and fit
+    (``search._restaged_on_cores``) counts them alike.
+
+    Args:
+        array: A step's array.
+        on_cores: Each fifo's ends on cores, by id.
+    """
+    for b in array.op.buffers:
+        if b.drains:
+            fifos = (
+                []
+                if b.join is not None or b.drain_join > 1 or b.delivers is not None
+                else b.lane_fifos
+            )
+        elif b.restage is not None and b.restage.held:
+            fifos = []
+        elif b.staged is not None:
+            fifos = b.staged
+        elif isinstance(b.fed_from, Operand):
+            fifos = b.fed_from.lane_fifos
+        elif b.fills and b.fed_from is None:
+            fifos = [f for f in b.lane_fifos if on_cores[id(f)] == 1]
+        else:
+            fifos = []
+        # A walk run a per-call count of times sizes no pool a call deep.
+        if not fifos or b.cascade is not None or array.op.repeated(b):
+            continue
+        try:
+            moved = b.moved_per_lane()
+        except ValueError:  # a count only the sequence knows sizes no pool
+            continue
+        per_object = math.prod(b.obj_shape)
+        for lane, fifo in enumerate(fifos):
+            objects = -(-moved.get(lane, 0) // per_object)
+            yield (
+                b,
+                fifo,
+                "prod" if b.drains else "cons",
+                objects * per_object * bfp.itemsize(b.dtype),
+            )
+
+
 def short_channels(
     arrays: Mapping[int, BuiltArray], cores_of: Mapping[int, Sequence[Worker]]
 ) -> dict[int, set[str]]:
     """Return, by step, the operands whose ends share a channel on a core their circuits run short of DMA channels.
 
-    Only a core running several steps is counted; one step's own cores are
-    within a core tile's channels as its build has them. A core's fifo end
-    takes a channel of its own where another end of its fifo is the host
-    or a link on another tile, a reader beside its writer included. One
-    meeting another core takes none: the two may share a neighbour's
-    memory, as the placer counts it. Ends a link on the core's own tile
-    reaches are counted at the link's far side, and those pinned there to
-    one channel out of order (a held join's pieces, ``Staging.shared``)
-    take that one; a fifo between the core and such a link, not kept in
-    the link's pool, takes a channel each way. On a core past a core tile's input or output channels,
-    its steps' host fills, each lane's fifo with no other end on a core,
-    their outputs its core releases, each lane's call count known (not
-    ``Operator.repeated``), and the pieces a restage held in L1 sends off
-    it from a lane written in place share one channel, the pieces first
-    (their pools hold a call already), then the fewest bytes a call, as
-    many as bring the core within its channels (``Operand.shared_depths``,
-    ``Operand.shared_pieces``). A core those cannot bring within them is
-    left to the placer to refuse.
+    Every core is counted, one step's alone included: a restage held in L1
+    adds the links on its source lanes' cores. A core's fifo end takes a
+    channel of its own where another end of its fifo is the host or a link
+    on another tile, a reader beside its writer included. One meeting
+    another core takes none: the two may share a neighbour's memory, as
+    the placer counts it. Ends a link on the core's own tile reaches are
+    counted at the link's far side, and those pinned there to one channel
+    out of order (a held join's pieces, ``Staging.shared``) take that one;
+    a fifo between the core and such a link, not kept in the link's pool,
+    takes a channel each way. On a core past a core tile's input or output
+    channels, its steps' ends a call deep (``call_ends``) and the pieces a
+    restage held in L1 sends off it from a lane written in place share one
+    channel, the pieces first (their pools hold a call already), then the
+    fewest bytes a call, as many as bring the core within its channels
+    (``Operand.shared_depths``, ``Operand.shared_pieces``). A core those
+    cannot bring within them is left to the placer to refuse.
 
     Args:
         arrays: Each step's array.
@@ -1147,42 +1196,12 @@ def short_channels(
         for h in core.fifos
         if isinstance(h, ObjectFifoHandle)
     )
-    # Each lane fifo's core end that may share, by fifo and side: an input's
-    # its step reads off the host (each lane read on one core), another
-    # core or a memtile, or an output's its core releases: its step,
+    # Each lane fifo's core end that may share, by fifo and side: its step,
     # operand and bytes a call.
     hosted: dict[tuple[int, str], list[tuple[int, str, int]]] = {}
     for j, array in arrays.items():
-        for b in array.op.buffers:
-            if b.drains:
-                fifos = (
-                    []
-                    if b.join is not None or b.drain_join > 1 or b.delivers is not None
-                    else b.lane_fifos
-                )
-            elif b.restage is not None and b.restage.held:
-                fifos = []
-            elif b.staged is not None:
-                fifos = b.staged
-            elif isinstance(b.fed_from, Operand):
-                fifos = b.fed_from.lane_fifos
-            elif b.fills and b.fed_from is None:
-                fifos = [f for f in b.lane_fifos if on_cores[id(f)] == 1]
-            else:
-                fifos = []
-            # A walk run a per-call count of times sizes no pool a call deep.
-            if not fifos or b.cascade is not None or array.op.repeated(b):
-                continue
-            try:
-                moved = b.moved_per_lane()
-            except ValueError:  # a count only the sequence knows sizes no pool
-                continue
-            per_object = math.prod(b.obj_shape)
-            for lane, fifo in enumerate(fifos):
-                objects = -(-moved.get(lane, 0) // per_object)
-                hosted.setdefault(
-                    (id(fifo), "prod" if b.drains else "cons"), []
-                ).append((j, b.name, objects * per_object * bfp.itemsize(b.dtype)))
+        for b, fifo, side, size in call_ends(array, on_cores):
+            hosted.setdefault((id(fifo), side), []).append((j, b.name, size))
     # Each piece a restage held in L1 sends off its source lane's core: the
     # step and input whose restage it is. Its pool holds a call already.
     pieced: dict[int, tuple[int, str, int]] = {}
@@ -1202,8 +1221,6 @@ def short_channels(
                         pieced[id(fifo)] = (j, b.name, 0)
     shared: dict[int, set[str]] = {}
     for core, steps in joined.values():
-        if len(steps) < 2:
-            continue
         tile = core.tile
         ends: dict[str, list[tuple[int, str, int] | None]] = {
             "cons": [],
@@ -1265,7 +1282,10 @@ def short_channels(
                     if far.port is not None:
                         pinned[side] = True
                     else:
-                        ends[side].append(pieced.get(id(far.object_fifo)))
+                        # A piece shares only the channel it leaves by.
+                        ends[side].append(
+                            pieced.get(id(far.object_fifo)) if side == "prod" else None
+                        )
         for side, listed in ends.items():
             count = len(listed) + pinned[side]
             if count <= most[side]:
