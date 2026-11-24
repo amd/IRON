@@ -40,6 +40,7 @@ from aie.passmanager import PassManager
 from aie.utils import bfp
 from aie.utils.compile.jit.compilabledesign import compile_context
 
+from ..declare import Operator
 from ..declare.operand import Operand, Slicing, in_place
 from ..design import (
     BuiltArray,
@@ -391,6 +392,7 @@ def fused_configuration(
             e
             for e in incoming.get(j, ())
             if e in joined_in
+            and spliceable(design.op)
             and next(
                 b for b in arrays[e.producer].op.buffers if b.name == e.output
             ).join
@@ -450,10 +452,12 @@ def fused_configuration(
                 )
                 slicings |= {(d.consumer, d.input): slicing for d in group}
             (sink,) = [b for b in design.op.buffers if b.name == e.input]
+            # Its producer's cores joined in a memtile, a reader not spliced
+            # into them restages the cores' own fifos.
             if (
                 e in joined_in
                 and (j, e.input) not in slice_at
-                and sink.mismatch(source) is not None
+                and (sink.mismatch(source) is not None or source.join is not None)
             ):
                 if (
                     (e.producer, e.output) in kept
@@ -517,6 +521,17 @@ def fused_configuration(
                 else ()
             ),
             splices=[e.output for e in [*joined_in, *cascades] if e.producer == j],
+            restaged_by={
+                e.output: next(
+                    b
+                    for b in designs[fusion.steps.index(e.consumer)].op.buffers
+                    if b.name == e.input
+                )
+                for e in joined_in
+                if e.producer == j
+                and not spliceable(designs[fusion.steps.index(e.consumer)].op)
+                and (e.consumer, e.input) not in slice_at
+            },
             joined_drains=(
                 {
                     b.name: fusion.drains
@@ -655,7 +670,7 @@ def fused_configuration(
                     ).tile
                     for f in fifos
                 ]
-                for fifos in (source.lane_fifos, sink.staged)
+                for fifos in (restage.source_fifos, sink.staged)
             )
         )
     for send, receive in relays:
@@ -676,6 +691,20 @@ def fused_configuration(
         device=device,
     )
     return configured, [arrays[j] for j in fusion.steps]
+
+
+def spliceable(op: Operator) -> bool:
+    """Return whether ``op`` splices into a producer's cores (``splice``): an elementwise operator over tiles, with one output and no per-call value.
+
+    Another reads a joined output on its cores restaged instead
+    (``Staging``'s cores).
+    """
+    return (
+        isinstance(op, Elementwise)
+        and not isinstance(op, Rowwise)
+        and len(op.outputs) == 1
+        and not op.values
+    )
 
 
 @dataclasses.dataclass
@@ -739,12 +768,7 @@ def splice(
     (source,) = [b for b in producer.op.buffers if b.name == edge.output]
     join = source.join
     assert join is not None, "splice() takes an output its build joined"
-    if (
-        not isinstance(op, Elementwise)
-        or isinstance(op, Rowwise)
-        or len(op.outputs) != 1
-        or op.values
-    ):
+    if not spliceable(op):
         raise NotImplementedError(
             f"splicing {type(op).__name__} into {type(producer.op).__name__}'s "
             f"cores is not built yet: a step spliced into a producer's cores is "
@@ -966,7 +990,10 @@ def share(
         pairs = (
             list(zip(made.lane_fifos, made.lane_fifos))
             if taken.restage is None
-            else [(made.lane_fifos[k], taken.staged[j]) for k, j in taken.restage.pairs]
+            else [
+                (taken.restage.source_fifos[k], taken.staged[j])
+                for k, j in taken.restage.pairs
+            ]
         )
         for lane, (fifo, read) in enumerate(pairs):
             ends = [

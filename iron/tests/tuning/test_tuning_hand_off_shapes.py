@@ -452,6 +452,19 @@ def test_a_restage_held_in_l1_of_an_output_kept_too_waits(device):
         fit(profile, [Timed(recording)], device)
 
 
+def test_gemm_cores_restaged_on_their_reader_s_core_wait_on_a_walk_past_a_core_descriptor(
+    device,
+):
+    """GEMM's tiles held in L1 as RMSNorm's rows: GEMM's cores restaged on RMSNorm's walk their tiles past a core tile's descriptor.
+
+    RMSNorm is no splice, so GEMM's cores are restaged on its core, each
+    de-blocking its tiles in four dimensions as their join would, which an
+    objectfifo walks only on a memtile: the composer waits.
+    """
+    with pytest.raises(NotImplementedError, match="past a core tile's descriptor"):
+        _composed_in_l1(*held_in_l1(*layout_transpose()))
+
+
 def test_a_ratio_pool_takes_a_descriptor_for_each_end_in_and_out_a_round(device):
     """Two lanes restaged into three through one memtile pool: five descriptors a round.
 
