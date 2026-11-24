@@ -614,6 +614,8 @@ class Derivation:
         rates: The device's measured DDR rates (``Analysis.rates``); where
             given and not empty, each host transfer is an actor that takes
             time.
+        match: The match analysed (``Recording.occurrences``); None for
+            its first.
 
     Raises:
         NotImplementedError: What the analysis does not model yet: a
@@ -621,10 +623,11 @@ class Derivation:
             per call other than by a lane's length word, a slice, a
             restaging IRON's ``Staging`` cannot plan, or a loop no fifo's
             objects settle.
-        ValueError: The region matches none of the recording's steps, a
-            member's tunables do not resolve (``Unresolvable``), an edge's
-            two ends are not one buffer, or a per-call value the call does
-            not give is bounded by no limit of the recording.
+        ValueError: The region matches none of the recording's steps, or
+            not ``match``; a member's tunables do not resolve
+            (``Unresolvable``); an edge's two ends are not one buffer; or a
+            per-call value the call does not give is bounded by no limit of
+            the recording.
     """
 
     def __init__(
@@ -634,13 +637,16 @@ class Derivation:
         device: Device,
         values: Mapping[str, int] | None = None,
         rates: Mapping[int, float] | None = None,
+        match: tuple[int, ...] | None = None,
     ) -> None:
         matches = recording.occurrences(Entry(region))
         if not matches:
             raise ValueError("the region matches none of the recording's steps")
+        if match is not None and match not in matches:
+            raise ValueError(f"the region does not match steps {list(match)}")
         self.region = region
         self.recording = recording
-        self.match = matches[0]
+        self.match = matches[0] if match is None else match
         self.device = device
         self.values = dict(values or {})
         # No rates measured are none given: the host streams wait on them.
@@ -675,7 +681,7 @@ class Derivation:
         # Per step, the graph expression each of its per-call values is bound
         # to, and its extents at this call.
         bindings: list[tuple[dict[str, Any], dict[str, int]]] = []
-        for i, (s, given) in enumerate(zip(matches[0], region.step_tunables())):
+        for i, (s, given) in enumerate(zip(self.match, region.step_tunables())):
             step = recording.steps[s]
             op = step.op
             bound = {

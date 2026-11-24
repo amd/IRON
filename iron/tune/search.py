@@ -2402,7 +2402,8 @@ def fit(
                 if not free:
                     continue
                 found = tuple(free)
-            inside = set(found[0])
+            match = found[0]
+            inside = set(match)
             applied.append(region)
             xclbin = any(
                 s.version == recording.version and s.packaging == "xclbin"
@@ -2608,6 +2609,7 @@ def fit(
                     device,
                     timed.values,
                     None if ceiling is None else ceiling.mixed,
+                    found[0],
                 )
             except NotImplementedError as e:
                 waiting.append(str(e))
@@ -3036,7 +3038,25 @@ def fit(
             filled: tuple[tuple[int, str, int], ...] = ()
             if not unplaceable:
                 alone = Profile()
-                alone.add_entry(entry)
+                if spanned is None:
+                    # Composed at the match fit chose, not at those another
+                    # entry takes.
+                    every = recording.occurrences(
+                        dataclasses.replace(
+                            entry,
+                            scope=dataclasses.replace(entry.scope, occurrences=None),
+                        )
+                    )
+                    alone.add_entry(
+                        dataclasses.replace(
+                            entry,
+                            scope=dataclasses.replace(
+                                entry.scope, occurrences=(every.index(match),)
+                            ),
+                        )
+                    )
+                else:
+                    alone.add_entry(entry)
                 try:
                     with set_current_device(device):
                         _, fused = composed(recording, alone)

@@ -1038,6 +1038,56 @@ def test_a_half_its_operator_refuses_is_a_refusal_naming_its_steps(device):
     assert "exceeds M/lanes" in (verdict.why or "")
 
 
+def test_a_region_whose_first_match_another_takes_is_fitted_where_it_runs(device):
+    """A GEMV -> SiLU entry whose first match's SiLU an entry before it takes: fitted at its second match, where the composer builds it.
+
+    The first GEMV spreads over four lanes, so the entry's whole-M tile
+    resolves only at the second.
+    """
+    wide, narrow = (
+        GEMV(
+            M=M,
+            K=M,
+            tile_size_input=4,
+            tile_size_output=16,
+            num_aie_columns=lanes,
+            num_channels=lanes,
+        )
+        for lanes in (2, 1)
+    )
+    first, second = (SiLU(size=M, tile_size=M) for _ in range(2))
+    relu = ReLU(size=M, tile_size=M)
+    recording = Recording.of_steps(
+        "first_match_taken",
+        sequences.steps(
+            (wide, "A0", "B0", "mid0"),
+            (first, "mid0", "act0"),
+            (relu, "act0", "out0"),
+            (narrow, "A1", "B1", "mid1"),
+            (second, "mid1", "out1"),
+        ),
+        ["A0", "B0", "A1", "B1"],
+        ["out0", "out1"],
+    )
+    window = Entry(
+        Region(
+            (
+                dataclasses.replace(member(narrow), tunables={"tile_size_output": M}),
+                member(second),
+            ),
+            (Edge(0, "C", 1, "x"),),
+        )
+    )
+    assert recording.occurrences(window) == ((0, 1), (3, 4))
+    profile = Profile()
+    profile.add_entry(
+        Entry(Region((member(first), member(relu)), (Edge(0, "y", 1, "x"),)))
+    )
+    profile.add_entry(window)
+    verdict = fit(profile, [Timed(recording)], device)
+    assert verdict.ok, verdict.why
+
+
 def test_a_region_matching_no_step_raises_out_of_its_derivation(device):
     """A region of another recording's steps matches none of this one's: an error in the analysis, which raises rather than reading as a refusal."""
     recording = toys.independent_regions_recording("matches_none")
