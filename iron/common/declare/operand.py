@@ -253,7 +253,8 @@ class Operand:
                 fifo itself, one per lane, rather than an end; an input
                 returns the ends its build reads each lane through (its own
                 fifo's, or a fed one's), as without ``tiles``.
-            obj_type: The fifo element type; this operand's own when None.
+            obj_type: The fifo element type, or a list of one a lane; this
+                operand's own when None.
             join: Joins each lane of an output in a memtile from its cores'
                 fifos.
             objectfifo_kwargs: Reach every lane's ``ObjectFifo(...)``.
@@ -298,6 +299,7 @@ class Operand:
             depth = self.chosen_depth
         depth = self.l1_depth if depth is None else depth
         obj_type = self.obj_type if obj_type is None else obj_type
+        types = obj_type if isinstance(obj_type, list) else [obj_type] * self.lanes
         lane_tiles = [None] * self.lanes if tiles is None else tiles
         if len(lane_tiles) != self.lanes:
             raise ValueError(
@@ -322,7 +324,7 @@ class Operand:
                 made += host.prod().join(
                     [k * elements for k in range(len(run))],
                     depths=[depth] * len(run),
-                    obj_types=[obj_type] * len(run),
+                    obj_types=[types[k] for k in run],
                 )
             self.lane_fifos = made
             self.lane_handles = [host.cons() for host in hosts]
@@ -335,7 +337,7 @@ class Operand:
             objectfifo_kwargs.setdefault("consumer_obj_type", self.delivers)
         made = [
             ObjectFifo(
-                obj_type,
+                lane_type,
                 depth=(
                     self.chosen_depth
                     if delivered and self.chosen_depth is not None
@@ -343,7 +345,7 @@ class Operand:
                 ),
                 **objectfifo_kwargs,
             )
-            for _ in range(self.lanes)
+            for lane_type in types
         ]
         self.lane_fifos = made
         if self.drains:
