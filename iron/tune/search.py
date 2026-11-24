@@ -368,9 +368,10 @@ class BindValue:
         touches: The steps reading the value, by index in the recording it
             was found in.
         refinement: How the edited build relates to the untuned build.
-        variants: The designs the binding needs (at compile time, one a
-            value), in place of any set the profile holds over the value;
-            None keeps the profile's.
+        variants: The designs the binding needs (at compile time, a range
+            per value, each the first step whose design the value changes,
+            at that value's capacity), in place of any set the profile holds
+            over the value; None keeps the profile's.
     """
 
     binding: Binding
@@ -1625,8 +1626,9 @@ def _chosen(calls: Sequence[Timed], profile: Profile, device: Device) -> Iterato
     Beside the entries, each per-call value bound each other way it builds
     (``BindValue``): at run time; per range where the profile's variants
     range over it; and at compile time where it takes at most
-    COMPILE_VALUES values, with a design per value (its variants: the steps
-    whose design a value changes, each at that value's capacity). And each
+    COMPILE_VALUES values, with a design per value (its variants: each
+    value's range named by the first step whose design a value changes, as
+    it is at that value's capacity). And each
     persistent buffer laid out each other way that reorders it, where every
     step's walk of it builds (``Recording.laid``) (``LayOutState``): positions then
     elements, or elements then positions, untiled or its inner axis cut in
@@ -1884,8 +1886,8 @@ def _chosen(calls: Sequence[Timed], profile: Profile, device: Device) -> Iterato
                 offered.append(("binding", name, how))
                 yield BindValue(Binding(name, how), frozenset(range(len(steps))))
             # At compile time, a design a value: where the value takes few
-            # enough for an image each, the steps whose design a value changes
-            # each at its capacity (at 0, as recorded: a call at 0 idles them).
+            # enough for an image each, the first step whose design a value
+            # changes, at its capacity (at 0, as recorded: a call at 0 idles it).
             span = recording.value_range(name)
             if (
                 current == "compile"
