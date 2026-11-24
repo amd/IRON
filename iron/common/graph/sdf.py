@@ -19,7 +19,7 @@ import functools
 import itertools
 import math
 from collections import Counter
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Collection, Hashable, Mapping, Sequence
 from dataclasses import dataclass, field
 from fractions import Fraction
 from typing import Any, get_origin
@@ -1046,6 +1046,27 @@ class Derivation:
         Returns:
             The values, in order; None where more than ``BALANCED_POINTS``.
         """
+        start, period = self.settling(name, lo, hi)
+        size = hi - start + 1
+        if 3 * period >= size:
+            points = list(range(lo, hi + 1))
+        else:
+            middle = start + (size // 2 // period) * period
+            points = sorted(
+                {
+                    *range(lo, start + period),
+                    *range(middle, middle + period),
+                    *range(hi - period + 1, hi + 1),
+                }
+            )
+        return points if len(points) <= BALANCED_POINTS else None
+
+    def settling(self, name: str, lo: int, hi: int) -> tuple[int, int]:
+        """Return where what a call moves settles over ``name`` in ``[lo, hi]`` and its period there (``balanced_at``).
+
+        Past ``hi`` where the words cannot be read at some value: every value
+        is then its own.
+        """
         match, *_ = self.recording.occurrences(Entry(self.region))
         others = {k: v for k, v in self.values.items() if k != name}
         series: list[list[int]] = []
@@ -1072,11 +1093,7 @@ class Derivation:
                         if v.name in bound or v.derive is not None
                     }
                 except (ValueError, TypeError):
-                    return (
-                        None
-                        if hi - lo + 1 > BALANCED_POINTS
-                        else list(range(lo, hi + 1))
-                    )
+                    return hi + 1, 1  # no settling read: every value
                 row = [words[k] for k in sorted(words)]
                 for b in array.op.buffers:
                     if not b.streamed or not b.lane_handles:
@@ -1099,20 +1116,7 @@ class Derivation:
                 found.append((int(differ[-1]) + 1 if len(differ) else 0, p))
             s, p = min(found, key=lambda sp: sp[0] + 3 * sp[1])
             settled, period = max(settled, s), math.lcm(period, p)
-        start = lo + settled
-        size = hi - start + 1
-        if 3 * period >= size:
-            points = list(range(lo, hi + 1))
-        else:
-            middle = start + (size // 2 // period) * period
-            points = sorted(
-                {
-                    *range(lo, start + period),
-                    *range(middle, middle + period),
-                    *range(hi - period + 1, hi + 1),
-                }
-            )
-        return points if len(points) <= BALANCED_POINTS else None
+        return lo + settled, period
 
     def _read_trips(
         self, module: ir.Module, cores: Sequence[Scope], words: Mapping[str, int]
@@ -2738,47 +2742,180 @@ def _priced(
     return priced
 
 
+# Each region's least depths over the values its image serves, by what decides
+# them (``least_depths``): composed anew for each build, they are the analysis at
+# every balance point.
+_LEASTS: dict[Hashable, dict[Edge, int]] = {}
+
+
 def least_depths(
     region: Region, recording: Recording, device: Device
 ) -> dict[Edge, int]:
     """Return each of ``region``'s edges' least depth over every value of ``recording`` it is built for: one image serves every call.
 
-    The analysis at each per-call value's top admitted value, then, one value
-    its steps read at a time, at each of its balance points
-    (``Derivation.balanced_at``) the others at their tops; each edge at the
-    most any asks.
+    The analysis at every point of the grid of the balance points
+    (``Derivation.balanced_at``) of the values the steps of one dataflow read
+    (joined by edges, shared cores or a host stream several read), the
+    others at their tops; each edge at the most any asks. Then, a value alone (the
+    others at their tops), on each class ``r + kL`` of its period past where
+    it settles (``Derivation.settling``): an edge's least is read at the
+    class's first two values and at its middle and last ones, and where those
+    are not one polynomial of degree two in ``k``, or it peaks between them,
+    at every value of the class. Kept a process by what decides it
+    (``_LEASTS``).
 
     Raises:
         NotImplementedError: What the analysis does not model at one of
-            them, or a value's balance points past ``BALANCED_POINTS``.
+            them, or more than ``BALANCED_POINTS`` analyses to take.
         ValueError: A per-call value no limit of the recording bounds
             (``Derivation``).
     """
+    matches = recording.occurrences(Entry(region))
+    key = None
+    if matches:
+        ops = [recording.steps[s].op for s in matches[0]]
+        bound = [b for b in recording.bindings if any(b.op is op for op in ops)]
+        key = (
+            repr(region),
+            tuple(op.design_key() for op in ops),
+            tuple(sorted((b.member.name, repr(b.expression)) for b in bound)),
+            tuple(
+                (name, recording.value_range(name))
+                for name in sorted({b.expression.value.name for b in bound})
+            ),
+            device.resolve().name,
+        )
+        if key in _LEASTS:
+            return dict(_LEASTS[key])
     derivation = Derivation(region, recording, device)
-    least = dict(derivation.analysis().min_depth)
-    read = {
-        b.expression.value.name
-        for b in recording.bindings
-        if any(b.op is recording.steps[s].op for s in derivation.match)
+    tops = dict(derivation.values)
+    seen: dict[tuple, dict[Edge, int]] = {}
+    # The steps one dataflow joins (edges, shared cores, one host stream read
+    # by several), whose values may interact; apart, they do not.
+    readers: dict[str, set[int]] = {}
+    for inflow in region.inflows:
+        readers.setdefault(inflow.buffer, set()).add(inflow.consumer)
+    parts = [{k} for k in range(len(derivation.match))]
+    for group in [
+        *({e.producer, e.consumer} for e in region.edges),
+        *(set(g) for g in region.workers),
+        *readers.values(),
+    ]:
+        joined = set(group).union(*(p for p in parts if p & group))
+        parts = [p for p in parts if not p & group] + [joined]
+    reads = {
+        frozenset(steps): {
+            b.expression.value.name
+            for b in recording.bindings
+            for k in steps
+            if b.op is recording.steps[derivation.match[k]].op
+        }
+        for steps in parts
     }
-    for name in sorted(read):
-        admitted = recording.value_range(name)
-        if admitted is None:
-            continue
-        points = derivation.balanced_at(name, *admitted)
-        if points is None:
-            raise NotImplementedError(
-                f"holding {region}'s least depths over {name} in "
-                f"{list(admitted)} takes more than {BALANCED_POINTS} analyses"
-            )
-        for at in points:
-            if at == derivation.values.get(name):
+    least: dict[Edge, int] = {}
+    axes = []
+    for names in reads.values():
+        grid = []
+        for name in sorted(names):
+            admitted = recording.value_range(name)
+            if admitted is None:
                 continue
-            values = {**derivation.values, name: at}
-            at_point = Derivation(region, recording, device, values).analysis()
-            for edge, depth in at_point.min_depth.items():
+            points = derivation.balanced_at(name, *admitted)
+            if points is None:
+                raise NotImplementedError(
+                    f"holding {region}'s least depths over {name} in "
+                    f"{list(admitted)} takes more than {BALANCED_POINTS} analyses"
+                )
+            grid.append((name, *admitted, points))
+        if math.prod(len(points) for *_, points in grid) > BALANCED_POINTS:
+            raise NotImplementedError(
+                f"holding {region}'s least depths over the grid of "
+                f"{[name for name, *_ in grid]}' balance points takes more than "
+                f"{BALANCED_POINTS} analyses"
+            )
+        for at in itertools.product(*(points for *_, points in grid)):
+            values = {**tops, **{name: v for (name, *_), v in zip(grid, at)}}
+            for edge, depth in _least_at(
+                region, recording, device, values, seen
+            ).items():
                 least[edge] = max(least.get(edge, 0), depth)
+        axes += grid
+    for name, lo, hi, _ in axes:
+        first, period = derivation.settling(name, lo, hi)
+        size = hi - first + 1
+        if 3 * period >= size:
+            continue  # every value was a balance point
+        middle = first + (size // 2 // period) * period
+        last = hi - period + 1
+        for r in range(period):
+            ks = [0, 1, (middle - first) // period, (last - first) // period]
+            samples = [
+                _least_at(
+                    region,
+                    recording,
+                    device,
+                    {**tops, name: first + r + k * period},
+                    seen,
+                )
+                for k in ks
+            ]
+            if not any(
+                _between(ks, [read.get(edge, 0) for read in samples])
+                for edge in set().union(*samples)
+            ):
+                continue
+            every = range(first + r, hi + 1, period)
+            if len(every) > BALANCED_POINTS:
+                raise NotImplementedError(
+                    f"{region}'s least depths over {name} peak between its "
+                    f"balance points on the class {first + r} + k * {period}; "
+                    f"reading every value of it takes more than "
+                    f"{BALANCED_POINTS} analyses"
+                )
+            for v in every:
+                values = {**tops, name: v}
+                for edge, depth in _least_at(
+                    region, recording, device, values, seen
+                ).items():
+                    least[edge] = max(least.get(edge, 0), depth)
+    if key is not None:
+        _LEASTS[key] = dict(least)
     return least
+
+
+def _least_at(
+    region: Region,
+    recording: Recording,
+    device: Device,
+    values: Mapping[str, int],
+    seen: dict[tuple, dict[Edge, int]],
+) -> dict[Edge, int]:
+    """Return ``region``'s least depths at ``values``, each analysis once a call of ``least_depths`` (``seen``)."""
+    point = tuple(sorted(values.items()))
+    if point not in seen:
+        seen[point] = Derivation(region, recording, device, values).analysis().min_depth
+    return seen[point]
+
+
+def _between(ks: Sequence[int], depths: Sequence[int]) -> bool:
+    """Whether a least read at ``ks`` (0, 1, a middle, a last) is no quadratic through them, or one peaking between, past the reads.
+
+    Its second differences in ``k`` are those of the counts its class's
+    words give (``Derivation.settling``), of degree two at most.
+    """
+    k0, k1, km, kz = ks
+    d0, d1, dm, dz = (Fraction(d) for d in depths)
+    # Newton's form through (0, d0), (1, d1), (kz, dz).
+    b = d1 - d0
+    a = ((dz - d0) / kz - b) / (kz - 1)
+    if a * km * (km - 1) + b * km + d0 != dm:
+        return True
+    if a >= 0:
+        return False
+    vertex = Fraction(1, 2) - b / (2 * a)
+    return 0 < vertex < kz and max(
+        a * k * (k - 1) + b * k + d0 for k in (math.floor(vertex), math.ceil(vertex))
+    ) > max(d0, d1, dm, dz)
 
 
 def analyze(

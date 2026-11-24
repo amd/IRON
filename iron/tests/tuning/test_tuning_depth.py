@@ -19,7 +19,7 @@ from iron.common.declare.composition import Edge, Entry, Hold, Refinement, Regio
 from iron.common.design import OperatorDesign
 from iron.common.graph.fusion import composed
 from iron.common.graph.record import Recording
-from iron.common.graph.sdf import analyze
+from iron.common.graph.sdf import BALANCED_POINTS, _between, analyze, least_depths
 from iron.common.image.compose import fused_configuration
 from iron.common.image.step import EdgeKind, FusionKind, HandOff
 from iron.operators import ElementwiseAdd, ElementwiseMul, RMSNorm
@@ -489,6 +489,60 @@ def test_a_region_reading_a_value_bound_nowhere_is_refused_at_fit(device):
     assert not result.ok
     assert result.stage == "analysis"
     assert "no limit of the recording bounds it" in (result.why or "")
+
+
+class _TwoChains(iron.Graph):
+    """Two ``add -> mul`` chains, each over the first of its own per-call value's elements."""
+
+    def body(self, a, b, c, d, *, n: Scratchpad[np.int32], m: Scratchpad[np.int32]):
+        h = ElementwiseAdd.step(
+            a[:n], b[:n], size=1024, tile_size=128, num_aie_columns=1
+        )
+        x = ElementwiseMul.step(h, c[:n], size=1024, tile_size=128, num_aie_columns=1)
+        g = ElementwiseAdd.step(
+            c[:m], d[:m], size=1024, tile_size=128, num_aie_columns=1
+        )
+        y = ElementwiseMul.step(g, d[:m], size=1024, tile_size=128, num_aie_columns=1)
+        return x, y
+
+
+def test_values_of_dataflows_apart_are_held_apart_and_of_one_on_their_grid(device):
+    """Two chains each reading its own value are held at each value's balance points alone; sharing a core, on the grid of theirs.
+
+    Each value settles at period 128 over ``[0, 1024]``, 384 balance points:
+    apart they take 384 analyses each, their grid more than
+    ``BALANCED_POINTS``, so the chains on one core wait.
+    """
+    recording = _TwoChains().record(a=(1024,), b=(1024,), c=(1024,), d=(1024,))
+    parts = tuple(member(s.op) for s in recording.steps)
+    edges = (Edge(0, "y", 1, "a"), Edge(2, "y", 3, "a"))
+    apart = least_depths(Region(parts, edges), recording, device)
+    assert apart == dict.fromkeys(edges, 1)
+    with pytest.raises(NotImplementedError, match="over the grid of") as raised:
+        least_depths(Region(parts, edges, workers=((1, 2),)), recording, device)
+    assert f"more than {BALANCED_POINTS} analyses" in str(raised.value)
+
+
+@pytest.mark.parametrize(
+    ("ks", "depths", "between"),
+    [
+        ((0, 1, 4, 8), (1, 2, 5, 9), False),
+        ((0, 1, 4, 8), (0, 1, 16, 64), False),
+        ((0, 1, 4, 8), (4, 11, 20, 4), False),
+        ((0, 1, 4, 8), (1, 1, 1, 2), True),
+        ((0, 1, 3, 8), (4, 11, 19, 4), True),
+    ],
+    ids=["linear", "convex", "peak-sampled", "step", "peak-between"],
+)
+def test_a_class_s_least_is_read_whole_where_its_samples_are_no_quadratic_or_peak_between(
+    ks, depths, between
+):
+    """A class's least read at its first two, middle and last values: a quadratic through them, peaking at most at one of them, holds; otherwise every value is read.
+
+    Hand-built reads: no operator pair's least varies along a class of its
+    balance points.
+    """
+    assert _between(ks, depths) is between
 
 
 def test_a_chosen_depth_names_its_own_edge_in_what_fit_places(device):
