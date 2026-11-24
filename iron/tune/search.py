@@ -3624,7 +3624,8 @@ def _bds_past(
     producer and a cascade's ends are on-chip. Steps sharing a worker run a
     consumer's lane on the producer core its first element pairs it with
     (``Staging.pairs``), else on a core of its own; a step spliced into its
-    producer's cores on each of them.
+    producer's cores on each of them. A lane paired with lanes on several
+    cores runs with all of them, on one.
 
     On a core several steps share, the ends summed, each end whose fifo's
     other end is the host or a memtile link takes a channel, as does a
@@ -3713,8 +3714,10 @@ def _bds_past(
                 ]
                 if writing and reading:
                     joined.append((writing[0], reading[0]))
+        # A reader paired with several writers runs with all of them: one core.
         for writer, reader in joined:
-            core[id(reader)] = core[id(writer)]
+            was, now = core[id(reader)], core[id(writer)]
+            core = {w: now if k == was else k for w, k in core.items()}
     made_on_cores = {
         h.object_fifo
         for ws in workers

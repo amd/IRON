@@ -397,6 +397,17 @@ def test_three_outputs_past_a_core_s_two_channels_hold_one_call_at_the_least(
     assert refused in (verdict.why or "")
 
 
+def test_a_consumer_of_two_producers_on_one_worker_counts_all_three_on_its_core(
+    device,
+):
+    """An add reading a SiLU and a ReLU, the three on one worker, runs on one core: its ends are counted there, past its channels, and sharing them waits."""
+    recording, region = toys.kept_outputs_on_one_core("kept_fan_in", 24576, True)
+    profile = Profile()
+    profile.add_entry(Entry(root=region))
+    with pytest.raises(NotImplementedError, match=r"2 \(ElementwiseAdd\)'s core"):
+        fit(profile, [Timed(recording)], device)
+
+
 @pytest.mark.supported_devices("npu2")
 def test_a_residual_add_spliced_into_a_gemm_s_core_takes_turns_and_is_bit_identical(
     device,
