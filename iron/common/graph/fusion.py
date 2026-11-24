@@ -21,7 +21,6 @@ from ..declare.composition import (
     Region,
     RuntimePlan,
     Schedule,
-    Switch,
 )
 from ..declare.operand import Slicing
 from ..declare.profile import Profile
@@ -552,11 +551,6 @@ def composed(
     for entry in profile.entries():
         root = entry.root
         if isinstance(root, Configuration):
-            if root.switch is Switch.OVERLAPPED:
-                raise NotImplementedError(
-                    f"building {entry} is not built yet: a configuration with "
-                    f"a switch overlapped with compute"
-                )
             for match in recording.occurrences(entry):
                 for s, m in zip(match, narrowed(root, match, recording).steps()):
                     for name, value in (m.tunables or {}).items():

@@ -45,6 +45,7 @@ from aie.passmanager import PassManager
 from aie.utils import bfp
 from aie.utils.compile.jit.compilabledesign import compile_context
 
+from ..declare.composition import Switch
 from ..declare.operand import Operand, Slicing, in_place, lane_streams
 from ..design import (
     BuiltArray,
@@ -1350,18 +1351,23 @@ class Composition:
         self.steps = steps
         used = {name for name, _ in steps}
         self.designs = {name: design for name, design in named.items() if name in used}
-        # A full ELF expands its loads, configuring the array at every call,
-        # where it runs more than one design: one design is configured by the
-        # first dispatch alone, as the firmware skips an unexpanded load of
-        # the PDI it has loaded, unless the build is traced or asks to
-        # reconfigure.
-        self.expands = not full_elf.reload and (
+        # A full ELF configures the array at every call where it runs more
+        # than one design: one design is configured by the first dispatch
+        # alone, as the firmware skips an unexpanded load of the PDI it has
+        # loaded, unless the build is traced or asks to reconfigure. Its loads
+        # expand into writes, or stream as control packets (OVERLAPPED).
+        reconfigures = (
             len(self.designs) + len(self.fusions) > 1
             or seq.traced
             or full_elf.reconfigure
         )
-        # aiecc tears a configuration down only where its loads are expanded.
-        self.teardown = full_elf.teardown and self.expands
+        self.streams = reconfigures and full_elf.switch is Switch.OVERLAPPED
+        self.expands = reconfigures and full_elf.switch not in (
+            Switch.RELOAD,
+            Switch.OVERLAPPED,
+        )
+        # aiecc tears a configuration down only where its loads expand or stream.
+        self.teardown = full_elf.teardown and (self.expands or self.streams)
         self.layout = seq.layout
         self.buffer_sizes = seq.buffer_sizes
         inside = set(range(len(seq.steps))) - set(place)
@@ -1480,6 +1486,7 @@ class Composition:
             *([self.commands] if self.commands else []),
             *([self.packing.annealed] if self.packing.annealed else []),
             *(["expands"] if self.expands else []),
+            *(["streams"] if self.streams else []),
             *(["teardown"] if self.teardown else []),
         )
         h.update(repr(state).encode())
@@ -1835,7 +1842,10 @@ class Composition:
             [*configurations.values(), main],
             entry=entries[0],
             expand_load_pdis=self.expands or None,
-            reconfig_teardown=self.teardown or None,
+            # aiecc tears down control-packet loads unless told not to.
+            reconfig_teardown=self.teardown if self.streams else self.teardown or None,
+            # Asked only where streamed: aie.iron before 9dd3b4a1 lacks the option.
+            **({"load_pdi_to_ctrl_pkt": True} if self.streams else {}),
         ).resolve_program()
         # aiecc places the rest with its default placer; these route only so.
         # The placer takes a whole module, so they are placed apart, in one of

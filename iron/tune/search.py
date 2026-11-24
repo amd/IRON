@@ -1722,12 +1722,18 @@ def _chosen(calls: Sequence[Timed], profile: Profile, device: Device) -> Iterato
                 for name, values in (
                     ("teardown", (None, True, False)),
                     # A teardown keeps what the configuration before leaves:
-                    # changed cores; else a firmware reload.
+                    # changed cores; else a firmware reload. Control packets
+                    # load only a full ELF's configurations.
                     (
                         "switch",
                         (
                             None,
                             Switch.CHANGED_CORES if root.teardown else Switch.RELOAD,
+                            *(
+                                (Switch.OVERLAPPED,)
+                                if device.can_dispatch_full_elf
+                                else ()
+                            ),
                         ),
                     ),
                     (
@@ -2676,19 +2682,30 @@ def fit(
             return Fit(False, "counts", f"{single.name} as its schedule builds it: {e}")
         # Packaged as built: its configurations torn down and entered alike.
         try:
-            _, torn, reloaded = packaged(single, profile)
+            elf, torn, switch = packaged(single, profile)
         except NotImplementedError as e:
             waiting.append(str(e))
         except ValueError as e:
             return Fit(False, "analysis", str(e))
         else:
-            if torn and reloaded:
+            if torn and switch is Switch.RELOAD:
                 return Fit(
                     False,
                     "analysis",
                     "a configuration entered by a firmware reload beside one torn "
                     "down after use: the reload resets the array the teardown "
                     "would undo",
+                )
+            if switch is Switch.OVERLAPPED and (
+                elf is False or not device.can_dispatch_full_elf
+            ):
+                return Fit(
+                    False,
+                    "analysis",
+                    f"a configuration entered as control packets, which load a "
+                    f"full ELF's configurations, on "
+                    f"{'an xclbin per step' if elf is False else device.resolve()}, "
+                    f"which loads none",
                 )
         # Its states laid out as built: each region composed below walks them
         # so, under its own runtime plan.
@@ -4428,10 +4445,6 @@ def _configuration_fit(
     unbuilt = [
         f"building a configuration with {what} is not built yet"
         for what, kept in (
-            (
-                "a switch overlapped with compute",
-                configuration.switch is Switch.OVERLAPPED,
-            ),
             (
                 "buffers resident on chip and regions among its parts",
                 configuration.resident

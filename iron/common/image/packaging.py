@@ -17,6 +17,7 @@ from collections.abc import Sequence
 
 import aie.utils as aie_utils
 
+from ..declare.composition import Switch
 from .step import Fusion
 
 # The command processor's state table: each word a command reads takes an entry.
@@ -42,9 +43,10 @@ class Plan:
     # A full ELF undoes each configuration once its steps are done, in place
     # of resetting the array before the next (aiecc's --reconfig-teardown).
     teardown: bool = False
-    # A full ELF's configurations each loaded by the firmware as a PDI, in
-    # place of the writes an expanded load issues (``Switch.RELOAD``).
-    reload: bool = False
+    # How a full ELF enters each configuration: None (or CHANGED_CORES, which
+    # its teardown builds) expands each load into writes, RELOAD leaves each
+    # PDI to the firmware, OVERLAPPED streams it as control packets.
+    switch: Switch | None = None
 
     def idle(self, steps, values) -> frozenset[int]:
         """Return the commands a call with ``values`` leaves without work.
@@ -111,7 +113,7 @@ def plan(
     step_words: list[frozenset[str]] | None = None,
     fusions: Sequence[Fusion] = (),
     teardown: bool = False,
-    reload: bool = False,
+    switch: Switch | None = None,
 ) -> Plan:
     """Derive the packaging for ``recording`` on ``dev``, refusing a shipped image.
 
@@ -120,9 +122,11 @@ def plan(
     never starts within the span of one of ``fusions``: its members are one call.
     ``teardown`` undoes each configuration of a full ELF once its steps are done,
     rather than resetting the array before the next; refused for an xclbin per step,
-    as is a step reading a buffer kept on chip (``Operator.resident``). ``reload``
-    loads each of a full ELF's configurations by the firmware, as a PDI; refused
-    beside a teardown, which undoes configurations the firmware would reset.
+    as is a step reading a buffer kept on chip (``Operator.resident``). ``switch``
+    is how a full ELF enters each configuration (``Plan.switch``): a firmware
+    reload is refused beside a teardown, which undoes configurations the
+    firmware would reset, and control packets for an xclbin per step, which
+    loads none.
     """
     shipped = [op for op in recording.operators if op.external is not None]
     if shipped:
@@ -162,14 +166,24 @@ def plan(
             f"chip across a full ELF's configurations, which an xclbin per step "
             f"does not build yet"
         )
-    if teardown and reload:
+    if teardown and switch is Switch.RELOAD:
         raise ValueError(
             f"{recording.name}: a firmware reload resets the array before each "
             f"configuration, which teardown=True undoes instead; choose one"
         )
-    if reload and full_elf:
+    if switch is Switch.OVERLAPPED and not full_elf:
+        raise ValueError(
+            f"{recording.name}: control packets load a full ELF's configurations; "
+            f"an xclbin per step loads none"
+        )
+    if switch is Switch.RELOAD and full_elf:
         reasons.append(
-            "reload=True: each configuration loaded by the firmware as a PDI"
+            "switch=RELOAD: each configuration loaded by the firmware as a PDI"
+        )
+    if switch is Switch.OVERLAPPED:
+        reasons.append(
+            "switch=OVERLAPPED: each configuration streamed as control packets "
+            "by a DMA, beside compute"
         )
     if teardown:
         reasons.append(
@@ -230,4 +244,4 @@ def plan(
                 f"a host step runs between commands: one starts at steps "
                 f"{sorted(hosted)}"
             )
-    return Plan(full_elf, reasons, values, tuple(commands), teardown, reload)
+    return Plan(full_elf, reasons, values, tuple(commands), teardown, switch)

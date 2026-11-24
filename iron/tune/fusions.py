@@ -46,6 +46,7 @@ from aie.iron.device import Device
 from aie.utils.compile.jit.operator import Unresolvable
 
 from iron.common.declare import Operator, Profile
+from iron.common.declare.composition import Switch
 from iron.common.declare.operand import DescriptorRefused, PastMemtile
 from iron.common.declare.profile import Version
 from iron.common.design import BuiltArray, OperatorDesign, configuration
@@ -1024,8 +1025,7 @@ class Applied:
         full_elf: One full ELF, else an xclbin per step; None for the
             device's default (``packaged``).
         teardown: Whether a full ELF undoes each configuration once done.
-        reload: Whether a full ELF's configurations are each loaded by the
-            firmware, as a PDI (``Switch.RELOAD``).
+        switch: How a full ELF enters each configuration (``Plan.switch``).
         commands_in_flight: The commands its version's schedule keeps in
             flight from the host (``CarriedLoop``).
     """
@@ -1035,7 +1035,7 @@ class Applied:
     packing: Packing
     full_elf: bool | None = None
     teardown: bool = False
-    reload: bool = False
+    switch: Switch | None = None
     commands_in_flight: int = 1
 
     @classmethod
@@ -1092,7 +1092,7 @@ class Applied:
             self.packing,
             self.full_elf,
             self.teardown,
-            self.reload,
+            self.switch,
             self.commands_in_flight,
         )
 
@@ -1107,7 +1107,7 @@ class Applied:
             step_words=_step_words(self.recording),
             fusions=self.fused,
             teardown=self.teardown,
-            reload=self.reload,
+            switch=self.switch,
         )
         out = CompiledGraph(
             self.recording, chosen, fusions=self.fused, packing=self.packing

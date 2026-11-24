@@ -401,10 +401,10 @@ def test_a_reload_switch_loads_each_configuration_by_the_firmware(device):
         )
         with aie_utils.set_current_device(device):
             applied, fused, packing = apply_profile(recording, profile, device)
-            _, _, reload = packaged(applied, profile)
+            _, _, entered = packaged(applied, profile)
             image = unbuilt_image(
                 applied,
-                Plan(full_elf=True, reasons=[], values=[], reload=reload),
+                Plan(full_elf=True, reasons=[], values=[], switch=entered),
                 fusions=fused,
                 packing=packing,
             )
@@ -434,9 +434,9 @@ def test_changed_cores_untorn_down_is_refused(device):
 
 @_FULL_ELF
 def test_changed_cores_are_offered_where_torn_down_and_a_reload_where_not(device):
-    """``candidates`` offers a torn-down configuration its changed cores, and one not torn down a firmware reload.
+    """``candidates`` offers a torn-down configuration its changed cores, and one not torn down a firmware reload; either, control packets.
 
-    Each the switch its teardown builds.
+    Each the switch its teardown builds; control packets load torn down or not.
     """
     configuration, recording = _alternating_configuration(device)
     calls = [Timed(recording)]
@@ -452,14 +452,15 @@ def test_changed_cores_are_offered_where_torn_down_and_a_reload_where_not(device
                     switches.append(edit.value)
         except NotImplementedError:
             pass  # raised after every edit: the kinds it does not generate yet
-        assert switches == [offered]
-        assert fit(
-            ConfigureEntries(
-                tuple(profile.entries()), "switch", offered, frozenset()
-            ).apply(profile),
-            calls,
-            device,
-        ).ok
+        assert switches == [offered, Switch.OVERLAPPED]
+        for switch in switches:
+            assert fit(
+                ConfigureEntries(
+                    tuple(profile.entries()), "switch", switch, frozenset()
+                ).apply(profile),
+                calls,
+                device,
+            ).ok
 
 
 def _two_adds(
@@ -497,7 +498,7 @@ def test_changed_cores_compose_their_image_torn_down(device):
     assert fit(profile, [Timed(recording)], device).ok
     with aie_utils.set_current_device(device):
         applied, fused, packing = apply_profile(recording, profile, device)
-        full_elf, teardown, reload = packaged(applied, profile)
+        full_elf, teardown, entered = packaged(applied, profile)
         image = unbuilt_image(
             applied,
             Plan(
@@ -505,13 +506,13 @@ def test_changed_cores_compose_their_image_torn_down(device):
                 reasons=[],
                 values=[],
                 teardown=teardown,
-                reload=reload,
+                switch=entered,
             ),
             fusions=fused,
             packing=packing,
         )
         text = Composition(image).text()
-    assert (full_elf, teardown, reload) == (None, True, False)
+    assert (full_elf, teardown, entered) == (None, True, Switch.CHANGED_CORES)
     assert "iron.reconfig_teardown = true" in text
     assert "iron.expand_load_pdis = true" in text
     assert len(re.findall(r"aiex\.configure @", text)) == 2
@@ -522,6 +523,96 @@ def test_changed_cores_compose_their_image_torn_down(device):
 def test_changed_cores_are_bit_identical_to_a_reload(device):
     """Two configurations entered by their changed cores, torn down, are bit-identical to each reloaded whole."""
     recording, profile = _two_adds(Switch.CHANGED_CORES, True)
+    _, base = _two_adds(Switch.RELOAD, None)
+    result = check(profile, base, [Timed(recording)], device, Refinement.EXACT)
+    assert result.ok, result.why
+
+
+@_FULL_ELF
+@pytest.mark.parametrize("teardown", [None, True], ids=["kept", "torn_down"])
+def test_an_overlapped_switch_streams_each_configuration_as_control_packets(
+    teardown, device
+):
+    """Two configurations entered as control packets compose one image whose loads stream, not expand, torn down only where asked.
+
+    aiecc tears control-packet loads down unless told not to, so an image not
+    torn down says so.
+    """
+    recording, profile = _two_adds(Switch.OVERLAPPED, teardown)
+    assert fit(profile, [Timed(recording)], device).ok
+    with aie_utils.set_current_device(device):
+        applied, fused, packing = apply_profile(recording, profile, device)
+        _, torn, entered = packaged(applied, profile)
+        image = unbuilt_image(
+            applied,
+            Plan(
+                full_elf=True,
+                reasons=[],
+                values=[],
+                teardown=torn,
+                switch=entered,
+            ),
+            fusions=fused,
+            packing=packing,
+        )
+        composition = Composition(image)
+        text = composition.text()
+    assert composition.streams and not composition.expands
+    assert "iron.load_pdi_to_ctrl_pkt = true" in text
+    assert "iron.expand_load_pdis" not in text
+    assert f"iron.reconfig_teardown = {'true' if teardown else 'false'}" in text
+
+
+@pytest.mark.parametrize("packaging", [None, "xclbin"])
+def test_an_overlapped_switch_without_a_full_elf_is_refused(packaging, device):
+    """Control packets load a full ELF's configurations: refused before any build where none is built (npu1, or an xclbin per step)."""
+    recording, profile = _two_adds(Switch.OVERLAPPED, None)
+    profile.add_schedule(Schedule(version=recording.version, packaging=packaging))
+    result = fit(profile, [Timed(recording)], device)
+    if device.can_dispatch_full_elf and packaging is None:
+        assert result.ok, result.why
+        return
+    assert not result.ok and result.stage == "analysis"
+    assert "which loads none" in (result.why or "")
+
+
+_LOCK_AHEAD_OF_ITS_TILE = pytest.mark.xfail(
+    strict=True,
+    reason="mlir-aie: aie-materialize-runtime-sequences clones a run's lock ahead "
+    "of the tile the control overlay's import declares in the caller (operand #0 "
+    "does not dominate this use)",
+)
+
+
+@_FULL_ELF
+@_LOCK_AHEAD_OF_ITS_TILE
+def test_an_overlapped_switch_compiles(device):
+    """Two configurations entered as control packets compile into one full ELF, without a device."""
+    recording, profile = _two_adds(Switch.OVERLAPPED, None)
+    with aie_utils.set_current_device(device):
+        applied, fused, packing = apply_profile(recording, profile, device)
+        _, torn, entered = packaged(applied, profile)
+        image = unbuilt_image(
+            applied,
+            Plan(
+                full_elf=True,
+                reasons=[],
+                values=[],
+                teardown=torn,
+                switch=entered,
+            ),
+            fusions=fused,
+            packing=packing,
+        )
+        image.compile()
+
+
+@_FULL_ELF
+@_LOCK_AHEAD_OF_ITS_TILE
+@pytest.mark.supported_devices("npu2")
+def test_an_overlapped_switch_is_bit_identical_to_a_reload(device):
+    """Two configurations entered as control packets are bit-identical to each reloaded whole."""
+    recording, profile = _two_adds(Switch.OVERLAPPED, None)
     _, base = _two_adds(Switch.RELOAD, None)
     result = check(profile, base, [Timed(recording)], device, Refinement.EXACT)
     assert result.ok, result.why

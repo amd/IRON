@@ -663,12 +663,12 @@ class Graph:
         for boxes, design, design_profile in designs:
             fused: tuple[Fusion, ...] = ()
             packing = Packing()
-            elf, torn, reload = full_elf, teardown, False
+            elf, torn, switch = full_elf, teardown, None
             if not check and design_profile is not None:
                 design, fused, packing = apply_profile(
                     design.ordered(design_profile), design_profile, require_device()
                 )
-                chosen_elf, chosen_teardown, reload = packaged(design, design_profile)
+                chosen_elf, chosen_teardown, switch = packaged(design, design_profile)
                 elf = chosen_elf if elf is None else elf
                 torn = torn or chosen_teardown
             chosen = plan(
@@ -679,7 +679,7 @@ class Graph:
                 step_words=_step_words(design),
                 fusions=fused,
                 teardown=torn,
-                reload=reload,
+                switch=switch,
             )
             planned.append((boxes, design, chosen, fused, packing))
         return planned
@@ -961,25 +961,28 @@ def apply_profile(
     return recording, fused, configured(recording, profile, fused, packing, dev)
 
 
-def packaged(recording: Recording, profile: Profile) -> tuple[bool | None, bool, bool]:
-    """Return the packaging ``profile`` chooses for ``recording``: a full ELF or not, teardown, and a firmware reload.
+def packaged(
+    recording: Recording, profile: Profile
+) -> tuple[bool | None, bool, Switch | None]:
+    """Return the packaging ``profile`` chooses for ``recording``: a full ELF or not, teardown, and how each configuration is entered.
 
     A full ELF where its version's schedule packages one, an xclbin per step
     where it packages that, and None where it chooses neither; teardown
-    where a configuration entry it runs is torn down after use; a reload
-    where one is entered by a full reload (``Switch.RELOAD``), each
-    configuration's PDI loaded by the firmware. One entered by its changed
-    cores (``Switch.CHANGED_CORES``) is its teardown's: each configuration a
-    teardown precedes keeps the core programs it shares with the one before
-    (mlir-aie writes it ``after`` that one).
+    where a configuration entry it runs is torn down after use; the switch
+    its configuration entries name (``Plan.switch``), or None. A full reload
+    (``Switch.RELOAD``) leaves each configuration's PDI to the firmware, and
+    an overlapped one (``Switch.OVERLAPPED``) streams it as control packets.
+    One entered by its changed cores (``Switch.CHANGED_CORES``) is its
+    teardown's: each configuration a teardown precedes keeps the core
+    programs it shares with the one before (mlir-aie writes it ``after``
+    that one).
 
     Raises:
         ValueError: Its version's schedules choose both packagings, or a
             configuration is entered by its changed cores and not torn down.
         NotImplementedError: Its configurations differ on teardown, or on
             how a call enters them: aiecc tears down, and loads, every
-            configuration of an image alike, or one is entered other than
-            by a reload.
+            configuration of an image alike.
     """
     profile = profile.for_part(attached_part())
     chosen = {
@@ -1022,7 +1025,7 @@ def packaged(recording: Recording, profile: Profile) -> tuple[bool | None, bool,
     return (
         None if not chosen else chosen == {"full_elf"},
         teardown == {True},
-        switches == {Switch.RELOAD},
+        next(iter(switches), None),
     )
 
 
@@ -1049,7 +1052,7 @@ def unbuilt_image(
             shared_words=shared,
             packing=packing,
             teardown=plan.teardown,
-            reload=plan.reload,
+            switch=plan.switch,
         )
         if plan.full_elf
         else PerStep(check)
