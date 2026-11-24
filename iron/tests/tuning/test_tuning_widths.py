@@ -26,14 +26,15 @@ from iron.common.image.compose import SHIM_SHORT, fits
 from iron.common.image.step import Edge, EdgeKind, Fusion, FusionKind
 from iron.operators.elementwise_mul import ElementwiseMul
 from iron.operators.gemv import GEMV
+from iron.operators.rms_norm import RMSNorm
 from iron.operators.silu import SiLU
 from iron.tests.support import toys_dataflow as toys
-from iron.tests.support import toys_schedule
+from iron.tests.support import toys_edges, toys_schedule
 from iron.tests.support.fusable import gemv_silu_mul_recording
 from iron.tests.support.toys_edges import member
 from iron.tune.autotune import Timed
 from iron.tune.fusions import Applied
-from iron.tune.search import PLACEMENTS, candidates, check, fit, search
+from iron.tune.search import PLACEMENTS, AddEntry, candidates, check, fit, search
 
 _SIZE = 2048  # divides evenly into 64-element tiles at 1, 2, 4 or 8 columns
 
@@ -83,6 +84,29 @@ def test_per_member_width_counts_round_trip_and_are_proposed(tmp_path, device):
         entry in edit.apply(start).entries()
         for edit in candidates([Timed(recording)], start, device)
     )
+
+
+def test_a_width_a_member_does_not_resolve_at_is_not_proposed(device):
+    """``add -> RMSNorm -> mul``, the norm one 256-element row: no width past one divides it, so no region proposes the norm there.
+
+    ``fit``'s counts refuse a member its width does not resolve, and no edit
+    of the region's edges changes a width.
+    """
+    recording, _ = toys_edges.chain()
+    norm = recording.steps[1].op
+    with set_current_device(device), pytest.raises(ValueError, match="do not divide"):
+        norm._with_tunables(num_aie_columns=2).resolved(device)
+    edits = []
+    with pytest.raises(NotImplementedError, match="does not generate yet"):
+        edits.extend(candidates([Timed(recording)], Profile(), device))
+    widths = {
+        m.tunables["num_aie_columns"]
+        for edit in edits
+        if isinstance(edit, AddEntry) and isinstance(edit.entry.root, Region)
+        for m in edit.entry.root.steps()
+        if m.cls is RMSNorm and "num_aie_columns" in (m.tunables or {})
+    }
+    assert widths <= {1}
 
 
 @pytest.mark.supported_devices("npu1", "npu2")

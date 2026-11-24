@@ -493,9 +493,10 @@ def candidates(
     builds it is ``fit``'s to say, not this. Each member names its step's shape
     and nothing else (``Profile.dims`` of it, tunables None), so a region
     edit composes with an edit of the same steps' tunables. Each region
-    follows at every other column count its members' domains share, every
-    member at it, whatever its call gave (a region's widths override those, as a
-    fusion's tunables do). Then each buffer's readers, as many as the array
+    follows at every other column count its members' domains share and each
+    member's operator resolves at (as ``fit``'s counts hold it), every member at
+    it, whatever its call gave (a region's widths override those, as a fusion's
+    tunables do). Then each buffer's readers, as many as the array
     has cores and independent of one another, as a region run at once where
     a legal order gathers them and they are not consecutive already. Then
     each fold IRON admits (``fold_candidates``),
@@ -689,7 +690,17 @@ def candidates(
                 unpinned = step.op.replace(pinned=frozenset()).resolved(device)
                 domains = unpinned._domains(device)
                 recorded.append(vars(step.op.resolved(device)).get("num_aie_columns"))
-            columns.append(set(domains.get("num_aie_columns", ())))
+            # A width its operator refuses at this shape (its lines do not
+            # divide), as ``fit``'s counts do, is no region's.
+            widths = set()
+            for width in domains.get("num_aie_columns", ()):
+                try:
+                    with set_current_device(device):
+                        step.op._with_tunables(num_aie_columns=width).resolved(device)
+                except ValueError:  # unresolvable or incompatible here
+                    continue
+                widths.add(width)
+            columns.append(widths)
         for lo in range(len(steps)):
             for hi in range(lo + 1, min(lo + cores, len(steps))):
                 if recording.crosses_host(lo, hi):
