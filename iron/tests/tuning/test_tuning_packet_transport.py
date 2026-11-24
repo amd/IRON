@@ -5,10 +5,17 @@
 
 from __future__ import annotations
 
+import dataclasses
+import re
+
 import pytest
+from aie.iron import Program
 
 from iron.common.declare.composition import Entry, Member, Refinement, Region
 from iron.common.declare.profile import Profile
+from iron.common.design import OperatorDesign
+from iron.common.graph.fusion import composed
+from iron.common.image.compose import fused_configuration
 from iron.common.image.step import Edge, EdgeKind
 from iron.tests.support import toys_schedule
 from iron.tune.autotune import Timed
@@ -74,3 +81,43 @@ def test_the_window_past_the_shim_does_not_hang(device):
     profile.add_entry(Entry(root=region))
     result = fit(profile, [Timed(recording)], device)
     assert result.ok, result.why
+
+
+@pytest.mark.parametrize(
+    "device", [pytest.param("npu2", id="device_npu2")], indirect=True
+)
+def test_a_fill_on_a_shared_shim_channel_is_awaited_before_its_descriptor_is_freed(
+    device,
+):
+    """Each host fill riding a packet flow that the sequence frees is awaited first: no drain's progress proves it done, its route having several sources.
+
+    A fill an operator's own sequence issues unmanaged (GEMV's A) is never
+    freed, so its descriptors are never reused.
+    """
+    region, recording = _packet_window(device)
+    profile = Profile()
+    profile.add_entry(Entry(root=region))
+    _, (fusion,) = composed(recording, profile)
+    designs = [OperatorDesign(recording.steps[s].op.resolved()) for s in fusion.steps]
+    configured, _ = fused_configuration(
+        "window", dataclasses.replace(fusion, packets=True), designs
+    )
+    module = Program.compose([configured], entry=configured.runtimes[0])
+    text = str(module.resolve_program())
+    packeted = re.findall(
+        r"aie\.objectfifo @(\w+)\(%logical_shim\w*, [^\n]*"
+        r"transport = #aie\.transport<dma, packet",
+        text,
+    )
+    tasks = {
+        name: task
+        for task, name in re.findall(
+            r"(%\w+) = aiex\.dma_configure_task_for @(\w+) ", text
+        )
+    }
+    freed = set(re.findall(r"aiex\.dma_free_task\((%\w+)\)", text))
+    awaited = set(re.findall(r"aiex\.dma_await_task\((%\w+)\)", text))
+    checked = [name for name in packeted if tasks.get(name) in freed]
+    assert checked
+    for name in checked:
+        assert tasks[name] in awaited, name

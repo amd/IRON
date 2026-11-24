@@ -316,7 +316,10 @@ class OperatorRuntime(Runtime):
                 queue.pop(0).await_()
             common = dict(wait=True, managed=False)
         elif managed:
-            waited = wait or (verb == "fill" and self.await_fills)
+            # No drain's progress proves a packet flow's fill done (its route
+            # has several sources), so it is awaited before its descriptor
+            # is freed for reuse.
+            waited = wait or (verb == "fill" and (self.await_fills or operand.packeted))
             common = dict(wait=waited, group=group)
         else:
             if group is not None:
