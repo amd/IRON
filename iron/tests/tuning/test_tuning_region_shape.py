@@ -23,6 +23,7 @@ from iron.common.declare.composition import (
 )
 from iron.common.declare.profile import Profile
 from iron.common.elementwise import FinishStep
+from iron.common.graph.fusion import composed
 from iron.common.graph.record import HostStep, Recording
 from iron.common.image.link import FullELF
 from iron.common.image.sequence import Image
@@ -305,6 +306,25 @@ def test_nested_regions_choosing_different_runtime_plans_are_refused(device):
     verdict = fit(profile, [Timed(recording)], device)
     assert not verdict.ok and verdict.stage == "analysis"
     assert "one plan" in (verdict.why or "")
+
+
+@pytest.mark.supported_devices("npu1", "npu2")
+def test_dependent_nested_regions_run_with_a_wait_are_bit_identical(device):
+    """Two windows nested in one region, the second reading the first's output through host memory: bit-identical to apart.
+
+    One fusion of the four steps, the second window's first step waiting on
+    the first window's last.
+    """
+    a, b, c, d = toys.crossed_pairs()
+    recording = toys.dependent_windows_recording("dependent_nested", a, b, c, d)
+    first = Region((member(a), member(b)), (Edge(0, "y", 1, "x"),))
+    second = Region((member(c), member(d)), (Edge(0, "y", 1, "x"),))
+    profile = Profile()
+    profile.add_entry(Entry(Region((first, second))))
+    _, (fusion,) = composed(recording.ordered(profile), profile)
+    assert fusion.steps == (0, 1, 2, 3) and fusion.waits == ((1, 2),)
+    result = check(profile, Profile(), [Timed(recording)], device, Refinement.EXACT)
+    assert result.ok, result.why
 
 
 @pytest.mark.supported_devices("npu1", "npu2")

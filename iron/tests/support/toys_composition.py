@@ -698,6 +698,12 @@ def crossed_pairs_recording(name: str, a, b, c, d) -> Recording:
     return Recording.of_steps(name, steps, ["x0", "x1"], ["o_c", "o_d"])
 
 
+def dependent_windows_recording(name: str, a, b, c, d) -> Recording:
+    """Return ``a -> b`` then ``c -> d``, ``c`` reading ``b``'s output: two windows, the second depending on the first through memory."""
+    steps = sequences.steps((a, "x", "s"), (b, "s", "t"), (c, "t", "r"), (d, "r", "o"))
+    return Recording.of_steps(name, steps, ["x"], ["o"])
+
+
 def shared_read_recording(name: str, M: int = 64) -> Recording:
     """Return a SiLU of the input read by a Tanh and a ReLU: a step two later steps read, which a schedule may run again for each."""
     silu = SiLU(size=M, tile_size=32)

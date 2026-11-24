@@ -575,10 +575,11 @@ def candidates(
         NotImplementedError: After every edit it yields: the kinds of edit
             it does not generate yet.
     """
-    proposed: list[Entry] = []
-    holds: list[tuple[Entry, int, Hold]] = []
-    deepened: list[tuple[Entry, int, int]] = []
-    planned: list[tuple[Entry | Version, str, object]] = []
+    # What it yielded, each by its repr: an entry's member dims are a dict.
+    proposed: set[str] = set()
+    holds: set[str] = set()
+    deepened: set[str] = set()
+    planned: set[str] = set()
     cores = device.cols * len(device.core_rows)
     queue = get_target_model(device.resolve()).get_dma_task_queue_depth()
     # Read once a region is analysed: it asks the NPU for its power mode.
@@ -599,11 +600,11 @@ def candidates(
             wired, fed = root.wiring()
             for index in range(len(wired)):
                 for place in Hold:
-                    if (entry, index, place) in holds:
+                    if repr((entry, index, place)) in holds:
                         continue
                     if root.held(index, place) == root:
                         continue
-                    holds.append((entry, index, place))
+                    holds.add(repr((entry, index, place)))
                     yield HoldEdge(entry, index, place, touches)
             plan = root.runtime or RuntimePlan()
             for name, values in (
@@ -614,9 +615,12 @@ def candidates(
                 ("chained", (False, True)),
             ):
                 for value in values:
-                    if value == vars(plan)[name] or (entry, name, value) in planned:
+                    if (
+                        value == vars(plan)[name]
+                        or repr((entry, name, value)) in planned
+                    ):
                         continue
-                    planned.append((entry, name, value))
+                    planned.add(repr((entry, name, value)))
                     yield PlanRegion(entry, name, value, touches)
             if not looked:
                 ceiling, looked = Ceiling.stored(device.name), True
@@ -646,9 +650,9 @@ def candidates(
                 except (NotImplementedError, KeyError):
                     pass  # no knee yet: the doublings alone
                 for depth in sorted(set(depths)):
-                    if depth == edge.depth or (entry, index, depth) in deepened:
+                    if depth == edge.depth or repr((entry, index, depth)) in deepened:
                         continue
-                    deepened.append((entry, index, depth))
+                    deepened.add(repr((entry, index, depth)))
                     yield DepthEdge(entry, index, depth, touches)
             # Each inflow but its buffer's first, its reader's end as deep.
             for index, (inflow, c) in enumerate(fed):
@@ -664,9 +668,9 @@ def candidates(
                     pass  # no knee yet: the doublings alone
                 for depth in sorted(set(depths)):
                     key = (entry, -1 - index, depth)
-                    if depth == inflow.depth or key in deepened:
+                    if depth == inflow.depth or repr(key) in deepened:
                         continue
-                    deepened.append(key)
+                    deepened.add(repr(key))
                     yield DepthInflow(entry, index, depth, touches)
         steps = recording.steps
         _, writers = recording.users()
@@ -810,12 +814,12 @@ def candidates(
                                 ),
                             )
                         )
-                        if part not in proposed:
-                            proposed.append(part)
+                        if repr(part) not in proposed:
+                            proposed.add(repr(part))
                             yield AddEntry(part, frozenset(gathered))
-                if entry in proposed:
+                if repr(entry) in proposed:
                     continue
-                proposed.append(entry)
+                proposed.add(repr(entry))
                 touches = frozenset(range(lo, hi + 1))
                 yield AddEntry(entry, touches)
                 for width in sorted(set.intersection(*columns[lo : hi + 1])):
@@ -832,8 +836,8 @@ def candidates(
                             entry.root.edges,
                         )
                     )
-                    if widened not in proposed:
-                        proposed.append(widened)
+                    if repr(widened) not in proposed:
+                        proposed.add(repr(widened))
                         yield AddEntry(widened, touches)
         # Each buffer's readers independent of one another, run at once.
         readers, _ = recording.users()
@@ -852,8 +856,8 @@ def candidates(
             ):
                 continue
             entry = Entry(Region(tuple(members[s] for s in together)))
-            if entry not in proposed:
-                proposed.append(entry)
+            if repr(entry) not in proposed:
+                proposed.add(repr(entry))
                 yield AddEntry(entry, frozenset(together))
         with set_current_device(device):
             folds = fold_candidates(recording)
@@ -869,8 +873,8 @@ def candidates(
                     workers=(tuple(range(len(fold.steps))),),
                 )
             )
-            if entry not in proposed:
-                proposed.append(entry)
+            if repr(entry) not in proposed:
+                proposed.add(repr(entry))
                 yield AddEntry(entry, frozenset(fold.steps))
         shapes: dict[int, list[int]] = {}
         for i, m in enumerate(members):
@@ -884,8 +888,8 @@ def candidates(
                 entry = Entry(
                     Region((dataclasses.replace(members[first], tunables=setting),))
                 )
-                if entry not in proposed:
-                    proposed.append(entry)
+                if repr(entry) not in proposed:
+                    proposed.add(repr(entry))
                     moved = [n for n, v in setting.items() if vars(recorded)[n] != v]
                     yield AddEntry(
                         entry,
@@ -1028,8 +1032,8 @@ def candidates(
             offers.append((predicted[0] - predicted[1], configuration, touches))
         for _, configuration, touches in sorted(offers, key=lambda o: -o[0]):
             entry = Entry(configuration)
-            if entry not in proposed:
-                proposed.append(entry)
+            if repr(entry) not in proposed:
+                proposed.add(repr(entry))
                 yield AddEntry(entry, touches)
         # ---------------------------------------------------------- region shape
         # Independent regions run at once, each a region nested in one
@@ -1096,8 +1100,8 @@ def candidates(
                     )
                 )
             )
-            if entry not in proposed:
-                proposed.append(entry)
+            if repr(entry) not in proposed:
+                proposed.add(repr(entry))
                 yield AddEntry(entry, touches)
         # Fission (#18): each shape's step split in halves run at once, along
         # a dimension every buffer it sizes leads with past its batches, every
@@ -1146,8 +1150,8 @@ def candidates(
                         )
                     )
                 )
-                if entry not in proposed:
-                    proposed.append(entry)
+                if repr(entry) not in proposed:
+                    proposed.add(repr(entry))
                     yield AddEntry(
                         entry,
                         frozenset(i for i, m in enumerate(members) if m == members[s]),
@@ -1267,8 +1271,8 @@ def candidates(
                         ),
                     )
                 )
-                if entry not in proposed:
-                    proposed.append(entry)
+                if repr(entry) not in proposed:
+                    proposed.add(repr(entry))
                     yield AddEntry(entry, frozenset(at))
     varied = {n for v in profile.variants() for n in v.values}
     split: set[tuple[Version, tuple[str, ...], tuple[int, ...]]] = set()
@@ -1427,9 +1431,12 @@ def candidates(
             ),
         ):
             for value in values:
-                if value == vars(schedule)[name] or (version, name, value) in planned:
+                if (
+                    value == vars(schedule)[name]
+                    or repr((version, name, value)) in planned
+                ):
                     continue
-                planned.append((version, name, value))
+                planned.add(repr((version, name, value)))
                 yield ScheduleVersion(
                     version, name, value, frozenset(range(len(timed.recording.steps)))
                 )
@@ -1467,8 +1474,8 @@ def candidates(
             ):
                 continue
             value = tuple(sorted((*schedule.recompute, s)))
-            if (version, "recompute", value) not in planned:
-                planned.append((version, "recompute", value))
+            if repr((version, "recompute", value)) not in planned:
+                planned.add(repr((version, "recompute", value)))
                 yield ScheduleVersion(version, "recompute", value, every)
         parts = recording.parts(profile)
         if len(parts) < 2:
@@ -1491,8 +1498,8 @@ def candidates(
                 ):
                     continue
                 value = (*schedule.order, (b, a))
-                if (version, "order", value) not in planned:
-                    planned.append((version, "order", value))
+                if repr((version, "order", value)) not in planned:
+                    planned.add(repr((version, "order", value)))
                     yield ScheduleVersion(version, "order", value, every)
     yield from _chosen(calls, profile, device)
     raise NotImplementedError(
