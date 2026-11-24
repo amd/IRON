@@ -74,6 +74,7 @@ from .cli import WATCHDOG_HEADROOM, watchdog_s
 from .costmodel import CostModel
 from .ddr import Ceiling
 from .fusions import (
+    MEMTILE_PAST,
     Applied,
     Compared,
     NotBitIdentical,
@@ -3337,6 +3338,10 @@ def fit(
                     continue
             if len(refusals) < len(tried):
                 continue
+            # More memtile ends than channels: no placer places it.
+            past = [r for r in refusals if MEMTILE_PAST in r]
+            if past:
+                return Fit(False, "counts", past[0])
             untried = [s for s in placements if s not in BUILT_PLACERS]
             if untried:
                 waiting.append(

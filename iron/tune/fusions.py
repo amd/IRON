@@ -41,6 +41,7 @@ from typing import Any, Protocol, TypeVar
 
 import numpy as np
 from aie import ir
+from aie.dialects.aie import WireBundle, get_target_model
 from aie.iron import Program
 from aie.iron.device import Device
 
@@ -395,6 +396,73 @@ def _composed_module(
     return Program.compose([configured], entry=configured.runtimes[0]).resolve_program()
 
 
+# A composition's refusal where its memtile fifo ends outnumber the device's
+# memtile DMA channels: no placement takes it.
+MEMTILE_PAST = "memtile DMA channels, past the"
+
+
+def memtile_shortfall(module: ir.Module, dev: Device) -> str | None:
+    """Return why ``module``'s fifos need more memtile DMA channels than ``dev`` has, a bound no placement passes; None where they fit.
+
+    A fifo's reading end on a memtile takes one of its input channels, and
+    its writing end on one an output channel; but a fifo between memtiles
+    that no link names, whose ends may share memory (a linked fifo shares
+    none, as the objectfifo lowering holds).
+    """
+    model = get_target_model(dev.resolve())
+    memtiles = [
+        (c, r)
+        for c in range(model.columns())
+        for r in range(model.rows())
+        if model.is_mem_tile(c, r)
+    ]
+    channels = [
+        sum(count(c, r, WireBundle.DMA) for c, r in memtiles)
+        for count in (
+            model.get_num_dest_switchbox_connections,
+            model.get_num_source_switchbox_connections,
+        )
+    ]
+    fifos, linked = [], set()
+    stack = [module.operation]
+    while stack:
+        operation = stack.pop()
+        if operation.name == "aie.objectfifo":
+            fifos.append(operation)
+        elif operation.name == "aie.objectfifo.link":
+            linked |= {
+                ir.FlatSymbolRefAttr(name).value
+                for side in ("fifoIns", "fifoOuts")
+                for name in ir.ArrayAttr(operation.attributes[side])
+            }
+        stack += [
+            inner.operation
+            for region in operation.regions
+            for block in region.blocks
+            for inner in block.operations
+        ]
+    ends = [0, 0]
+    for fifo in fifos:
+        writer, *readers = [v.owner.opview.is_mem_tile() for v in fifo.operands]
+        if writer and all(readers):
+            name = ir.StringAttr(fifo.attributes["sym_name"]).value
+            if name not in linked:
+                continue
+        ends[0] += sum(readers)
+        ends[1] += writer
+    for (side, end), (n, have) in zip(
+        (("input", "reading"), ("output", "writing")),
+        zip(ends, channels, strict=True),
+        strict=True,
+    ):
+        if n > have:
+            return (
+                f"its fifos' {n} {end} ends on memtiles take {n} {side} "
+                f"{MEMTILE_PAST} device's {have} on its {len(memtiles)} memtiles"
+            )
+    return None
+
+
 def design_cores(op: Operator) -> int:
     """Return the cores ``op``'s design places."""
     return len(re.findall(r"aie\.core\(", str(OperatorDesign(op).module())))
@@ -572,6 +640,9 @@ def _fit_record(
         raise
     except (ValueError, RuntimeError, ir.MLIRError) as e:
         return str(e)
+    short = memtile_shortfall(module, ops[0].dev)
+    if short is not None:
+        return short
     text = str(module)
     key = hashlib.sha256(
         repr(

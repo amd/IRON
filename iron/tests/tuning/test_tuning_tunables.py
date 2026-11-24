@@ -191,6 +191,27 @@ def test_a_k_split_reads_its_windows_as_views_within_the_gemv_s_tolerance():
     assert verdict, verdict.detail
 
 
+def test_a_deep_cache_s_p_v_past_a_core_fits_as_its_k_split_on_npu1():
+    """Decode's P.V over a 32704-key cache, a GEMV whose rows no npu1 core holds, is refused alone and declares its K splits: seven windows fit, two do not."""
+    _, _, pv = decode_attention_ops(32704, 64, 32)
+    recording = Recording.of_steps(
+        "deep_pv", sequences.steps((pv, "P", "V", "O")), ["P", "V"], ["O"]
+    )
+    device = DEVICES["npu1"]()
+    with aie_utils.set_current_device(device):
+        with pytest.raises(ValueError, match="past its 65536"):
+            pv.resolved(device)
+        assert {"k_split_2", "k_split_7"} <= set(pv.equivalents())
+        fitted = {}
+        for name in ("k_split_2", "k_split_7"):
+            profile = Profile()
+            profile.add_substitution(Substitution(member(pv), name))
+            fitted[name] = fit(profile, [Timed(recording)], device)
+    assert fitted["k_split_7"].ok, fitted["k_split_7"].why
+    assert not fitted["k_split_2"].ok
+    assert "past its 65536" in (fitted["k_split_2"].why or "")
+
+
 def test_each_lane_walk_of_an_8192_wide_window_fits_a_descriptor():
     """A K split's 8192-wide window of 32768-wide rows: each lane's walk fits one shim descriptor, its run split as a bounded lane's is."""
     held = GEMV(M=256, K=32768)

@@ -9,6 +9,7 @@ import logging
 
 import numpy as np
 import pytest
+from aie.utils import set_current_device
 from ml_dtypes import bfloat16
 
 import iron
@@ -538,8 +539,22 @@ def test_decode_graph_is_no_worse_than_the_fused_mha_it_replaces(device):
     assert result.ok, result.why
 
 
-@pytest.mark.parametrize("device", _GEMM_COMPOSED, indirect=True)
-@pytest.mark.supported_devices("npu1", "npu2")
+def test_the_prefill_graph_composed_is_past_npu1_s_memtiles():
+    """On npu1 the prefill graph reads 25 fifo ends on memtiles, past its four's 24 input channels: fit refuses it at counts."""
+    device = DEVICES["npu1"]()
+    mha = toys.prefill_attention_operator(PREFILL_SEQ, KV_LEN, HEAD_DIM)
+    with set_current_device(device):
+        graph_recording, region = toys.prefill_attention_graph(mha, scores=np.float32)
+        profile = Profile()
+        profile.add_entry(Entry(root=region))
+        result = fit(profile, [Timed(graph_recording)], device)
+    assert not result.ok
+    assert result.stage == "counts"
+    assert "memtile DMA channels, past the" in (result.why or "")
+
+
+# npu1's memtiles hold no placement of it (above).
+@pytest.mark.supported_devices("npu2")
 def test_prefill_graph_is_no_worse_than_the_fused_mha_it_replaces(device):
     """Held to the fused ``MHA`` operator it replaces, over its own Q, K and V, scores matched to its own float32 setting, the graph is no worse."""
     mha = toys.prefill_attention_operator(PREFILL_SEQ, KV_LEN, HEAD_DIM)

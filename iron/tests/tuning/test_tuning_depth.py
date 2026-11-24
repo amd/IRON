@@ -5,6 +5,7 @@
 
 import itertools
 import multiprocessing
+import re
 
 import numpy as np
 import pytest
@@ -476,7 +477,11 @@ def test_a_chosen_depth_names_its_own_edge_in_what_fit_places(device):
             depths={(0, "y", 1, "x"): 2},
             least={(0, "y", 2, "b"): 4},
         )
-    assert "[2 : i32, 2 : i32, 4 : i32]" in str(module)
+    # The memtile's end, chosen, then the skip's, at its least.
+    assert re.search(
+        r"\{%logical_mem\w*, %logical_core\w*\}, \[\d+ : i32, 2 : i32, 4 : i32\]",
+        str(module),
+    )
 
 
 @pytest.mark.supported_devices("npu1", "npu2")
