@@ -78,8 +78,7 @@ def test_an_embedding_lookup_held_in_ddr_into_its_add_is_bit_identical(device):
     Its rows drain on pinned shim channels, no fifo a core could read, so
     the staged form waits; held in DDR the add reads them a phase later.
     Gather writes its feed shims' buffer descriptors by control packets,
-    which the configuration it shares does not see: built so, it timed out
-    on npu2, so fit waits on it.
+    which the configuration it shares does not reserve, so fit waits on it.
     """
     recording = embedded()
     staged = pair(recording, "y", "a", EdgeKind.STAGED)

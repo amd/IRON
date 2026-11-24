@@ -2551,8 +2551,7 @@ def fit(
         for index, entry in enumerate(profile.entries()):
             region = entry.root
             turns: tuple[tuple[int, int], ...] = ()
-            # Measured: Gather -> ElementwiseAdd held in DDR passed every stage
-            # here and timed out on npu2.
+            # Its control packets write descriptors the others' tasks may hold.
             programs = [m.cls.__name__ for m in region.steps() if m.cls.programs_shims]
             if programs and len(region.steps()) > 1:
                 matched.add(index)
@@ -4561,31 +4560,33 @@ def _no_worse(
     with set_current_device(device):
         before, after = Applied.of(old, base, device), Applied.of(call, profile, device)
         olds, news = before.fingerprint(device), after.fingerprint(device)
-    # A substitution, a step split or one run again builds other steps,
-    # none paired one to one: every one is changed then.
+    # Steps are the applied recordings', as the fingerprints index them. A
+    # substitution, a step split or one run again builds other steps, none
+    # paired one to one: every one is changed then.
+    applied = after.recording
     if old.recording is recording and len(olds[0]) == len(news[0]):
         changed = {
             i for i, (a, b) in enumerate(zip(olds[0], news[0], strict=True)) if a != b
         } | {i for f in set(olds[1]) ^ set(news[1]) for i in f.steps}
     else:
-        changed = set(range(len(recording.steps)))
-    readers, _ = recording.users()
+        changed = set(range(len(applied.steps)))
+    readers, _ = applied.users()
     reached = set(changed)
     frontier = list(changed)
     while frontier:
-        for root in recording.steps[frontier.pop()].roots()[1]:
+        for root in applied.steps[frontier.pop()].roots()[1]:
             for j in readers.get(root, []):
                 if j >= 0 and j not in reached:
                     reached.add(j)
                     frontier.append(j)
-    selecting = sorted(j for j in reached if recording.steps[j].op.selects)
+    selecting = sorted(j for j in reached if applied.steps[j].op.selects)
     # Each buffer a selecting step reads, by root: held bit-identical, as
     # every output then is.
     watched = {
         slot.ref().root
         for j in selecting
         for b, slot in zip(
-            recording.steps[j].op.buffers, recording.steps[j].slots, strict=True
+            applied.steps[j].op.buffers, applied.steps[j].slots, strict=True
         )
         if b.fills
     }
@@ -4620,13 +4621,15 @@ def _no_worse(
             for point in at:
                 where = f" at {dict(point[1])}" if point[1] else ""
                 got = []
-                for graph, side, values in zip(graphs, (old, call), point, strict=True):
+                for graph, side, built, values in zip(
+                    graphs, (old, call), (before, after), point, strict=True
+                ):
                     graph(*(tensors[h.name] for h in side.recording.inputs), **values)
                     read = {
                         h.name: np.array(graph.read(h)[h.valid_index(values)])
                         for h in side.recording.returned
                     }
-                    for step in side.recording.steps:
+                    for step in built.recording.steps:
                         for slot in step.slots:
                             if slot.ref().root in watched and slot.ref().nbytes is None:
                                 read.setdefault(
@@ -4647,7 +4650,7 @@ def _no_worse(
                         return (
                             f"{recording.name}: the change reaches step "
                             f"{selecting[0]} "
-                            f"({type(recording.steps[selecting[0]].op).__name__}), "
+                            f"({type(applied.steps[selecting[0]].op).__name__}), "
                             f"which selects, so only an exact change is taken "
                             f"there; on draw {draw}{where} {', '.join(differ)} differ"
                         )
@@ -5048,8 +5051,11 @@ def search(
     one holds gives way to it, as a tunable an earlier one sets does): one
     the profile so far does not fit with (``fit``), or that builds what it
     builds, is passed over; a take is
-    checked against ``start`` by its refinement (``check``) and measured
-    against the profile so far, and kept where it still gains. The next
+    checked by its refinement (``check``), one held ``NO_WORSE`` against
+    ``start`` and one held ``EXACT`` against the latest ``NO_WORSE`` take
+    (``start`` before one), and measured against the profile so far, and
+    kept where it still gains; one whose check is not built yet is passed
+    over. The next
     round's ``candidates`` reach what composes on a take (a hold of an edge
     of a region it adds); an edit an earlier round priced is not priced
     again. The search ends at a round that keeps nothing, or at
@@ -5072,6 +5078,9 @@ def search(
         )
     begun = time.perf_counter()
     incumbent = start
+    # What exact takes match bit for bit: start, until a NO_WORSE take moves
+    # the outputs off it.
+    moved = start
     tried: set[str] = set()
     while budget_s is None or time.perf_counter() - begun < budget_s:
         base = incumbent
@@ -5162,9 +5171,14 @@ def search(
                 )
             if same:
                 continue  # an earlier take decides what it names
-            checked = check(edited, start, calls, device, edit.refinement)
+            held = moved if edit.refinement is Refinement.EXACT else start
+            try:
+                checked = check(edited, held, calls, device, edit.refinement)
+            except NotImplementedError as e:
+                logger.info("search: %s waits on its check: %s", edit, e)
+                continue
             if not checked.ok:
-                logger.info("search: %s is not bit-identical: %s", edit, checked.why)
+                logger.info("search: %s fails its check: %s", edit, checked.why)
                 continue
             ratio = measure(
                 edited,
@@ -5178,6 +5192,8 @@ def search(
             if ratio >= GAINS:
                 continue
             incumbent = edited
+            if edit.refinement is not Refinement.EXACT:
+                moved = edited
         if incumbent is base:
             break
     return incumbent

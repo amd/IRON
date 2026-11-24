@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import logging
+
 import numpy as np
 import pytest
 from ml_dtypes import bfloat16
@@ -344,6 +346,27 @@ def test_a_later_shape_s_graph_is_proposed_beside_an_earlier_substitution(device
 
 # npu1's waits on host 203.
 @pytest.mark.supported_devices("npu2")
+def test_the_graph_composed_is_no_worse_than_the_graph_alone(device):
+    """With both sides running the fused MHA as its graph, a region over the graph's steps is held no worse than the graph alone, step for step."""
+    mha = toys.decode_attention_operator(KV_LEN, HEAD_DIM, ROWS)
+    calls = [Timed(toys.decode_attention_operator_recording("decode_paired", mha))]
+    substitution = Substitution(member(mha), "graph")
+    composed = next(
+        edit
+        for edit in _proposed(calls, Profile(), device)
+        if isinstance(edit, Substitute)
+        and edit.substitution == substitution
+        and edit.entries
+    )
+    alone = Profile()
+    alone.add_substitution(substitution)
+    with_entries = composed.apply(Profile())
+    result = check(with_entries, alone, calls, device, Refinement.NO_WORSE)
+    assert result.ok, result.why
+
+
+# npu1's waits on host 203.
+@pytest.mark.supported_devices("npu2")
 def test_the_fused_mha_run_as_its_composed_graph_is_no_worse(device):
     """Decode's fused ``MHA`` run as its graph composed, the region ``candidates`` proposes first, is no worse than the MHA itself."""
     _, recording, _ = _fused_attention("decode")
@@ -555,6 +578,29 @@ def test_a_bf16_mul_then_add_hand_off_is_refused_against_the_fused_axpy(device):
     )
     assert not result.ok
     assert "out is worse" in (result.why or "")
+
+
+@pytest.mark.extensive
+# npu1's waits on host 203.
+@pytest.mark.supported_devices("npu2")
+def test_exact_takes_beside_the_mha_run_as_its_graph_hold_to_the_profile_so_far(
+    device, caplog
+):
+    """Exact takes after the fused MHA is run as its graph are checked against the profile so far, which no longer matches ``start`` bit for bit."""
+    mha = toys.prefill_attention_operator(PREFILL_SEQ, KV_LEN, HEAD_DIM)
+    calls = [Timed(toys.prefill_attention_operator_recording("prefill_takes", mha))]
+    start = Profile()
+    with caplog.at_level(logging.INFO, logger="iron.tune.search"):
+        tuned = search(calls, start, device)
+    taken = [
+        record.args[0]
+        for record in caplog.records
+        if record.msg.startswith("search: %s fails its check")
+    ]
+    assert not [edit for edit in taken if edit.refinement is Refinement.EXACT]
+    assert Substitution(member(mha), "graph") in tuned.substitutions()
+    result = check(tuned, start, calls, device, Refinement.NO_WORSE)
+    assert result.ok, result.why
 
 
 @pytest.mark.extensive

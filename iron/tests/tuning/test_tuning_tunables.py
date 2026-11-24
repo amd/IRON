@@ -134,11 +134,11 @@ def test_a_small_m_may_resolve_to_gemv_or_gemm(device):
 
 @pytest.mark.supported_devices("npu1", "npu2")
 def test_a_gemv_run_as_gemm_is_held_to_its_reference(device):
-    """Decode attention's P.V, a GEMV over one matrix, run as GEMM fits and is held no worse against the GEMV's reference.
+    """Decode attention's P.V, a GEMV over one matrix, run as GEMM fits and is refused as worse against the GEMV's reference.
 
-    GEMM sums in float32 in another order, so where the GEMV's own sums
-    already round as its reference does, GEMM's may not: ``check`` takes it
-    or refuses it as worse, as it does a no-worse tunable's move.
+    The GEMV's float32 sums round to its bf16 output as its reference's do,
+    so its error is its rounding alone; GEMM sums in float32 in another
+    order, and where that rounds an output the other way it is worse.
     """
     _, _, gemv = decode_attention_ops()
     recording = Recording.of_step(gemv)
@@ -147,7 +147,8 @@ def test_a_gemv_run_as_gemm_is_held_to_its_reference(device):
     calls = [Timed(recording)]
     assert fit(profile, calls, device).ok
     result = check(profile, Profile(), calls, device, refinement=Refinement.NO_WORSE)
-    assert result.ok or "worse" in (result.why or ""), result.why
+    assert not result.ok
+    assert "worse" in (result.why or "")
 
 
 def test_a_gemv_past_a_core_is_proposed_as_its_k_split_alone():
