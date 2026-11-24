@@ -19,7 +19,8 @@ from aie.dialects.aie import WireBundle, get_target_model
 
 from iron.common.declare import Profile
 from iron.common.declare.composition import Entry, Refinement, Region
-from iron.common.design import OperatorDesign
+from iron.common.declare.operand import Staging
+from iron.common.design import BuiltArray, OperatorDesign
 from iron.common.graph.fusion import composed
 from iron.common.graph.sdf import analyze
 from iron.common.image.compose import fits, fused_configuration, transported
@@ -449,6 +450,25 @@ def test_a_restage_held_in_l1_of_an_output_kept_too_waits(device):
     profile.add_entry(Entry(region))
     with pytest.raises(NotImplementedError, match="read elsewhere too"):
         fit(profile, [Timed(recording)], device)
+
+
+def test_a_ratio_pool_takes_a_descriptor_for_each_end_in_and_out_a_round(device):
+    """Two lanes restaged into three through one memtile pool: five descriptors a round.
+
+    One for each of the two ends joined in and each of the three sent out,
+    not one plus the larger side.
+    """
+    recording, _ = ratio_two_into_three_rows()
+    source, sink = (step.op.resolved(device) for step in recording.steps)
+    (made,) = [
+        b for b in BuiltArray(OperatorDesign(source)).op.buffers if b.name == "y"
+    ]
+    (taken,) = [b for b in BuiltArray(OperatorDesign(sink)).op.buffers if b.name == "x"]
+    staging = Staging(made, taken)
+    ((ins, _, outs, _),) = staging.groups
+    assert (len(ins), len(outs)) == (2, 3)
+    assert staging.descriptors([1]) == 5
+    assert staging.descriptors([4]) == 20
 
 
 def test_a_restage_past_a_core_is_refused_though_an_earlier_one_waits(device):

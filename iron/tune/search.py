@@ -2919,19 +2919,7 @@ def fit(
                         ),
                         (
                             "buffer descriptors",
-                            max(
-                                pool
-                                * (
-                                    1
-                                    + max(
-                                        min(len(ins), staging.fan_in),
-                                        min(len(outs), staging.fan_out),
-                                    )
-                                )
-                                for pool, (ins, _, outs, _) in zip(
-                                    pools, staging.groups, strict=True
-                                )
-                            ),
+                            staging.descriptors(pools),
                             held_in[EdgeKind.STAGED][2],
                         ),
                         ("rounds", max(pools), locks),
