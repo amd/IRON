@@ -3296,6 +3296,13 @@ def _held_past(
     ``depth`` the analysis needs. Each pool's round takes a lock count, and
     a buffer descriptor for each end it joins in and each it sends out.
 
+    A join nested in levels (``Staging.joined``: more ends than a memtile
+    takes, or read out by a walk) holds a pool at each level, each level a
+    link on a memtile of its own placement. Counted per placed level, the
+    outermost holds the most, a whole round a slot: a lower bound however
+    placed. Where the placer puts two levels on one memtile, its buffer
+    allocation, in fit's placer stage (``places``), counts their sum.
+
     Args:
         derivation: The region's derivation.
         edge: The edge.
