@@ -1580,10 +1580,11 @@ def _through_memory_bounded_recording(
     """Return ``producer``, ``write``, ``read`` and ``consumer`` wired as ``_through_memory_combo`` does, the producer's input bound per call.
 
     Bound to ``n`` rows of the producer's tile, which carry through the
-    copies to the consumer, reading a row a tile: every edge moves whole
-    tiles each call.
+    copies to the consumer, reading each row in whole tiles its columns
+    divide its size by: every edge moves whole tiles each call.
     """
     row = producer.tile_size
+    tile = math.gcd(row, consumer.size // consumer.num_aie_columns)
 
     class _ThroughMemory(iron.Graph):
         def body(self, src, *, n: Scratchpad[np.int32]):
@@ -1599,7 +1600,7 @@ def _through_memory_bounded_recording(
                 post,
                 size=consumer.size,
                 num_aie_columns=consumer.num_aie_columns,
-                tile_size=row,
+                tile_size=tile,
             )
 
     recording = _ThroughMemory().record(src=(producer.size,))
