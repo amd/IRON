@@ -2317,6 +2317,46 @@ def fit(
                     f"coding the weight step {i} reads but not step {plain[0]}'s "
                     f"splits it",
                 )
+        # A command outlasting the driver's watchdog is refused before its
+        # schedule builds it, a recording as long as its calls.
+        for schedule in profile.schedules():
+            if schedule.version != recording.version or schedule.calls_per_command <= 1:
+                continue
+            limit = watchdog_s()
+            unknown = "the driver's watchdog is not readable" if limit is None else None
+            total_us = 0.0
+            if unknown is None:
+                try:
+                    cache = Cache.here()
+                except (OSError, subprocess.CalledProcessError, RuntimeError):
+                    unknown = "xrt-smi reports no platform to key cached times"
+            for i, step in enumerate(recording.steps if unknown is None else ()):
+                with set_current_device(device):
+                    measured = cache.get(cache.key(step.op, dict(timed.values)))
+                if measured is None:
+                    unknown = f"step {i} has no cached standalone time"
+                    break
+                total_us += measured.t_step_us
+            if unknown is not None:
+                logger.info(
+                    "fit: %s's %d calls a command are not held to the watchdog: %s",
+                    recording.name,
+                    schedule.calls_per_command,
+                    unknown,
+                )
+            elif (
+                limit is not None
+                and limit
+                < WATCHDOG_HEADROOM * schedule.calls_per_command * total_us / 1e6
+            ):
+                return Fit(
+                    False,
+                    "counts",
+                    f"its {schedule.calls_per_command} calls a command take "
+                    f"about {schedule.calls_per_command * total_us / 1e6:.2f} "
+                    f"s; the driver's watchdog ({limit:g} s) allows "
+                    f"1/{WATCHDOG_HEADROOM:g} of it",
+                )
         # The rest is fitted as built: its version as its schedule runs it,
         # its regions' steps gathered (``Recording.ordered``).
         single = recording
@@ -3191,44 +3231,6 @@ def fit(
                             f"write {len(words)} scratchpad words; a command's "
                             f"scratchpad holds {SCRATCHPAD_WORDS}",
                         )
-                limit = watchdog_s()
-                unknown = (
-                    "the driver's watchdog is not readable" if limit is None else None
-                )
-                total_us = 0.0
-                if unknown is None:
-                    try:
-                        cache = Cache.here()
-                    except (OSError, subprocess.CalledProcessError, RuntimeError):
-                        unknown = "xrt-smi reports no platform to key cached times"
-                for i, step in enumerate(single.steps if unknown is None else ()):
-                    with set_current_device(device):
-                        measured = cache.get(cache.key(step.op, dict(timed.values)))
-                    if measured is None:
-                        unknown = f"step {i} has no cached standalone time"
-                        break
-                    total_us += measured.t_step_us
-                if unknown is not None:
-                    logger.info(
-                        "fit: %s's %d calls a command are not held to the "
-                        "watchdog: %s",
-                        recording.name,
-                        schedule.calls_per_command,
-                        unknown,
-                    )
-                elif (
-                    limit is not None
-                    and limit
-                    < WATCHDOG_HEADROOM * schedule.calls_per_command * total_us / 1e6
-                ):
-                    return Fit(
-                        False,
-                        "counts",
-                        f"its {schedule.calls_per_command} calls a command take "
-                        f"about {schedule.calls_per_command * total_us / 1e6:.2f} "
-                        f"s; the driver's watchdog ({limit:g} s) allows "
-                        f"1/{WATCHDOG_HEADROOM:g} of it",
-                    )
             waiting += [
                 f"building a schedule's {what} is not built yet"
                 for what, kept in (
