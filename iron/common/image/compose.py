@@ -1319,9 +1319,15 @@ def fits(
     its members are ``designs`` keyed by their step index (``str``), built fused
     (``fused_configuration``); any other key of ``designs`` packs beside it, its own
     sequence in the same configuration. Where ``streams``, the control
-    overlay is placed and routed beside them (``places``).
+    overlay is placed and routed beside them (``places``). An exported design
+    (another tool's) is a device of its own, which packs with no other.
     """
     exported = [n for n, d in designs.items() if d.op.exported_design() is not None]
+    if exported and len(designs) > 1:
+        return (
+            f"{exported[0]} is exported by another tool, a device of its own, so "
+            f"it packs with none of {list(designs)}"
+        )
     try:
         unvalued(designs)
         if exported:
