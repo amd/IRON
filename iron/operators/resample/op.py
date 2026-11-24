@@ -635,7 +635,15 @@ class Resample(Operator):
             self.num_channels,
             fits=lambda c: self.patch_rows % (c * self.num_channels) == 0,
         )
-        return self.replace(num_aie_columns=cols)
+        resolved = self.replace(num_aie_columns=cols)
+        if dev is not None and resolved.held(dev) > dev.core_memory_bytes:
+            raise Unresolvable(
+                f"Resample: {resolved.patch_columns} patch columns of "
+                f"{resolved.words}-word chunks and {resolved.chunk}-byte rows hold "
+                f"{resolved.held(dev)} bytes a core, past its "
+                f"{dev.core_memory_bytes}"
+            )
+        return resolved
 
     def compatible(self) -> None:
         cap = self.window_cap
@@ -656,14 +664,6 @@ class Resample(Operator):
                 f"Resample: {strips} patch columns over {self.cores} cores is "
                 f"{nmax} a core; a core holds {self.patch_columns}"
             )
-        if (dev := self.dev) is not None:
-            held = self.held(dev)
-            if held > dev.core_memory_bytes:
-                raise Unresolvable(
-                    f"Resample: {self.patch_columns} patch columns of "
-                    f"{self.words}-word chunks and {self.chunk}-byte rows hold "
-                    f"{held} bytes a core, past its {dev.core_memory_bytes}"
-                )
         for name, have, need in (
             (
                 "image_chunks",

@@ -626,11 +626,10 @@ class Derivation:
             restaging IRON's ``Staging`` cannot plan, or a loop no fifo's
             objects settle.
         Unresolvable: A member's tunables do not resolve.
-        Unschedulable: An edge's two ends are not one buffer, or a per-call
-            value the call does not give is bounded by no limit of the
-            recording.
+        Unschedulable: An edge's two ends are not one buffer.
         ValueError: The region matches none of the recording's steps, or
-            not ``match``: an error in its caller.
+            not ``match``, or a per-call value the call does not give is
+            bounded by no limit of the recording: an error in its caller.
     """
 
     def __init__(
@@ -777,13 +776,12 @@ class Derivation:
         words: dict[str, int] = {}
         for op, (bound, extents) in zip(self.ops, bindings, strict=True):
             for v in op.values:
-                try:
-                    if v.name in bound:
+                if v.name in bound:
+                    name = bound[v.name].value.name
+                    if name in self.values or recording.value_range(name) is not None:
                         words[v.symbol] = self._evaluate(recording, bound[v.name])
-                    elif v.derive is not None:
-                        words[v.symbol] = op.derived_at(v.name, **extents)
-                except ValueError:
-                    pass
+                elif v.derive is not None:
+                    words[v.symbol] = op.derived_at(v.name, **extents)
         # A loop's trips the program reads off this call's words, by id of its scope.
         self.read: dict[int, int | tuple[int, ...]] = {}
         # Per core, by id of its scope, for each of its accesses in program
@@ -1021,7 +1019,7 @@ class Derivation:
         if name not in self.values:
             admitted = recording.value_range(name)
             if admitted is None:
-                raise Unschedulable(
+                raise ValueError(
                     f"{recording.name}: the call does not give {name}, and no limit "
                     f"of the recording bounds it"
                 )

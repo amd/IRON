@@ -78,6 +78,12 @@ class Decode(Operator):
                 1,
             )
         )
+        if dev is not None and self.held(dev, rows) > dev.core_memory_bytes:
+            raise Unresolvable(
+                f"Decode: {rows} rows of K ({self.K}) need "
+                f"{self.held(dev, rows)} bytes of a core's "
+                f"{dev.core_memory_bytes}"
+            )
         cols = self.resolve_columns(
             dev, self.num_aie_columns, fits=lambda c: self.M % (c * rows) == 0
         )
@@ -89,13 +95,6 @@ class Decode(Operator):
             raise Unresolvable(
                 f"Decode: M ({self.M}) must divide into {self.num_aie_columns} "
                 f"columns of {self.rows}-row tiles"
-            )
-        dev = self.dev
-        if dev is not None and self.held(dev, self.rows) > dev.core_memory_bytes:
-            raise Unresolvable(
-                f"Decode: {self.rows} rows of K ({self.K}) need "
-                f"{self.held(dev, self.rows)} bytes of a core's "
-                f"{dev.core_memory_bytes}"
             )
 
     def build(self) -> Built:

@@ -1088,13 +1088,17 @@ class Staging:
     the reader taking any.
 
     Raises:
-        Unstageable: The two are not one buffer, a side's lanes do not visit
-            each element once or in whole objects, a bound is not honored as
-            above, or no round holds ``sink``'s elements in an order one
-            memtile walk reads. A join of more lanes than a memtile takes is
-            a join of joins, a split to more than it sends a split of splits.
+        Unstageable: The two are not one buffer, a side's lanes are not one
+            transfer a lane each visiting its elements once in whole objects
+            (an operator's lanes Staging does not plan: MHA's O, say), a
+            bound is not honored as above, or no round holds ``sink``'s
+            elements in an order one memtile walk reads. A join of more lanes
+            than a memtile takes is a join of joins, a split to more than it
+            sends a split of splits.
         PastMemtile: The most rounds the lanes' order allows leave a round
             past a memtile's memory.
+        RuntimeError: A side's lanes move a per-call length no bound of its
+            operator names: its declaration is amiss.
     """
 
     def __init__(
@@ -1120,7 +1124,7 @@ class Staging:
             bounded = side.bounded
             if bounded is None and any(w is not None for _, _, w, _ in transfers):
                 # A per-call length with no declared bound: no round count to compare.
-                raise Unstageable(
+                raise RuntimeError(
                     f"{edge}: {side.name}'s lanes move a per-call length, but "
                     f"no bound of its operator names it"
                 )

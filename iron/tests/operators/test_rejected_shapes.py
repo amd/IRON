@@ -192,8 +192,13 @@ def test_a_tile_past_what_one_core_holds_is_refused_not_split(npu2):
 
 
 def test_a_decode_whose_tiles_overflow_a_core_is_refused(npu2):
-    """Four 8192-wide rows are 64 KiB of output alone; resolution takes rows that fit."""
-    with pytest.raises(ValueError, match="bytes of a core's 65536"):
+    """Four 8192-wide rows are 64 KiB of output alone; resolution takes rows that fit.
+
+    Resolve refuses them, a capacity of the device, as the catalog skips.
+    """
+    with pytest.raises(Unresolvable, match="bytes of a core's 65536"):
+        Decode(M=64, K=8192, rows=4).resolve(npu2)
+    with pytest.raises(Unresolvable, match="bytes of a core's 65536"):
         Decode(M=64, K=8192, rows=4, num_aie_columns=8).resolved(npu2)
     op = Decode(M=64, K=8192).resolved(npu2)
     assert op.held(npu2, op.rows) <= npu2.core_memory_bytes

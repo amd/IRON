@@ -543,6 +543,13 @@ def test_a_region_s_balance_is_read_at_the_match_it_analyses(device):
     assert _balanced_at(derivation, recording, "m", 0, 1024) == expected
 
 
+def test_candidates_size_no_capacity_of_a_derived_version(device):
+    """``BoundedChain`` two calls a command, a derived version: nothing records it again at another capacity, so candidates sizes none and does not raise."""
+    recording = toys.BoundedChain().record(a=(1024,), b=(1024,), c=(1024,)).repeated(2)
+    with pytest.raises(NotImplementedError, match="does not generate yet"):
+        list(candidates([Timed(recording)], Profile(), device))
+
+
 def test_counts_that_settle_past_a_bounds_first_value_are_held_at_four_values(device):
     """A multiply over the first ``n`` of 1536 elements, one 1536-element tile: what it moves is 0 at ``n = 0`` and one tile past it.
 

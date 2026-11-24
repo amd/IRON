@@ -1375,7 +1375,7 @@ def candidates(
                 try:
                     with set_current_device(device):
                         small = recording.at_capacity({value.name: b})
-                except (NotImplementedError, NotLegalAtCapacity):
+                except (NotImplementedError, Unschedulable):
                     continue
                 sized_at[((value.name, b),)] = small
                 changed = [
@@ -1446,7 +1446,7 @@ def candidates(
                             with set_current_device(device):
                                 sized_at[bounds] = recording.at_capacity(dict(bounds))
                         sized.append(sized_at[bounds])
-                except (NotImplementedError, NotLegalAtCapacity):
+                except (NotImplementedError, Unschedulable):
                     continue
                 changed = sorted(
                     {
