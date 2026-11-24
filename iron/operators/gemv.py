@@ -23,7 +23,7 @@ from aie.utils.compile.jit.params import (
 from aie.utils.verify import Tolerance
 from ml_dtypes import bfloat16
 
-from iron.common import Built, Rtp
+from iron.common import Built, Rtp, Unresolvable
 from iron.common.declare.operand import concrete
 from iron.common.elementwise import (
     Finish,
@@ -400,7 +400,7 @@ class GEMV(Finishing):
             depth = 1
         held = depth * tile_bytes + rest
         if held > dev.core_memory_bytes:
-            raise ValueError(
+            raise Unresolvable(
                 f"GEMV: K ({self.K}), tile_size_input ({new.tile_size_input}), "
                 f"tile_size_output ({new.tile_size_output}): a core holds {held} "
                 f"bytes, past its {dev.core_memory_bytes}"

@@ -353,7 +353,7 @@ class GEMM(Operator):
         new = self.replace(tile_m=tile_m, num_aie_columns=cols, n_aie_rows=rows)
         held = new.held(dev, tile_m)
         if held > dev.core_memory_bytes:
-            raise ValueError(
+            raise Unresolvable(
                 f"GEMM: tile_m={new.tile_m}, tile_k={self.tile_k}, "
                 f"tile_n={self.tile_n}: a core holds {held} bytes, past its "
                 f"{dev.core_memory_bytes}"

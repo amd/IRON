@@ -988,4 +988,26 @@ def test_a_half_that_does_not_resolve_on_the_device_is_neither_proposed_nor_fitt
     )
     verdict = fit(_halves(gemm, "K", gemm.K), [Timed(recording)], device)
     assert not verdict.ok and verdict.stage == "analysis"
+    assert "does not resolve" in (verdict.why or "")
     assert "a core holds" in (verdict.why or "")
+
+
+def test_a_derivations_other_value_error_raises_out_of_fit(device):
+    """A hand-written split whose halves take a GEMV's pinned 64-row tile at 32 rows: no operator resolves, but not for want of the device.
+
+    The derivation's ValueError is no ``Unresolvable``, so it raises out of
+    fit rather than reading as a refusal (as an error in the analysis would).
+    """
+    gemv = GEMV(
+        M=M,
+        K=M,
+        tile_size_input=4,
+        tile_size_output=M,
+        num_aie_columns=1,
+        num_channels=1,
+    )
+    recording = Recording.of_steps(
+        "pinned_tile", sequences.steps((gemv, "A", "B", "C")), ["A", "B"], ["C"]
+    )
+    with pytest.raises(ValueError, match="exceeds M/lanes"):
+        fit(_halves(gemv, "M", M), [Timed(recording)], device)

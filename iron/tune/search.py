@@ -1158,7 +1158,8 @@ def candidates(
                 try:
                     with set_current_device(device):
                         op.replace(**{name: half}, **partial).resolved(device)
-                except (Unresolvable, ValueError):
+                except ValueError as e:  # no operator, or none resolving here
+                    logger.info("%s in halves of %s: %s", type(op).__name__, name, e)
                     continue
                 entry = Entry(
                     Region(
@@ -2612,8 +2613,12 @@ def fit(
             except NotImplementedError as e:
                 waiting.append(str(e))
                 continue
-            except ValueError as e:  # a member's tunables do not resolve here, say
-                return Fit(False, "analysis", str(e))
+            except Unresolvable as e:
+                return Fit(
+                    False,
+                    "analysis",
+                    f"its region over steps {list(found[0])} does not resolve: {e}",
+                )
             cores = [len(recorded.cores) for _, recorded in derivation.recorded]
             shared = {s for worker in region.workers for s in worker}
             needed = sum(k for s, k in enumerate(cores) if s not in shared) + sum(
