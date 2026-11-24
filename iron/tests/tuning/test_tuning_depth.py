@@ -3,6 +3,7 @@
 
 """The depth family: the minimum deadlock-free depth, below it, and past the knee, for every edge role, hand-off shape and rate."""
 
+import itertools
 import multiprocessing
 
 import numpy as np
@@ -215,11 +216,37 @@ def test_depth_below_minimum_is_refused_before_any_build(role, shape, rate, devi
 _MEASURED = {2: 4.0, 4: 4.0, 8: 4.0, 16: 3.0}
 
 
-@pytest.mark.parametrize("rate", toys_edges.RATES)
-@pytest.mark.parametrize("held", ["memtile", "ddr", "later_phase"])
-@pytest.mark.parametrize("role", ["fan_in", "skip", "diamond"])
-def test_least_depths_do_not_depend_on_measured_ddr_rates(role, held, rate, device):
-    """Each role with a step a phase later, through a memtile or host memory: one verdict and least depths, with DDR rates or none.
+# The roles whose rates once moved a verdict, run on every change; the
+# rest of every combination is the extensive tier's.
+_RATES_EVERY_CHANGE = {
+    (HandOff.EQUAL, role, held, rate, "recorded")
+    for role in ("fan_in", "skip", "diamond")
+    for held in ("memtile", "ddr", "later_phase")
+    for rate in toys_edges.RATES
+}
+
+
+@pytest.mark.parametrize(
+    ("shape", "role", "held", "rate", "size"),
+    [
+        pytest.param(
+            *combo,
+            id="-".join(a.value if isinstance(a, HandOff) else a for a in combo),
+            marks=() if combo in _RATES_EVERY_CHANGE else pytest.mark.extensive,
+        )
+        for combo in itertools.product(
+            toys_edges.SHAPES,
+            toys_edges.ROLES,
+            toys_edges.HELDS,
+            toys_edges.RATES,
+            toys_edges.SIZES,
+        )
+    ],
+)
+def test_least_depths_do_not_depend_on_measured_ddr_rates(
+    shape, role, held, rate, size, device
+):
+    """Every combination toy: one verdict and least depths, or one wait or refusal, with DDR rates or none.
 
     With them each host stream is an actor in its step's phase. A memtile's
     links run from the start, no phase's sequence issuing them, so it takes
@@ -228,13 +255,17 @@ def test_least_depths_do_not_depend_on_measured_ddr_rates(role, held, rate, devi
     step's phase.
     """
     _, recording, region, _ = toys_edges.combination_toy(
-        device, HandOff.EQUAL, role, held, "min", rate, "recorded"
+        device, shape, role, held, "min", rate, size
     )
-    plain, measured = (
-        analyze(region, recording, device, None, rates) for rates in (None, _MEASURED)
-    )
-    assert measured.why == plain.why
-    assert measured.min_depth == plain.min_depth
+    verdicts = []
+    for rates in (None, _MEASURED):
+        try:
+            analysis = analyze(region, recording, device, None, rates)
+        except (NotImplementedError, ValueError) as e:
+            verdicts.append(repr(e))
+            continue
+        verdicts.append((analysis.why, analysis.min_depth))
+    assert verdicts[1] == verdicts[0]
 
 
 def test_a_ddr_edges_chosen_depth_is_its_readers_own_fill(device):
