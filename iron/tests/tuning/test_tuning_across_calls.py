@@ -325,8 +325,15 @@ def test_a_merge_breaking_a_dependence_is_refused(device):
     assert "depend" in (result.why or "") or "merge" in (result.why or "")
 
 
+@pytest.mark.parametrize(
+    "device", [pytest.param("npu1", id="device_npu1")], indirect=True
+)
 def test_state_resident_across_a_teardown_is_refused(device):
-    """State kept resident into a command that tears its configuration down is refused before any build."""
+    """State kept resident into a command that tears its configuration down is refused before any build, where the device's reset clears data memory (npu1).
+
+    npu2's keeps it (``reset_keeps_data_memory``): there residency across
+    a teardown builds.
+    """
     recording = _kv_recording()
     profile = Profile()
     profile.add_schedule(Schedule(version=recording.version, calls_per_command=2))

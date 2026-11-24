@@ -597,9 +597,12 @@ class _Matcher:
         and each inflow's consumer reading its buffer. Steps are placed
         joined to one already placed where one is (each then looked up by
         the buffer the edge names), else the one with the fewest fits, so
-        an edge prunes as soon as its first end is placed.
+        an edge prunes as soon as its first end is placed. An entry of no
+        steps matches nothing.
         """
         count = len(self.fits)
+        if not count:
+            return []
         joined = [set() for _ in range(count)]
         for p, _, c, _ in self.edges:
             joined[p].add(c)
