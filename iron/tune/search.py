@@ -2865,7 +2865,6 @@ def fit(
                 for a, b in memory_waits(recording, found[0], region.edges)
             ] + list(turns)
             tried = [s for s in placements if s in BUILT_PLACERS]
-            refusals: list[str] = []
             # As the composer builds it: an inflow restaged makes it staged.
             if EdgeKind.STAGED in kinds or any(
                 i.kind is EdgeKind.STAGED for i in region.inflows
@@ -2877,66 +2876,62 @@ def fit(
                 placed_as = FusionKind.PACK if region.inflows else None
             with set_current_device(device):
                 try:
-                    for setting in tried:
-                        refused = group_fit_verdict(
-                            derivation.ops,
-                            kind=placed_as,
-                            # A carry across calls is filled and drained
-                            # around the call, as the composer builds it.
-                            edges=[
-                                (e.producer, e.output, e.consumer, e.input)
+                    refused = group_fit_verdict(
+                        derivation.ops,
+                        kind=placed_as,
+                        # A carry across calls is filled and drained
+                        # around the call, as the composer builds it.
+                        edges=[
+                            (e.producer, e.output, e.consumer, e.input)
+                            for e in region.edges
+                            if e.kind in (EdgeKind.STREAM, EdgeKind.STAGED)
+                            and not e.across_calls
+                        ],
+                        cascades=[
+                            (e.producer, e.output, e.consumer, e.input)
+                            for e in region.edges
+                            if e.kind is EdgeKind.CASCADE and not e.across_calls
+                        ],
+                        kept=kept,
+                        depths={
+                            (e.producer, e.output): e.depth
+                            for e in region.edges
+                            if e.depth is not None
+                            and e.kind is not EdgeKind.DDR
+                            and not e.across_calls
+                        },
+                        waits=[
+                            *(
+                                (e.producer, e.consumer)
                                 for e in region.edges
-                                if e.kind in (EdgeKind.STREAM, EdgeKind.STAGED)
-                                and not e.across_calls
-                            ],
-                            cascades=[
-                                (e.producer, e.output, e.consumer, e.input)
-                                for e in region.edges
-                                if e.kind is EdgeKind.CASCADE and not e.across_calls
-                            ],
-                            kept=kept,
-                            depths={
-                                (e.producer, e.output): e.depth
-                                for e in region.edges
-                                if e.depth is not None
-                                and e.kind is not EdgeKind.DDR
-                                and not e.across_calls
-                            },
-                            waits=[
-                                *(
-                                    (e.producer, e.consumer)
-                                    for e in region.edges
-                                    if e.kind is EdgeKind.DDR and not e.across_calls
-                                ),
-                                *ordered,
-                            ],
-                            # A step alone on a worker is a step on its own cores.
-                            workers=tuple(g for g in region.workers if len(g) > 1),
-                            phases=region.step_phases(),
-                            placer=BUILT_PLACERS[setting],
-                            slices=derivation.slices,
-                            inflows=[
-                                (first, into, i.consumer, i.input, i.depth)
-                                for first, into, i in region.shared_reads(ordered)
-                            ],
-                        )
-                        if refused is None:
-                            break
-                        refusals.append(refused)
+                                if e.kind is EdgeKind.DDR and not e.across_calls
+                            ),
+                            *ordered,
+                        ],
+                        # A step alone on a worker is a step on its own cores.
+                        workers=tuple(g for g in region.workers if len(g) > 1),
+                        phases=region.step_phases(),
+                        placers=tuple(BUILT_PLACERS[s] for s in tried),
+                        slices=derivation.slices,
+                        inflows=[
+                            (first, into, i.consumer, i.input, i.depth)
+                            for first, into, i in region.shared_reads(ordered)
+                        ],
+                    )
                 except NotImplementedError as e:
                     waiting.append(str(e))
                     continue
-            if len(refusals) < len(tried):
+            if refused is None:
                 continue
             untried = [s for s in placements if s not in BUILT_PLACERS]
             if untried:
                 waiting.append(
-                    f"the placer refuses it under {', '.join(tried)} ({refusals[0]}); "
+                    f"the placer refuses it under {', '.join(tried)} ({refused}); "
                     f"trying {', '.join(untried)} is not built yet: the build places "
                     f"only as {', '.join(BUILT_PLACERS)} do"
                 )
             else:
-                return Fit(False, "placer", refusals[0])
+                return Fit(False, "placer", refused)
         for group, at_once in together.items():
             refused = _independent(
                 [span for span, _ in at_once],

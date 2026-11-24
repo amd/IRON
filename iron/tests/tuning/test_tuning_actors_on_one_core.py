@@ -9,6 +9,7 @@ import dataclasses
 import logging
 
 import pytest
+from aie import ir
 from aie.dialects.aie import WireBundle, get_target_model
 from aie.iron import Port
 from aie.iron.dataflow.objectfifo import ObjectFifoHandle
@@ -34,6 +35,8 @@ from iron.common.image.compose import (
     core_short,
     fits,
     fused_configuration,
+    placer_and_transport,
+    places,
 )
 from iron.operators import (
     GEMV,
@@ -364,6 +367,54 @@ def test_a_core_past_its_channels_is_a_core_s_shortfall_under_either_placer(devi
     for placer in (SEQUENTIAL, ANNEALED):
         refused = fits(members, fusion=circuits, placer=placer)
         assert refused is not None and core_short(refused, device), refused
+
+
+# A core constrained to column 0 takes two fills; its peer, constrained to
+# column 5, is no neighbour, so their fifo needs a third input channel.
+_CONSTRAINED_PEER = """
+module {
+  aie.device(npu2) {
+    %s0 = aie.logical_tile<ShimNOCTile>(?, ?)
+    %s1 = aie.logical_tile<ShimNOCTile>(?, ?)
+    %s2 = aie.logical_tile<ShimNOCTile>(?, ?)
+    %b = aie.logical_tile<CoreTile>(5, ?)
+    %a = aie.logical_tile<CoreTile>(0, ?)
+    aie.objectfifo @x2 (%s2, {%b}, 2 : i32) : !aie.objectfifo<memref<16xi32>>
+    aie.objectfifo @x0 (%s0, {%a}, 2 : i32) : !aie.objectfifo<memref<16xi32>>
+    aie.objectfifo @x1 (%s1, {%a}, 2 : i32) : !aie.objectfifo<memref<16xi32>>
+    aie.objectfifo @p (%b, {%a}, 2 : i32) : !aie.objectfifo<memref<16xi32>>
+  }
+}
+"""
+
+
+@pytest.mark.parametrize(
+    "device", [pytest.param("npu2", id="device_npu2")], indirect=True
+)
+def test_a_constrained_core_past_its_peers_channels_is_a_core_s_shortfall(device):
+    """A constrained core whose compute peer leaves it no channel is a core's shortfall, which the build and fit retry."""
+    refused = places(ir.Module.parse(_CONSTRAINED_PEER, ir.Context()), SEQUENTIAL)
+    assert refused is not None and "matching constraint" in refused
+    assert core_short(refused, device), refused
+
+
+def test_fit_and_the_build_take_one_placer_and_transport(device):
+    """Fit and the build choose a fusion's placer and transport alike (``compose.placement``): the RoPE pair on one core places only as packets."""
+    recording, producer, consumer = _rope_into_rope()
+    joined = Profile()
+    joined.add_entry(
+        Entry(root=_joined_region(member(producer), member(consumer), "y", "x"))
+    )
+    _, (fusion,) = composed(recording, joined)
+    designs = [OperatorDesign(recording.steps[s].op.resolved()) for s in fusion.steps]
+    placer, chosen, refused = placer_and_transport(fusion, designs)
+    assert refused is None and chosen.packets
+    built = fits(
+        {str(s): d for s, d in zip(fusion.steps, designs)},
+        fusion=chosen,
+        placer=placer,
+    )
+    assert built is None, built
 
 
 @pytest.mark.supported_devices("npu2")

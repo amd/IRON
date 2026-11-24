@@ -57,10 +57,9 @@ from iron.common.graph.fusion import admits, candidates
 from iron.common.graph.record import Recording
 from iron.common.image.compose import (
     SEQUENTIAL,
-    SHIM_SHORT,
     Packing,
-    core_short,
     fused_configuration,
+    placement,
     transports,
     unvalued,
 )
@@ -403,20 +402,21 @@ def group_fit_verdict(
     cascades: Sequence[tuple[int, str, int, str]] = (),
     phases: Sequence[int] | None = None,
     packet_fills: bool = True,
-    placer: str = SEQUENTIAL,
+    placers: Sequence[str] = (SEQUENTIAL,),
     slices: Sequence[tuple[int, str, int]] = (),
     inflows: Sequence[tuple[int, str, int, str]] = (),
 ) -> str | None:
-    """Why ``placer`` refuses ``ops``' resolved designs sharing one device configuration (plain, or as ``kind``'s fusion wires ``edges``).
+    """Why ``placers`` refuse ``ops``' resolved designs sharing one device configuration (plain, or as ``kind``'s fusion wires ``edges``).
 
     Each output ``kept`` drains to the host too (``Fusion.kept``), each
     output ``depths`` names is built at that depth, and each of ``waits``
     runs its consumer a phase after its producer (``Fusion.waits``); each of
     ``workers`` shares its members' cores (``Fusion.workers``); each of
     ``cascades`` carries an output to an input over the cascade. A fusion whose
-    circuits run the shim's DMA channels short is placed again as its build
-    would take it (``compose.transports``): its host fills as packet flows,
-    its drains joined in memtiles, unless ``packet_fills`` is False: a
+    circuits run the shim's or a core's DMA channels short is placed again
+    as its build would take it (``compose.placement``, under each of
+    ``placers`` in turn): its host fills as packet flows, its drains joined
+    in memtiles, a core's channels shared, unless ``packet_fills`` is False: a
     search pruning on "never faster narrower" holds that of circuits, not of
     fills sharing a channel. ``phases`` are its members' chosen
     phases (``Fusion.phases``), each of ``slices`` reads part of an output
@@ -433,15 +433,8 @@ def group_fit_verdict(
     Raises:
         NotImplementedError: Composing them is not built yet.
     """
-    refusal = None
-    # A fusion short of shim channels is retried as its build would be
-    # (``compose.transports``), and refused for why the last try is.
-    tries = (
-        transports([OperatorDesign(op.resolved()) for op in ops])
-        if kind is not None and packet_fills
-        else iter([(False, 1)])
-    )
-    for packets, drains in tries:
+
+    def refusal(placer: str, packets: bool, drains: int) -> str | None:
         found = _fit_record(
             ops,
             fit_cache,
@@ -486,14 +479,23 @@ def group_fit_verdict(
                 )
             verdict = "fits" if outcome == "fits" else f"refused: {diagnostic}"
             write(record, verdict)
-        if verdict == "fits":
-            return None
-        refusal = verdict.removeprefix("refused: ")
-        dev = ops[0].dev
-        assert dev is not None, "a group is fitted with a device bound"
-        if SHIM_SHORT not in refusal and not core_short(refusal, dev):
-            break
-    return refusal
+        return None if verdict == "fits" else verdict.removeprefix("refused: ")
+
+    dev = ops[0].dev
+    assert dev is not None, "a group is fitted with a device bound"
+    # Each placer tries a fusion's transports as its build would
+    # (``compose.placement``), and refuses it for why the first one does.
+    chosen = placement(
+        (
+            transports([OperatorDesign(op.resolved()) for op in ops])
+            if kind is not None and packet_fills
+            else [(False, 1)]
+        ),
+        refusal,
+        dev,
+        placers,
+    )
+    return chosen if isinstance(chosen, str) else None
 
 
 def refuse_group(

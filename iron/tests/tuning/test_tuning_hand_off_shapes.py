@@ -22,7 +22,7 @@ from iron.common.declare.composition import Entry, Hold, Refinement, Region
 from iron.common.design import OperatorDesign
 from iron.common.graph.fusion import composed
 from iron.common.graph.sdf import analyze
-from iron.common.image.compose import fits, fused_configuration, transported
+from iron.common.image.compose import fits, fused_configuration, placer_and_transport
 from iron.common.image.step import Edge, EdgeKind, Fusion, FusionKind, HandOff
 from iron.tests.support import toys_dataflow
 from iron.tests.support.tools import DEVICES
@@ -253,7 +253,9 @@ def test_a_restage_over_a_memtiles_channels_is_refused_before_any_build(device):
     members = {str(j): d for j, d in enumerate(designs)}
     refused = fits(members, fusion=dataclasses.replace(fusion, drains=device.cols))
     assert refused is not None and "MemTile" in refused
-    assert 1 < transported(fusion, designs).drains <= _memtile_receives(device)
+    assert (
+        1 < placer_and_transport(fusion, designs)[1].drains <= _memtile_receives(device)
+    )
 
 
 @pytest.mark.parametrize("shape", sorted(REPRESENTABLE_GAPS))

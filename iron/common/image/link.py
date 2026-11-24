@@ -25,7 +25,13 @@ from ..declare import Operator
 from ..design import OperatorDesign
 from .artifacts import Design
 from .callable import FullELFCallable, PerStepCallable
-from .compose import Composition, Packing, fused_configuration, transported
+from .compose import (
+    SEQUENTIAL,
+    Composition,
+    Packing,
+    fused_configuration,
+    placer_and_transport,
+)
 from .packaging import require_device
 from .step import Fusion
 
@@ -217,7 +223,8 @@ class FusedDesign:
         """
         configured, _ = fused_configuration(
             self.name,
-            transported(self.fusion, self.designs),
+            # Its xclbin is placed by aiecc's default placer.
+            placer_and_transport(self.fusion, self.designs, placers=(SEQUENTIAL,))[1],
             self.designs,
             dispatch=[
                 {v.symbol: dispatch[f"{v.symbol}_{pos}"] for v in design.op.values}
