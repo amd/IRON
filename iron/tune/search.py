@@ -29,7 +29,12 @@ from typing import Literal, Protocol
 
 import numpy as np
 from aie import ir
-from aie.dialects.aie import ObjectFifoLinkMode, WireBundle, get_target_model
+from aie.dialects.aie import (
+    WireBundle,
+    core_turns_refusal,
+    get_target_model,
+    object_fifo_can_take_turns,
+)
 from aie.helpers.taplib import Affine
 from aie.iron import Worker
 from aie.iron.dataflow.objectfifo import ObjectFifo, ObjectFifoHandle, ObjectFifoLink
@@ -3772,6 +3777,73 @@ def _restaged_on_cores(
         )
 
 
+def _turn_blocks(
+    ends: Sequence[tuple[ObjectFifo, int]], drains: bool
+) -> list[list[int]]:
+    """Return ``ends`` (by index) as the placer may give them turns, a block a channel: the blocks freeing the most channels.
+
+    The placer gives a core's ends whose peer is one memtile turns on one
+    channel where the core moves them in an order that keeps up at their
+    depths (``core_turns_refusal``). Memtiles are placed later, so each
+    partition of ``ends`` is a choice of them. A block whose ends one
+    core's program moves is held to its order; one whose ends are in
+    programs resolved apart (steps sharing a core only once composed) is
+    taken as the placer may give it.
+
+    Args:
+        ends: Each end's fifo, resolved, and its depth at the core.
+        drains: The core drains them (its inputs), else fills them.
+    """
+    refused: dict[tuple[int, ...], bool] = {}
+    partitions: list[list[list[int]]] = [[]]
+    for k in range(len(ends)):
+        partitions = [
+            [*p[:i], [*p[i], k], *p[i + 1 :]] for p in partitions for i in range(len(p))
+        ] + [[*p, [k]] for p in partitions]
+    best: list[list[int]] = []
+    for partition in partitions:
+        blocks = [block for block in partition if len(block) > 1]
+        for block in blocks:
+            if tuple(block) not in refused:
+                refused[tuple(block)] = _refuses_turns([ends[k] for k in block], drains)
+        taking = [block for block in blocks if not refused[tuple(block)]]
+        if sum(len(b) - 1 for b in taking) > sum(len(b) - 1 for b in best):
+            best = taking
+    return best
+
+
+def _refuses_turns(block: Sequence[tuple[ObjectFifo, int]], drains: bool) -> bool:
+    """Whether the one core whose program moves every end of ``block`` refuses them turns (``core_turns_refusal``).
+
+    False where no one program moves them all.
+    """
+    ops = [fifo.op.operation for fifo, _ in block]
+    device = ops[0].parent
+    if any(op.parent != device for op in ops):
+        return False
+    names = [op.attributes["sym_name"].value for op in ops]
+    for op in device.regions[0].blocks[0].operations:
+        core = op.operation
+        if core.name != "aie.core":
+            continue
+        acquired: set[str] = set()
+
+        def read(inner: ir.Operation) -> ir.WalkResult:
+            if inner.name == "aie.objectfifo.acquire":
+                acquired.add(
+                    ir.FlatSymbolRefAttr(inner.attributes["objFifo_name"]).value
+                )
+            return ir.WalkResult.ADVANCE
+
+        core.walk(read)
+        if set(names) <= acquired:
+            return (
+                core_turns_refusal(core, names, drains, [depth for _, depth in block])
+                is not None
+            )
+    return False
+
+
 def _bds_past(
     derivation: Derivation,
     depths: Mapping[Edge, int],
@@ -3796,20 +3868,20 @@ def _bds_past(
 
     On a core several steps share, the ends summed, each end whose fifo's
     other end is the host or a memtile link takes a channel, as does a
-    reader beside its writer of an output the host keeps too. Ends whose one
-    peer is a memtile link (not a time link's several), neither packet
-    routed, repeated nor pinned to a channel or a core port, may take turns
-    on one channel, as the placer credits where the core moves them in a
-    fixed order (``CoreTurns``). Past a core tile's channels on a side, the
-    composer shares one among the ends that move the fewest bytes a call,
-    as many as bring it within them: host fills that one core reads, or
-    outputs only the host drains, each a static count a call. A shared end
-    holds a pool of a call's objects (its depth at least) on the core, an
-    object and a buffer descriptor each, and a shared fill as many on a
-    memtile, a descriptor each way. Sharing as the composer does, a whole
-    call an end, all but one of the ends on one channel hold their calls:
-    a bound on that sharing, not on every way a channel could be shared.
-    A lower bound otherwise: what the placer adds it counts itself.
+    reader beside its writer of an output the host keeps too. Ends whose
+    peer is a memtile link take turns on one channel as the placer gives
+    them: by its own rule (``object_fifo_can_take_turns``), where the core
+    moving them keeps up in a fixed order (``_turn_blocks``). Past a core
+    tile's channels on a side, the composer shares one among the ends that
+    move the fewest bytes a call, as many as bring it within them: host
+    fills that one core reads, or outputs only the host drains, each a
+    static count a call. A shared end holds a pool of a call's objects (its
+    depth at least) on the core, an object and a buffer descriptor each,
+    and a shared fill as many on a memtile, a descriptor each way. Sharing
+    as the composer does, a whole call an end, all but one of the ends on
+    one channel hold their calls: a bound on that sharing, not on every way
+    a channel could be shared. A lower bound otherwise: what the placer
+    adds it counts itself.
 
     Args:
         derivation: The region's derivation, each step built alone.
@@ -3927,11 +3999,11 @@ def _bds_past(
     steps: dict[tuple[int, int], set[int]] = {}
     # Per core and side, each end taking a channel: its bytes a call, the
     # objects and bytes its pool would hold shared, the descriptors counted
-    # for it already, why it may not share (None where it may), and whether
-    # it may take turns.
+    # for it already, why it may not share (None where it may), and its fifo
+    # and depth where it may take turns.
     ends: dict[
         tuple[tuple[int, int], str],
-        list[tuple[int, int, int, int, str | None, bool]],
+        list[tuple[int, int, int, int, str | None, tuple[ObjectFifo, int] | None]],
     ] = {}
     for s, ws in enumerate(workers):
         operands = {
@@ -3993,24 +4065,13 @@ def _bds_past(
                             else None
                         )
                     )
-                # The placer's turns (ObjectFifoCreateOp::canTakeTurns) as far as
-                # IRON's objects show them; the core's order is the placer's.
                 producer, *consumers = h.all_of_endpoints()
                 peer = producer if h.handle_type == "cons" else consumers[0]
                 turns = (
-                    len(consumers) == 1
-                    and isinstance(peer, ObjectFifoLink)
-                    and not (
-                        peer.mode == ObjectFifoLinkMode.Time
-                        and len(peer.dsts if h.handle_type == "cons" else peer.srcs) > 1
-                    )
-                    and (fifo.transport is None or fifo.transport.packet is None)
-                    and (fifo.repeat_count or 1) == 1
-                    and all(
-                        end.port is None
-                        or (end.port.bundle == "DMA" and end.port.channel is None)
-                        for end in (h, fifo.prod())
-                    )
+                    (fifo, h.depth)
+                    if isinstance(peer, ObjectFifoLink)
+                    and object_fifo_can_take_turns(fifo.op.operation)
+                    else None
                 )
                 item = bfp.itemsize(h.dtype)
                 pool = max(h.depth, -(-(count or 0) // math.prod(h.shape)))
@@ -4030,9 +4091,11 @@ def _bds_past(
         most, what = (
             (channels[1], "output") if side == "prod" else (channels[0], "input")
         )
-        turning = sum(t[5] for t in taking)
-        apart = [t for t in taking if not t[5]] if turning > 1 else taking
-        taken = len(apart) + (turning > 1)
+        candidates = [t for t in taking if t[5] is not None]
+        blocks = _turn_blocks([t[5] for t in candidates], side == "cons")
+        turning = {id(candidates[k]) for block in blocks for k in block}
+        apart = [t for t in taking if id(t) not in turning]
+        taken = len(apart) + len(blocks)
         if len(steps[key]) < 2 or taken <= most:
             continue
         names = ", ".join(
@@ -4043,7 +4106,7 @@ def _bds_past(
             f"by DMA; a core tile has {most}"
         )
         need = taken - most + 1
-        shareable = sorted(t for t in apart if t[4] is None)
+        shareable = sorted((t for t in apart if t[4] is None), key=lambda t: t[:4])
         if need > len(shareable):
             # Of the ends sharing one channel, all but one hold their calls.
             least = sum(sorted(t[2] for t in apart)[: taken - most])

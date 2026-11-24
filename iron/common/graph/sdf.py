@@ -663,6 +663,9 @@ class Derivation:
         self.refs: list[dict[str, BufferRef]] = []
         self.spliced: dict[Edge, list[tuple[Worker, Worker, ObjectFifo]]] = {}
         self.per_core: dict[tuple[int, str], list[ObjectFifo]] = {}
+        # Each group's program as resolved: its ops (its fifos', its cores')
+        # live while it does.
+        self.modules: list[ir.Module] = []
         spliced_into: dict[int, tuple[int, Spliced]] = {}
         # Per step, the graph expression each of its per-call values is bound
         # to, and its extents at this call.
@@ -841,6 +844,7 @@ class Derivation:
                         ).resolve_program()
             finally:
                 sized_transfers.reset(listened)
+            self.modules.append(module)
             self._read_trips(module, resolved.cores, words)
             # A spliced step's host operands move along its producer's lanes:
             # their transfers are its own.
