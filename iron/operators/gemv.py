@@ -154,7 +154,7 @@ class GEMV(Finishing):
     a_view: TensorAccessPattern | None = param(default=None, repr=False)
     b_view: TensorAccessPattern | None = param(default=None, repr=False)
     # float32: C is the kernel's float32 sums, unrounded.
-    output_dtype: Any = param(default=bfloat16, repr=False)
+    output_dtype: Any = param(default=bfloat16, repr=False, array=True)
     # None: a single batch, with no batch dimension.
     num_batches: int | None = param(default=None)
     # Batches per matrix of A (grouped-query scores): no repeated copy.
@@ -190,6 +190,11 @@ class GEMV(Finishing):
     coded_a: bool = tunable(default=False, domain=(False, True))
     # One step folded into these cores, its output C's tile.
     finish: tuple[FinishStep, ...] = param(default=(), array=True)
+    # C's type: the kernel's own, or what a step folded into its cores writes.
+    c_dtype: Any = param(
+        derive=lambda op: op.finish[-1].written if op.finish else op.output_dtype,
+        repr=False,
+    )
     # A plain default, not derived: shim_columns() reads it from the class
     # alone (a Testing case), before any instance exists to derive it from.
     uses_extra: bool = param(default=False)
@@ -211,7 +216,7 @@ class GEMV(Finishing):
     C = Out(
         num_batches,
         M,
-        dtype=output_dtype,
+        dtype=c_dtype,
         obj_shape=(tile_size_output,),
         per=(num_aie_columns, num_channels),
         depth=2,
@@ -379,14 +384,22 @@ class GEMV(Finishing):
             return new.replace(a_depth=self.a_depth or new.A.depth)
         item = np.dtype(bfloat16).itemsize
         line = self.K * item
-        out = new.tile_size_output * np.dtype(self.output_dtype).itemsize
+        out = new.tile_size_output * np.dtype(new.C.dtype).itemsize
         tile_bytes = math.prod(new.A.obj_shape) * np.dtype(new.A.dtype).itemsize
         rest = line + new.C.depth * out + dev.default_core_stack_bytes
-        # A folded finish chain ping-pongs its tile through up to two scratch
-        # tiles, and a binary step's own input streams in at C's depth.
-        rest += min(len(new.finish), 2) * out
+        # A folded finish chain's tiles as `Finish` holds them: tile i, the
+        # kernel's own then each step's but the last, in scratch i % 2, one
+        # more where its type differs; a binary step's own input streams in
+        # at C's depth.
+        tiles = [self.output_dtype, *(f.written for f in new.finish)]
+        rest += sum(
+            new.tile_size_output * dtype.itemsize
+            for _, dtype in dict.fromkeys(
+                (i % 2, np.dtype(t)) for i, t in enumerate(tiles[: len(new.finish)])
+            )
+        )
         if new.uses_extra and not new.rides:
-            rest += new.C.depth * out
+            rest += new.C.depth * new.tile_size_output * np.dtype(bfloat16).itemsize
         if new.coded_a:
             # The rows a call decodes into, which the matvec then reads.
             rest += new.tile_size_input * line

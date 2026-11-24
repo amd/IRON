@@ -12,18 +12,25 @@ from __future__ import annotations
 
 import dataclasses
 
+import numpy as np
 import pytest
 from aie.dialects.aie import WireBundle, get_target_model
+from aie.iron import Program
+from aie.utils import set_current_device
+from ml_dtypes import bfloat16
 
 from iron.common.declare import Profile
 from iron.common.declare.composition import Configuration, Entry, Refinement, Region
 from iron.common.design import OperatorDesign
 from iron.common.graph.record import Recording
 from iron.common.graph.sdf import Derivation
+from iron.common.image import compose
 from iron.common.image.compose import SHIM_SHORT, fits, transported
 from iron.common.image.step import Edge, Fusion, FusionKind
 from iron.operators.copy import Copy
 from iron.tests.support import sequences
+from iron.tests.support import toys_composition as toys
+from iron.tests.support.llama_model import small
 from iron.tests.support.tools import DEVICES
 from iron.tests.support.toys_edges import (
     add_into_clamp,
@@ -315,3 +322,61 @@ def test_a_data_mover_with_no_compute_core_still_counts_shim_channels(device):
     assert not result.ok
     assert result.stage == "placer"
     assert "ShimNOCTile" in (result.why or "")
+
+
+def test_a_lane_pinned_to_shim_channels_waits_in_the_analysis(device):
+    """A gather's output lanes are shim channels its build places itself (``DmaEndpoint``): the analysis waits, naming the operand."""
+    table = np.arange(64 * 256).astype(bfloat16).reshape(64, 256)
+    recording = toys.Lookup(table).record(ids=((16,), np.int32))
+    (gather,) = [step.op for step in recording.steps if step.gather is not None]
+    with pytest.raises(NotImplementedError, match="DmaEndpoint its build places"):
+        Derivation(Region((member(gather),)), recording, device)
+
+
+def test_a_sequence_draining_its_own_lanes_waits_under_a_drain_join(device):
+    """``ResampleTaps``' sequence drains each of its lanes by index; joined two to a host lane in a memtile, its build waits, naming the lane."""
+    recording, _ = resample_taps_at_once()
+    with set_current_device(device):
+        designs = [OperatorDesign(step.op.resolved()) for step in recording.steps]
+        configured, _ = compose.fused_configuration(
+            "joined", Fusion(FusionKind.PACK, (0, 1), drains=2), designs
+        )
+        with pytest.raises(NotImplementedError, match="a drain join"):
+            Program.compose(
+                [configured], entry=configured.runtimes[0]
+            ).resolve_program()
+
+
+def _small_prompt():
+    """Return the small model's prompt recording, at npu2's tune's widths."""
+    model = small()
+    # Each device resolves its own widths: the small model's profile is npu2's tune.
+    model.profile = Profile()
+    _, prefill = model.shapes()
+    return model.record(**prefill)
+
+
+def test_a_prompt_projection_waits_on_its_bounded_fill_not_its_flows(device):
+    """A prompt projection's ``B`` flows carry no edge and are left out; its ``A``, which its own sequence moves per call, waits."""
+    recording = _small_prompt()
+    projection = next(
+        step.op
+        for step in recording.steps
+        if type(step.op).__name__ == "ProjectionGEMM"
+    )
+    with pytest.raises(NotImplementedError, match="is sized per call") as waited:
+        Derivation(Region((member(projection),)), recording, device)
+    assert "Flow" not in str(waited.value)
+
+
+@pytest.mark.extensive
+def test_candidates_finish_a_prompt(device):
+    """``candidates`` over the small model's prompt run to their end.
+
+    Its projections' flows wait, and their ``A``, moved by their own
+    sequence, shares no read.
+    """
+    edits = []
+    with pytest.raises(NotImplementedError, match="does not generate yet"):
+        edits.extend(candidates([Timed(_small_prompt())], Profile(), device))
+    assert edits

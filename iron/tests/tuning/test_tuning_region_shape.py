@@ -27,12 +27,20 @@ from iron.common.declare.profile import Profile
 from iron.common.elementwise import FinishStep
 from iron.common.graph.compiled import apply_profile
 from iron.common.graph.fusion import composed
-from iron.common.graph.record import HostStep, Recording
+from iron.common.graph.record import HostStep, Recording, rows_apart
 from iron.common.image.link import FullELF
 from iron.common.image.sequence import Image
 from iron.common.image.step import BufferRef, SequenceStep
-from iron.operators import GEMV, ElementwiseAdd, ReLU, SiLU, Tanh
-from iron.operators.copy import Copy
+from iron.operators import (
+    GEMV,
+    MHA,
+    DepthwiseConv1d,
+    ElementwiseAdd,
+    ReLU,
+    RoPE,
+    SiLU,
+    Tanh,
+)
 from iron.tests.support import sequences, toys_dataflow, toys_settings
 from iron.tests.support import toys_composition as toys
 from iron.tests.support.llama_model import small
@@ -333,6 +341,67 @@ def test_a_nested_region_at_its_chosen_phases_is_bit_identical(device):
     first, second = _two_windows(recording)
     profile = Profile()
     profile.add_entry(Entry(Region((first.held(0, Hold.LATER_PHASE), second))))
+    result = check(profile, Profile(), [Timed(recording)], device, Refinement.EXACT)
+    assert result.ok, result.why
+
+
+def _reordered_windows(recording) -> Region:
+    """Return the two windows of ``independent_regions_recording`` as one region of their four steps, the first's SiLU a phase after the rest."""
+    gemv0, silu0, gemv1, silu1 = (member(step.op) for step in recording.steps)
+    return Region(
+        (gemv0, silu0, gemv1, silu1), (Edge(0, "C", 1, "x"), Edge(2, "C", 3, "x"))
+    ).held(0, Hold.LATER_PHASE)
+
+
+def test_a_region_its_phases_reorder_is_composed_and_fitted(device):
+    """The two windows as one region, the first's SiLU a phase later: run after the second window, and still matched there.
+
+    The composer builds it as one fusion over its four steps, in phase
+    order; fit analyses it, refusing its held edge below its least depth.
+    """
+    recording = toys.independent_regions_recording("reordered_by_phases")
+    region = _reordered_windows(recording)
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    ordered = recording.ordered(profile)
+    assert [s.op for s in ordered.steps] == [
+        recording.steps[s].op for s in (0, 2, 3, 1)
+    ]
+    assert ordered.occurrences(Entry(region)) == ((0, 3, 1, 2),)
+    _, fused = composed(ordered, profile)
+    assert [(f.steps, f.phases) for f in fused] == [((0, 1, 2, 3), (0, 0, 0, 1))]
+    assert fit(profile, [Timed(recording)], device).ok
+    below = Profile()
+    below.add_entry(Entry(region.deepened(0, 0)))
+    verdict = fit(below, [Timed(recording)], device)
+    assert not verdict.ok and verdict.stage == "analysis"
+    assert "below its least depth" in (verdict.why or "")
+
+
+def test_a_region_over_steps_another_gathered_gives_way(device):
+    """The second window, refused alone below its least depth, after the region of both windows: it gives way, and only that region is built."""
+    recording = toys.independent_regions_recording("gives_way")
+    region = _reordered_windows(recording)
+    gemv1, silu1 = (member(step.op) for step in recording.steps[2:])
+    window = Region((gemv1, silu1), (Edge(0, "C", 1, "x"),)).deepened(0, 0)
+    alone = Profile()
+    alone.add_entry(Entry(window))
+    verdict = fit(alone, [Timed(recording)], device)
+    assert not verdict.ok and "below its least depth" in (verdict.why or "")
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    profile.add_entry(Entry(window))
+    assert fit(profile, [Timed(recording)], device).ok
+    _, fused = composed(recording.ordered(profile), profile)
+    assert [f.steps for f in fused] == [(0, 1, 2, 3)]
+
+
+@pytest.mark.supported_devices("npu1", "npu2")
+def test_a_region_its_phases_reorder_is_bit_identical(device):
+    """The two windows as one region, the first's SiLU a phase later, run in phase order: bit-identical to the steps apart."""
+    recording = toys.independent_regions_recording("reordered_by_phases_check")
+    profile = Profile()
+    profile.add_entry(Entry(_reordered_windows(recording)))
     result = check(profile, Profile(), [Timed(recording)], device, Refinement.EXACT)
     assert result.ok, result.why
 
@@ -825,20 +894,10 @@ def test_fission_refuses_a_coded_operand(device):
     )
 
 
-class Lookup(iron.Graph):
-    """Rows of a held table gathered by ``ids``."""
-
-    def __init__(self, table):
-        self.table = iron.weight(table)
-
-    def body(self, ids):
-        return Copy.step(self.table[ids])
-
-
 def test_fission_refuses_a_gather(device):
     """A gather is all DMA, its ``feeds`` already spreading it over shim pairs: split in halves of its rows it gains nothing, so neither split nor proposed."""
     table = np.arange(64 * 256).astype(bfloat16).reshape(64, 256)
-    recording = Lookup(table).record(ids=((16,), np.int32))
+    recording = toys.Lookup(table).record(ids=((16,), np.int32))
     (gather,) = [step.op for step in recording.steps if step.gather is not None]
     with pytest.raises(ValueError, match="gains nothing"):
         recording.fissioned(_halves(gather, "rows", 16))
@@ -847,3 +906,61 @@ def test_fission_refuses_a_gather(device):
         for e in _fissions(recording, device)
         for p in e.root.parts
     )
+
+
+def test_fission_refuses_rows_that_read_each_other(device):
+    """A causal depthwise convolution's row reads the four before it: neither split nor proposed.
+
+    Its halves apart compute other rows than together, as its reference says.
+    """
+    conv = DepthwiseConv1d(rows=64, channels=64, num_aie_columns=1)
+    recording = Recording.of_steps(
+        "causal_rows",
+        sequences.steps((conv, "x", "weight", "y")),
+        ["x", "weight"],
+        ["y"],
+    )
+    with pytest.raises(ValueError, match="a row reads another"):
+        recording.fissioned(_halves(conv, "rows", 64))
+    assert not _fissions(recording, device)
+
+
+def test_fission_refuses_a_dimension_sizing_no_buffer(device):
+    """Attention's ``seq_len`` sizes none of its buffers: neither split nor proposed.
+
+    Its queries are padded to its blocks, so its derived ``seq_pad`` sizes
+    them: no part along ``seq_len`` takes a share of its work.
+    """
+    mha = MHA(num_heads=2, num_KV_heads=2, seq_len=256, kv_len=256, num_pipelines=1)
+    recording = Recording.of_steps(
+        "attention_rows",
+        sequences.steps((mha, "Q", "K", "V", "O")),
+        ["Q", "K", "V"],
+        ["O"],
+    )
+    with pytest.raises(ValueError, match="sizes none of its buffers"):
+        recording.fissioned(_halves(mha, "seq_len", 256))
+    assert not _fissions(recording, device)
+
+
+def test_fission_refuses_rows_whose_shared_input_is_read_by_position(device):
+    """A rope's angle row serves ``rows / angle_rows`` consecutive rows: its halves of the rows, each with every angle row, read other angles.
+
+    Neither split nor proposed, though its angles take no share of the rows.
+    """
+    rope = RoPE(rows=32, cols=128, num_aie_columns=1, angle_rows=8)
+    recording = Recording.of_steps(
+        "rope_rows", sequences.steps((rope, "x", "angles", "y")), ["x", "angles"], ["y"]
+    )
+    with pytest.raises(ValueError, match="a row reads another"):
+        recording.fissioned(_halves(rope, "rows", 32))
+    assert not any(
+        p.cls is RoPE for e in _fissions(recording, device) for p in e.root.parts
+    )
+
+
+def test_the_rows_check_refuses_where_its_reference_refuses_the_split(device):
+    """A decode's coded rows reshape to no share of its rows: the check refuses the split rather than raising."""
+    decode, _ = toys_settings.coded_consumer(M, M, rows=2)
+    why = rows_apart(decode.resolved(device), "M", [(0, M // 2), (M // 2, M)])
+    assert why is not None and "its reference refuses" in why

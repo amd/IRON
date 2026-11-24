@@ -306,6 +306,41 @@ def fused_configuration(
         objects = max(-(-n // per_object) for n in source.moved_per_lane().values())
         passes[(e.producer, e.output)] = objects
         chosen.setdefault(e, max(objects, least.get(e, 0)))
+    # A lane's first reader of several objects run a phase after its producer
+    # holds the producer's call: at its end, or restaged, in memtile pools (a
+    # slice's memtile holds the whole output already).
+    later: set[Edge] = set()
+    phase = dict(
+        zip(fusion.steps, fusion.phases or [0] * len(fusion.steps), strict=True)
+    )
+    for (p, output), e in first_reader.items():
+        if (
+            (p, output) in kept
+            or phase[e.consumer] <= phase[p]
+            or (e.consumer, e.input) in {(c, name) for c, name, _ in fusion.slices}
+        ):
+            continue
+        (source,) = [
+            b for b in designs[fusion.steps.index(p)].op.buffers if b.name == output
+        ]
+        (sink,) = [
+            b
+            for b in designs[fusion.steps.index(e.consumer)].op.buffers
+            if b.name == e.input
+        ]
+        per_object = math.prod(sink.obj_shape)
+        if e.kind is EdgeKind.CASCADE or all(
+            n <= per_object for n in sink.moved_per_lane().values()
+        ):
+            continue
+        # Whatever depth is chosen: a restage's pools hold the call, as the
+        # lanes' end does where they meet.
+        if fusion.kind is FusionKind.STAGED and sink.mismatch(source) is not None:
+            later.add(e)
+            continue
+        per_object = math.prod(source.obj_shape)
+        call = max(-(-n // per_object) for n in source.moved_per_lane().values())
+        chosen[e] = max(chosen.get(e, 0), call)
     # A stream whose ends' objects are each a whole number of the other's:
     # one fifo, each end at its own object size.
     delivered: dict[tuple[int, str], Any] = {}
@@ -460,6 +495,7 @@ def fused_configuration(
             fed=fed,
             staged=fusion.kind is FusionKind.STAGED,
             held=held,
+            later=[e.input for e in later if e.consumer == j],
             depths={
                 **{
                     e.output: chosen[e]
@@ -473,6 +509,9 @@ def fused_configuration(
                     for e in incoming.get(j, ())
                     if e in chosen and (e.producer, e.output) not in delivered
                 },
+                # A DDR edge's reader fills its input from host memory at the
+                # edge's chosen depth.
+                **{name: depth for s, name, depth in fusion.filled if s == j},
                 **{
                     input: depth
                     for _, _, reader, input, depth in fusion.inflows
@@ -1098,17 +1137,18 @@ def phases(fusion: Fusion, arrays: Mapping[int, BuiltArray]) -> dict[int, int]:
 
     Chosen phases (``Fusion.phases``) take the place of these demands' least
     phases where they meet them: a whole object's reader then runs in its
-    producer's phase or any later one, as in a fusion of one phase.
+    producer's phase or any later one, as in a fusion of one phase, and a
+    lane's first reader of several objects may too, its end, or its restage's
+    memtile pools, then holding the producer's call (``fused_configuration``).
 
     Raises:
         ValueError: The edges' demands contradict (an edge that must start a phase
             and a chain that must not, between the same members), or members of one
             phase are not consecutive in ``fusion.steps``, so the phases' sequences
             could not run in step order.
-        NotImplementedError: Chosen phases a demand does not meet: a lane's first
-            reader of several objects run a phase from its producer, whose fifo
-            would have to hold the producer's call, a reader of host memory
-            in its writer's phase, or an inflow's reader outside its source's.
+        NotImplementedError: Chosen phases a demand does not meet: a reader
+            before its producer, a reader of host memory in its writer's
+            phase, or an inflow's reader outside its source's.
     """
     # The order BuiltArray binds readers in: by consumer in step order, then edge.
     incoming: dict[int, list[Edge]] = {}
@@ -1138,16 +1178,9 @@ def phases(fusion: Fusion, arrays: Mapping[int, BuiltArray]) -> dict[int, int]:
         phase = dict(zip(fusion.steps, fusion.phases, strict=True))
         unmet = (
             [
-                f"{e} joins its producer's phase {phase[e.producer]} and its "
-                f"consumer's {phase[e.consumer]}: a lane's first reader of several "
-                f"objects runs in its producer's phase"
-                for e in joins
-                if phase[e.producer] != phase[e.consumer]
-            ]
-            + [
                 f"{e} runs its consumer in phase {phase[e.consumer]}, before its "
                 f"producer's {phase[e.producer]}"
-                for e in [*starts, *holds]
+                for e in [*starts, *holds, *joins]
                 if phase[e.consumer] < phase[e.producer]
             ]
             + [

@@ -338,6 +338,7 @@ def _composed_module(
     phases: Sequence[int] | None = None,
     drains: int = 1,
     slices: Sequence[tuple[int, str, int]] = (),
+    filled: Sequence[tuple[int, str, int]] = (),
     inflows: Sequence[tuple[int, str, int, str]] = (),
     least: Mapping[tuple[int, str, int, str], int] | None = None,
 ) -> ir.Module:
@@ -347,6 +348,7 @@ def _composed_module(
     ``edges`` (and ``cascades`` over the cascade), each output ``kept`` drained
     to the host too, each of ``waits`` a phase apart, each member at its
     chosen ``phases``, each of ``slices`` read off a memtile (``Fusion.slices``),
+    each of ``filled`` filled from host memory that deep (``Fusion.filled``),
     each of ``inflows`` reading another member's host fill (``Fusion.inflows``),
     each edge ``least`` names read at least that deep (``Fusion.least``),
     its host fills packet flows given ``packets`` and its
@@ -381,6 +383,7 @@ def _composed_module(
             phases=None if phases is None else tuple(phases),
             drains=drains,
             slices=tuple(slices),
+            filled=tuple(filled),
             inflows=tuple(inflows),
             least=(
                 tuple((least or {}).get(e) for e in (*edges, *cascades))
@@ -412,6 +415,7 @@ def group_fit_verdict(
     packet_fills: bool = True,
     placer: str = SEQUENTIAL,
     slices: Sequence[tuple[int, str, int]] = (),
+    filled: Sequence[tuple[int, str, int]] = (),
     inflows: Sequence[tuple[int, str, int, str]] = (),
     least: Mapping[tuple[int, str, int, str], int] | None = None,
 ) -> str | None:
@@ -428,9 +432,10 @@ def group_fit_verdict(
     search pruning on "never faster narrower" holds that of circuits, not of
     fills sharing a channel. ``phases`` are its members' chosen
     phases (``Fusion.phases``), each of ``slices`` reads part of an output
-    off a memtile (``Fusion.slices``), and each of ``inflows`` reads another
-    member's host fill (``Fusion.inflows``); each edge ``least`` names is
-    read at least that deep (``Fusion.least``).
+    off a memtile (``Fusion.slices``), each of ``filled`` fills its input
+    from host memory that deep (``Fusion.filled``), each of ``inflows``
+    reads another member's host fill (``Fusion.inflows``), and each edge
+    ``least`` names is read at least that deep (``Fusion.least``).
 
     Or None if they co-reside; kept under ``fit_cache``, keyed on the composed module's
     own text (``_composed_module``) and each design's build (``artifact_hash``, as
@@ -465,6 +470,7 @@ def group_fit_verdict(
             phases,
             drains,
             slices,
+            filled,
             inflows,
             least,
         )
@@ -534,6 +540,7 @@ def _fit_record(
     phases: Sequence[int] | None = None,
     drains: int = 1,
     slices: Sequence[tuple[int, str, int]] = (),
+    filled: Sequence[tuple[int, str, int]] = (),
     inflows: Sequence[tuple[int, str, int, str]] = (),
     least: Mapping[tuple[int, str, int, str], int] | None = None,
 ) -> tuple[str, Path] | str:
@@ -557,6 +564,7 @@ def _fit_record(
             phases,
             drains,
             slices,
+            filled,
             inflows,
             least,
         )

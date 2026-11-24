@@ -7,9 +7,11 @@ from __future__ import annotations
 
 import logging
 
+import numpy as np
 import pytest
 from aie.dialects.aie import WireBundle, get_target_model
 from aie.utils import set_current_device
+from ml_dtypes import bfloat16
 
 from iron.common.declare.composition import (
     Edge as CompositionEdge,
@@ -81,6 +83,16 @@ def test_a_fold_is_fitted_on_the_device_given_with_none_bound(device):
     profile.add_entry(Entry(_joined_region(member(relu), member(tanh), "y", "x")))
     with set_current_device(None):
         assert fit(profile, [Timed(recording)], device).ok
+
+
+def test_a_fold_reads_its_producers_tile_in_its_type(device):
+    """A Convert reads float32: it folds into a float32 sum, whose output takes its bf16, and not into a SiLU's bf16 tile."""
+    add, convert = toys.add_f32_convert_pair()
+    folded = add.resolved(device).fold(convert, 0)
+    assert folded is not None
+    assert np.dtype(folded.outputs[0].dtype) == np.dtype(bfloat16)
+    silu = SiLU(size=2048, tile_size=256, num_aie_columns=1).resolved(device)
+    assert silu.fold(convert, 0) is None
 
 
 @pytest.mark.parametrize("name", toys.PAIR_TOYS)

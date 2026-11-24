@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import dataclasses
-import itertools
+import logging
 import math
 from collections.abc import Sequence
 from typing import Any
@@ -29,6 +29,8 @@ from ..declare.profile import Profile
 from ..design import BuiltArray, OperatorDesign
 from ..image.step import Edge, EdgeKind, Fusion, FusionKind
 from .record import Recording
+
+logger = logging.getLogger(__name__)
 
 # How a producer's output can feed a consumer's input, by the pair's
 # OperatorDesign identities and buffer names: layers of one shape, repeated
@@ -222,33 +224,6 @@ def _stream_runs(recording: Recording) -> list[Fusion]:
             fusion = Fusion(kind, tuple(window), tuple(edges))
             found.append(fusion)
     return found
-
-
-def memory_waits(
-    recording: Recording, match: Sequence[int], edges: Sequence[Edge]
-) -> tuple[tuple[int, int], ...]:
-    """Each pair of a region's steps that depend through host memory with no edge between them.
-
-    Two steps depend where one writes bytes of a host buffer the other
-    reads or writes too (``Step.conflicts``). With no edge of the region
-    joining them, the later in recorded order runs a phase after the
-    earlier (``Fusion.waits``), so a reader sees the write landed and a
-    writer does not overwrite what is still to be read.
-
-    Args:
-        recording: The recording ``match`` is a match in.
-        match: The region's steps, as indices into ``recording.steps``.
-        edges: The region's edges, indexing ``match``.
-
-    Returns:
-        Each such pair ``(earlier, later)``, as indices into ``recording.steps``.
-    """
-    joined = {(match[e.producer], match[e.consumer]) for e in edges}
-    return tuple(
-        (a, b)
-        for a, b in itertools.combinations(sorted(match), 2)
-        if (a, b) not in joined and recording.steps[a].conflicts(recording.steps[b])
-    )
 
 
 def _pack_runs(recording: Recording) -> list[Fusion]:
@@ -474,7 +449,7 @@ def composed(
     edge and no two of its steps depend. A DDR edge's consumer reads what its
     producer wrote to host memory a phase or more later (a phased fusion,
     ``Fusion.waits``), and so does the later of two steps that depend
-    through host memory with no edge between them (``memory_waits``). A cascade
+    through host memory with no edge between them (``Recording.memory_waits``). A cascade
     edge carries its producer's output to its consumer's core over the
     cascade (``Operand.cascade_to``). Chosen phases run each step in its in-edges'
     phase (``Fusion.phases``). An edge across calls (``Edge.across_calls``)
@@ -489,7 +464,8 @@ def composed(
     A configuration of steps gives each its member's tunables; which
     designs it loads together is the packing's (``packing.configured``). The
     steps of the configurations concurrent under one id, at every match, run
-    at once as one pack where they are consecutive and no region holds them.
+    at once as one pack where they are consecutive and no region holds them;
+    where one does, they give way to it, logged.
 
     Given ``device``, a region's fusion carries each edge's least depth on it
     (``Fusion.least``) where the dataflow analysis models the region; the
@@ -514,8 +490,8 @@ def composed(
             with shared workers, nested regions choosing
             phases or a runtime plan (``Region.flattened``), an edge
             across calls held on chip (the carry resident between calls),
-            cascades beside staged or DDR edges, a DDR
-            edge's chosen depth, matching steps that are not consecutive, or
+            cascades beside staged or DDR edges, matching steps that are not
+            consecutive, or
             an edge the composer does not build as its kind (``admits``). An edge out of a buffer steps past
             the region, a DDR edge or the host also read keeps its drain to
             host (a tee, ``Fusion.kept``).
@@ -662,10 +638,6 @@ def composed(
                 f"building {entry} is not built yet: cascades beside staged or "
                 f"DDR edges"
             )
-        if any(e.kind is EdgeKind.DDR and e.depth is not None for e in flat.edges):
-            raise NotImplementedError(
-                f"building {entry} is not built yet: a DDR edge's chosen depth"
-            )
         read = [
             i for i in flat.inflows if i.kind not in (EdgeKind.STREAM, EdgeKind.STAGED)
         ]
@@ -681,8 +653,11 @@ def composed(
         for match in matches:
             if taken & set(match):
                 continue
-            region = root.flattened(match) if nested else root
-            match = tuple(sorted(match)) if nested else match
+            region = root
+            if nested:
+                places = recording.places(match)
+                region = root.flattened(places)
+                match = tuple(s for _, s in sorted(zip(places, match)))
             across = [e for e in region.edges if e.across_calls]
             on_chip = [
                 e
@@ -693,10 +668,11 @@ def composed(
                 e for e in region.edges if not e.across_calls and e.kind is EdgeKind.DDR
             ]
             given = region.step_tunables()
-            chosen = region.step_phases()
-            if len(match) > 1 and match != tuple(range(match[0], match[-1] + 1)):
+            # Its steps as they run, which an order may have moved from recorded.
+            running = tuple(sorted(match))
+            if running != tuple(range(running[0], running[-1] + 1)):
                 raise NotImplementedError(
-                    f"building a region of steps {match}, which are not "
+                    f"building a region of steps {running}, which are not "
                     f"consecutive, is not built yet"
                 )
             # Held in host memory, a carry across calls is the recording's own
@@ -721,8 +697,14 @@ def composed(
                         f"the recording carries, read where it was written"
                     )
             ordered = (
-                *memory_waits(recording, match, region.edges),
+                *recording.memory_waits(match, region.edges),
                 *((match[a], match[b]) for a, b in turns),
+            )
+            # Chosen phases carry what the region names no edge for: a step
+            # ordered after another runs a phase later.
+            region_step = {s: k for k, s in enumerate(match)}
+            chosen = region.step_phases(
+                (region_step[a], region_step[b]) for a, b in ordered
             )
             inflows = tuple(
                 (match[first], into, match[i.consumer], i.input, i.depth)
@@ -872,7 +854,7 @@ def composed(
                                 else FusionKind.PACK
                             )
                         ),
-                        match,
+                        running,
                         tuple(
                             Edge(
                                 match[e.producer],
@@ -903,8 +885,17 @@ def composed(
                             for group in region.workers
                             if len(group) > 1
                         ),
-                        phases=chosen,
+                        phases=(
+                            None
+                            if chosen is None
+                            else tuple(chosen[match.index(s)] for s in running)
+                        ),
                         slices=tuple(slices),
+                        filled=tuple(
+                            (match[e.consumer], e.input, e.depth)
+                            for e in through_memory
+                            if e.depth is not None
+                        ),
                         inflows=inflows,
                         burst=plan.burst,
                         least=leasts[key],
@@ -913,7 +904,16 @@ def composed(
                 taken.update(match)
     for group, together in at_once.items():
         steps = tuple(sorted(together))
-        if len(steps) < 2 or taken & together:
+        if len(steps) < 2:
+            continue
+        if taken & together:
+            logger.info(
+                "composed: the configurations concurrent as %s over steps %s give "
+                "way to the regions holding steps %s: they do not run at once",
+                group,
+                steps,
+                sorted(taken & together),
+            )
             continue
         if steps != tuple(range(steps[0], steps[-1] + 1)):
             raise NotImplementedError(

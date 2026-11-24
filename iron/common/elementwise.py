@@ -262,7 +262,10 @@ class Finishing(Operator):
         if not isinstance(consumer, Elementwise) or isinstance(consumer, Rowwise):
             return None
         others = [i for i in range(len(consumer.inputs)) if i != at]
-        if len(others) > 1:
+        # It reads the tile its producer writes, in that type.
+        if len(others) > 1 or np.dtype(consumer.inputs[at].dtype) != np.dtype(
+            self.outputs[0].dtype
+        ):
             return None
         binary = bool(others)
         # One finish step may take another input (``validate``).
@@ -903,6 +906,11 @@ class BinaryElementwise(Elementwise):
     size: int = param()
     # Its inputs' and output's type: one its kernel reads (``dtypes``).
     dtype: Any = param(default=bfloat16, repr=False)
+    # Its output's: its own, or what a step folded into its cores writes.
+    y_dtype: Any = param(
+        derive=lambda op: op.finish[-1].written if op.finish else op.dtype,
+        repr=False,
+    )
     valid = per_call(bounds=size)
 
     dtypes: ClassVar[tuple[Any, ...]] = (bfloat16,)
@@ -923,7 +931,7 @@ class BinaryElementwise(Elementwise):
         like=a,
         obj_shape=(Elementwise.tile_size,),
         per=CORES,
-        dtype=dtype,
+        dtype=y_dtype,
     )
     # A finish step's other input: a and b already hold both of a core's
     # input channels, so it rides a's instead of streaming of its own.
@@ -949,10 +957,10 @@ class BinaryElementwise(Elementwise):
                 f"{[np.dtype(t).name for t in self.dtypes]}, not "
                 f"{np.dtype(self.dtype).name}"
             )
-        if self.finish and np.dtype(self.dtype) != np.dtype(bfloat16):
+        if self.uses_extra and np.dtype(self.dtype) != np.dtype(bfloat16):
             raise ValueError(
-                f"{type(self).__name__}: a finish chain's kernels read bfloat16, "
-                f"not {np.dtype(self.dtype).name}"
+                f"{type(self).__name__}: a finish step's other input rides a's "
+                f"bfloat16 tile, not {np.dtype(self.dtype).name}"
             )
 
     def sequence(self, rt) -> None:
