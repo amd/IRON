@@ -191,6 +191,24 @@ def test_a_k_split_reads_its_windows_as_views_within_the_gemv_s_tolerance():
     assert verdict, verdict.detail
 
 
+def test_each_lane_walk_of_an_8192_wide_window_fits_a_descriptor():
+    """A K split's 8192-wide window of 32768-wide rows: each lane's walk fits one shim descriptor, its run split as a bounded lane's is."""
+    held = GEMV(M=256, K=32768)
+    recording = Recording.of_steps(
+        "wide_window", sequences.steps((held, "A", "B", "C")), ["A", "B"], ["C"]
+    )
+    profile = Profile()
+    profile.add_substitution(Substitution(member(held), "k_split_4"))
+    device = DEVICES["npu2"]()
+    with aie_utils.set_current_device(device):
+        window = next(
+            s.op for s in recording.substituted(profile).steps if isinstance(s.op, GEMV)
+        ).resolved(device)
+        walks = [tap for _, tap, _, _ in window.A.transfers()]
+        assert all(window.A.fits(tap) for tap in walks)
+    assert max(tap.sizes[-1] for tap in walks) < 8192
+
+
 def test_a_step_substituted_in_an_ordered_recording_keeps_its_place():
     """Ordered around a region over the adds, a GEMV run as its K split: its graph's steps take its place in recorded order, in turn."""
     add = ElementwiseAdd(size=2048, num_aie_columns=1, tile_size=256)

@@ -1060,7 +1060,24 @@ class Operand:
                 if self.lanes == 1 or self.replicate
                 else logical.partition(self.lanes, self.batch_axes)
             )
-            return [(i, viewed(view, part), None, None) for i, part in enumerate(parts)]
+            out = []
+            for i, part in enumerate(parts):
+                walk = viewed(view, part)
+                # A run past a descriptor's innermost wrap, split as a
+                # bounded lane's is.
+                if not self.fits(walk):
+                    run = concrete(walk.sizes, walk)[-1]
+                    halves = self.split(run)
+                    if halves is not None:
+                        walk = walk.split(len(walk.sizes) - 1, halves[1])
+                if not self.fits(walk):
+                    raise NotImplementedError(
+                        f"{name}: lane {i}'s walk of its view, {walk}, fits no "
+                        f"one descriptor; splitting it over several is not "
+                        f"built yet"
+                    )
+                out.append((i, walk, None, None))
+            return out
         count, shape = self.lanes, self.shape
         bounded = self.bounded
         if bounded is None:
