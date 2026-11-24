@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import dataclasses
+import logging
 import math
 from collections.abc import Sequence
 from typing import Any
@@ -27,6 +28,8 @@ from ..declare.profile import Profile
 from ..design import BuiltArray, OperatorDesign
 from ..image.step import Edge, EdgeKind, Fusion, FusionKind
 from .record import Recording
+
+logger = logging.getLogger(__name__)
 
 # How a producer's output can feed a consumer's input, by the pair's
 # OperatorDesign identities and buffer names: layers of one shape, repeated
@@ -460,7 +463,8 @@ def composed(
     A configuration of steps gives each its member's tunables; which
     designs it loads together is the packing's (``packing.configured``). The
     steps of the configurations concurrent under one id, at every match, run
-    at once as one pack where they are consecutive and no region holds them.
+    at once as one pack where they are consecutive and no region holds them;
+    where one does, they give way to it, logged.
 
     Raises:
         NotImplementedError: What the composer does not build yet: a
@@ -879,7 +883,16 @@ def composed(
                 taken.update(match)
     for group, together in at_once.items():
         steps = tuple(sorted(together))
-        if len(steps) < 2 or taken & together:
+        if len(steps) < 2:
+            continue
+        if taken & together:
+            logger.info(
+                "composed: the configurations concurrent as %s over steps %s give "
+                "way to the regions holding steps %s: they do not run at once",
+                group,
+                steps,
+                sorted(taken & together),
+            )
             continue
         if steps != tuple(range(steps[0], steps[-1] + 1)):
             raise NotImplementedError(
