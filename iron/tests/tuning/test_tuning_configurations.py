@@ -750,6 +750,31 @@ def test_a_buffer_kept_on_chip_is_filled_before_its_reader_each_command(device):
 
 
 @_FULL_ELF
+def test_a_kept_lane_past_a_memtile_counts_its_stream_and_is_refused(device):
+    """A batched GEMV kept on chip holds its lane's four batches' stream, 1 MiB, past a 512 KiB memtile: refused by the counts.
+
+    It re-sends its matrix every batch, though its share of ``A`` is 256 KiB.
+    """
+    gemv = GEMV(
+        M=1024,
+        K=1024,
+        tile_size_input=4,
+        tile_size_output=128,
+        num_aie_columns=8,
+        num_batches=4,
+        repeat=4,
+    )
+    recording = Recording.of_steps(
+        "config_kept_batched", sequences.steps((gemv, "A", "B", "C")), ["A", "B"], ["C"]
+    )
+    profile = Profile()
+    profile.add_entry(Entry(Configuration(parts=(member(gemv),), resident=("A",))))
+    result = fit(profile, [Timed(recording)], device)
+    assert not result.ok and result.stage == "counts"
+    assert "its lanes' streams a call" in (result.why or "")
+
+
+@_FULL_ELF
 def test_buffers_whose_names_spell_one_symbol_are_kept_apart(device):
     """``a.b`` and ``a_b``, spelled alike as symbols, keep each its own resident data."""
     gemv = GEMV(M=256, K=256, tile_size_input=4, tile_size_output=64, feed_b=True)

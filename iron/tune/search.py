@@ -4306,16 +4306,6 @@ def _configuration_fit(
                 "counts",
                 f"it keeps {name!r} on chip, which none of its steps reads or writes",
             )
-    kept = sum(sizes[name] for name in configuration.resident)
-    model = get_target_model(device.resolve())
-    if kept > width * model.get_mem_tile_size():
-        return Fit(
-            False,
-            "counts",
-            f"it keeps {kept} bytes on chip ({', '.join(configuration.resident)}); "
-            f"the memtiles of its {width} columns hold "
-            f"{width * model.get_mem_tile_size()}",
-        )
     unbuilt = [
         f"building a configuration with {what} is not built yet"
         for what, kept in (
@@ -4360,6 +4350,26 @@ def _configuration_fit(
             except NotImplementedError as e:
                 unbuilt.append(str(e))
                 break
+        # Each lane holds the stream its reader is sent a call, a memtile's
+        # worth at most (a GEMV re-sends its matrix every batch).
+        lanes: dict[str, list[int]] = {}
+        for op in ops:
+            items = {b.name: bfp.itemsize(b.dtype) for b in op.buffers}
+            for name, symbol, counts in op.resident:
+                lanes[symbol] = [n * items[name] for n in counts]
+        held = get_target_model(device.resolve()).get_mem_tile_size()
+        kept = sum(sum(each) for each in lanes.values())
+        if any(n > held for each in lanes.values() for n in each) or kept > (
+            width * held
+        ):
+            return Fit(
+                False,
+                "counts",
+                f"it keeps {kept} bytes on chip ({', '.join(configuration.resident)}), "
+                f"its lanes' streams a call, a lane of {max(map(max, lanes.values()))}; "
+                f"a memtile holds {held}, the memtiles of its {width} columns "
+                f"{width * held}",
+            )
     if (
         unbuilt
         or configuration.concurrent is not None
