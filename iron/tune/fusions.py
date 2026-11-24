@@ -56,10 +56,10 @@ from iron.common.graph.compiled import (
 from iron.common.graph.fusion import admits, candidates
 from iron.common.graph.record import Recording
 from iron.common.image.compose import (
-    CORE_SHORT,
     SEQUENTIAL,
     SHIM_SHORT,
     Packing,
+    core_short,
     fused_configuration,
     transports,
     unvalued,
@@ -489,7 +489,9 @@ def group_fit_verdict(
         if verdict == "fits":
             return None
         refusal = verdict.removeprefix("refused: ")
-        if SHIM_SHORT not in refusal and not any(s in refusal for s in CORE_SHORT):
+        dev = ops[0].dev
+        assert dev is not None, "a group is fitted with a device bound"
+        if SHIM_SHORT not in refusal and not core_short(refusal, dev):
             break
     return refusal
 

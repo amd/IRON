@@ -28,7 +28,13 @@ from iron.common.declare.profile import Profile
 from iron.common.design import OperatorDesign
 from iron.common.graph.fusion import composed
 from iron.common.graph.record import Recording
-from iron.common.image.compose import fused_configuration
+from iron.common.image.compose import (
+    ANNEALED,
+    SEQUENTIAL,
+    core_short,
+    fits,
+    fused_configuration,
+)
 from iron.operators import (
     GEMV,
     ElementwiseAdd,
@@ -341,6 +347,23 @@ def test_more_than_a_core_s_two_input_channels_share_one_by_packets(device):
         and h.object_fifo.transport.out_of_order
     ]
     assert len(shared) == 2
+
+
+def test_a_core_past_its_channels_is_a_core_s_shortfall_under_either_placer(device):
+    """The RoPE pair on one core as circuits: each placer's refusal names a core tile short of channels, which the build and fit retry with packets."""
+    recording, producer, consumer = _rope_into_rope()
+    joined = Profile()
+    joined.add_entry(
+        Entry(root=_joined_region(member(producer), member(consumer), "y", "x"))
+    )
+    _, (fusion,) = composed(recording, joined)
+    circuits = dataclasses.replace(fusion, packets=False)
+    members = {
+        str(s): OperatorDesign(recording.steps[s].op.resolved()) for s in fusion.steps
+    }
+    for placer in (SEQUENTIAL, ANNEALED):
+        refused = fits(members, fusion=circuits, placer=placer)
+        assert refused is not None and core_short(refused, device), refused
 
 
 @pytest.mark.supported_devices("npu2")

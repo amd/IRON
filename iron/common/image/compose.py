@@ -15,6 +15,7 @@ import hashlib
 import itertools
 import logging
 import math
+import re
 from collections import Counter
 from collections.abc import Collection, Hashable, Iterable, Iterator, Mapping, Sequence
 from typing import Any
@@ -71,14 +72,6 @@ SEQUENTIAL, ANNEALED = "sequential_placer", "sa_placer"
 # The sequential placer's diagnostic where no shim tile has a channel left.
 SHIM_SHORT = "DMA channel(s) free"
 
-# The placers' diagnostics where a core takes more DMA channels than it has:
-# the sequential placer's on the tile it chose, or on every tile its compute
-# peers leave it, and the channel allocation's after the annealing placer's.
-CORE_SHORT = (
-    "output DMA channels, but only",
-    "compute-peer DMA budget unsatisfiable",
-    "DMA channel exceeded",
-)
 
 # Each packed group's or lone fusion's placer and the diagnostic where none
 # routes it, by its designs' identities or the fusion's symbol.
@@ -229,30 +222,62 @@ def transports(
             yield packeted, run
 
 
+def core_short(diagnostic: str, dev: Device) -> bool:
+    """Return whether a placer refused ``diagnostic``'s design for a core tile short of DMA channels, which sharing them may fix.
+
+    The sequential placer names the tile it chose, or a core no tile its
+    compute peers leave has the channels for; channel allocation, after the
+    annealing placer, names the tile in its note. A memtile or a shim short
+    of channels is not a core's.
+    """
+    if "compute-peer DMA budget unsatisfiable" in diagnostic:
+        return True
+    at = re.search(
+        r"tile \((\d+), (\d+)\) requires \d+ input/\d+ output DMA channels",
+        diagnostic,
+    )
+    exceeded = diagnostic.find("DMA channel exceeded")
+    if at is None and exceeded >= 0:
+        at = re.search(
+            r"\"aie\.tile\"\(\) <\{col = (\d+) : i32, row = (\d+) : i32\}>",
+            diagnostic[exceeded:],
+        )
+    return at is not None and get_target_model(dev.resolve()).is_core_tile(
+        int(at[1]), int(at[2])
+    )
+
+
 def transported(
     fusion: Fusion,
     designs: Sequence[OperatorDesign],
     words: Mapping[str, str] | None = None,
     beside: Mapping[str, OperatorDesign] | None = None,
 ) -> Fusion:
-    """Return ``fusion`` under the first of its ``transports`` the sequential placer places, where circuits run the shim's or a core's DMA channels short.
+    """Return ``fusion`` under the first of its ``transports`` a placer places, where circuits run the shim's or a core's DMA channels short.
 
-    Decided by the sequential placer (``fits``), with ``beside``'s designs
-    packed in the same configuration. Where none places, or the first
-    refusal is not the channels, ``fusion`` is returned as given, for the
-    build to report.
+    Decided by the sequential placer (``fits``), and where it places none,
+    the last for a core short of channels, by the annealing one, with
+    ``beside``'s designs packed in the same configuration. Where neither
+    places one, or a refusal is not the channels, ``fusion`` is returned as
+    given, for the build to report.
     """
     members = dict(zip((str(j) for j in fusion.steps), designs, strict=True))
     members.update(beside or {})
-    for k, (packets, drains) in enumerate(
-        transports(designs, fusion.packets, fusion.drains)
-    ):
-        tried = dataclasses.replace(fusion, packets=packets, drains=drains)
-        refused = fits(members, words, fusion=tried)
-        if refused is None:
-            return fusion if k == 0 else tried
-        if SHIM_SHORT not in refused and not any(s in refused for s in CORE_SHORT):
-            return fusion
+    dev = designs[0].op.dev
+    assert dev is not None, "a fusion is built with a device bound"
+    refused = None
+    for placer in (SEQUENTIAL, ANNEALED):
+        if refused is not None and not core_short(refused, dev):
+            break
+        for k, (packets, drains) in enumerate(
+            transports(designs, fusion.packets, fusion.drains)
+        ):
+            tried = dataclasses.replace(fusion, packets=packets, drains=drains)
+            refused = fits(members, words, fusion=tried, placer=placer)
+            if refused is None:
+                return fusion if k == 0 else tried
+            if SHIM_SHORT not in refused and not core_short(refused, dev):
+                return fusion
     return fusion
 
 
@@ -1531,11 +1556,11 @@ class Composition:
             key = (window, tuple(e.kind for e in fusion.edges), fusion.packets)
             if key not in _placed:
                 designs = dict(zip((str(j) for j in fusion.steps), member_designs))
+                # Placed as the build takes it (``transported``).
+                fusion = transported(fusion, member_designs)
                 refused = fits(designs, fusion=fusion)
                 if refused is None:
                     _placed[key] = (SEQUENTIAL, None)
-                # Short of channels, the transport is the build's to choose
-                # (``transported``); annealing adds none.
                 elif (
                     SHIM_SHORT not in refused
                     and fits(designs, fusion=fusion, placer=ANNEALED) is None
