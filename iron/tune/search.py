@@ -2234,12 +2234,19 @@ def fit(
                 if why is not None:
                     return Fit(False, "counts", why)
             # An edge with no chosen depth is built at least one object deep.
-            why = _bds_past(
-                derivation,
-                {e: e.depth or 1 for e, _, _ in derivation.wired},
-                core_bds,
-                core_channels,
-            )
+            # A core's channels shared by packets wait at the placer, after
+            # what the analysis refuses.
+            try:
+                why = _bds_past(
+                    derivation,
+                    {e: e.depth or 1 for e, _, _ in derivation.wired},
+                    core_bds,
+                    core_channels,
+                    model.get_local_memory_size(),
+                )
+            except NotImplementedError as e:
+                why = None
+                unplaceable.append(str(e))
             if why is not None:
                 return Fit(False, "counts", why)
             for edge, p, c in derivation.wired:
@@ -3221,6 +3228,7 @@ def _bds_past(
     depths: Mapping[Edge, int],
     bds: int,
     channels: tuple[int, int],
+    memory: int,
 ) -> str | None:
     """Return why a core of ``derivation``'s fused region moves more by DMA than a core tile can; else None.
 
@@ -3228,35 +3236,95 @@ def _bds_past(
     its tile, and each such end a channel, input or output. An end is
     counted where every other end of its fifo is off the core array (a
     memtile link or the host): one meeting another core may share its
-    memory, free of the DMA, so it is not counted. A stream's consumer
+    memory, free of the DMA, so it is not counted, nor is a carry kept on
+    chip across calls, a fifo in its core's own memory. A stream's consumer
     reads its producer's lane fifo at the edge's depth in ``depths``,
     counted where no core produces that fifo; a stream's producer and a
-    cascade's ends are on-chip. Steps sharing a worker are one core a lane,
-    their ends summed. A lower bound: what the placer adds it counts itself.
+    cascade's ends are on-chip. Steps sharing a worker run a consumer's lane
+    on the producer's core its first element pairs it with
+    (``Staging.pairs``), else on a core of its own, the ends on each core
+    summed. Ends on one side past a core's channels may share one by
+    packets, out of order, where each fifo on it holds a call: refused only
+    where the fewest that must share cannot hold their calls within a core
+    tile's memory. A lower bound: what the placer adds it counts itself.
 
     Args:
         derivation: The region's derivation, each step built alone.
         depths: Each edge's depth in the fused build.
         bds: The buffer descriptors a core tile has.
         channels: The input and output DMA channels a core tile has.
+        memory: A core tile's memory, in bytes.
 
     Returns:
-        The first core past ``bds`` or ``channels``, named by its steps and
-        lane, or None.
+        The first core past ``bds``, or past ``channels`` with no sharing
+        that fits, named by its steps and lane; or None.
+
+    Raises:
+        NotImplementedError: A core whose ends on one side outnumber its
+            channels and could share one: sharing a core's channel by
+            packets is not built yet.
     """
     region = derivation.region
     group = {s: min(worker) for worker in region.workers for s in worker}
+    workers = [
+        list(
+            dict.fromkeys(
+                core.owner for core in recorded.cores if isinstance(core.owner, Worker)
+            )
+        )
+        for _, recorded in derivation.recorded
+    ]
+    core = {id(w): (s, k) for s, ws in enumerate(workers) for k, w in enumerate(ws)}
+    for edge, p, c in sorted(derivation.wired, key=lambda wired: wired[2]):
+        # A spliced step runs on its producer's cores by construction.
+        if (
+            edge.kind is not EdgeKind.STREAM
+            or edge.across_calls
+            or edge in derivation.dissolved
+            or edge in derivation.spliced
+            or group.get(p, p) != group.get(c, c)
+        ):
+            continue
+        outs = derivation.lanes[p].get(edge.output, [])
+        ins = derivation.lanes[c].get(edge.input, [])
+        pairs = list(zip(outs, ins))
+        if len(outs) != len(ins):
+            (made,) = [
+                b for b in derivation.recorded[p][0].op.buffers if b.name == edge.output
+            ]
+            (taken,) = [
+                b for b in derivation.recorded[c][0].op.buffers if b.name == edge.input
+            ]
+            try:
+                with set_current_device(derivation.device):
+                    paired = Staging(made, taken).pairs
+            except ValueError:
+                paired = []
+            pairs = [(outs[k], ins[j]) for k, j in paired]
+        for out, inp in pairs:
+            writing = [
+                w for w in workers[p] if any(h.object_fifo is out for h in w.fifos)
+            ]
+            reading = [
+                w for w in workers[c] if any(h.object_fifo is inp for h in w.fifos)
+            ]
+            if writing and reading:
+                core[id(reading[0])] = core[id(writing[0])]
     made_on_cores = {
         h.object_fifo
-        for _, recorded in derivation.recorded
-        for core in recorded.cores
-        if isinstance(core.owner, Worker)
-        for h in core.owner.fifos
+        for ws in workers
+        for w in ws
+        for h in w.fifos
         if isinstance(h, ObjectFifoHandle) and h.handle_type == "prod"
     }
     on_chip: set[ObjectFifo] = set()
     read_at: dict[ObjectFifo, int] = {}
     for edge, p, c in derivation.wired:
+        made = derivation.lanes[p].get(edge.output, [])
+        taken = derivation.lanes[c].get(edge.input, [])
+        if edge.across_calls and edge.kind is not EdgeKind.DDR:
+            on_chip.update(made, taken)
+            continue
         # A step dissolved into its neighbour's DMA leaves that DMA's ends off
         # the array.
         if (
@@ -3265,8 +3333,6 @@ def _bds_past(
             or edge in derivation.dissolved
         ):
             continue
-        made = derivation.lanes[p].get(edge.output, [])
-        taken = derivation.lanes[c].get(edge.input, [])
         on_chip.update(made)
         if (
             edge.kind is EdgeKind.CASCADE
@@ -3277,15 +3343,12 @@ def _bds_past(
         else:
             read_at |= {f: depths[edge] for f in taken}
     moved: dict[tuple[int, int], int] = {}
-    ends: dict[tuple[int, int], Counter[str]] = {}
-    for s, (_, recorded) in enumerate(derivation.recorded):
-        workers = list(
-            dict.fromkeys(
-                core.owner for core in recorded.cores if isinstance(core.owner, Worker)
-            )
-        )
-        for k, worker in enumerate(workers):
-            key = (group.get(s, s), k)
+    calls: dict[tuple[tuple[int, int], str], list[int]] = {}
+    steps: dict[tuple[int, int], set[int]] = {}
+    for s, ws in enumerate(workers):
+        for worker in ws:
+            key = core[id(worker)]
+            steps.setdefault(key, set()).add(s)
             for h in worker.fifos:
                 if not isinstance(h, ObjectFifoHandle):
                     continue
@@ -3300,22 +3363,48 @@ def _bds_past(
                     moved[key] = moved.get(key, 0) + h.depth
                 else:
                     continue
-                ends.setdefault(key, Counter())[h.handle_type] += 1
-    for (s, k), n in moved.items():
-        steps = [t for t in range(len(derivation.ops)) if group.get(t, t) == s]
-        names = ", ".join(f"{t} ({type(derivation.ops[t]).__name__})" for t in steps)
-        if n > bds:
-            return (
-                f"step{'s' if len(steps) > 1 else ''} {names}'s core {k} moves {n} "
-                f"objects by DMA, a buffer descriptor each; a core tile has {bds}"
-            )
-        for side, what, most in zip(("cons", "prod"), ("input", "output"), channels):
-            if ends[(s, k)][side] > most:
-                return (
-                    f"step{'s' if len(steps) > 1 else ''} {names}'s core {k} takes "
-                    f"{ends[(s, k)][side]} {what} channels by DMA, however it is "
-                    f"placed; a core tile has {most}"
+                calls.setdefault((key, h.handle_type), []).append(
+                    derivation.objects.get(fifo, 0)
+                    * math.prod(h.shape)
+                    * bfp.itemsize(h.dtype)
                 )
+    for key, n in moved.items():
+        if n > bds:
+            names = ", ".join(
+                f"{t} ({type(derivation.ops[t]).__name__})" for t in sorted(steps[key])
+            )
+            return (
+                f"step{'s' if len(steps[key]) > 1 else ''} {names}'s core {key[1]} "
+                f"moves {n} objects by DMA, a buffer descriptor each; a core tile "
+                f"has {bds}"
+            )
+    waits = []
+    for (key, side), held in calls.items():
+        most, what = (
+            (channels[1], "output") if side == "prod" else (channels[0], "input")
+        )
+        if len(held) <= most:
+            continue
+        names = ", ".join(
+            f"{t} ({type(derivation.ops[t]).__name__})" for t in sorted(steps[key])
+        )
+        where = (
+            f"step{'s' if len(steps[key]) > 1 else ''} {names}'s core {key[1]} takes "
+            f"{len(held)} {what} channels by DMA; a core tile has {most}"
+        )
+        # The fewest ends that must share one channel, their calls held.
+        shared = sum(sorted(held)[: len(held) - most + 1])
+        if shared > memory:
+            return (
+                f"{where}, and sharing one by packets holds each fifo's call, "
+                f"{shared} bytes at the least; a core tile holds {memory}"
+            )
+        waits.append(where)
+    if waits:
+        raise NotImplementedError(
+            f"{waits[0]}: sharing a core's channel by packets, each fifo on it "
+            f"holding a call, is not built yet"
+        )
     return None
 
 

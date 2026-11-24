@@ -272,13 +272,15 @@ def test_mismatched_tile_sizes_are_refused(device):
     )
 
 
-def test_more_than_a_core_s_two_input_channels_is_refused(device):
-    """A consumer on its producer's core needing more input channels than the core has is refused by the counts, before any build.
+@unbuilt
+def test_more_than_a_core_s_two_input_channels_share_one_by_packets(device):
+    """A consumer on its producer's core needing more input channels than the core has fits, two of its inputs sharing one channel by packets.
 
     RoPE has no fold hook, so a second RoPE on its core runs as an actor of
     its own there: the first reads ``x`` and ``angles``, and the second its
-    own angles, one input more than the target model gives a core. Each on a
-    core of its own, the pair fits.
+    own angles, one input more than the target model gives a core; each
+    holds a call within the core, so two share one channel out of order,
+    which is not built yet. Each on a core of its own, the pair fits.
     """
     model = get_target_model(device.resolve())
     row = next(r for r in range(model.rows()) if model.is_core_tile(0, r))
@@ -311,8 +313,7 @@ def test_more_than_a_core_s_two_input_channels_is_refused(device):
         Entry(root=_joined_region(member(producer), member(consumer), "y", "x"))
     )
     verdict = fit(joined, calls, device, placements=tuple(BUILT_PLACERS))
-    assert not verdict.ok and verdict.stage == "counts"
-    assert "3 input channels" in (verdict.why or "")
+    assert verdict.ok, verdict.why
 
 
 @pytest.mark.supported_devices("npu2")

@@ -81,36 +81,20 @@ def test_a_reconvergent_diamond_round_trips(device):
 @pytest.mark.parametrize(
     "held",
     [
-        # A DDR edge waits; held in L1 the skip is refused (below).
+        # One worker past IRON's folds and a DDR edge wait.
         h if h in ("memtile", "later_phase") else pytest.param(h, marks=unbuilt)
         for h in HELDS
-        if h != "l1"
     ],
 )
 @pytest.mark.supported_devices("npu1", "npu2")
 def test_a_residual_skip_is_bit_identical_for_every_way_of_holding_it(held, device):
-    """The residual window, held each way it fits, is bit-identical to the same steps run apart."""
+    """The residual window, held each way, is bit-identical to the same steps run apart."""
     recording, region = _residual_region(held=held)
     profile = Profile()
     profile.add_entry(Entry(region))
     base = Profile()
     result = check(profile, base, [Timed(recording)], device, Refinement.EXACT)
     assert result.ok, result.why
-
-
-def test_a_residual_skip_held_in_l1_is_refused_past_a_core_s_input_channels(device):
-    """Held in L1, the skip puts the first add and the last on one core: refused before any build.
-
-    The first's two inputs and the last's other are three input channels,
-    where a core tile has two.
-    """
-    recording, region = _residual_region(held="l1")
-    profile = Profile()
-    profile.add_entry(Entry(region))
-    result = fit(profile, [Timed(recording)], device)
-    assert not result.ok
-    assert result.stage == "counts"
-    assert "3 input channels" in (result.why or "")
 
 
 @pytest.mark.supported_devices("npu1", "npu2")

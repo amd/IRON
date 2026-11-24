@@ -86,31 +86,26 @@ _BUILT_COMBOS = {
             for shape, role in (
                 (HandOff.JOIN, "chain"),
                 (HandOff.SPLIT, "fan_in"),
+                (HandOff.SPLIT, "skip"),
+                (HandOff.SLICES, "diamond"),
                 (HandOff.LAYOUT, "fan_out"),
                 (HandOff.LAYOUT, "fan_in"),
+                (HandOff.LAYOUT, "skip"),
             )
         ),
     },
 }
 
-# The combos whose steps sharing a worker take more input channels on one
-# core than a core tile has, at every depth, on either device.
+# A norm and the two GEMVs reading it on one core: the norm's input and both
+# weights, three input channels where a core has two, two sharing one only by
+# holding a call of weights each, past a core's memory.
 _PAST_A_CORE = {
-    (HandOff.RATIO, "fan_out", "later_phase", "min_minus_one", "same", "recorded"),
-    *(
-        (shape, role, "l1", "min_minus_one", "same", "recorded")
-        for shape, role in (
-            (HandOff.BROADCAST, "diamond"),
-            (HandOff.SLICES, "diamond"),
-            (HandOff.SPLIT, "skip"),
-            (HandOff.LAYOUT, "skip"),
-        )
-    ),
+    (HandOff.RATIO, "fan_out", "later_phase", "min_minus_one", "same", "recorded")
 }
 
 # Each device's combos fit refuses at every depth before any build, however
-# placed: a core past a core tile's channels, a restage held in L1 even with
-# its pieces sharing one by packets.
+# placed: a restage held in L1 past a core tile's channels, even with its
+# pieces sharing one by packets, or a core's own ends past them.
 _REFUSED_COMBOS = {
     "npu1": _PAST_A_CORE,
     "npu2": {
@@ -118,7 +113,6 @@ _REFUSED_COMBOS = {
         (HandOff.SPLIT, "skip", "l1", "min", "same", "recorded"),
         (HandOff.BROADCAST, "skip", "l1", "knee", "same", "recorded"),
         (HandOff.SPLIT, "chain", "later_phase", "more", "same", "recorded"),
-        (HandOff.BROADCAST, "feedback", "later_phase", "more", "same", "smaller"),
     },
 }
 
