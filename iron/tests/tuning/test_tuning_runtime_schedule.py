@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import dataclasses
+import re
 
 import pytest
 from aie.dialects.aie import get_target_model
@@ -24,11 +25,15 @@ from iron.common.declare.composition import (
 )
 from iron.common.declare.profile import Profile
 from iron.common.design.runtime import chunked
-from iron.common.graph.compiled import apply_profile
+from iron.common.graph.compiled import apply_profile, unbuilt_image
+from iron.common.graph.record import Recording
+from iron.common.image.compose import Composition
+from iron.common.image.packaging import Plan
 from iron.common.image.step import EdgeKind
 from iron.operators.elementwise_add import ElementwiseAdd
 from iron.operators.gemv import GEMV
-from iron.tests.support import toys_schedule
+from iron.operators.silu import SiLU
+from iron.tests.support import sequences, toys_schedule
 from iron.tests.support.fusable import (
     gemv_silu_mul,
     gemv_silu_mul_recording,
@@ -38,6 +43,7 @@ from iron.tests.support.fusable import (
 from iron.tests.support.toys_edges import member
 from iron.tests.support.tuning import planned_by_candidates, unbuilt
 from iron.tune.autotune import Timed
+from iron.tune.fusions import Applied
 from iron.tune.search import check, fit, search
 
 
@@ -341,7 +347,113 @@ def test_two_operands_past_their_channels_queues_wait(device):
     )
     profile = Profile()
     profile.add_entry(Entry(root=region))
-    with pytest.raises(NotImplementedError, match="past a channel's queue"):
+    with pytest.raises(NotImplementedError, match="more tasks than a channel's queue"):
+        fit(profile, [Timed(recording)], device)
+
+
+def _batched_projection(transfer_bytes=None):
+    """Return a batched GEMV (two vectors, its matrix read for each) feeding SiLU, one column each, and its recording.
+
+    Each batch fills A's one lane with its vector's head, then the matrix:
+    in tasks of 8 KiB the first batch's matrix passes the lane's queue, and
+    the second batch's head and matrix follow it on that lane.
+    """
+    gemv = GEMV(
+        M=256,
+        K=256,
+        tile_size_input=4,
+        tile_size_output=256,
+        num_aie_columns=1,
+        num_batches=2,
+        repeat=2,
+    )
+    silu = SiLU(size=512, tile_size=256, num_aie_columns=1)
+    region = Region(
+        parts=(member(gemv), member(silu)),
+        edges=(CompositionEdge(0, "C", 1, "x", kind=EdgeKind.STREAM),),
+        runtime=(
+            None
+            if transfer_bytes is None
+            else RuntimePlan(transfer_bytes=transfer_bytes)
+        ),
+    )
+    recording = Recording.of_steps(
+        "batched_projection",
+        sequences.steps((gemv, "A", "B", "mid"), (silu, "mid", "out")),
+        ["A", "B"],
+        ["out"],
+    )
+    return region, recording
+
+
+def test_a_lanes_later_transfers_follow_its_held_ones(device):
+    """On a lane whose transfer is held past its channel's queue, every later transfer is held behind it, in order.
+
+    The queue takes no more than its depth before the first await.
+    """
+    region, recording = _batched_projection(8192)
+    profile = Profile()
+    profile.add_entry(Entry(root=region))
+    assert fit(profile, [Timed(recording)], device).ok
+    applied = Applied.of(Timed(recording), profile, device)
+    image = unbuilt_image(
+        applied.recording,
+        Plan(full_elf=True, reasons=[], values=[]),
+        fusions=applied.fused,
+    )
+    issued = []
+    for line in Composition(image).text().splitlines():
+        task = re.search(r"aiex\.dma_configure_task_for @(\w+)", line)
+        if task:
+            issued.append(task.group(1))
+        elif "dma_await_task" in line:
+            issued.append(None)
+    depth = get_target_model(device.resolve()).get_dma_task_queue_depth()
+    first = issued.index(None)
+    lane = issued[0]
+    assert issued[:first].count(lane) == depth
+    assert issued.count(lane) > 2 * depth
+
+
+@pytest.mark.supported_devices("npu1", "npu2")
+def test_a_batched_projection_cut_past_its_queue_is_bit_identical(device):
+    """The batched projection in tasks of 8 KiB, its lane's later transfers held behind the first batch's matrix: bit-identical, no hang.
+
+    Against one task a transfer.
+    """
+    region, recording = _batched_projection(8192)
+    plain, _ = _batched_projection()
+    base = Profile()
+    base.add_entry(Entry(root=plain))
+    profile = Profile()
+    profile.add_entry(Entry(root=region))
+    result = check(profile, base, [Timed(recording)], device, Refinement.EXACT)
+    assert result.ok, result.why
+
+
+def test_two_steps_of_one_class_past_their_queues_wait(device):
+    """Two chained GEMVs, each's one lane of A past its channel's queue, wait: two steps' operands, though of one class and name."""
+    first, second = (
+        GEMV(M=256, K=256, tile_size_input=4, tile_size_output=256, num_aie_columns=1)
+        for _ in range(2)
+    )
+    recording = Recording.of_steps(
+        "chained_projections",
+        sequences.steps((first, "A1", "x", "h"), (second, "A2", "h", "y")),
+        ["A1", "A2", "x"],
+        ["y"],
+    )
+    profile = Profile()
+    profile.add_entry(
+        Entry(
+            root=Region(
+                parts=(member(first), member(second)),
+                edges=(CompositionEdge(0, "C", 1, "B", kind=EdgeKind.STREAM),),
+                runtime=RuntimePlan(transfer_bytes=8192),
+            )
+        )
+    )
+    with pytest.raises(NotImplementedError, match="step 0 .* and GEMV.A .step 1"):
         fit(profile, [Timed(recording)], device)
 
 

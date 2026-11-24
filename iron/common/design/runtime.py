@@ -338,24 +338,37 @@ class OperatorRuntime(Runtime):
                 channels' queues: awaiting one's task could wait on data the
                 other has not issued.
         """
-        held = [(runtime, h) for runtime in runtimes for h in runtime.held]
-        names = sorted({name for _, (_, name, *_) in held})
-        if len(names) > 1:
+        operands = sorted(
+            {
+                (type(runtime.op).__name__, k, name)
+                for k, runtime in enumerate(runtimes)
+                for _, name, *_ in runtime.held
+            }
+        )
+        if len(operands) > 1:
+            (a, i, x), (b, j, y) = operands[:2]
             raise NotImplementedError(
-                f"cutting {names[0]} and {names[1]} each into more tasks than a "
-                f"channel's queue holds is not built: awaiting one's task before "
-                f"the other's are issued can wait on data not yet issued"
+                f"cutting {a}.{x} (step {i} of its sequence) and {b}.{y} (step "
+                f"{j}) each into more tasks than a channel's queue holds is not "
+                f"built: awaiting one's task before the other's are issued can "
+                f"wait on data not yet issued"
             )
-        for k in range(
-            max((len(rest) for _, (_, _, _, _, rest, _) in held), default=0)
-        ):
-            for runtime, (symbol, _, fn, data, rest, common) in held:
-                if k >= len(rest):
+        # Each channel's held tasks in order, the channels in turn.
+        lanes: dict[tuple[int, str], list] = {}
+        for runtime in runtimes:
+            for symbol, _, fn, data, rest, common in runtime.held:
+                lanes.setdefault((id(runtime), symbol), []).extend(
+                    (runtime, symbol, fn, data, tap, common) for tap in rest
+                )
+        for k in range(max((len(tasks) for tasks in lanes.values()), default=0)):
+            for tasks in lanes.values():
+                if k >= len(tasks):
                     continue
+                runtime, symbol, fn, data, tap, common = tasks[k]
                 queue = runtime._queues[symbol]
                 # A slot frees as its channel's oldest task of ours completes.
                 queue.pop(0).await_()
-                queue.append(fn(data, tap=rest[k], **common))
+                queue.append(fn(data, tap=tap, **common))
         for runtime in runtimes:
             runtime.held = []
 
@@ -518,55 +531,52 @@ class OperatorRuntime(Runtime):
         listening = sized_transfers.get()
         if listening is not None and length_parameter is not None and not pinned:
             listening.append((handle.object_fifo, length_parameter, length_unit))
-        chunks = (
-            chunked(tap, buffer, operand, self.transfer_bytes)
-            if self.transfer_bytes
-            and not pinned
-            and offset_parameter is None
-            and length_parameter is None
-            and repeat_parameter is None
-            else [tap]
-        )
         on_channel = self.on_channel.get(symbol, 0)
-        if len(chunks) > 1:
-            # Each task this runtime's, awaited at the sequence's end
-            # (``await_queues``): none is the caller's to await.
+        if self.transfer_bytes and not pinned:
+            # Cut into tasks, every task on a lane's channel is this runtime's,
+            # awaited at the sequence's end (``await_queues``), none the
+            # caller's: at most the queue's depth issued, the rest of the
+            # channel's tasks held, in order, past every other transfer.
             device = self.op.array_device()
             assert device is not None, "a built operator's device is bound"
             depth = get_target_model(device.resolve()).get_dma_task_queue_depth()
-            queue = self._queues.setdefault(symbol, [])
-            free = depth - on_channel
-            if free < 1:
-                raise NotImplementedError(
-                    f"{type(self.op).__name__}.{buffer.name}: its channel holds "
-                    f"{on_channel} tasks, its queue's depth, before a transfer cut "
-                    f"into tasks; issuing that is not built yet"
-                )
-            tasks = dict(common, wait=True, managed=False)
-            tasks.pop("group", None)
-            issued = [fn(data, tap=t, **tasks) for t in chunks[:free]]
-            queue += issued
-            self.on_channel[symbol] = on_channel + len(issued)
-            if len(chunks) > free:
-                if self.group is None and self.op.has_sequence_override():
-                    # Its own sequence may await inline, before the rest issues.
+            holding = any(h[0] == symbol for h in self.held)
+            if (offset_parameter, length_parameter, repeat_parameter) != (None,) * 3:
+                if holding or on_channel >= depth:
                     raise NotImplementedError(
-                        f"{type(self.op).__name__}.{buffer.name}: cutting a "
-                        f"transfer of an operator's own sequence, run alone, into "
-                        f"more tasks than a channel's queue ({depth}) holds is not "
-                        f"built yet"
+                        f"{type(self.op).__name__}.{buffer.name}: a transfer placed "
+                        f"or sized per call behind {on_channel} tasks on its channel, "
+                        f"its queue's depth ({depth}), is not built yet"
                     )
-                self.held.append(
-                    (
-                        symbol,
-                        f"{type(self.op).__name__}.{operand.name}",
-                        fn,
-                        data,
-                        chunks[free:],
-                        tasks,
+            else:
+                chunks = chunked(tap, buffer, operand, self.transfer_bytes)
+                queue = self._queues.setdefault(symbol, [])
+                free = 0 if holding else max(depth - on_channel, 0)
+                tasks = dict(common, wait=True, managed=False)
+                tasks.pop("group", None)
+                issued = [fn(data, tap=t, **tasks) for t in chunks[:free]]
+                queue += issued
+                self.on_channel[symbol] = on_channel + len(issued)
+                if len(chunks) > free:
+                    if not queue:
+                        raise NotImplementedError(
+                            f"{type(self.op).__name__}.{buffer.name}: its channel "
+                            f"holds {on_channel} tasks, its queue's depth, none of "
+                            f"them cut, before a transfer cut into tasks; issuing "
+                            f"that is not built yet"
+                        )
+                    if self.group is None and self.op.has_sequence_override():
+                        # Its own sequence may await inline, before the rest issues.
+                        raise NotImplementedError(
+                            f"{type(self.op).__name__}.{buffer.name}: cutting a "
+                            f"transfer of an operator's own sequence, run alone, "
+                            f"into more tasks than a channel's queue ({depth}) holds "
+                            f"is not built yet"
+                        )
+                    self.held.append(
+                        (symbol, operand.name, fn, data, chunks[free:], tasks)
                     )
-                )
-            return None
+                return None
         self.on_channel[symbol] = on_channel + 1
         # A per-call size lands in one descriptor's length, a repeat count in
         # its push; an offset patches every split piece.

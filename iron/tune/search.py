@@ -1572,7 +1572,7 @@ def _host_lanes(
                     continue
                 each = operand.nbytes // operand.lanes
                 obj = operand.nbytes * math.prod(operand.obj_shape) // operand.elements
-                name = f"{type(op).__name__}.{operand.name}"
+                name = f"{type(op).__name__}.{operand.name} (step {k})"
                 lanes += [(name, each, obj)] * operand.lanes
     return lanes
 
@@ -2046,11 +2046,12 @@ def fit(
     (``NotLegalAtCapacity``) is refused by the counts, or as its own fit
     refuses it.
 
-    A region's transfer size (``RuntimePlan.transfer_bytes``) waits where it
-    cuts a host lane's objects, or where its tasks fill the channel queues
-    of two operands' lanes (or of one, in one operator's own sequence alone,
-    which may await before the rest issues): a lane that fills its queue
-    issues its rest last (``OperatorRuntime.issue_held``).
+    A region's transfer size and burst (``RuntimePlan``) are composed as the
+    build issues them (``OperatorRuntime.transfer``, ``issue_held``), so
+    what the issue order does not build yet waits: tasks that cut an
+    object, two steps' operands past their channels' queues, one past its
+    queue in an operator's own sequence run alone, or a transfer placed or
+    sized per call behind held tasks.
 
     An entry scoped to some runs of its shape that sets a shape's tunables
     (one step's region) is refused by the analysis: a shape's tunables apply
@@ -2704,46 +2705,6 @@ def fit(
                 except NotImplementedError as e:
                     waiting.append(str(e))
                     continue
-            plan = region.runtime if isinstance(region, Region) else None
-            if plan is not None and plan.transfer_bytes:
-                lanes = _host_lanes(region, found[0], recording, device)
-                cut = [
-                    name
-                    for name, b, o in lanes
-                    if b > plan.transfer_bytes and plan.transfer_bytes % o
-                ]
-                if cut:
-                    waiting.append(
-                        f"cutting {cut[0]}'s transfer into tasks of "
-                        f"{plan.transfer_bytes} bytes, which cut its objects, is "
-                        f"not built yet"
-                    )
-                # A lane its queue's depth of tasks may share with another task.
-                over = list(
-                    {
-                        name: -(-b // plan.transfer_bytes)
-                        for name, b, _ in lanes
-                        if -(-b // plan.transfer_bytes) >= queue
-                    }.items()
-                )
-                own = (
-                    len(found[0]) == 1
-                    and recording.steps[found[0][0]].op.has_sequence_override()
-                )
-                if len(over) > (0 if own else 1):
-                    waiting.append(
-                        f"cutting transfers into tasks of {plan.transfer_bytes} "
-                        f"bytes that put {over[0][1]} tasks on {over[0][0]}'s "
-                        f"channel"
-                        + (
-                            f" and {over[1][1]} on {over[1][0]}'s"
-                            if len(over) > 1
-                            else ", in its operator's own sequence,"
-                        )
-                        + f", past a channel's queue of {queue}, is not built "
-                        f"yet: awaiting one's task before the other's are issued "
-                        f"can wait on data not yet issued"
-                    )
             if entry.scope.occurrences is not None:
                 steps_of = region.steps()
                 given = region.step_tunables()[0] if len(steps_of) == 1 else {}
@@ -3140,11 +3101,26 @@ def fit(
                 placed_as = FusionKind.STREAM
             else:
                 placed_as = FusionKind.PACK if region.inflows else None
+            # Its transfers cut and burst as its plan chooses, so the
+            # composition issues them as the build does (``OperatorRuntime``).
+            plan = region.runtime or RuntimePlan()
+            access = {
+                name: value
+                for name, value in (
+                    ("transfer_bytes", plan.transfer_bytes),
+                    ("burst_length", plan.burst),
+                )
+                if value
+            }
             with set_current_device(device):
                 try:
+                    placed_ops = [
+                        op.replace(**access).resolved(device) if access else op
+                        for op in derivation.ops
+                    ]
                     for setting in tried:
                         refused = group_fit_verdict(
-                            derivation.ops,
+                            placed_ops,
                             kind=placed_as,
                             # A carry across calls is filled and drained
                             # around the call, as the composer builds it.
