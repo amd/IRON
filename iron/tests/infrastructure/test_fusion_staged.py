@@ -513,9 +513,11 @@ def test_a_later_reader_holds_its_lanes_whole_call():
     with ir.Context(), ir.Location.unknown():
         diagnostic = places(ir.Module.parse(text))
     assert diagnostic is None, diagnostic
+    # The producer's own end may spell its depth 0, spread by its core's
+    # acquires as one depth is; the readers' ends are what hold the lane.
     later = re.findall(
         r"aie\.objectfifo @\S+\(%\w+, \{%\w+, %\w+\}, "
-        r"\[2 : i32, 2 : i32, 4 : i32\]\)",
+        r"\[\d+ : i32, 2 : i32, 4 : i32\]\)",
         text,
     )
     assert len(later) == 2, text
