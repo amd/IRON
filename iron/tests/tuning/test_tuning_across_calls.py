@@ -6,8 +6,8 @@
 from __future__ import annotations
 
 import math
-import time
 
+import aie.utils as aie_utils
 import pytest
 
 from iron.common.declare.composition import (
@@ -20,7 +20,8 @@ from iron.common.declare.composition import (
 )
 from iron.common.declare.profile import Profile
 from iron.common.image.step import EdgeKind
-from iron.tests.support import toys_schedule
+from iron.tests.support import hang, toys_schedule
+from iron.tests.support.tools import DEVICES
 from iron.tests.support.toys_edges import kv_write_then_read, member
 from iron.tests.support.toys_settings import shared_kv_state
 from iron.tests.support.tuning import scheduled_by_candidates, unbuilt
@@ -323,29 +324,38 @@ def test_state_resident_across_a_teardown_is_refused(device):
     assert "teardown" in (result.why or "")
 
 
-def test_a_command_of_many_calls_is_fitted_in_seconds_with_no_step_time_to_hold_it(
-    device,
-):
-    """A command of 16 x 1024 calls, with no step time cached to hold it to the driver's watchdog, is fitted in seconds, not hung.
-
-    Its schedule's relations grow with its calls, not their square: about
-    4 s on host 220, the bound leaving room for a loaded host.
-    """
+def _fit_many_calls(name: str) -> str:
+    """Return how fit takes the decode toy as one command of 16 x 1024 calls on device ``name``: fits, refused and why, or waits and on what."""
+    device = DEVICES[name]()
     recording = _decode_recording()
     profile = Profile()
     profile.add_schedule(
         Schedule(version=recording.version, calls_per_command=_DECODE_STEPS * 1024)
     )
-    start = time.perf_counter()
-    try:
-        result = fit(profile, [Timed(recording)], device)
-    except NotImplementedError as e:
-        # Where an xclbin a step builds no command of several calls, fit
-        # waits on that instead, as quickly.
-        assert "several calls a command" in str(e)
-    else:
-        assert result.ok or "the driver's watchdog" in (result.why or "")
-    assert time.perf_counter() - start < 60
+    with aie_utils.set_current_device(device):
+        try:
+            result = fit(profile, [Timed(recording)], device)
+        except NotImplementedError as e:
+            return f"waits: {e}"
+    return "fits" if result.ok else f"refused: {result.why}"
+
+
+def test_a_command_of_many_calls_is_fitted_in_seconds_with_no_step_time_to_hold_it(
+    device, request
+):
+    """A command of 16 x 1024 calls, with no step time cached to hold it to the driver's watchdog, is fitted in seconds, not hung.
+
+    Its schedule's relations grow with its calls, not their square: about
+    4 s on host 220. Fit runs in a child the bound kills, so a hang fails
+    the test rather than the run; npu1, an xclbin a step, waits on a
+    command of several calls.
+    """
+    said = hang.bounded(60, _fit_many_calls, request.node.callspec.params["device"])
+    assert (
+        said == "fits"
+        or "the driver's watchdog" in said
+        or "several calls a command" in said
+    ), said
 
 
 @unbuilt
