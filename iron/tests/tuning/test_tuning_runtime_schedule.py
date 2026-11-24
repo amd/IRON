@@ -12,6 +12,7 @@ import aie.utils as aie_utils
 import pytest
 from aie.dialects.aie import get_target_model
 from aie.helpers.taplib import TensorAccessPattern
+from aie.iron.device import from_name
 
 from iron.common.declare.composition import (
     Edge as CompositionEdge,
@@ -553,6 +554,22 @@ def test_a_region_of_reads_sized_per_call_is_analysed_on_its_device(
         assert result.ok, result.why
     else:
         assert not result.ok and verdict in (result.why or "")
+
+
+@pytest.mark.parametrize("bound", [None, "npu2"], ids=["none_bound", "npu2_bound"])
+def test_a_sized_reads_lanes_are_read_on_the_device_given(bound, device):
+    """kv_rows' read, sized per call, moves per lane what the device given takes, whatever device is bound, none included.
+
+    Copy's lanes read the shim descriptors' limits (``Operand.fits``) of the
+    device a caller passes, as fit passes the one it fits.
+    """
+    recording = kv_rows().record(x=(64,))
+    with aie_utils.set_current_device(device):
+        (read,) = [s.op.resolved(device) for s in recording.steps[1:]]
+        want = read.x.moved_per_lane(device), read.x.transfers(device)
+    other = None if bound is None else from_name(bound, n_cols=8)
+    with aie_utils.set_current_device(other):
+        assert (read.x.moved_per_lane(device), read.x.transfers(device)) == want
 
 
 def test_a_transfer_is_cut_along_one_dimension_into_whole_objects(device):

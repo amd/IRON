@@ -407,12 +407,12 @@ class OperatorRuntime(Runtime):
         nothing.
         """
         for buf in self.op.inputs:
-            for lane, tap, word, unit in buf.transfers():
+            for lane, tap, word, unit in buf.transfers(self.op.dev):
                 buf.fill(
                     tap, lane=lane, group=tg, length_parameter=word, length_unit=unit
                 )
         for buf in self.op.outputs:
-            for lane, tap, word, unit in buf.transfers():
+            for lane, tap, word, unit in buf.transfers(self.op.dev):
                 buf.drain(
                     tap,
                     lane=lane,
@@ -635,7 +635,7 @@ class OperatorRuntime(Runtime):
         # A per-call size lands in one descriptor's length, a repeat count in
         # its push; an offset patches every split piece.
         per_call = length_parameter is not None or repeat_parameter is not None
-        if per_call and not buffer.fits(tap):
+        if per_call and not buffer.fits(tap, self.op.dev):
             raise DescriptorRefused(
                 f"{type(self.op).__name__}.{buffer.name}: {tap} moves by a per-call "
                 f"size, so it must fit one buffer descriptor, and does not"

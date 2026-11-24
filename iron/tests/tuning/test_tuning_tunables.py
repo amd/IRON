@@ -83,7 +83,7 @@ def test_declared_domains_are_resolvable_candidates(cls, case, tmp_path, device)
             moved = op._with_tunables(**dict(zip(domains, combo))).resolved(device)
             if not moved.has_sequence_override():
                 for buf in moved.buffers:
-                    buf.transfers()
+                    buf.transfers(device)
         except ValueError:
             continue
         designs.add(OperatorDesign(moved).identity)

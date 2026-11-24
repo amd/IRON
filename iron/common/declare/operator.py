@@ -500,8 +500,10 @@ class Operator(jit.Operator, library=True):
     def has_sequence_override(cls) -> bool:
         return cls.sequence is not Operator.sequence
 
-    def lane_transfers(self, operand: Operand) -> LaneTransfers | None:
+    def lane_transfers(self, operand: Operand, dev: Device) -> LaneTransfers | None:
         """Return ``operand``'s per-lane host access order, where ``sequence(rt)`` is hand-written and the derived order does not hold.
+
+        As ``dev``'s descriptors take it.
 
         Returns:
             ``Operand.transfers()``'s own ``(lane, tap, length_parameter, length_unit)``

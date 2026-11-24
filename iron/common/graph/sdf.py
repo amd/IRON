@@ -869,10 +869,7 @@ class Derivation:
                     continue
                 lanes[b.name] = [h.object_fifo for h in b.lane_handles]
                 obj_elements[b.name] = math.prod(b.obj_shape)
-                # An operator's lanes may read the device's descriptor limits.
-                with set_current_device(device):
-                    described = b.transfers() if per_call else ()
-                for lane, _, length, unit in described:
+                for lane, _, length, unit in b.transfers(device) if per_call else ():
                     if length is None:
                         continue
                     tiles = (
@@ -912,7 +909,7 @@ class Derivation:
         for array, _ in self.recorded:
             for b in array.op.buffers:
                 if b.splices and b.join is not None:
-                    each = b.moved_per_lane()
+                    each = b.moved_per_lane(self.device)
                     for lane, fifos in enumerate(b.core_fifos):
                         for f in fifos:
                             self.objects.setdefault(
@@ -1658,8 +1655,7 @@ class Derivation:
         elements, its objects this call's worth; ``whole`` takes every
         lane's walk whole.
         """
-        with set_current_device(self.device):
-            taps = {lane: tap for lane, tap, _, _ in operand.transfers()}
+        taps = {lane: tap for lane, tap, _, _ in operand.transfers(self.device)}
         index = np.arange(operand.elements)
         streams = []
         for lane, handle in enumerate(operand.lane_handles):

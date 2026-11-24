@@ -1252,7 +1252,7 @@ def candidates(
                         continue
                     # One its own sequence moves, in no declared order, waits.
                     try:
-                        taps = tuple(str(tap) for _, tap, _, _ in b.transfers())
+                        taps = tuple(str(tap) for _, tap, _, _ in b.transfers(device))
                     except ValueError:
                         continue
                     through[s] = (
@@ -3224,12 +3224,14 @@ def fit(
                     if b.name == edge.input
                 ]
                 read = math.prod(sink.obj_shape)
-                if all(n <= read for n in sink.moved_per_lane().values()):
+                if all(n <= read for n in sink.moved_per_lane(device).values()):
                     continue
                 written = math.prod(source.obj_shape)
-                call = max(-(-n // written) for n in source.moved_per_lane().values())
+                call = max(
+                    -(-n // written) for n in source.moved_per_lane(device).values()
+                )
                 item = bfp.itemsize(source.dtype)
-                if sink.mismatch(source) is None:
+                if sink.mismatch(source, device) is None:
                     depth = max(edge.depth or 0, call)
                     where, tile = (
                         f"its reader's end holds {depth} objects",
@@ -3781,10 +3783,7 @@ def _balanced_at(
             for b in array.op.buffers:
                 if not b.streamed or not b.lane_handles:
                     continue
-                # An operator's lanes may read the device's descriptor limits.
-                with set_current_device(derivation.device):
-                    described = b.transfers()
-                for _, _, length, unit in described:
+                for _, _, length, unit in b.transfers(derivation.device):
                     if length is not None and length.name in words:
                         row.append(
                             -(-words[length.name] * unit // math.prod(b.obj_shape))
@@ -3985,7 +3984,9 @@ def _restaged_on_cores(
         pieces = staging.pieces if planned else []
     chosen = edge.depth
     if chosen is None:
-        chosen = max(-(-n // produce) for n in source.moved_per_lane().values())
+        chosen = max(
+            -(-n // produce) for n in source.moved_per_lane(derivation.device).values()
+        )
     deep = max([chosen, *rounds])
     lanes = (derivation.lanes[p][edge.output], derivation.lanes[c][edge.input])
     # Source lane k on core k; a sink lane on its pair's core, else its own.
