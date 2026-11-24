@@ -12,10 +12,12 @@ import pytest
 from iron.common.declare.composition import (
     Edge,
     Entry,
+    Hold,
     Inflow,
     Member,
     Refinement,
     Region,
+    RuntimePlan,
     Schedule,
 )
 from iron.common.declare.profile import Profile
@@ -25,7 +27,15 @@ from iron.tests.support.llama_model import small
 from iron.tests.support.toys_edges import member
 from iron.tests.support.tuning import unbuilt
 from iron.tune.autotune import Timed
-from iron.tune.search import candidates, check, fit, measure, search
+from iron.tune.search import (
+    HoldEdge,
+    PlanRegion,
+    candidates,
+    check,
+    fit,
+    measure,
+    search,
+)
 
 pytestmark = pytest.mark.usefixtures("device")
 
@@ -199,6 +209,94 @@ def test_independent_regions_run_at_once_are_bit_identical(device):
     profile.add_entry(Entry(root=Region(windows)))
     result = check(profile, base, [Timed(recording)], device, Refinement.EXACT)
     assert result.ok, result.why
+
+
+def _two_windows(recording) -> tuple[Region, Region]:
+    """Return the two GEMV -> SiLU windows of ``independent_regions_recording``, each streamed."""
+    ops = [step.op for step in recording.steps]
+    return tuple(
+        Region((member(gemv), member(silu)), (Edge(0, "C", 1, "x"),))
+        for gemv, silu in (ops[:2], ops[2:])
+    )
+
+
+def test_a_nested_region_s_phases_round_trip_and_are_proposed(tmp_path, device):
+    """The first window's edge held a phase later inside the region nesting both round-trips; ``candidates`` proposes the hold of the nested region's edge."""
+    recording = toys.independent_regions_recording("nested_phases")
+    first, second = _two_windows(recording)
+    entry = Entry(Region((first.held(0, Hold.LATER_PHASE), second)))
+    profile = Profile()
+    profile.add_entry(entry)
+    profile.save(tmp_path / "profile.json")
+    assert Profile.load(tmp_path / "profile.json").entries() == [entry]
+    start = Profile()
+    start.add_entry(Entry(Region((first, second))))
+    assert any(
+        isinstance(edit, HoldEdge) and edit.apply(start).entries() == [entry]
+        for edit in candidates([Timed(recording)], start, device)
+    )
+
+
+@pytest.mark.supported_devices("npu1", "npu2")
+def test_a_nested_region_at_its_chosen_phases_is_bit_identical(device):
+    """The first window's SiLU a phase after the rest, its GEMV's output staged: run in phase order, bit-identical to the steps apart."""
+    recording = toys.independent_regions_recording("nested_phases_check")
+    first, second = _two_windows(recording)
+    profile = Profile()
+    profile.add_entry(Entry(Region((first.held(0, Hold.LATER_PHASE), second))))
+    result = check(profile, Profile(), [Timed(recording)], device, Refinement.EXACT)
+    assert result.ok, result.why
+
+
+def test_a_nested_region_s_runtime_plan_round_trips_and_is_proposed(tmp_path, device):
+    """The region nesting both windows, its transfers awaited per channel, round-trips; ``candidates`` proposes the plan of the region nesting them."""
+    recording = toys.independent_regions_recording("nested_plan")
+    windows = _two_windows(recording)
+    entry = Entry(Region(windows, runtime=RuntimePlan(waits="per_channel")))
+    profile = Profile()
+    profile.add_entry(entry)
+    profile.save(tmp_path / "profile.json")
+    assert Profile.load(tmp_path / "profile.json").entries() == [entry]
+    start = Profile()
+    start.add_entry(Entry(Region(windows)))
+    assert any(
+        isinstance(edit, PlanRegion) and edit.apply(start).entries() == [entry]
+        for edit in candidates([Timed(recording)], start, device)
+    )
+
+
+@pytest.mark.supported_devices("npu1", "npu2")
+def test_a_nested_region_s_runtime_plan_is_bit_identical(device):
+    """The first window choosing per-channel awaits, the one region of both runs its plan: bit-identical to the steps apart."""
+    recording = toys.independent_regions_recording("nested_plan_check")
+    first, second = _two_windows(recording)
+    first = dataclasses.replace(first, runtime=RuntimePlan(waits="per_channel"))
+    profile = Profile()
+    profile.add_entry(Entry(Region((first, second))))
+    result = check(profile, Profile(), [Timed(recording)], device, Refinement.EXACT)
+    assert result.ok, result.why
+
+
+def test_nested_regions_choosing_different_runtime_plans_are_refused(device):
+    """Two windows nested in one region, one awaiting per channel and one chaining its descriptors: one region of steps runs one plan."""
+    recording = toys.independent_regions_recording("nested_plans_differ")
+    first, second = _two_windows(recording)
+    profile = Profile()
+    profile.add_entry(
+        Entry(
+            Region(
+                (
+                    dataclasses.replace(
+                        first, runtime=RuntimePlan(waits="per_channel")
+                    ),
+                    dataclasses.replace(second, runtime=RuntimePlan(chained=True)),
+                )
+            )
+        )
+    )
+    verdict = fit(profile, [Timed(recording)], device)
+    assert not verdict.ok and verdict.stage == "analysis"
+    assert "one plan" in (verdict.why or "")
 
 
 @pytest.mark.supported_devices("npu1", "npu2")

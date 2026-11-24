@@ -1624,8 +1624,10 @@ class Recording:
         pair of top-level parts the schedule orders (``parts``) one before
         the other, unless one region runs both at once. The nodes
         run in topological order, earliest recorded first, and each region's
-        steps in recorded order: so steps move only where a region or the
-        schedule needs them to. A match no order gathers stays as it is,
+        steps in recorded order, or, where it chooses phases, in its phases'
+        order (the composer runs a phase's sequence after the one before),
+        unless a dependence among them runs back: so steps move only where a
+        region or the schedule needs them to. A match no order gathers stays as it is,
         for ``fit`` to refuse or the composer to wait on.
 
         Raises:
@@ -1679,6 +1681,8 @@ class Recording:
                         f"before part {b}, whose output it reads"
                     )
         regions: list[tuple[int, ...]] = []
+        # A region's steps in its chosen phases' order, where that moves them.
+        phased: dict[tuple[int, ...], tuple[int, ...]] = {}
         taken: set[int] = set()
         at_once: dict[int, set[int]] = {}
         dependences: set[tuple[int, int]] | None = None
@@ -1729,22 +1733,39 @@ class Recording:
                             f"contraction is cyclic, so no order runs each one's "
                             f"steps together"
                         )
+                chosen = root.flattened(match).step_phases()
                 match = tuple(sorted(match))
                 if len(match) > 1 and self.gatherable(match):
                     regions.append(match)
+                if chosen is None:
+                    continue
+                # Its chosen phases' sequences run in step order: its steps
+                # in phase order, where no dependence among them runs back.
+                if dependences is None:
+                    dependences = self.dependences()
+                phase = dict(zip(match, chosen, strict=True))
+                if all(
+                    phase[i] <= phase[j]
+                    for i, j in dependences
+                    if i in phase and j in phase
+                ):
+                    phased[match] = tuple(sorted(match, key=lambda s: (phase[s], s)))
         # Configurations run at once are the composer's one pack.
         for together in at_once.values():
             steps = tuple(sorted(together))
             if len(steps) > 1 and not taken & together and self.gatherable(steps):
                 regions.append(steps)
-        if not before and all(r == tuple(range(r[0], r[-1] + 1)) for r in regions):
+        if not before and all(
+            r == tuple(range(r[0], r[-1] + 1)) and phased.get(r, r) == r
+            for r in regions
+        ):
             return self
         node = list(range(len(self.steps)))
         members: dict[int, tuple[int, ...]] = {s: (s,) for s in node}
         for steps in regions:
             for s in steps:
                 node[s] = steps[0]
-            members[steps[0]] = steps
+            members[steps[0]] = phased.get(steps, steps)
             for s in steps[1:]:
                 del members[s]
         after: dict[int, set[int]] = {n: set() for n in members}

@@ -240,7 +240,15 @@ class Region:
         return tuple(pairs)
 
     def read_deepened(self, index: int, depth: int | None) -> Region:
-        """Return this region with inflow ``index`` read ``depth`` objects deep; None, as its reader's later end takes it."""
+        """Return this region with inflow ``index`` read ``depth`` objects deep; None, as its reader's later end takes it.
+
+        ``index`` counts inflows in ``wiring``'s order: past its own, a nested
+        region's, read so there.
+        """
+        if index >= len(self.inflows):
+            return self._in_part(
+                index - len(self.inflows), True, Region.read_deepened, depth
+            )
         inflows = tuple(
             replace(i, depth=depth) if k == index else i
             for k, i in enumerate(self.inflows)
@@ -248,12 +256,33 @@ class Region:
         return replace(self, inflows=inflows)
 
     def deepened(self, index: int, depth: int | None) -> Region:
-        """Return this region with edge ``index`` held ``depth`` objects deep; None, the analysis's minimum."""
+        """Return this region with edge ``index`` (in ``wiring``'s order, through nested regions) held ``depth`` objects deep; None, the analysis's minimum."""
+        if index >= len(self.edges):
+            return self._in_part(index - len(self.edges), False, Region.deepened, depth)
         edges = tuple(
             replace(e, depth=depth) if i == index else e
             for i, e in enumerate(self.edges)
         )
         return replace(self, edges=edges)
+
+    def _in_part(self, index: int, inflow: bool, change: Any, *args: Any) -> Region:
+        """Return this region with ``change`` made to edge (or ``inflow``) ``index`` of its nested regions, counted in ``wiring``'s order.
+
+        Raises:
+            IndexError: Its nested regions have no such edge or inflow.
+        """
+        parts = list(self.parts)
+        for k, part in enumerate(parts):
+            if not isinstance(part, Region):
+                continue
+            count = len(part.wiring()[inflow])
+            if index < count:
+                parts[k] = change(part, index, *args)
+                return replace(self, parts=tuple(parts))
+            index -= count
+        raise IndexError(
+            f"its nested regions have no {'inflow' if inflow else 'edge'} {index}"
+        )
 
     def repeated(self, calls: int) -> Region:
         """Return this region over ``calls`` calls one command runs, as one region.
@@ -314,8 +343,11 @@ class Region:
         runs its consumer a phase after its producer, and every step
         downstream of it later with it: a step's phase is the largest of its
         producers', one more across each edge held a phase later. ``MEMORY`` drops the edge (and its phase), so the
-        edges after it move down one index.
+        edges after it move down one index. ``index`` counts edges in
+        ``wiring``'s order: past its own, a nested region's, held there.
         """
+        if index >= len(self.edges):
+            return self._in_part(index - len(self.edges), False, Region.held, place)
         if place is Hold.MEMORY:
             return replace(
                 self,
@@ -407,7 +439,9 @@ class Region:
         """Return this region as one of steps: its nested regions' steps, edges, inflows and workers its own.
 
         Nested regions' parts run at once with their siblings, so the one
-        region runs what the tree runs.
+        region runs what the tree runs. Each edge keeps the phase its own
+        region chooses for it, the first where its region chooses none; the
+        one region's runtime plan is the one its regions choose.
 
         Args:
             at: The recorded step each of its steps is (a match, depth-first);
@@ -415,40 +449,51 @@ class Region:
                 keeps them depth-first.
 
         Raises:
-            NotImplementedError: A nested region chooses phases or a runtime
-                plan, or this one chooses phases over nested regions: one
-                region's phases and plan are its own.
+            ValueError: Its regions choose different runtime plans: one region
+                of steps runs one.
         """
         if all(isinstance(p, Member) for p in self.parts):
             return self
-        inner = [r for r, _ in self.nested()[1:]]
-        if self.phases is not None or any(
-            r.phases is not None or r.runtime is not None for r in inner
-        ):
-            raise NotImplementedError(
-                f"flattening {self} is not built yet: a nested region's chosen "
-                f"phases or runtime plan, or chosen phases over nested regions"
+        tree = self.nested()
+        plans = list(dict.fromkeys(r.runtime for r, _ in tree if r.runtime is not None))
+        if len(plans) > 1:
+            raise ValueError(
+                f"its regions choose runtime plans {plans[0]} and {plans[1]}: one "
+                f"region of steps runs one plan"
             )
         steps = self.steps()
         order = sorted(range(len(steps)), key=lambda i: (i if at is None else at[i], i))
         to = {old: new for new, old in enumerate(order)}
         wired, fed = self.wiring()
+        # Wiring lists each region's edges in turn, in the tree's order.
+        chosen = [
+            p
+            for r, _ in tree
+            for p in (r.phases if r.phases is not None else (0,) * len(r.edges))
+        ]
+        edges = sorted(
+            (
+                (replace(e, producer=to[p], consumer=to[c]), phase)
+                for (e, p, c), phase in zip(wired, chosen, strict=True)
+            ),
+            key=lambda ep: (ep[0].producer, ep[0].consumer, ep[0].output, ep[0].input),
+        )
         groups = [
             tuple(sorted(to[first + s] for s in group))
-            for r, first in self.nested()
+            for r, first in tree
             for group in r.workers
         ]
         return Region(
             tuple(steps[i] for i in order),
-            tuple(
-                sorted(
-                    (replace(e, producer=to[p], consumer=to[c]) for e, p, c in wired),
-                    key=lambda e: (e.producer, e.consumer, e.output, e.input),
-                )
-            ),
+            tuple(e for e, _ in edges),
             tuple(replace(i, consumer=to[c]) for i, c in fed),
             workers=tuple(sorted(groups)),
-            runtime=self.runtime,
+            phases=(
+                tuple(p for _, p in edges)
+                if any(r.phases is not None for r, _ in tree)
+                else None
+            ),
+            runtime=plans[0] if plans else None,
         )
 
 

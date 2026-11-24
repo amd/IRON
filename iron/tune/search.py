@@ -502,7 +502,10 @@ def candidates(
             if not found:
                 continue
             touches = frozenset(s for match in found for s in match)
-            for index in range(len(root.edges)):
+            # Every edge and inflow of the tree, nested regions' too, in
+            # ``wiring``'s order, each as the one region of its steps names it.
+            wired, fed = root.wiring()
+            for index in range(len(wired)):
                 for place in Hold:
                     if (entry, index, place) in holds:
                         continue
@@ -527,7 +530,7 @@ def candidates(
                 ceiling, looked = Ceiling.stored(device.name), True
             try:
                 analysis = Derivation(
-                    root,
+                    root.flattened(),
                     recording,
                     device,
                     timed.values,
@@ -535,13 +538,19 @@ def candidates(
                 ).analysis()
             except (NotImplementedError, ValueError):
                 continue  # depths wait on the analysis modelling the region
-            for index, edge in enumerate(root.edges):
-                least = analysis.min_depth.get(edge)
+            for index, (edge, p, c) in enumerate(wired):
+                least = analysis.min_depth.get(
+                    dataclasses.replace(edge, producer=p, consumer=c)
+                )
                 if least is None:
                     continue
                 depths = [least << k for k in range(1, DEPTH_DOUBLINGS + 1)]
                 try:
-                    depths.append(analysis.knee_depth[edge])
+                    depths.append(
+                        analysis.knee_depth[
+                            dataclasses.replace(edge, producer=p, consumer=c)
+                        ]
+                    )
                 except (NotImplementedError, KeyError):
                     pass  # no knee yet: the doublings alone
                 for depth in sorted(set(depths)):
@@ -550,13 +559,15 @@ def candidates(
                     deepened.append((entry, index, depth))
                     yield DepthEdge(entry, index, depth, touches)
             # Each inflow but its buffer's first, its reader's end as deep.
-            for index, inflow in enumerate(root.inflows):
-                least = analysis.min_depth.get(inflow)
+            for index, (inflow, c) in enumerate(fed):
+                least = analysis.min_depth.get(dataclasses.replace(inflow, consumer=c))
                 if least is None:
                     continue
                 depths = [least << k for k in range(DEPTH_DOUBLINGS + 1)]
                 try:
-                    depths.append(analysis.knee_depth[inflow])
+                    depths.append(
+                        analysis.knee_depth[dataclasses.replace(inflow, consumer=c)]
+                    )
                 except (NotImplementedError, KeyError):
                     pass  # no knee yet: the doublings alone
                 for depth in sorted(set(depths)):
@@ -1951,9 +1962,8 @@ def fit(
             if not all(isinstance(part, Member) for part in region.parts):
                 try:
                     region = region.flattened(found[0])
-                except NotImplementedError as e:
-                    waiting.append(str(e))
-                    continue
+                except ValueError as e:
+                    return Fit(False, "analysis", str(e))
                 found = (tuple(sorted(found[0])), *found[1:])
             if region.workers:
                 alone = Profile()
