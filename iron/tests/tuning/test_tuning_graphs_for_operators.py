@@ -321,21 +321,25 @@ def test_decode_graph_is_no_worse_than_its_own_untuned_build(rows, kv_len, devic
         pytest.param(
             1023, id="position_1023", marks=pytest.mark.supported_devices("npu2")
         ),
-        # A whole 32704-key row fits no core: a split-KV merge kernel.
+        # A whole 32704-key float32 row fits no core: Softmax's float32 path
+        # streaming its row (softmax_{max,sum,scale}_f32, not yet installed).
         pytest.param(32703, id="position_32703", marks=waits_on_a_kernel),
     ],
 )
 def test_decode_graph_holds_deep_cache_accuracy(position, device):
-    """Ports the deep-cache positions of ``iron/tests/operators/test_mha_long_context.py``: ``kv_len`` is the cache read up to ``position``."""
-    kv_len = position + 1
-    qk, softmax, pv = toys.decode_attention_ops(kv_len, HEAD_DIM, ROWS)
-    recording = toys.decode_attention_recording(
-        f"decode_at_{position}", qk, softmax, pv
+    """The fused ``MHA`` reading the cache up to ``position``, run as its graph, is no worse than itself.
+
+    Ports the deep-cache positions of ``test_mha_long_context.py``. Its scores keep float32 into a softmax over the whole row, and P V sums
+    in float32 in a GEMM, whose K tiles: past a core's memory (32703) the
+    softmax's row streams.
+    """
+    mha = toys.decode_attention_operator(position + 1, HEAD_DIM, ROWS)
+    recording = toys.decode_attention_operator_recording(
+        f"decode_mha_at_{position}", mha
     )
-    region = _decode_region(kv_len, HEAD_DIM, ROWS)
-    profile, base = Profile(), Profile()
-    profile.add_entry(Entry(root=region))
-    result = check(profile, base, [Timed(recording)], device, Refinement.NO_WORSE)
+    profile = Profile()
+    profile.add_substitution(Substitution(member(mha), "graph"))
+    result = check(profile, Profile(), [Timed(recording)], device, Refinement.NO_WORSE)
     assert result.ok, result.why
 
 
