@@ -87,14 +87,18 @@ _BUILT_COMBOS = {
 }
 
 # Each device's combos fit refuses at every depth before any build, however
-# placed: a restage held in L1 past a core tile's channels, even with its
-# pieces sharing one by packets.
+# placed, and the count it names: a restage held in L1 on a core past a core
+# tile's locks, its pools a pair a segment and its barrier.
 _REFUSED_COMBOS = {
-    "npu1": set(),
+    "npu1": {},
     "npu2": {
-        (HandOff.SPLIT, "skip", "l1", "min", "same", "recorded"),
-        (HandOff.BROADCAST, "skip", "l1", "knee", "same", "recorded"),
-        (HandOff.SPLIT, "chain", "later_phase", "more", "same", "recorded"),
+        (HandOff.SPLIT, "skip", "l1", "min", "same", "recorded"): "takes 19 locks",
+        (HandOff.BROADCAST, "skip", "l1", "knee", "same", "recorded"): (
+            "takes 19 locks"
+        ),
+        (HandOff.SPLIT, "chain", "later_phase", "more", "same", "recorded"): (
+            "takes 23 locks"
+        ),
     },
 }
 
@@ -228,14 +232,14 @@ def test_each_toy_round_trips_and_is_reached_by_candidate_edits(
         pytest.param(
             name,
             combo,
-            combo in _REFUSED_COMBOS[name],
+            _REFUSED_COMBOS[name].get(combo),
             _REFUSED_AT_ANALYSIS[name].get(combo),
             id=f"device_{name}-{_combo_id(combo)}",
             marks=(
                 ()
                 if combo
                 in _BUILT_COMBOS[name]
-                | _REFUSED_COMBOS[name]
+                | _REFUSED_COMBOS[name].keys()
                 | _REFUSED_AT_ANALYSIS[name].keys()
                 else unbuilt
             ),
@@ -251,8 +255,9 @@ def test_each_toy_is_bit_identical_or_refused_below_the_minimum_depth(
 ):
     """Each toy, at its depth resolved from the analysis, is bit-identical to the steps run apart; below the minimum it is refused.
 
-    A toy past a core's channels (``refused``) is refused at every depth, as
-    is one the analysis finds no depth for (an L1 hold across a phase, say).
+    A toy past a core's locks (``refused``, the count it names) is refused
+    at every depth, as is one the analysis finds no depth for (an L1 hold
+    across a phase, say).
     One fit refuses at the analysis whatever its depth (``refusal``, a phrase
     the refusal names) is refused so before any depth is read.
 
@@ -308,10 +313,10 @@ def test_each_toy_is_bit_identical_or_refused_below_the_minimum_depth(
         assert verdict.stage == "analysis"
         assert f"below its least depth, {least}" in (verdict.why or "")
         return
-    if refused:
+    if refused is not None:
         assert not verdict.ok
         assert verdict.stage == "counts"
-        assert "restaged in L1" in (verdict.why or "")
+        assert refused in (verdict.why or "")
         return
     assert verdict.ok, verdict.why
     base = Profile()

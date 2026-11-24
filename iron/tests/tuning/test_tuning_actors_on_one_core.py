@@ -417,6 +417,56 @@ def test_fit_and_the_build_take_one_placer_and_transport(device):
     assert built is None, built
 
 
+def _ropes_on_one_core(n: int) -> tuple[Recording, Region]:
+    """Return ``n`` RoPEs in a chain, each with angles of its own, on one worker."""
+    ropes = [RoPE(rows=1, cols=M, angle_rows=1) for _ in range(n)]
+    names = ["x", *(f"r{i}" for i in range(1, n)), "out"]
+    recording = Recording.of_steps(
+        "ropes_on_one_core",
+        sequences.steps(
+            *((r, names[i], f"angles{i}", names[i + 1]) for i, r in enumerate(ropes))
+        ),
+        ["x", *(f"angles{i}" for i in range(n))],
+        ["out"],
+    )
+    region = Region(
+        parts=tuple(member(r) for r in ropes),
+        edges=tuple(CompositionEdge(i, "y", i + 1, "x") for i in range(n - 1)),
+        workers=(tuple(range(n)),),
+    )
+    return recording, region
+
+
+def test_three_ropes_on_one_core_fit_behind_one_barrier(device):
+    """Three RoPEs on one core hold 15 locks: seven pools a pair each and one barrier, not one a step (17)."""
+    recording, region = _ropes_on_one_core(3)
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    verdict = fit(profile, [Timed(recording)], device)
+    assert verdict.ok, verdict.why
+
+
+def test_four_ropes_on_one_core_are_refused_by_their_locks_before_the_placer(device):
+    """Four RoPEs on one core hold 19 locks, nine pools and a barrier: fit refuses them by the count."""
+    recording, region = _ropes_on_one_core(4)
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    verdict = fit(profile, [Timed(recording)], device)
+    assert not verdict.ok
+    assert verdict.stage == "counts"
+    assert "holds 19 locks" in (verdict.why or "")
+
+
+@pytest.mark.supported_devices("npu2")
+def test_three_ropes_on_one_core_are_bit_identical(device):
+    """Three RoPEs on one core, behind one barrier, are bit-identical to the steps run apart."""
+    recording, region = _ropes_on_one_core(3)
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    result = check(profile, Profile(), [Timed(recording)], device, Refinement.EXACT)
+    assert result.ok, result.why
+
+
 @pytest.mark.parametrize(
     ("phases", "barriers"), [(None, 1), ((0, 1), 2)], ids=["one_phase", "two_phases"]
 )

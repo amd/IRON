@@ -57,6 +57,7 @@ from ..common.declare.composition import (
     streamed_flags,
 )
 from ..common.declare.operand import PastMemtile, Staging, axis_of, in_place
+from ..common.declare.rtp import Rtp
 from ..common.design import OperatorDesign
 from ..common.graph.carried import CarriedLoop
 from ..common.graph.coded import CodedWeight, encode_all
@@ -2120,6 +2121,7 @@ def fit(
     }
     core_row = next(r for r in rows if model.is_core_tile(0, r))
     core_bds = model.get_num_bds(0, core_row)
+    core_locks = model.get_num_locks(0, core_row)
     locks = model.get_max_lock_value()
     shim_row = next(r for r in rows if model.is_shim_noc_tile(0, r))
     queue = model.get_dma_task_queue_depth()
@@ -2638,7 +2640,7 @@ def fit(
             # An edge with no chosen depth is built at least one object deep.
             why = _bds_past(
                 derivation, {e: e.depth or 1 for e, _, _ in derivation.wired}, core_bds
-            )
+            ) or _locks_past(derivation, core_locks)
             if why is not None:
                 return Fit(False, "counts", why)
             for edge, p, c in derivation.wired:
@@ -3435,7 +3437,7 @@ def _restaged_on_cores(
     on_chip = {
         fifo
         for e, q, r in derivation.wired
-        if e.kind in (EdgeKind.STREAM, EdgeKind.CASCADE)
+        if _meets_on_chip(derivation, e, q, r)
         for fifo in (
             *derivation.lanes[q].get(e.output, []),
             *derivation.lanes[r].get(e.input, []),
@@ -3456,6 +3458,8 @@ def _restaged_on_cores(
         )
     }
     on_core: list[list] = [[] for _ in range(cores)]
+    # Each core's workers, by step: the runtime-parameter barriers it holds.
+    run_on: list[dict[int, Worker]] = [{} for _ in range(cores)]
     for step, fifos, at in ((p, lanes[0], range(len(lanes[0]))), (c, lanes[1], core)):
         for k, fifo in zip(at, fifos):
             # A lane several cores read: the first on core k, the rest apart.
@@ -3466,12 +3470,14 @@ def _restaged_on_cores(
             ):
                 if n:
                     on_core.append([])
+                    run_on.append({})
                 on_core[len(on_core) - 1 if n else k] += [
                     h
                     for h in worker.fifos
                     if h.object_fifo not in on_chip
                     and h.object_fifo not in (*lanes[0], *lanes[1])
                 ]
+                run_on[len(run_on) - 1 if n else k][step] = worker
     # Each step's ends a call deep, by fifo and side, that a core's channel
     # may share as the build shares them (``compose.call_ends``).
     cut = Counter(k for k, *_ in pieces)
@@ -3493,6 +3499,7 @@ def _restaged_on_cores(
     inputs, outputs, held, bds, locks = ([0] * len(on_core) for _ in range(5))
     calls_in, calls_out = [0] * len(on_core), [0] * len(on_core)
     for k, handles in enumerate(on_core):
+        locks[k] += _barriers(derivation, run_on[k])
         here = Counter(h.object_fifo for h in handles)
         for h in handles:
             # Both ends on this core: one buffer and lock pair, no channel.
@@ -3690,6 +3697,138 @@ def _bds_past(
             return (
                 f"step{'s' if len(steps) > 1 else ''} {names}'s core {k} moves {n} "
                 f"objects by DMA, a buffer descriptor each; a core tile has {bds}"
+            )
+    return None
+
+
+def _meets_on_chip(derivation: Derivation, edge: Edge, p: int, c: int) -> bool:
+    """Return whether ``edge``'s lanes may meet core to core in the fused build.
+
+    A stream or cascade does, and so does a staged edge whose lanes need no
+    restage (``Operand.mismatch``).
+    """
+    if edge.kind in (EdgeKind.STREAM, EdgeKind.CASCADE):
+        return True
+    if edge.kind is not EdgeKind.STAGED or edge.across_calls:
+        return False
+    (source,) = [
+        b for b in derivation.recorded[p][0].op.buffers if b.name == edge.output
+    ]
+    (sink,) = [b for b in derivation.recorded[c][0].op.buffers if b.name == edge.input]
+    return sink.mismatch(source) is None
+
+
+def _barriers(derivation: Derivation, workers: Mapping[int, Worker]) -> int:
+    """Return the runtime-parameter barriers a core running each step's worker in ``workers`` holds.
+
+    One a phase, and one each where a step's sequence writes its own words
+    (``compose.share``).
+    """
+    phases = derivation.region.step_phases()
+    gated: set[int] = set()
+    own = 0
+    for step, worker in workers.items():
+        if not any(isinstance(a, Rtp) for a in worker.fn_args):
+            continue
+        if derivation.ops[step].own_preamble:
+            own += 1
+        else:
+            gated.add(phases[step] if phases is not None else 0)
+    return len(gated) + own
+
+
+def _locks_past(derivation: Derivation, locks: int) -> str | None:
+    """Return why a core of ``derivation``'s fused region holds more locks than a core tile has; else None.
+
+    Each pool on a core holds a lock pair: a fifo end the core moves by
+    DMA (every other end of its fifo off the core array, as ``_bds_past``
+    counts it), a stream's consumer end where no core produces its lane,
+    and an edge's lane between steps on one core, each fifo once. Each core
+    also holds a runtime-parameter barrier a phase (``_barriers``). A lane
+    meeting another core may be the other's pool, and a restage held in L1
+    is counted by ``_restaged_on_cores``, so neither is counted here: a
+    lower bound, what the placer adds it counts itself.
+
+    Args:
+        derivation: The region's derivation, each step built alone.
+        locks: The locks a core tile has.
+
+    Returns:
+        The first core past ``locks``, named by its steps and lane, or None.
+    """
+    region = derivation.region
+    group = {s: min(worker) for worker in region.workers for s in worker}
+    made_on_cores = {
+        h.object_fifo
+        for _, recorded in derivation.recorded
+        for core in recorded.cores
+        if isinstance(core.owner, Worker)
+        for h in core.owner.fifos
+        if isinstance(h, ObjectFifoHandle) and h.handle_type == "prod"
+    }
+    on_chip: set[ObjectFifo] = set()
+    read_at: set[ObjectFifo] = set()
+    joined: dict[tuple[int, int], int] = {}
+    for edge, p, c in derivation.wired:
+        if edge.across_calls or not _meets_on_chip(derivation, edge, p, c):
+            continue
+        made = derivation.lanes[p].get(edge.output, [])
+        taken = derivation.lanes[c].get(edge.input, [])
+        on_chip.update(made)
+        if group.get(p, p) == group.get(c, c) and edge.kind is not EdgeKind.CASCADE:
+            on_chip.update(taken)
+            (source,) = [
+                b for b in derivation.recorded[p][0].op.buffers if b.name == edge.output
+            ]
+            (sink,) = [
+                b for b in derivation.recorded[c][0].op.buffers if b.name == edge.input
+            ]
+            # One pool a lane on the core; a restage's are _restaged_on_cores'.
+            if sink.mismatch(source) is None:
+                for k in range(len(made)):
+                    key = (group.get(p, p), k)
+                    joined[key] = joined.get(key, 0) + 1
+        elif edge.kind is EdgeKind.CASCADE or any(f in made_on_cores for f in made):
+            on_chip.update(taken)
+        else:
+            read_at.update(taken)
+    pools: dict[tuple[int, int], set[ObjectFifo]] = {}
+    workers: dict[tuple[int, int], dict[int, Worker]] = {}
+    for s, (_, recorded) in enumerate(derivation.recorded):
+        own = list(
+            dict.fromkeys(
+                core.owner for core in recorded.cores if isinstance(core.owner, Worker)
+            )
+        )
+        for k, worker in enumerate(own):
+            key = (group.get(s, s), k)
+            workers.setdefault(key, {})[s] = worker
+            for h in worker.fifos:
+                if not isinstance(h, ObjectFifoHandle):
+                    continue
+                fifo = h.object_fifo
+                if fifo in read_at or (
+                    fifo not in on_chip
+                    and not any(
+                        isinstance(e, Worker)
+                        for e in h.all_of_endpoints()
+                        if e is not worker
+                    )
+                ):
+                    pools.setdefault(key, set()).add(fifo)
+    for key, running in workers.items():
+        barriers = _barriers(derivation, running)
+        n = 2 * (len(pools.get(key, ())) + joined.get(key, 0)) + barriers
+        if n > locks:
+            s, k = key
+            steps = [t for t in range(len(derivation.ops)) if group.get(t, t) == s]
+            names = ", ".join(
+                f"{t} ({type(derivation.ops[t]).__name__})" for t in steps
+            )
+            return (
+                f"step{'s' if len(steps) > 1 else ''} {names}'s core {k} holds {n} "
+                f"locks, a pair a pool and {barriers} runtime-parameter "
+                f"barrier{'s' if barriers != 1 else ''}; a core tile has {locks}"
             )
     return None
 
