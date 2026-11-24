@@ -5,7 +5,7 @@
 
 An embedding lookup into its residual add, and a prompt projection into its
 activation, each a two-step region the tuner proposes; a projection as wide
-as the device leaves its activation no core.
+as the device leaves its activation no core, so the tuner narrows the two.
 """
 
 from __future__ import annotations
@@ -88,6 +88,36 @@ def test_an_embedding_lookup_and_its_add_are_proposed_as_a_region_that_fits(devi
     assert fit(edit.apply(Profile()), calls, device).ok
 
 
+@pytest.mark.supported_devices("npu2")
+@pytest.mark.parametrize(
+    "place", [Hold.DDR, Hold.L1, Hold.MEMORY], ids=["ddr", "spliced", "memory"]
+)
+def test_the_tuner_proposes_a_narrowed_projection_into_its_activation_that_fits(
+    place, device
+):
+    """``candidates`` proposes the projection and its SiLU at half the device's columns, and each hold of C it proposes there fits.
+
+    The projection's width is its ``num_aie_columns``, as every narrowed
+    operator's is, so the region follows at each width both members take.
+    """
+    recording = projected()
+    calls = [Timed(recording)]
+    width = {"num_aie_columns": device.cols // 2}
+    narrowed = next(
+        edit
+        for edit in candidates(calls, Profile(), device)
+        if isinstance(edit, AddEntry)
+        and [m.tunables for m in edit.entry.root.steps()] == [width, width]
+    ).apply(Profile())
+    held = next(
+        edit
+        for edit in candidates(calls, narrowed, device)
+        if isinstance(edit, HoldEdge) and edit.place is place
+    ).apply(narrowed)
+    result = fit(held, calls, device)
+    assert result.ok, result.why
+
+
 def test_a_projection_s_norm_held_on_its_cores_waits_on_the_layout_its_join_restores(
     device,
 ):
@@ -102,7 +132,7 @@ def test_a_projection_s_norm_held_on_its_cores_waits_on_the_layout_its_join_rest
     gemm, norm = (member(step.op) for step in recording.steps)
     region = Region(
         (
-            dataclasses.replace(gemm, tunables={"cols": 4}),
+            dataclasses.replace(gemm, tunables={"num_aie_columns": 4}),
             dataclasses.replace(norm, tunables={"num_aie_columns": 4}),
         ),
         (Edge(0, "C", 1, "x", kind=EdgeKind.STAGED),),
@@ -126,7 +156,7 @@ def test_a_projection_as_wide_as_the_device_leaves_its_activation_no_core(device
     recording = projected(profile=narrowest)
     gemm = recording.steps[0].op.resolved(device)
     cores = compute_rows(device) * device.cols
-    assert gemm.rows * gemm.cols == cores
+    assert gemm.rows * gemm.num_aie_columns == cores
     profile = Profile()
     profile.add_entry(pair(recording, "C", "x", EdgeKind.STAGED))
     result = fit(profile, [Timed(recording)], device)
@@ -245,7 +275,7 @@ def test_a_narrowed_projection_and_its_activation_in_one_configuration_are_bit_i
     gemm, silu = (member(step.op) for step in recording.steps)
     configuration = Configuration(
         (
-            dataclasses.replace(gemm, tunables={"cols": device.cols // 2}),
+            dataclasses.replace(gemm, tunables={"num_aie_columns": device.cols // 2}),
             dataclasses.replace(silu, tunables={"num_aie_columns": 1}),
         )
     )
@@ -277,7 +307,9 @@ def test_a_narrowed_projection_held_into_its_activation_is_bit_identical(place, 
         dataclasses.replace(
             staged.root,
             parts=(
-                dataclasses.replace(gemm, tunables={"cols": device.cols // 2}),
+                dataclasses.replace(
+                    gemm, tunables={"num_aie_columns": device.cols // 2}
+                ),
                 silu,
             ),
         )
