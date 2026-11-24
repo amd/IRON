@@ -280,6 +280,9 @@ class Operand:
         Raises:
             ValueError: ``readers`` is asked of an output, ``tiles`` does not
                 name one tile a lane, or ``join`` is asked of an input.
+            NotImplementedError: A lane of an operand neither fed nor staged
+                shares its core's channel (``shared_depths``) and is asked
+                with ``readers``, ``tiles`` or ``join``.
         """
         if join is not None and not self.drains:
             raise ValueError(f"{self.name} is an input: join= joins an output's lanes")
@@ -335,7 +338,15 @@ class Operand:
         if self.packeted:
             objectfifo_kwargs.setdefault("transport", Transport.dma(packet=Packet()))
         shared = self.shared_depths
-        if shared is not None and readers is None and tiles is None and join is None:
+        if shared is not None and not (
+            readers is None and tiles is None and join is None
+        ):
+            raise NotImplementedError(
+                f"{self.name}: a lane sharing its core's channel a call deep is not "
+                f"built yet read by several readers, on given tiles, or joined at a "
+                f"memtile"
+            )
+        if shared is not None:
             held = [max(depth, d) for d in shared]
             if self.drains:
                 made = [
