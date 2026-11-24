@@ -30,7 +30,9 @@ AXES = ("shape", "role", "held", "depth", "rate", "size")
 # below the minimum, or where the analysis finds no depth that runs, there;
 # npu1's wait on host 203.
 _BUILT_COMBOS = {
-    "npu1": set(),
+    "npu1": {
+        (HandOff.RATIO, "fan_out", "later_phase", "min_minus_one", "same", "recorded"),
+    },
     "npu2": {
         (HandOff.RATIO, "chain", "memtile", "min_minus_one", "same", "recorded"),
         (HandOff.SLICES, "chain", "memtile", "knee", "different", "smaller"),

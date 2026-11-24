@@ -282,6 +282,14 @@ def apply_folds(recording: Recording, folds: Sequence[Fusion]) -> Recording:
         dataclasses.replace(h, at=h.at - sum(s is None for s in steps[: h.at]))
         for h in recording.host
     ]
-    folded = dataclasses.replace(recording, steps=kept, host=host)
+    recorded_order: tuple[int, ...] = ()
+    if recording.recorded_order:
+        # A folded step keeps its first step's place in recorded order.
+        places = [p for p, s in zip(recording.recorded_order, steps) if s is not None]
+        rank = {p: k for k, p in enumerate(sorted(places))}
+        recorded_order = tuple(rank[p] for p in places)
+    folded = dataclasses.replace(
+        recording, steps=kept, host=host, recorded_order=recorded_order
+    )
     folded.rebind(replaced)
     return folded

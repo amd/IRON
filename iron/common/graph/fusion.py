@@ -643,8 +643,11 @@ def composed(
         for match in matches:
             if taken & set(match):
                 continue
-            region = root.flattened(match) if nested else root
-            match = tuple(sorted(match)) if nested else match
+            region = root
+            if nested:
+                places = recording.places(match)
+                region = root.flattened(places)
+                match = tuple(s for _, s in sorted(zip(places, match)))
             across = [e for e in region.edges if e.across_calls]
             on_chip = [
                 e
@@ -655,9 +658,11 @@ def composed(
                 e for e in region.edges if not e.across_calls and e.kind is EdgeKind.DDR
             ]
             given = region.step_tunables()
-            if len(match) > 1 and match != tuple(range(match[0], match[-1] + 1)):
+            # Its steps as they run, which an order may have moved from recorded.
+            running = tuple(sorted(match))
+            if running != tuple(range(running[0], running[-1] + 1)):
                 raise NotImplementedError(
-                    f"building a region of steps {match}, which are not "
+                    f"building a region of steps {running}, which are not "
                     f"consecutive, is not built yet"
                 )
             # Held in host memory, a carry across calls is the recording's own
@@ -825,7 +830,7 @@ def composed(
                                 else FusionKind.PACK
                             )
                         ),
-                        match,
+                        running,
                         tuple(
                             Edge(
                                 match[e.producer],
@@ -856,7 +861,11 @@ def composed(
                             for group in region.workers
                             if len(group) > 1
                         ),
-                        phases=chosen,
+                        phases=(
+                            None
+                            if chosen is None
+                            else tuple(chosen[match.index(s)] for s in running)
+                        ),
                         slices=tuple(slices),
                         filled=tuple(
                             (match[e.consumer], e.input, e.depth)
