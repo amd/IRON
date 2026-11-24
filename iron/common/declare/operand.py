@@ -94,9 +94,10 @@ class Operand:
     asymmetric fifo). An operand whose ends share their core's channel with
     other fifos' holds each lane's ``shared_depths`` in its pool, a call's
     objects at least, so no packet on the channel waits on a full pool while
-    its core waits on another fifo: a host fill lands in a memtile that
-    forwards it out of order (a fill names no receiving slot itself) onto
-    the core's input channel 0, and an output leaves the core's output
+    its core waits on another fifo: an input, filled by the host or fed by
+    another core or a memtile, arrives through a memtile that forwards it
+    out of order onto the core's input channel 0 (``arrive_out_of_order``),
+    and an output leaves the core's output
     channel 0 as a packet flow, each object pushed as the core releases it,
     its readers' pools a call deep too.
     An input restaged in L1 with ``shared_pieces`` sends the pieces leaving
@@ -306,6 +307,14 @@ class Operand:
                 )
                 for lane in range(self.lanes)
             ]
+            if self.shared_depths is not None:
+                ends = [
+                    [
+                        self.arrive_out_of_order(end, max(reading or self.l1_depth, d))
+                        for end in lane
+                    ]
+                    for lane, d in zip(ends, self.shared_depths, strict=True)
+                ]
             return [lane[0] for lane in ends] if readers is None else ends
         if readers is not None and self.drains:
             raise ValueError(
@@ -344,19 +353,11 @@ class Operand:
                 )
                 return [f.prod(port=Port.dma(0)) for f in made]
             hops = [ObjectFifo(obj_type, depth=d, **objectfifo_kwargs) for d in held]
-            made = [
-                ObjectFifo(
-                    obj_type,
-                    depth=d,
-                    transport=Transport.dma(packet=Packet(), out_of_order=True),
-                )
-                for d in held
-            ]
-            for hop, fifo in zip(hops, made):
-                ObjectFifoLink(hop.cons(), fifo.prod(), AnyMemTile, [], [])
-            self.lane_fifos = made
+            self.lane_fifos = hops
             self.bind([hop.prod(port=port) for hop in hops])
-            return [f.cons(port=Port.dma(0)) for f in made]
+            return [
+                self.arrive_out_of_order(hop.cons(), d) for hop, d in zip(hops, held)
+            ]
         if self.drains and self.drain_join > 1 and join is None and tiles is None:
             # Each run of lanes a memtile joins, an object of each a round, into
             # one host lane; the cores write the runs' own fifos.
@@ -427,6 +428,24 @@ class Operand:
         if readers is None:
             return [f.cons() for f in made]
         return [[f.cons() for _ in range(readers)] for f in made]
+
+    def arrive_out_of_order(self, end: Any, depth: int) -> Any:
+        """Return this core's end of a fifo a memtile forwards ``end``'s objects into, out of order onto the core's input channel 0, ``depth`` deep.
+
+        The pool is ``depth`` deep at both ends. ``end`` is the memtile's
+        end of the fifo the host, another core or a memtile sends the lane
+        on: neither names the core's receiving slot in each object's header,
+        which the memtile's sending descriptors do.
+        """
+        # The memtile's pool is as deep as ``end``, and each object sent out
+        # of order names a slot of the core's, as deep.
+        fifo = ObjectFifo(
+            end.object_fifo.consumer_obj_type,
+            depth=max(depth, end.depth),
+            transport=Transport.dma(packet=Packet(), out_of_order=True),
+        )
+        ObjectFifoLink(end, fifo.prod(), AnyMemTile, [], [])
+        return fifo.cons(port=Port.dma(0))
 
     def join_from(self, lane: int, stages: Sequence[Operand]) -> None:
         """Join lane ``lane`` in its memtile from ``stages``, one output a core, at the ``join``'s offsets.

@@ -5,11 +5,18 @@
 
 from __future__ import annotations
 
+import dataclasses
+
 import pytest
+from aie.iron import Port
+from aie.iron.dataflow.objectfifo import ObjectFifoHandle
 
 from iron.common.declare import Profile
 from iron.common.declare.composition import Entry, Refinement
+from iron.common.design import OperatorDesign
+from iron.common.graph.fusion import composed
 from iron.common.graph.sdf import analyze
+from iron.common.image.compose import fused_configuration
 from iron.common.image.step import HandOff
 from iron.tests.support.tools import DEVICES
 from iron.tests.support.toys_edges import (
@@ -329,3 +336,44 @@ def test_each_toy_is_searched_and_the_result_passes_check(combo, device):
     found = search([call], start, device, budget_s=10.0)
     result = check(found, start, [call], device, Refinement.EXACT)
     assert result.ok, result.why
+
+
+@pytest.mark.parametrize(
+    "device", [pytest.param("npu2", id="device_npu2")], indirect=True
+)
+@pytest.mark.parametrize("shape", [HandOff.BROADCAST, HandOff.SLICES])
+def test_a_diamond_held_in_l1_shares_its_joining_core_s_input_channel(shape, device):
+    """The diamond held in L1, built with packets, reads its joining core's inputs from another core and a memtile out of order on one channel.
+
+    The core joining the Q projection and the merge reads the norm's
+    broadcast, the K projection's output staged on a memtile and its own
+    weight: three inputs. The weight holds no call in a core's memory, so
+    the other two arrive through memtiles out of order on input channel 0.
+    """
+    combo = (shape, "diamond", "l1", "min", "same", "recorded")
+    _, recording, region, index = combination_toy(device, *combo)
+    values = {
+        v.name: limit.hi - 1 for v, limit in zip(recording.values, recording.limits)
+    }
+    analysis = analyze(region, recording, device, values, None)
+    least = analysis.min_depth[region.edges[index]]
+    profile = Profile()
+    profile.add_entry(Entry(with_resolved_depth(region, index, least)))
+    _, (fusion,) = composed(recording, profile)
+    designs = [OperatorDesign(recording.steps[s].op.resolved()) for s in fusion.steps]
+    _, arrays = fused_configuration(
+        "diamond", dataclasses.replace(fusion, packets=True), designs
+    )
+    shared = [
+        sum(
+            isinstance(h, ObjectFifoHandle)
+            and h.handle_type == "cons"
+            and h.port == Port.dma(0)
+            and h.object_fifo.transport is not None
+            and h.object_fifo.transport.out_of_order
+            for h in w.fifos
+        )
+        for array in arrays
+        for w in array.workers
+    ]
+    assert max(shared) == 2

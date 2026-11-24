@@ -1098,33 +1098,42 @@ def short_channels(
         for h in core.fifos
         if isinstance(h, ObjectFifoHandle)
     )
-    # Each lane fifo's core end that may share, by fifo and side: a fill's
-    # the host alone makes, each lane read on one core, or an output's its
-    # core releases: its step, operand and bytes a call.
-    hosted: dict[tuple[int, str], tuple[int, str, int]] = {}
+    # Each lane fifo's core end that may share, by fifo and side: an input's
+    # its step reads off the host (each lane read on one core), another
+    # core or a memtile, or an output's its core releases: its step,
+    # operand and bytes a call.
+    hosted: dict[tuple[int, str], list[tuple[int, str, int]]] = {}
     for j, array in arrays.items():
         for b in array.op.buffers:
+            if b.drains:
+                fifos = (
+                    []
+                    if b.join is not None or b.drain_join > 1 or b.delivers is not None
+                    else b.lane_fifos
+                )
+            elif b.restage is not None and b.restage.held:
+                fifos = []
+            elif b.staged is not None:
+                fifos = b.staged
+            elif isinstance(b.fed_from, Operand):
+                fifos = b.fed_from.lane_fifos
+            elif b.fills and b.fed_from is None:
+                fifos = [f for f in b.lane_fifos if on_cores[id(f)] == 1]
+            else:
+                fifos = []
             # A walk run a per-call count of times sizes no pool a call deep.
-            if (
-                b.join is not None or b.drain_join > 1 or b.delivers is not None
-                if b.drains
-                else not b.fills or b.fed_from is not None
-            ) or (b.cascade is not None or array.op.repeated(b)):
+            if not fifos or b.cascade is not None or array.op.repeated(b):
                 continue
             try:
                 moved = b.moved_per_lane()
             except ValueError:  # a count only the sequence knows sizes no pool
                 continue
             per_object = math.prod(b.obj_shape)
-            for lane, fifo in enumerate(b.lane_fifos):
-                if not b.drains and on_cores[id(fifo)] != 1:
-                    continue
+            for lane, fifo in enumerate(fifos):
                 objects = -(-moved.get(lane, 0) // per_object)
-                hosted[id(fifo), "prod" if b.drains else "cons"] = (
-                    j,
-                    b.name,
-                    objects * per_object * bfp.itemsize(b.dtype),
-                )
+                hosted.setdefault(
+                    (id(fifo), "prod" if b.drains else "cons"), []
+                ).append((j, b.name, objects * per_object * bfp.itemsize(b.dtype)))
     # Each piece a restage held in L1 sends off its source lane's core: the
     # step and input whose restage it is. Its pool holds a call already.
     pieced: dict[int, tuple[int, str, int]] = {}
@@ -1156,7 +1165,17 @@ def short_channels(
             if not isinstance(h, ObjectFifoHandle):
                 continue
             side = h.handle_type
-            mine = hosted.get((id(h.object_fifo), side))
+            writer = h.object_fifo.prod().endpoint if side == "cons" else None
+            # A reader beside its writer stays on its edge's own fifo.
+            mine = next(
+                (
+                    end
+                    for end in hosted.get((id(h.object_fifo), side), ())
+                    if end[0] in steps
+                    and not (isinstance(writer, Worker) and writer.tile is tile)
+                ),
+                None,
+            )
             # A fifo moving by DMA reaches its ends on this core by DMA too, a
             # reader beside its writer included.
             try:
@@ -1170,10 +1189,16 @@ def short_channels(
             apart = h.object_fifo.delegate_tile is not tile and any(
                 isinstance(e, ObjectFifoLink) and e.tile is tile for e in others
             )
-            if apart or any(
-                not isinstance(e, (Worker, ObjectFifoLink))
-                or (isinstance(e, ObjectFifoLink) and e.tile is not tile)
-                for e in others
+            # Short of channels, a core's input from another core is not
+            # taken to meet it in a neighbour's memory.
+            if (
+                apart
+                or any(
+                    not isinstance(e, (Worker, ObjectFifoLink))
+                    or (isinstance(e, ObjectFifoLink) and e.tile is not tile)
+                    for e in others
+                )
+                or (isinstance(writer, Worker) and writer.tile is not tile)
             ):
                 ends[side].append(mine)
             if apart:
