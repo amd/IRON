@@ -151,6 +151,8 @@ class Fusion:
     host fills the source's with, so one read of the buffer feeds both, its
     end ``depth`` objects deep (None: a call's objects, as an output's later
     reader's, ``Operand.reader``).
+    ``burst`` is the shim DMA burst length, in bytes, every host transfer of
+    its members takes; None leaves it to mlir-aie (the longest).
     """
 
     kind: FusionKind
@@ -165,6 +167,7 @@ class Fusion:
     drains: int | None = None
     slices: tuple[tuple[int, str, int], ...] = ()
     inflows: tuple[tuple[int, str, int, str, int | None], ...] = ()
+    burst: int | None = None
 
     def __post_init__(self) -> None:
         if len(self.steps) < 2:
@@ -318,6 +321,8 @@ class Fusion:
             + ("" if d is None else f"={d}")
             for s, a, r, b, d in self.inflows
         )
+        if self.burst is not None:
+            wiring += f"^{self.burst}"
         kind = f"{self.kind.value}/phased" if self.phased else self.kind.value
         digest = hashlib.sha256(
             f"{kind}[{'|'.join(designs)}]({wiring})".encode()

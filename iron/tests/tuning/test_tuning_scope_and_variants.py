@@ -3,6 +3,8 @@
 
 """Transformation tests for scope and variants, which design applies where and when."""
 
+import itertools
+
 import numpy as np
 import pytest
 
@@ -20,15 +22,17 @@ from iron.common.declare.composition import (
     Scope,
     Variants,
 )
+from iron.common.graph.fusion import composed
 from iron.common.graph.record import Recording
 from iron.common.image.packaging import SCRATCHPAD_WORDS
-from iron.common.image.step import BufferRef, Edge, SequenceStep
+from iron.common.image.step import BufferRef, Edge, EdgeKind, SequenceStep
 from iron.operators.copy import Copy
 from iron.operators.elementwise_add import ElementwiseAdd
 from iron.operators.gemm import GEMM
 from iron.operators.gemv import GEMV
 from iron.operators.layer_norm import LayerNorm
 from iron.operators.rms_norm import RMSNorm
+from iron.tests.support import toys_schedule
 from iron.tests.support.toys_edges import member
 from iron.tests.support.toys_settings import (
     RangedPair,
@@ -39,6 +43,7 @@ from iron.tests.support.tuning import unbuilt
 from iron.tune.autotune import Point, Timed
 from iron.tune.fusions import Applied
 from iron.tune.search import (
+    AddEntry,
     AddVariants,
     Switches,
     candidates,
@@ -95,7 +100,59 @@ def test_scope_entries_round_trip_by_version_occurrence_and_device_part(
     loaded = Profile.load(path)
     assert loaded.entries() == profile.entries()
     found = list(candidates([Timed(decode_rec)], loaded, device))
-    assert any(e.apply(Profile()).entries() == [by_version] for e in found)
+    # Each held entry's root is proposed at each other scope, in its place.
+    assert any(
+        isinstance(e, AddEntry)
+        and e.entry == by_version
+        and e.replaces in loaded.entries()
+        and by_version in e.apply(loaded).entries()
+        for e in found
+    )
+
+
+def test_two_revisions_of_one_entry_in_a_round_give_way_to_the_first(device):
+    """Two edits revising one held entry (a scope and another scope, as two widths would) never both apply: the second, applied after the first, gives way.
+
+    The search prices each against the round's base and takes them in turn;
+    one whose entry an earlier take replaced raises, so two revisions of one
+    region are never kept together unpriced.
+    """
+    recording = toys_schedule.Alternating(2).record(x=(2048,))
+    relu, tanh = (member(recording.steps[s].op) for s in (0, 1))
+    held = Entry(
+        root=Region(
+            parts=(relu, tanh), edges=(Edge(0, "y", 1, "x", kind=EdgeKind.STREAM),)
+        )
+    )
+    profile = Profile()
+    profile.add_entry(held)
+    first, second = itertools.islice(
+        (
+            e
+            for e in candidates([Timed(recording)], profile, device)
+            if isinstance(e, AddEntry) and e.replaces == held
+        ),
+        2,
+    )
+    taken = first.apply(profile)
+    assert taken.entries() == [first.entry]
+    with pytest.raises(ValueError):
+        second.apply(taken)
+
+
+@pytest.mark.supported_devices("npu1", "npu2")
+def test_an_entry_scoped_to_one_run_composes_that_run_alone(device):
+    """A region scoped to the last of its four runs (``Scope.occurrences``) fuses that run alone, the others as recorded, bit-identical to the untuned build."""
+    recording = toys_schedule.Alternating(2).record(x=(2048,))
+    relu, tanh = (member(recording.steps[s].op) for s in (0, 1))
+    region = Region(
+        parts=(relu, tanh), edges=(Edge(0, "y", 1, "x", kind=EdgeKind.STREAM),)
+    )
+    profile = Profile()
+    profile.add_entry(Entry(root=region, scope=Scope(occurrences=(3,))))
+    assert [f.steps for f in composed(recording, profile)[1]] == [(6, 7)]
+    result = check(profile, Profile(), [Timed(recording)], device, Refinement.EXACT)
+    assert result.ok, result.why
 
 
 @unbuilt
@@ -118,8 +175,17 @@ def test_a_design_per_range_round_trips_as_variants(tmp_path, device):
     profile.save(path)
     loaded = Profile.load(path)
     assert loaded.variants() == [variants]
-    found = list(candidates([Timed(recording)], loaded, device))
-    assert any(e.apply(Profile()).variants() == [variants] for e in found)
+    # Proposed from a profile varying nothing yet, each range's entry the GEMM
+    # at its capacity, as candidates names a step (all of its dims).
+    found = list(candidates([Timed(recording)], Profile(), device))
+    assert any(
+        isinstance(e, AddVariants)
+        and e.variants.values == variants.values
+        and [box for box, _ in e.variants.ranges] == [box for box, _ in variants.ranges]
+        and [(r.root.cls, r.root.dims["M"]) for _, r in e.variants.ranges]
+        == [(r.root.cls, r.root.dims["M"]) for _, r in variants.ranges]
+        for e in found
+    )
 
 
 @unbuilt
@@ -130,6 +196,8 @@ def test_a_binding_names_how_a_per_call_value_reaches_the_design(tmp_path, devic
     compile_bound = Binding(value="rows", how="compile")
     runtime_bound = Binding(value="valid", how="runtime")
     profile = Profile()
+    # A design per range of rows, which a per-range binding selects.
+    profile.add_variants(_split_at_256())
     profile.add_binding(compile_bound)
     profile.add_binding(runtime_bound)
     path = tmp_path / "profile.json"
@@ -360,37 +428,92 @@ class _NormThenNorm(iron.Graph):
         return LayerNorm.step(RMSNorm.step(x[:n], num_aie_columns=1))
 
 
-def test_a_ranges_design_balances_only_at_its_own_values(device):
-    """Split at 8 rows, held in L1: the top design's second norm on two lanes balances only at an even ``n``, and runs at 8 alone.
-
-    Below 8 the one-lane design runs, so nothing refuses the split at 1. What
-    still waits is the analysis of a call bounded at 0.
-    """
+def _norms_split_at(top: int) -> tuple[Recording, Profile]:
+    """Return ``_NormThenNorm`` over 8 rows held in L1 8 deep, its second norm on one lane below ``top`` rows and on two from ``top`` up."""
     recording = _NormThenNorm().record(x=(8, 256))
     region = Region(
         tuple(member(s.op) for s in recording.steps), (Edge(0, "y", 1, "x"),)
     )
     below, full = (
         Profile.dims(LayerNorm, vars(r.steps[1].op))
-        for r in (recording.at_capacity({"n": 7}), recording)
+        for r in (recording.at_capacity({"n": top - 1}), recording)
     )
     profile = Profile()
     profile.add(LayerNorm, num_aie_columns=1)
-    profile.add_entry(Entry(region.held(0, Hold.L1).deepened(0, 2)))
+    profile.add_entry(Entry(region.held(0, Hold.L1).deepened(0, 8)))
     profile.add_variants(
         Variants(
             values=("n",),
             ranges=(
                 (
-                    ((0, 7),),
+                    ((0, top - 1),),
                     Entry(Member(LayerNorm, below, {"num_aie_columns": 1})),
                 ),
-                (((8, 8),), Entry(Member(LayerNorm, full, {"num_aie_columns": 2}))),
+                (((top, 8),), Entry(Member(LayerNorm, full, {"num_aie_columns": 2}))),
             ),
         )
     )
-    with pytest.raises(NotImplementedError, match="at n = 0"):
+    return recording, profile
+
+
+def test_a_ranges_design_balances_only_at_its_own_values(device):
+    """Split at 8 rows: the top design's second norm on two lanes balances only at an even ``n``, and runs at 8 alone.
+
+    Below 8 the one-lane design runs, so nothing refuses the split at 1.
+    Held 8 deep, the whole call one core runs in turn; what still waits is
+    the top design's restage held in L1 under a bound, which ``Staging``
+    does not plan.
+    """
+    recording, profile = _norms_split_at(8)
+    with pytest.raises(NotImplementedError, match="Staging does not plan"):
         fit(profile, [Timed(recording, {"n": 8})], device)
+
+
+def test_a_ranges_design_is_held_at_each_of_its_own_values(device):
+    """Split at 7 rows: the top design runs at 7 and 8, and at 7 one of its two lanes waits on a row its producer never writes."""
+    recording, profile = _norms_split_at(7)
+    result = fit(profile, [Timed(recording, {"n": 8})], device)
+    assert not result.ok
+    assert result.stage == "analysis"
+    assert "its range ((7, 8),): at n = 7," in (result.why or "")
+
+
+class _PairWhole(iron.Graph):
+    """``RangedPair``'s projection and copy with no per-call value."""
+
+    def body(self, x, w, y):
+        projected = GEMM.step(x, w, b_col_maj=True, precision=Precision.MEDIUM)
+        return projected, Copy.step(y.reshape(y.shape[0] // 8, 8))
+
+
+def test_a_ranges_design_takes_an_entry_another_call_names_where_its_capacity_matches(
+    device,
+):
+    """A pack named at 256 rows, another call's own steps, beside a split at 256: the lower design, at 256 rows, takes it too, as its build does.
+
+    Its GEMM reads ``rows`` at run time, a dispatch parameter on an xclbin
+    per step, which a pack does not carry: the split is refused there.
+    """
+    ranged = RangedPair(K=256, N=256).record(x=(2048, 256), w=(256, 256), y=(2048,))
+    whole = _PairWhole().record(x=(256, 256), w=(256, 256), y=(2048,))
+    pack = Region(
+        parts=(
+            Member(cls=GEMM, dims={"M": 256, "K": 256, "N": 256}),
+            Member(
+                cls=Copy, dims={"input_buffer_size": 2048, "output_buffer_size": 2048}
+            ),
+        )
+    )
+    profile = Profile()
+    profile.add_entry(Entry(root=pack))
+    profile.add_binding(Binding(value="rows", how="runtime"))
+    profile.add_schedule(Schedule(version=ranged.version, packaging="xclbin"))
+    profile.add_variants(_split_at_256())
+    calls = [Timed(ranged, values={"rows": 256, "valid": 256}), Timed(whole)]
+    result = fit(profile, calls, device)
+    assert not result.ok
+    assert "its range ((0, 256),)" in (result.why or "")
+    assert "which a pack does not carry" in (result.why or "")
 
 
 def _packed(recording) -> Entry:
