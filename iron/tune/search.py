@@ -1551,16 +1551,12 @@ def _chosen(calls: Sequence[Timed], profile: Profile, device: Device) -> Iterato
         recording = timed.recording
         steps = recording.steps
         readers, writers = recording.users()
-        after = [
-            {
-                r
-                for root, ws in writers.items()
-                if s in ws
-                for r in readers.get(root, [])
-                if r > s
-            }
-            for s in range(len(steps))
-        ]
+        # Each step's later readers of what it writes, root by root.
+        after: list[set[int]] = [set() for _ in steps]
+        for root, ws in writers.items():
+            for s in set(ws):
+                if 0 <= s < len(after):
+                    after[s].update(r for r in readers.get(root, []) if r > s)
         found_at = {k: recording.occurrences(entry) for k, entry in enumerate(entries)}
         for k, entry in enumerate(entries):
             found = found_at[k]
@@ -2374,16 +2370,12 @@ def fit(
         readers, writers = recording.users()
         applied: list[Configuration | Region | Member] = []
         together: dict[int, list[tuple[tuple[tuple[int, ...], ...], Entry]]] = {}
-        after = [
-            {
-                r
-                for root, ws in writers.items()
-                if s in ws
-                for r in readers.get(root, [])
-                if r > s
-            }
-            for s in range(len(recording.steps))
-        ]
+        # Each step's later readers of what it writes, root by root.
+        after: list[set[int]] = [set() for _ in recording.steps]
+        for root, ws in writers.items():
+            for s in set(ws):
+                if 0 <= s < len(after):
+                    after[s].update(r for r in readers.get(root, []) if r > s)
         # The steps the composer builds regions over, entry by entry.
         gathered: set[int] = set()
         for index, entry in enumerate(profile.entries()):
@@ -3185,12 +3177,13 @@ def fit(
                     return Fit(False, "placer", refused)
         # A returned output each step reads only where this call already wrote
         # it is the host's after each call, though pinned as written in parts.
-        handed = {
-            root
-            for root in {h.ref().root for h in recording.returned}
-            if -1 not in writers.get(root, [-1]) + readers.get(root, [])
-            and recording.reads_only_written(root)
-        }
+        handed = recording.reads_only_written(
+            {
+                root
+                for root in {h.ref().root for h in recording.returned}
+                if -1 not in writers.get(root, [-1]) + readers.get(root, [])
+            }
+        )
         persist = (
             set(recording.feedback)
             | {h.ref().root for _, h in recording.states.values()}
