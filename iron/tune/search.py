@@ -643,6 +643,7 @@ def candidates(
                     device,
                     timed.values,
                     None if ceiling is None else ceiling.mixed,
+                    tuple(s for _, s in sorted(zip(places, found[0]))),
                 ).analysis()
             except (NotImplementedError, Unresolvable, Unschedulable):
                 continue  # depths wait on the analysis modelling the region
@@ -1680,7 +1681,7 @@ def _chosen(calls: Sequence[Timed], profile: Profile, device: Device) -> Iterato
                 # no faster never pays alone.
                 try:
                     held = Derivation(
-                        root, recording, device, timed.values, mixed
+                        root, recording, device, timed.values, mixed, match
                     ).analysis()
                     period: Fraction | None = held.period
                 except (NotImplementedError, Unresolvable, Unschedulable):
@@ -1774,6 +1775,7 @@ def _chosen(calls: Sequence[Timed], profile: Profile, device: Device) -> Iterato
                                             device,
                                             timed.values,
                                             mixed,
+                                            match,
                                         )
                                         .analysis()
                                         .period
@@ -2776,6 +2778,7 @@ def fit(
                                     device,
                                     {**timed.values, name: at},
                                     derivation.rates,
+                                    derivation.match,
                                 )
                                 .analysis()
                                 .why
@@ -3444,10 +3447,9 @@ def _balanced_at(
     Returns:
         The values, in order; None where more than ``BALANCED_POINTS``.
     """
-    match, *_ = recording.occurrences(Entry(derivation.region))
     others = {k: v for k, v in derivation.values.items() if k != name}
     series: list[list[int]] = []
-    for s, op, (array, _) in zip(match, derivation.ops, derivation.recorded):
+    for s, op, (array, _) in zip(derivation.match, derivation.ops, derivation.recorded):
         bound = {
             b.member.name: b.expression
             for b in recording.bindings

@@ -507,6 +507,27 @@ def test_balance_is_held_at_three_of_every_residue_of_the_bounds_period(device):
     assert "at n = 1," in result.why
 
 
+def test_a_region_s_balance_is_read_at_the_match_it_analyses(device):
+    """``add -> mul`` twice, the first over ``n`` and the second over ``m``: analysed at its second match, its balance over ``m`` is one chain's alone."""
+    recording = toys.TwoBoundedChains().record(**{name: (1024,) for name in "abcdef"})
+    region = Region(
+        tuple(toys_edges.member(s.op) for s in recording.steps[2:]),
+        (Edge(0, "y", 1, "a"),),
+    )
+    first, second = recording.occurrences(Entry(region))
+    alone = toys.BoundedChain().record(a=(1024,), b=(1024,), c=(1024,))
+    expected = _balanced_at(
+        Derivation(toys.bounded_chain_region(alone), alone, device),
+        alone,
+        "n",
+        0,
+        1024,
+    )
+    derivation = Derivation(region, recording, device, match=second)
+    assert derivation.match == second != first
+    assert _balanced_at(derivation, recording, "m", 0, 1024) == expected
+
+
 def test_counts_that_settle_past_a_bounds_first_value_are_held_at_four_values(device):
     """A multiply over the first ``n`` of 1536 elements, one 1536-element tile: what it moves is 0 at ``n = 0`` and one tile past it.
 
