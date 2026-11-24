@@ -1112,9 +1112,11 @@ class Derivation:
             # for a loop whose bound reads one, and for the loops around it.
             entries: dict[int, list[tuple[tuple[ir.Value, int | None], ...]] | None]
             entries = {}
-            # Per loop, what reading its entries' spans and carried values
-            # did not evaluate (``_word``'s ``missing``).
-            missed: dict[int, list[str]] = {}
+            # Per loop, what reading its entries' spans did not evaluate
+            # (``_word``'s ``missing``), and each carried value of the loop
+            # around it its entries read unknown, with why.
+            spanned: dict[int, list[str]] = {}
+            unknown: dict[int, list[tuple[ir.Value, str]]] = {}
             for k, (scope, loop) in enumerate(zip(scopes, loops)):
                 # A bound no loop index moves is read once.
                 bounds = [self._word(v, written, words) for v in loop.operands[:3]]
@@ -1142,7 +1144,7 @@ class Derivation:
                     if o in entries:
                         continue
                     outer = enclosing[o]
-                    noted: list[str] = []
+                    spanned[o], unknown[o] = [], []
                     at: list[tuple[tuple[ir.Value, int | None], ...]] | None = [()]
                     if outer is not None and entries[outer] is None:
                         at = None
@@ -1153,7 +1155,7 @@ class Derivation:
                         at = []
                         for env in entries[outer]:
                             spans = [
-                                self._word(v, written, words, env, noted)
+                                self._word(v, written, words, env, spanned[o])
                                 for v in loops[outer].operands[:3]
                             ]
                             if None in spans:
@@ -1161,21 +1163,21 @@ class Derivation:
                                 break
                             # Each trip's carried values: the loop's own at the
                             # first, then what the trip before yields.
-                            held = [
-                                self._word(v, written, words, env, noted)
-                                for v in loops[outer].operands[3:]
-                            ]
+                            given, made = list(loops[outer].operands[3:]), env
                             for i in range(*spans):
+                                held = []
+                                for a, v in zip(args, given):
+                                    why: list[str] = []
+                                    held.append(
+                                        self._word(v, written, words, made, why)
+                                    )
+                                    unknown[o] += [(a, w) for w in why]
                                 trip = (*env, (index, i), *zip(args, held))
                                 at.append(trip)
-                                held = [
-                                    self._word(v, written, words, trip, noted)
-                                    for v in step.operation.operands
-                                ]
+                                given, made = list(step.operation.operands), trip
                     entries[o] = at
-                    missed[o] = noted
                 trips: list[int] = []
-                missing = [m for o in [*reversed(around), k] for m in missed[o]]
+                missing: list[str] = []
                 for env in entries[k] or ():
                     bounds = [
                         self._word(v, written, words, env, missing)
@@ -1186,6 +1188,39 @@ class Derivation:
                     trips.append(len(range(*bounds)))
                 # Solved as one count for every entry, it could settle wrongly.
                 if entries[k] is None or len(trips) < len(entries[k]):
+                    # Its causes: what the bound and the spans around it read,
+                    # through each carried value to what starts and yields it.
+                    read: list[ir.Value] = []
+                    stack = [
+                        *loop.operands[:3],
+                        *(v for o in around for v in loops[o].operands[:3]),
+                    ]
+                    while stack:
+                        value = stack.pop()
+                        if any(ir.Value.__eq__(r, value) is True for r in read):
+                            continue
+                        read.append(value)
+                        if isinstance(value.owner, ir.OpView):
+                            stack += list(value.owner.operation.operands)
+                        for o in around:
+                            block = loops[o].regions[0].blocks[0]
+                            _, *args = block.arguments
+                            (step,) = [op for op in block.operations][-1:]
+                            stack += [
+                                v
+                                for j, a in enumerate(args)
+                                if ir.Value.__eq__(a, value) is True
+                                for v in (
+                                    loops[o].operands[3 + j],
+                                    step.operation.operands[j],
+                                )
+                            ]
+                    for o in [*reversed(around), k]:
+                        missing += spanned[o] + [
+                            w
+                            for a, w in unknown[o]
+                            if any(ir.Value.__eq__(a, r) is True for r in read)
+                        ]
                     why = (
                         f"through {'; '.join(dict.fromkeys(missing))}"
                         if missing

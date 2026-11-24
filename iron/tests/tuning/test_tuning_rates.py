@@ -193,6 +193,21 @@ def test_a_wait_names_what_its_entries_read_through(count, cause, device):
         Derivation(Region((toys_edges.member(op),)), recording, device)
 
 
+def test_a_wait_names_only_what_its_bound_reads(device):
+    """``Triangle``'s ``64 >> (run - 1)``, its run loop carrying a float32 through ``arith.sitofp``: the wait names the shift alone.
+
+    The float is a carried value its bound never reads.
+    """
+    op = Triangle(runs=4, count="shifted_beside_a_float")
+    recording = Recording.of_steps(
+        "triangle", sequences.steps((op, "x", "y")), ["x"], ["y"]
+    )
+    with pytest.raises(NotImplementedError) as raised:
+        Derivation(Region((toys_edges.member(op),)), recording, device)
+    assert "a shift past its width" in str(raised.value)
+    assert "arith.sitofp" not in str(raised.value)
+
+
 # Each word read at its type's width: an i1's true sign-extends to -1, an
 # unsigned compare reads -1 as the largest word, a host word of 2^31 reads
 # negative as the i32 it is, a shift past the width (or by a negative

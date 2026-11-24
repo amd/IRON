@@ -42,7 +42,8 @@ class Triangle(Operator):
     index through float32 and back (``"floated"``), or a carried value it
     steps through float32 (``"carried_floated"``). ``"shifted"`` runs
     ``64 >> (r - 1)`` tiles instead, a shift by -1 at the first run: poison,
-    its program broken.
+    its program broken; ``"shifted_beside_a_float"`` so too, its run loop
+    carrying a float32 its bound never reads.
     """
 
     runs: int = param(array=True)
@@ -76,6 +77,13 @@ class Triangle(Operator):
                         whole = arith.sitofp(f32, arith.index_cast(n, to=i32))
                         stepped = arith.addf(whole, arith.constant(1.0, f32))
                         yield_([arith.index_cast(arith.fptosi(i32, stepped))])
+                return
+            if self.count == "shifted_beside_a_float":
+                zero = arith.constant(0.0, f32)
+                for run, (_,), _ in range_(self.runs, iter_args=[zero]):
+                    n = arith.shrsi(arith.constant(64, index=True), run - 1)
+                    converted(of_in, of_out, convert, n)
+                    yield_([arith.sitofp(f32, arith.index_cast(run, to=i32))])
                 return
             for run in range_(self.runs):
                 n = run + 1
