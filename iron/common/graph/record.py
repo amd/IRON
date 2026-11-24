@@ -19,6 +19,8 @@ from aie.helpers.taplib import Affine, PerCall, TensorAccessPattern
 from aie.iron import In, InOut, Out
 from aie.utils import bfp
 from aie.utils.compile.jit.params import OperatorParam
+from aie.utils.verify import Tolerance, compare
+from ml_dtypes import bfloat16
 
 from ..declare import Operator, Value
 from ..declare.composition import Configuration, Entry, Member, Region, Scope
@@ -27,6 +29,7 @@ from ..declare.operator import graph_recorder
 from ..declare.profile import Profile, Version
 from ..image.packaging import Kind, Plan
 from ..image.step import BufferRef, Edge, SequenceStep
+from ..testing import draws
 from .coded import CodedWeight, encode_all
 from .handle import (
     Buffer,
@@ -344,6 +347,95 @@ def _rematched(
     return dataclasses.replace(
         part, parts=tuple(_rematched(sub, ops) for sub in part.parts)
     )
+
+
+# Each operator's split verdict (``rows_apart``), by its parameters, dimension and shares.
+_APART: dict[str, str | None] = {}
+
+
+def rows_apart(
+    op: Operator, dimension: str, shares: Sequence[tuple[int, int]]
+) -> str | None:
+    """Return why ``op``'s rows along ``dimension``, run apart in ``shares``, do not compute what they do together, or None where they do.
+
+    As its reference says, on its own test draw: each share's operator on
+    its share of each input sized by ``dimension`` (each other whole) holds
+    its share of every output to the whole's, within two bf16 ulps (a
+    float32 output within float32's own slack, an integer one exactly) of
+    the largest output: as tight as a changed summation order allows. A row
+    reading others (a causal window) or a per-call value placing it along
+    the dimension (attention's queries along the keys) fails so, without a
+    build; so does a draw or a reference that refuses the operator or a
+    share of it.
+    """
+    key = repr(
+        (
+            type(op),
+            dimension,
+            tuple(shares),
+            [vars(op)[n] for n in op.declaration.params],
+        )
+    )
+    if key in _APART:
+        return _APART[key]
+    name = type(op).__name__
+    why = None
+    try:
+        spec = {} if op.test is None or op.test.draw is None else op.test.draw(op)
+        inputs = draws(op, **spec)
+        whole = op._call_reference(inputs)
+        for lo, hi in shares:
+            try:
+                part = op.replace(**{dimension: hi - lo})
+            except ValueError as e:
+                why = f"rows {lo} to {hi} make no {name}: {e}"
+                break
+            taken = {
+                b.name: (
+                    inputs[b.name]
+                    if (axis := axis_of(b.dims, dimension, op)) is None
+                    else np.take(
+                        np.reshape(inputs[b.name], b.shape), range(lo, hi), axis=axis
+                    ).reshape(made.host_shape)
+                )
+                for b, made in zip(op.inputs, part.inputs)
+            }
+            try:
+                got = part._call_reference(taken)
+            except (IndexError, ValueError) as e:  # a pattern of the whole's, say
+                why = f"rows {lo} to {hi} apart are no {name} of them: {e}"
+                break
+            for b, made in zip(op.outputs, part.outputs):
+                axis = axis_of(b.dims, dimension, op)
+                expected = np.take(
+                    np.reshape(whole[b.name], b.shape), range(lo, hi), axis=axis
+                )
+                dtype = np.dtype(made.host_dtype)
+                scale = float(np.max(np.abs(expected), initial=0.0))
+                tight = (
+                    Tolerance.bf16_ulps(2, atol=scale * 2.0**-7)
+                    if dtype == np.dtype(bfloat16)
+                    else (
+                        Tolerance.relative(1e-5, atol=scale * 1e-6)
+                        if dtype.kind == "f"
+                        else Tolerance.exact()
+                    )
+                )
+                verdict = compare(np.reshape(got[b.name], made.shape), expected, tight)
+                if not verdict:
+                    why = (
+                        f"rows {lo} to {hi} apart compute other {b.name} than "
+                        f"together ({verdict.detail}): a row reads another, or a "
+                        f"per-call value places it"
+                    )
+                    break
+            if why is not None:
+                break
+    except (IndexError, NotImplementedError, ValueError) as e:
+        why = f"its reference refuses its rows apart or together: {e}"
+        logger.info("%s along %s: %s", name, dimension, why)
+    _APART[key] = why
+    return why
 
 
 def _binding(op: Operator, name: str, value: PerCall | Affine) -> Binding:
@@ -1455,10 +1547,12 @@ class Recording:
 
         Raises:
             ValueError: A run's parts do not reach its dimension's extent,
-                its operator has no such dimension, a part makes no operator
-                or takes another share of a buffer than its operator declares,
-                one output takes a share of the dimension and another none, a
-                sum's step finishes its output, or a split step gathers.
+                its operator has no such dimension or it sizes none of its
+                buffers, a part makes no operator or takes another share of a
+                buffer than its operator declares, one output takes a share of
+                the dimension and another none, a sum's step finishes its
+                output, a split step gathers, or its rows apart compute other
+                than together (``rows_apart``).
             NotImplementedError: A bounded output a split step sums is
                 bounded past its leading axis, a part's share of a
                 bound is one count whatever the call, it splits a coded
@@ -1511,6 +1605,11 @@ class Recording:
                     f"{self.name}: step {s} ({name}) gathers, all DMA, which its "
                     f"feeds already spread over shim pairs: split, it gains nothing"
                 )
+            if all(axis_of(b.dims, dimension, op) is None for b in op.buffers):
+                raise ValueError(
+                    f"{self.name}: step {s} ({name})'s {dimension} sizes none of its "
+                    f"buffers: no part takes a share of its work"
+                )
             bound = [b for b in self.bindings if b.op is op]
             outputs = [b for b in op.buffers if b.drains]
             unsized = [
@@ -1539,6 +1638,9 @@ class Recording:
                     f"along {dimension} by fission is not built yet: its coded "
                     f"rows are bytes, not its elements"
                 )
+            apart = None if summed else rows_apart(op, dimension, shares)
+            if apart is not None:
+                raise ValueError(f"{self.name}: step {s} ({name})'s {apart}")
             partial = (
                 {"output_dtype": np.float32}
                 if summed and "output_dtype" in op.declaration.params
