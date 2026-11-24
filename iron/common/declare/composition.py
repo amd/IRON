@@ -18,6 +18,7 @@ never tiles or channels.
 from __future__ import annotations
 
 import math
+from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Any, Literal
@@ -210,14 +211,39 @@ class Region:
                 tunables[consumer].setdefault(flag, streams)
         return tuple(tunables)
 
-    def shared_reads(self) -> tuple[tuple[int, str, Inflow], ...]:
-        """Return each inflow but its buffer's first, read from the first's host fill: ``(first, its input, inflow)``.
+    def shared_reads(
+        self, waits: Iterable[tuple[int, int]] = ()
+    ) -> tuple[tuple[int, str, Inflow], ...]:
+        """Return each inflow but its buffer's first in its phase, read from that first's host fill: ``(first, its input, inflow)``.
 
         Its steps in recorded order, as a match and ``flattened`` place them.
+        A phase's sequence awaits its own fills, so readers in several phases
+        read the buffer once a phase: each step's chosen phase
+        (``step_phases``), else the least its DDR edges and ``waits`` leave
+        it.
+
+        Args:
+            waits: Pairs ``(earlier, later)`` of its steps, the later reading
+                in host memory what the earlier writes (``Fusion.waits``).
         """
-        readers: dict[str, list[Inflow]] = {}
+        phase = self.step_phases()
+        if phase is None:
+            least = [0] * len(self.steps())
+            ordered = [*waits]
+            ordered += [
+                (e.producer, e.consumer)
+                for e in self.edges
+                if e.kind is EdgeKind.DDR and not e.across_calls
+            ]
+            # Each pair runs forward: by its later step, each earlier is final.
+            for earlier, later in sorted(ordered, key=lambda w: w[1]):
+                least[later] = max(least[later], least[earlier] + 1)
+            phase = tuple(least)
+        readers: dict[tuple[str, int], list[Inflow]] = {}
         for inflow in self.inflows:
-            readers.setdefault(inflow.buffer, []).append(inflow)
+            readers.setdefault((inflow.buffer, phase[inflow.consumer]), []).append(
+                inflow
+            )
         pairs: list[tuple[int, str, Inflow]] = []
         for group in readers.values():
             first, *rest = sorted(group, key=lambda i: i.consumer)

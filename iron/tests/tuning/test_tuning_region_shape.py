@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import dataclasses
 
+import numpy as np
 import pytest
 
 import iron
@@ -23,10 +24,12 @@ from iron.common.declare.composition import (
 )
 from iron.common.declare.profile import Profile
 from iron.common.elementwise import FinishStep
+from iron.common.graph.compiled import apply_profile
 from iron.common.graph.fusion import composed
 from iron.common.graph.record import HostStep, Recording
 from iron.common.image.link import FullELF
 from iron.common.image.sequence import Image
+from iron.common.image.step import BufferRef, SequenceStep
 from iron.operators import GEMV, ElementwiseAdd, ReLU, SiLU, Tanh
 from iron.tests.support import sequences, toys_dataflow, toys_settings
 from iron.tests.support import toys_composition as toys
@@ -34,6 +37,7 @@ from iron.tests.support.llama_model import small
 from iron.tests.support.toys_edges import member
 from iron.tests.support.tuning import unbuilt
 from iron.tune.autotune import Timed
+from iron.tune.fusions import drawn_inputs
 from iron.tune.search import (
     AddEntry,
     HoldEdge,
@@ -194,14 +198,88 @@ def test_a_reordered_region_is_bit_identical_to_the_recorded_order(device):
 
 @pytest.mark.supported_devices("npu1", "npu2")
 def test_qkv_reading_x_once_is_bit_identical(device):
-    """``{Q, K, V}`` run at once reading ``x`` once, its stream fed on chip to each (inflows): bit-identical to the recorded order."""
+    """``{Q, K, V}`` run at once reading ``x`` once, its stream fed on chip to each (inflows): bit-identical to the recorded order.
+
+    The fused dispatch takes ``x`` once: one host fill.
+    """
     recording = toys.qkv_among_rope_recording("qkv_read_once")
     region = dataclasses.replace(
         _qkv_region(), inflows=tuple(Inflow("x", k, "B") for k in range(3))
     )
     profile, base = Profile(), Profile()
     profile.add_entry(Entry(root=region))
+    ordered = recording.ordered(profile)
+    _, (fusion,) = composed(ordered, profile)
+    refs = fusion.host_refs([SequenceStep(s.op, s.refs()) for s in ordered.steps])
+    assert [ref.root for ref in refs].count("x") == 1
     result = check(profile, base, [Timed(recording)], device, Refinement.EXACT)
+    assert result.ok, result.why
+
+
+@pytest.mark.supported_devices("npu1", "npu2")
+def test_an_inflow_s_source_sent_as_packets_feeds_its_readers_too(device):
+    """``{Q, K, V}`` reading ``x`` once, the host fills sent as packet flows: bit-identical to the steps apart.
+
+    ``x``'s packet flow into Q's cores is the stream K's and V's read too:
+    one packet flow, three consumers (``Fusion.packets``, ``Fusion.inflows``).
+    """
+    recording = toys.qkv_among_rope_recording("qkv_packets")
+    region = dataclasses.replace(
+        _qkv_region(), inflows=tuple(Inflow("x", k, "B") for k in range(3))
+    )
+    profile = Profile()
+    profile.add_entry(Entry(root=region))
+    built, (fusion,), _ = apply_profile(recording.ordered(profile), profile, device)
+    inputs = drawn_inputs(built, 0)
+    outputs = []
+    for fusions in ((dataclasses.replace(fusion, packets=True),), ()):
+        image = Image(built, FullELF(), fusions=fusions)
+        image.compile()
+        run = image.get_callable()
+        for h, x in zip(built.inputs, inputs, strict=True):
+            run.get_buffer(BufferRef(h.name)).numpy_view()[:] = x.reshape(-1)
+        run()
+        outputs.append(
+            [run.get_buffer(BufferRef(h.name)).numpy().copy() for h in built.outputs]
+        )
+    for fused, apart in zip(*outputs, strict=True):
+        assert np.array_equal(fused.view(np.uint8), apart.view(np.uint8))
+
+
+def test_an_inflow_read_in_two_phases_is_proposed(device):
+    """The window over ``x``'s four readers, its inflows reading ``x`` once, is proposed; with one edge held a phase later, so is the other."""
+    region, recording = toys.split_phase_readers("split_phases_proposed")
+    assert any(
+        isinstance(edit, AddEntry) and edit.entry == Entry(region)
+        for edit in candidates([Timed(recording)], Profile(), device)
+    )
+    start = Profile()
+    start.add_entry(Entry(region.held(0, Hold.LATER_PHASE)))
+    assert any(
+        isinstance(edit, HoldEdge)
+        and edit.apply(start).entries()
+        == [Entry(region.held(0, Hold.LATER_PHASE).held(1, Hold.LATER_PHASE))]
+        for edit in candidates([Timed(recording)], start, device)
+    )
+
+
+@pytest.mark.parametrize("place", [Hold.LATER_PHASE, Hold.DDR], ids=lambda h: h.value)
+@pytest.mark.supported_devices("npu1", "npu2")
+def test_an_inflow_read_in_two_phases_is_read_once_a_phase(place, device):
+    """``x``'s readers in two phases: each phase's first reader fills ``x`` and feeds the other there, bit-identical.
+
+    A phase's sequence awaits its own fills, so one fill cannot feed a
+    later phase: the dispatch takes ``x`` once a phase.
+    """
+    region, recording = toys.split_phase_readers(f"split_phases_{place.value}")
+    profile = Profile()
+    profile.add_entry(Entry(region.held(0, place).held(1, place)))
+    ordered = recording.ordered(profile)
+    _, (fusion,) = composed(ordered, profile)
+    assert fusion.inflows == ((0, "x", 1, "x", None), (2, "a", 3, "a", None))
+    refs = fusion.host_refs([SequenceStep(s.op, s.refs()) for s in ordered.steps])
+    assert [ref.root for ref in refs].count("x") == 2
+    result = check(profile, Profile(), [Timed(recording)], device, Refinement.EXACT)
     assert result.ok, result.why
 
 

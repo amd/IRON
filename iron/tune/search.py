@@ -2189,16 +2189,6 @@ def fit(
                     f"on chip, as a stream or staged; a buffer read in host memory "
                     f"is each reader's own read",
                 )
-            step_phase = part.step_phases()
-            for first, _, inflow in part.shared_reads() if step_phase else ():
-                if step_phase[first] != step_phase[inflow.consumer]:
-                    return Fit(
-                        False,
-                        "analysis",
-                        f"{inflow}: its readers run in phases {step_phase[first]} "
-                        f"and {step_phase[inflow.consumer]}; one read of its buffer "
-                        f"fills them in one",
-                    )
             if part.phases is None:
                 continue
             if len(part.phases) != len(part.edges):
@@ -2919,7 +2909,7 @@ def fit(
                             slices=derivation.slices,
                             inflows=[
                                 (first, into, i.consumer, i.input, i.depth)
-                                for first, into, i in region.shared_reads()
+                                for first, into, i in region.shared_reads(ordered)
                             ],
                         )
                         if refused is None:

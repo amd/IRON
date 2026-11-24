@@ -46,7 +46,7 @@ from ..image import compose
 from ..image.compose import Spliced, cascade_cores, splice
 from ..image.step import BufferRef, Edge, EdgeKind, HandOff
 from .clock import kernel_cycles
-from .fusion import composed
+from .fusion import composed, memory_waits
 from .record import Recording
 
 
@@ -1901,18 +1901,21 @@ class Derivation:
                     writes.setdefault(out, []).append(e)
                     reads[(inp, actor)] = e
                     edge_channels.setdefault(edge, []).append(e)
-        # A buffer its readers read once (inflows): one host stream a lane of
-        # its first reader's, written to that reader and to each other one at
-        # once, as one broadcast; a reader whose lanes differ takes it
-        # restaged. A reader lagging holds the stream back from every other.
+        # A buffer its readers read once a phase, as the composer groups them
+        # (inflows): one host stream a lane of its first reader's there,
+        # written to that reader and to each other one at once, as one
+        # broadcast; a reader whose lanes differ takes it restaged. A reader
+        # lagging holds the stream back from every other.
         step_phases = grouped if grouped is not None else self.region.step_phases()
-        by_buffer: dict[str, list[tuple[Inflow, int]]] = {}
-        for inflow, c in self.fed:
-            by_buffer.setdefault(inflow.buffer, []).append((inflow, c))
-        for group in by_buffer.values():
-            if len(group) < 2:
-                continue
-            (first, s), *rest = sorted(group, key=lambda ic: ic[1])
+        position = {s: i for i, s in enumerate(self.match)}
+        shared: dict[tuple[int, str], list[Inflow]] = {}
+        for s, into, inflow in self.region.shared_reads(
+            (position[a], position[b])
+            for a, b in memory_waits(self.recording, self.match, self.region.edges)
+        ):
+            shared.setdefault((s, into), []).append(inflow)
+        for (s, into), rest in shared.items():
+            first = Inflow(rest[0].buffer, s, into)
             sources = self.lanes[s].get(first.input, [])
             source = next(
                 b for b in self.recorded[s][0].op.buffers if b.name == first.input
@@ -1946,7 +1949,8 @@ class Derivation:
                     reads[(fifo, reader)] = e
                     if fifo.depth is not None:
                         fixed[e] = fifo.depth
-            for inflow, c in rest:
+            for inflow in rest:
+                c = inflow.consumer
                 ins = self.lanes[c].get(inflow.input, [])
                 sink = next(
                     b for b in self.recorded[c][0].op.buffers if b.name == inflow.input

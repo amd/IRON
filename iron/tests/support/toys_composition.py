@@ -22,6 +22,7 @@ from iron.common.declare.composition import (
     Configuration,
     Entry,
     Hold,
+    Inflow,
     Member,
     Region,
 )
@@ -747,6 +748,31 @@ class RowsThenHost(iron.Graph):
 
     def copy(self, y, copied):
         copied[:] = y
+
+
+def split_phase_readers(name: str, M: int = 64) -> tuple[Region, Recording]:
+    """Return the window over four readers of ``x``, its inflows reading it once, and their recording.
+
+    A SiLU and a Tanh read ``x``, then an add of it and the SiLU's output
+    and a multiply of it and the Tanh's. Its two edges held a phase later
+    (or in host memory), the add and the multiply run a phase after the
+    SiLU and the Tanh.
+    """
+    silu, tanh = SiLU(size=M, tile_size=32), Tanh(size=M, tile_size=32)
+    add, mul = ElementwiseAdd(size=M, tile_size=32), ElementwiseMul(
+        size=M, tile_size=32
+    )
+    steps = sequences.steps(
+        (silu, "x", "s"), (tanh, "x", "t"), (add, "x", "s", "u"), (mul, "x", "t", "v")
+    )
+    region = Region(
+        tuple(member(op) for op in (silu, tanh, add, mul)),
+        (CompositionEdge(0, "y", 2, "b"), CompositionEdge(1, "y", 3, "b")),
+        inflows=tuple(
+            Inflow("x", c, name) for c, name in ((0, "x"), (1, "x"), (2, "a"), (3, "a"))
+        ),
+    )
+    return region, Recording.of_steps(name, steps, ["x"], ["u", "v"])
 
 
 def batched_gemv_recording(name: str, M: int = 64, batches: int = 2) -> Recording:

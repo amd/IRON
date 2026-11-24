@@ -481,8 +481,9 @@ def composed(
     the next call from host memory, so it adds nothing to the fusion. A
     region nesting regions runs as the one region of its steps
     (``Region.flattened``), in recorded order. An inflow's buffer is read
-    once, by its first reader, and each other reader takes that stream on
-    chip (``Region.shared_reads``, ``Fusion.inflows``).
+    once a phase, by its first reader there, and each other reader in that
+    phase takes that stream on chip (``Region.shared_reads``,
+    ``Fusion.inflows``).
 
     A configuration of steps gives each its member's tunables; which
     designs it loads together is the packing's (``packing.configured``). The
@@ -687,10 +688,6 @@ def composed(
             ]
             given = region.step_tunables()
             chosen = region.step_phases()
-            inflows = tuple(
-                (match[first], into, match[i.consumer], i.input, i.depth)
-                for first, into, i in region.shared_reads()
-            )
             if len(match) > 1 and match != tuple(range(match[0], match[-1] + 1)):
                 raise NotImplementedError(
                     f"building a region of steps {match}, which are not "
@@ -720,6 +717,12 @@ def composed(
             ordered = (
                 *memory_waits(recording, match, region.edges),
                 *((match[a], match[b]) for a, b in turns),
+            )
+            inflows = tuple(
+                (match[first], into, match[i.consumer], i.input, i.depth)
+                for first, into, i in region.shared_reads(
+                    (match.index(a), match.index(b)) for a, b in ordered
+                )
             )
             kept: list[tuple[int, str]] = []
             slices: list[tuple[int, str, int]] = []
