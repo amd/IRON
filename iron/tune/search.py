@@ -25,11 +25,12 @@ from collections import Counter
 from collections.abc import Hashable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from fractions import Fraction
-from typing import Literal, Protocol
+from typing import Any, Literal, Protocol
 
 import numpy as np
 from aie import ir
 from aie.dialects.aie import WireBundle, get_target_model
+from aie.helpers.npdtypes import np_ndarray_type_get_dtype
 from aie.helpers.taplib import Affine
 from aie.iron import Worker
 from aie.iron.dataflow.objectfifo import ObjectFifo, ObjectFifoHandle
@@ -37,7 +38,7 @@ from aie.iron.device import Device
 from aie.utils import bfp, set_current_device
 from aie.utils.compile.jit.params import OperatorParam
 
-from ..common.declare import Profile
+from ..common.declare import Operator, Profile
 from ..common.declare.composition import (
     Binding,
     Configuration,
@@ -79,7 +80,7 @@ from ..common.graph.record import (
     rows_apart,
 )
 from ..common.graph.sdf import Derivation
-from ..common.image.compose import ANNEALED, SEQUENTIAL
+from ..common.image.compose import ANNEALED, SEQUENTIAL, KeptLane
 from ..common.image.packaging import SCRATCHPAD_WORDS, attached_part
 from ..common.image.step import Edge, EdgeKind, FusionKind, HandOff
 from .autotune import Point, Timed, refusal, settings
@@ -2705,7 +2706,7 @@ def fit(
         except NotImplementedError as e:
             waiting.append(str(e))
         readers, writers = recording.users()
-        pins = _resident_pins(recording, profile, device)
+        pins, held = _resident_lanes(recording, profile, device)
         applied: list[Configuration | Region | Member] = []
         together: dict[int, list[tuple[tuple[tuple[int, ...], ...], Entry]]] = {}
         after = [
@@ -2865,6 +2866,7 @@ def fit(
                     cores_on_array // model.columns(),
                     placements,
                     pins,
+                    held,
                 )
                 if isinstance(verdict, Fit):
                     return verdict
@@ -3497,6 +3499,7 @@ def fit(
                                 (to[first], into, to[i.consumer], i.input, i.depth)
                                 for first, into, i in region.shared_reads(ordered)
                             ],
+                            held=held,
                         )
                         if refused is None:
                             break
@@ -3548,7 +3551,7 @@ def fit(
                         .resolved(device)
                         for s in pack.steps
                     ]
-                    refused = group_fit_verdict(ops, kind=FusionKind.PACK)
+                    refused = group_fit_verdict(ops, kind=FusionKind.PACK, held=held)
                 if refused is not None and set(placements) != {"sequential"}:
                     waiting.append(
                         f"the sequential placer refuses steps {pack.steps} at once "
@@ -3556,6 +3559,35 @@ def fit(
                     )
                 elif refused is not None:
                     return Fit(False, "placer", refused)
+        # A step no entry names builds as its own configuration, holding the kept lanes.
+        if held:
+            entered = {
+                s
+                for entry in profile.entries()
+                for match in recording.occurrences(entry)
+                for s in match
+            }
+            alone: dict[Hashable, Operator] = {}
+            with set_current_device(device):
+                for s, step in enumerate(recording.steps):
+                    if s not in entered and not step.op.reference_only:
+                        op = step.op.resolved(device)
+                        alone.setdefault(op.design_key(), op)
+                for op in alone.values():
+                    refused = group_fit_verdict([op], held=held)
+                    if refused is None:
+                        continue
+                    why = (
+                        f"{type(op).__name__} beside the lanes kept on chip: {refused}"
+                    )
+                    if set(placements) != {"sequential"}:
+                        waiting.append(
+                            f"the sequential placer refuses {why}; trying "
+                            f"{', '.join(s for s in placements if s != 'sequential')} "
+                            f"is not built yet"
+                        )
+                    else:
+                        return Fit(False, "placer", why)
         # A returned output each step reads only where this call already wrote
         # it is the host's after each call, though pinned as written in parts.
         handed = {
@@ -4218,18 +4250,21 @@ def _bds_past(
     return None
 
 
-def _resident_pins(
+def _resident_lanes(
     recording: Recording, profile: Profile, device: Device
-) -> dict[str, tuple[int, ...]]:
-    """Return the memtile column each lane of each buffer ``profile``'s configurations keep on chip is pinned to.
+) -> tuple[dict[str, tuple[int, ...]], tuple[KeptLane, ...]]:
+    """Return the memtile column each lane of each buffer ``profile``'s configurations keep on chip is pinned to, and those lanes.
 
-    As the build pins them (``Recording.resided``): each read by its configuration's first match, its members' tunables as
-    the configuration gives them (``narrowed``); a buffer whose reader is
-    not kept yet (``kept_on_chip``) is left out, for its configuration's
-    fit to wait on, and lanes no memtile holds pin nothing, for the counts
-    to refuse.
+    As the build pins them (``Recording.resided``): each read by its
+    configuration's first match, its members' tunables as the configuration
+    gives them (``narrowed``). A buffer whose reader is not kept yet
+    (``kept_on_chip``) is left out, for its configuration's fit to wait on,
+    and lanes no memtile holds pin nothing, for the counts to refuse. Every
+    configuration fitted holds each lane it does not read (``compose.hold``),
+    as the build's do.
     """
     nbytes: dict[str, list[int]] = {}
+    kept: dict[str, tuple[str, tuple[int, ...], Any]] = {}
     for entry in profile.entries():
         root = entry.root
         found = recording.occurrences(entry)
@@ -4250,17 +4285,25 @@ def _resident_pins(
                     }
                     if not names:
                         continue
-                    items = {b.name: bfp.itemsize(b.dtype) for b in op.buffers}
-                    for (name, _, each, _), kept in zip(
+                    operands = {b.name: b for b in op.buffers}
+                    for (name, symbol, each, _), buffer in zip(
                         kept_on_chip(op, names).resident, names.values(), strict=True
                     ):
-                        nbytes[kept] = [n * items[name] for n in each]
+                        item = bfp.itemsize(operands[name].dtype)
+                        nbytes[buffer] = [n * item for n in each]
+                        dtype = np_ndarray_type_get_dtype(operands[name].obj_type)
+                        kept[buffer] = symbol, each, dtype
         except NotImplementedError:
             continue
     try:
-        return pinned(nbytes, device)
+        pins = pinned(nbytes, device)
     except ValueError:
-        return {}
+        return {}, ()
+    return pins, tuple(
+        KeptLane(symbol, k, count, dtype, pins[buffer][k])
+        for buffer, (symbol, counts, dtype) in kept.items()
+        for k, count in enumerate(counts)
+    )
 
 
 def _configuration_fit(
@@ -4273,6 +4316,7 @@ def _configuration_fit(
     core_rows: int,
     placements: Sequence[str],
     pins: Mapping[str, tuple[int, ...]],
+    held: Sequence[KeptLane],
 ) -> Fit | list[str]:
     """Return ``configuration``'s refusal at ``match``, its steps in ``recording``, or what is not fitted of it yet.
 
@@ -4297,6 +4341,9 @@ def _configuration_fit(
         pins: The memtile column each lane of each buffer the profile keeps
             on chip is pinned to, by buffer (``pinned``), its readers placed
             on them as built.
+        held: Those lanes, a placeholder of each its steps do not read held
+            where it is placed, as every configuration of the build holds
+            them.
 
     Returns:
         A ``Fit`` refusing it, or each thing not fitted yet.
@@ -4429,18 +4476,18 @@ def _configuration_fit(
             items = {b.name: bfp.itemsize(b.dtype) for b in op.buffers}
             for name, symbol, counts, _ in op.resident:
                 lanes[symbol] = [n * items[name] for n in counts]
-        held = get_target_model(device.resolve()).get_mem_tile_size()
+        memtile = get_target_model(device.resolve()).get_mem_tile_size()
         kept = sum(sum(each) for each in lanes.values())
-        if any(n > held for each in lanes.values() for n in each) or kept > (
-            width * held
+        if any(n > memtile for each in lanes.values() for n in each) or kept > (
+            width * memtile
         ):
             return Fit(
                 False,
                 "counts",
                 f"it keeps {kept} bytes on chip ({', '.join(configuration.resident)}), "
                 f"its lanes' streams a call, a lane of {max(map(max, lanes.values()))}; "
-                f"a memtile holds {held}, the memtiles of its {width} columns "
-                f"{width * held}",
+                f"a memtile holds {memtile}, the memtiles of its {width} columns "
+                f"{width * memtile}",
             )
     if (
         unbuilt
@@ -4452,7 +4499,7 @@ def _configuration_fit(
         return unbuilt
     with set_current_device(device):
         designs = {OperatorDesign(op).name: op for op in ops}
-        refused = group_fit_verdict(list(designs.values()))
+        refused = group_fit_verdict(list(designs.values()), held=held)
     if refused is not None and set(placements) != {"sequential"}:
         return [
             f"the sequential placer refuses it ({refused}); trying "

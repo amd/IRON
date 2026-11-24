@@ -62,8 +62,10 @@ from iron.common.image.compose import (
     SEQUENTIAL,
     SHIM_SHORT,
     CoResidenceError,
+    KeptLane,
     Packing,
     fused_configuration,
+    hold,
     transports,
     unvalued,
 )
@@ -343,6 +345,7 @@ def _composed_module(
     slices: Sequence[tuple[int, str, int]] = (),
     filled: Sequence[tuple[int, str, int]] = (),
     inflows: Sequence[tuple[int, str, int, str]] = (),
+    held: Sequence[KeptLane] = (),
 ) -> ir.Module:
     """Return the one module ``fits`` places ``designs`` as, built the same way it does.
 
@@ -355,7 +358,9 @@ def _composed_module(
     its host fills packet flows given ``packets`` and its
     drains joined in runs of ``drains`` (``fused_configuration``,
     which also tells a pack's or a stream's own array per member, fuse=True, from a
-    merge's shared one). Composing is cheap next to
+    merge's shared one), and a placeholder of each lane of ``held`` its
+    designs do not read, as every configuration of its image holds them
+    (``compose.hold``). Composing is cheap next to
     running the placement pipeline on the result, so a group-fit verdict's cache key is
     this module's own text: it reflects every code path composing takes
     (``configuration``, ``BuiltArray``, ...), not only ``compose.py``'s.
@@ -388,6 +393,12 @@ def _composed_module(
             inflows=tuple(inflows),
         )
         configured, _ = fused_configuration("fused", fusion, list(designs.values()))
+    read = {symbol for d in designs.values() for _, symbol, _, _ in d.op.resident}
+    hold(
+        configured,
+        [lane for lane in held if lane.buffer not in read],
+        next(iter(designs.values())).op.dev,
+    )
     return Program.compose([configured], entry=configured.runtimes[0]).resolve_program()
 
 
@@ -413,6 +424,7 @@ def group_fit_verdict(
     slices: Sequence[tuple[int, str, int]] = (),
     filled: Sequence[tuple[int, str, int]] = (),
     inflows: Sequence[tuple[int, str, int, str]] = (),
+    held: Sequence[KeptLane] = (),
 ) -> str | None:
     """Why ``placer`` refuses ``ops``' resolved designs sharing one device configuration (plain, or as ``kind``'s fusion wires ``edges``).
 
@@ -429,7 +441,10 @@ def group_fit_verdict(
     phases (``Fusion.phases``), each of ``slices`` reads part of an output
     off a memtile (``Fusion.slices``), each of ``filled`` fills its input
     from host memory that deep (``Fusion.filled``), and each of ``inflows``
-    reads another member's host fill (``Fusion.inflows``).
+    reads another member's host fill (``Fusion.inflows``). The configuration
+    holds a placeholder of each lane of ``held`` its steps do not read, on
+    its pinned memtile, as every configuration of its image does
+    (``compose.hold``).
 
     Or None if they co-reside; kept under ``fit_cache``, keyed on the composed module's
     own text (``_composed_module``) and each design's build (``artifact_hash``, as
@@ -466,6 +481,7 @@ def group_fit_verdict(
             slices,
             filled,
             inflows,
+            held,
         )
         if isinstance(found, str):
             return found  # composing itself refused; no placement pass to cache
@@ -535,6 +551,7 @@ def _fit_record(
     slices: Sequence[tuple[int, str, int]] = (),
     filled: Sequence[tuple[int, str, int]] = (),
     inflows: Sequence[tuple[int, str, int, str]] = (),
+    held: Sequence[KeptLane] = (),
 ) -> tuple[str, Path] | str:
     """``ops`` composed into one module, its text and its verdict's file under ``fit_cache``; or why composing them refused.
 
@@ -563,6 +580,7 @@ def _fit_record(
             slices,
             filled,
             inflows,
+            held,
         )
     except (
         ir.MLIRError,

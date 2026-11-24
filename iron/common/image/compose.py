@@ -87,6 +87,47 @@ class CoResidenceError(ValueError):
 
 
 @dataclasses.dataclass(frozen=True)
+class KeptLane:
+    """One lane of a buffer kept on chip (``Operator.resident``), as every configuration of its image holds it.
+
+    Attributes:
+        buffer: The symbol the buffer's data is kept by.
+        lane: The lane's index: its global is ``{buffer}_{lane}``.
+        count: Its elements.
+        dtype: Their scalar type.
+        column: The column of the memtile it is pinned to.
+    """
+
+    buffer: str
+    lane: int
+    count: int
+    dtype: Any
+    column: int
+
+
+def hold(configured: DeviceConfiguration, lanes: Sequence[KeptLane], device) -> None:
+    """Give ``configured`` a placeholder of each of ``lanes`` on its pinned memtile.
+
+    The placer and the allocator then keep the configuration's own buffers
+    off the lane's bytes (mlir-aie settles every holder of a global at one
+    address), its pools spilling to a neighbour memtile or refused where
+    they do not fit beside it.
+    """
+    model = get_target_model(device.resolve())
+    row = next(r for r in range(device.rows) if model.is_mem_tile(0, r))
+    for lane in lanes:
+        kept = np.ndarray[(lane.count,), np.dtype[lane.dtype]]
+        configured.add_buffer(
+            Buffer(
+                kept,
+                tile=Tile(lane.column, row),
+                resident=Resident(kept, f"{lane.buffer}_{lane.lane}"),
+                name=f"{lane.buffer}_{lane.lane}_held",
+            )
+        )
+
+
+@dataclasses.dataclass(frozen=True)
 class Packing:
     """A partition of a sequence's designs into device configurations.
 
@@ -1691,6 +1732,34 @@ class Composition:
             configurations[self.kept_device] = DeviceConfiguration(
                 self.kept_device, device, runtimes=list(fills.values())
             )
+            # The other configurations keep their buffers off each lane they do not read.
+            lanes = [
+                KeptLane(
+                    symbol,
+                    k,
+                    count,
+                    np_ndarray_type_get_dtype(obj_type),
+                    columns[k],
+                )
+                for symbol, (_, _, obj_type, counts, columns) in kept.items()
+                for k, count in enumerate(counts)
+            ]
+            held: dict[str, set[str]] = {}
+            for name, read in reads.items():
+                held.setdefault(packing.device_of(name), set()).update(
+                    symbol for symbol, _ in read
+                )
+            for symbol, configured in configurations.items():
+                if symbol != self.kept_device:
+                    hold(
+                        configured,
+                        [
+                            lane
+                            for lane in lanes
+                            if lane.buffer not in held.get(symbol, set())
+                        ],
+                        device,
+                    )
 
         calls = [
             (

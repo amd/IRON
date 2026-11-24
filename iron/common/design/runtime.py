@@ -176,14 +176,14 @@ class OperatorRuntime(Runtime):
     Attributes:
         built: What the operator's ``build()`` made, which ``sequence`` may read.
         pins: Each pinned lane this runtime declares, by its symbol.
-        buffers: Buffers no worker places: a shipped image's parameter blocks,
-            or a pool only descriptors address.
+        unplaced: Buffers no worker places: a shipped image's parameter
+            blocks, or a pool only descriptors address.
     """
 
     def __init__(self, op: Operator, built: Built, name: str | None = None) -> None:
         self.op = op
         self.built = built
-        self.buffers = [b for b in built.objects if isinstance(b, Buffer)]
+        self.unplaced = [b for b in built.objects if isinstance(b, Buffer)]
         self._tensors: dict[str, Any] = {}
         self._queues: dict[str, list[Task]] = {}
         self._deferred: list[Task] = []
@@ -312,7 +312,7 @@ class OperatorRuntime(Runtime):
         for symbol, end in self.pins.items():
             device.resolve_tile(end.tile)
             shim_dma_allocation(symbol, end.tile.op, end.direction, end.channel)
-        for buffer in self.buffers:
+        for buffer in self.unplaced:
             device.resolve_tile(buffer.tile)
             buffer.resolve()
 
@@ -732,7 +732,7 @@ class OperatorRuntime(Runtime):
         block = []
         for word in (words[name] for name in residents):
             block += word if isinstance(word, (list, tuple)) else [word]
-        for buffer in self.buffers if op.external is not None else ():
+        for buffer in self.unplaced if op.external is not None else ():
             if len(block) != prod(buffer.shape):
                 raise ValueError(
                     f"{type(op).__name__}'s parameter block holds "

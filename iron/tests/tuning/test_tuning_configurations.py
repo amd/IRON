@@ -36,6 +36,7 @@ from iron.common.image.packaging import Plan
 from iron.common.image.sequence import Image
 from iron.common.image.step import EdgeKind, HandOff
 from iron.operators import GEMV, SiLU
+from iron.operators.copy import Copy
 from iron.operators.elementwise_add import ElementwiseAdd
 from iron.operators.relu import ReLU
 from iron.operators.sigmoid import Sigmoid
@@ -925,6 +926,48 @@ def test_a_buffer_kept_on_chip_is_filled_before_its_reader_each_command(device):
     pinned_at = [(str(c), "1") for c in columns]
     assert memtiles[Composition.kept_device] == pinned_at
     assert memtiles[composition.steps[0][0]] == pinned_at
+
+
+@pytest.mark.parametrize("entered", [False, True], ids=["alone", "configured"])
+def test_a_configuration_needing_a_kept_lanes_memtile_is_refused_beside_it(entered):
+    """GEMV keeps A's 384 KiB lane on npu2's one memtile; a Copy keeping nothing needs 256 KiB there: fit refuses it, as the build's allocator would.
+
+    Every configuration holds each kept lane it does not read (``compose.hold``),
+    so the Copy's pool meets the lane's bytes in fit too, whether it is a
+    configuration of its own or one an entry names.
+    """
+    npu2 = from_name("npu2", n_cols=1)
+    gemv = GEMV(
+        M=768,
+        K=256,
+        tile_size_input=4,
+        tile_size_output=64,
+        num_aie_columns=1,
+        feed_b=True,
+    )
+    copy = Copy(input_buffer_size=1 << 18, tile_size=1 << 17)
+    recording = Recording.of_steps(
+        "config_kept_beside",
+        sequences.steps((gemv, "A", "B", "C"), (copy, "D", "E")),
+        ["A", "B", "D"],
+        ["C", "E"],
+    )
+    profile = Profile()
+    profile.add_entry(Entry(Configuration(parts=(member(gemv),), resident=("A",))))
+    if entered:
+        profile.add_entry(Entry(Configuration(parts=(member(copy),))))
+    # The sequential placer's verdict alone: the others are not built.
+    result = fit(profile, [Timed(recording)], npu2, placements=("sequential",))
+    assert not result.ok and result.stage == "placer"
+    assert "could not place buffers" in (result.why or "")
+    roomy = Copy(input_buffer_size=1 << 18, tile_size=1 << 16)
+    recording = Recording.of_steps(
+        "config_kept_beside_roomy",
+        sequences.steps((gemv, "A", "B", "C"), (roomy, "D", "E")),
+        ["A", "B", "D"],
+        ["C", "E"],
+    )
+    assert fit(profile, [Timed(recording)], npu2, placements=("sequential",)).ok
 
 
 def test_kept_lanes_spread_over_memtiles_before_any_shares_one():
