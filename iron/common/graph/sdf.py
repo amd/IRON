@@ -966,7 +966,8 @@ class Derivation:
         sequence writes to a buffer (``aiex.npu.rtp_write``), and the
         scratchpad parameters ``words`` gives (``Value.symbol``).
         """
-        written: dict[tuple[str, int], int | None] = {}
+        # Index None: a core stores into the buffer, so no word of it is known.
+        written: dict[tuple[str, int | None], int | None] = {}
         programs: list[list[ir.Operation]] = []
         stack = [module.operation]
         while stack:
@@ -975,6 +976,15 @@ class Derivation:
                 programs.append([])
             elif operation.name == "scf.for" and programs:
                 programs[-1].append(operation)
+            elif operation.name == "memref.store":
+                target = operation.operands[1].owner
+                if (
+                    isinstance(target, ir.OpView)
+                    and target.operation.name == "aie.buffer"
+                    and "sym_name" in target.operation.attributes
+                ):
+                    sym = ir.StringAttr(target.operation.attributes["sym_name"]).value
+                    written[(sym, None)] = None
             elif operation.name == "aiex.npu.rtp_write":
                 key = (
                     ir.FlatSymbolRefAttr(operation.attributes["buffer"]).value,
@@ -1015,10 +1025,15 @@ class Derivation:
     def _word(
         self,
         value: ir.Value,
-        written: Mapping[tuple[str, int], int | None],
+        written: Mapping[tuple[str, int | None], int | None],
         words: Mapping[str, int],
     ) -> int | None:
-        """Return ``value`` at this call as the program computes it, None where a word it reads is not known."""
+        """Return ``value`` at this call as the program computes it, None where a word it reads is not known.
+
+        A buffer's word is what the sequence writes there, else, where no
+        core stores into the buffer, its initial value (a core's own
+        constant, as ProjectionGEMM's column).
+        """
         owner = value.owner
         if not isinstance(owner, ir.OpView):
             return None  # a block argument: a loop's index
@@ -1041,9 +1056,17 @@ class Derivation:
             index = [self._word(v, written, words) for v in operation.operands[1:]]
             if len(index) != 1 or index[0] is None:
                 return None
-            return written.get(
-                (ir.StringAttr(buffer.operation.attributes["sym_name"]).value, index[0])
+            if "sym_name" not in buffer.operation.attributes:
+                return None
+            sym = ir.StringAttr(buffer.operation.attributes["sym_name"]).value
+            if (sym, index[0]) in written or (sym, None) in written:
+                return written.get((sym, index[0]))
+            if "initial_value" not in buffer.operation.attributes:
+                return None
+            held = list(
+                ir.DenseIntElementsAttr(buffer.operation.attributes["initial_value"])
             )
+            return held[index[0]] if 0 <= index[0] < len(held) else None
         args = [self._word(v, written, words) for v in operation.operands]
         if None in args:
             return None
@@ -1096,21 +1119,56 @@ class Derivation:
             for link in links:
                 srcs = [h.object_fifo for h in link.srcs]
                 dsts = [h.object_fifo for h in link.dsts]
-                time = link.mode == ObjectFifoLinkMode.Time
-                for side, other in ((dsts, srcs), (srcs, dsts)):
-                    known = [self.objects[f] for f in other if f in self.objects]
-                    if len(known) != len(other):
-                        continue
-                    if time and len(other) == 1:
-                        each = known[0] // len(side)
-                    elif time:
-                        each = sum(known)
-                    else:
-                        each = known[0]
-                    for f in side:
-                        if f not in self.objects:
-                            self.objects[f] = each
+                if link.mode == ObjectFifoLinkMode.Time:
+                    for side, other in ((dsts, srcs), (srcs, dsts)):
+                        known = [self.objects[f] for f in other if f in self.objects]
+                        if len(known) != len(other):
+                            continue
+                        each = known[0] // len(side) if len(other) == 1 else sum(known)
+                        for f in side:
+                            if f not in self.objects:
+                                self.objects[f] = each
+                                changed = True
+                    continue
+                one, many, shares = self._shares(link)
+                if one in self.objects:
+                    for f, share in zip(many, shares, strict=True):
+                        moved = self.objects[one] * share
+                        if f not in self.objects and not moved % math.prod(f.shape):
+                            self.objects[f] = moved // math.prod(f.shape)
                             changed = True
+                    continue
+                for f, share in zip(many, shares, strict=True):
+                    moved = self.objects.get(f, 0) * math.prod(f.shape)
+                    if moved and not moved % share:
+                        self.objects[one] = moved // share
+                        changed = True
+                        break
+
+    @staticmethod
+    def _shares(
+        link: ObjectFifoLink,
+    ) -> tuple[ObjectFifo, list[ObjectFifo], list[int]]:
+        """Return a space link's one side, its many side, and the elements of each of the one side's objects each of the many takes.
+
+        A join's sources, or a split's destinations, each take the share
+        from its offset to the next (else its own object); a forward's one
+        side is its larger end, whose object the other's take whole.
+        """
+        srcs = [h.object_fifo for h in link.srcs]
+        dsts = [h.object_fifo for h in link.dsts]
+        if len(srcs) == len(dsts) == 1:
+            one, other = sorted((srcs[0], dsts[0]), key=lambda f: -math.prod(f.shape))
+            return one, [other], [math.prod(one.shape)]
+        one, many, offsets = (
+            (dsts[0], srcs, link.src_offsets)
+            if len(srcs) > 1
+            else (srcs[0], dsts, link.dst_offsets)
+        )
+        if not offsets:
+            return one, many, [math.prod(f.shape) for f in many]
+        ends = sorted([*offsets, math.prod(one.shape)])
+        return one, many, [min(e for e in ends if e > at) - at for at in offsets]
 
     def _trips(self, core: Scope) -> dict[int, int]:
         """Return each loop of ``core``'s trip count, by ``id`` of its scope, solved from the objects its fifos move.
@@ -1302,11 +1360,34 @@ class Derivation:
                 events += [(src, False, True, 1), (dsts[0], True, True, 1)]
                 events += [(src, False, False, 1), (dsts[0], True, False, 1)]
         else:
-            for _ in range(max(self.objects[f] for f in srcs + dsts)):
-                events += [(f, False, True, 1) for f in srcs]
-                events += [(f, True, True, 1) for f in dsts]
-                events += [(f, False, False, 1) for f in srcs]
-                events += [(f, True, False, 1) for f in dsts]
+            # A firing an object of the one side, each other fifo its share.
+            one, many, shares = self._shares(link)
+            counts = {one: 1}
+            for f, share in zip(many, shares, strict=True):
+                if share % math.prod(f.shape):
+                    raise NotImplementedError(
+                        f"a link moving part of an object of {f.name} at a time "
+                        f"is not modelled yet"
+                    )
+                counts[f] = share // math.prod(f.shape)
+            written = one in dsts
+            for _ in range(self.objects[one]):
+                if all(n == 1 for n in counts.values()):
+                    events += [(f, False, True, 1) for f in srcs]
+                    events += [(f, True, True, 1) for f in dsts]
+                    events += [(f, False, False, 1) for f in srcs]
+                    events += [(f, True, False, 1) for f in dsts]
+                    continue
+                # The DMA moves the share's objects one at a time, into or
+                # out of the one object it holds.
+                events.append((one, written, True, 1))
+                for f in many:
+                    for _ in range(counts[f]):
+                        events += [
+                            (f, not written, True, 1),
+                            (f, not written, False, 1),
+                        ]
+                events.append((one, written, False, 1))
         return events
 
     def _channel(
