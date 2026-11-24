@@ -19,7 +19,8 @@ from aie.helpers.taplib import Affine, PerCall, TensorAccessPattern
 from aie.iron import In, InOut, Out
 from aie.utils import bfp
 from aie.utils.compile.jit.params import OperatorParam
-from aie.utils.verify import compare
+from aie.utils.verify import Tolerance, compare
+from ml_dtypes import bfloat16
 
 from ..declare import Operator, Value
 from ..declare.composition import Configuration, Entry, Member, Region, Scope
@@ -359,10 +360,13 @@ def rows_apart(
 
     As its reference says, on its own test draw: each share's operator on
     its share of each input sized by ``dimension`` (each other whole) holds
-    its share of every output to the whole's within the output type's
-    default tolerance. A row reading others (a causal window) or a per-call
-    value placing it along the dimension (attention's queries along the
-    keys) fails so, without a build.
+    its share of every output to the whole's, within two bf16 ulps (a
+    float32 output within float32's own slack, an integer one exactly) of
+    the largest output: as tight as a changed summation order allows. A row
+    reading others (a causal window) or a per-call value placing it along
+    the dimension (attention's queries along the keys) fails so, without a
+    build; so does a draw or a reference that refuses the operator or a
+    share of it.
     """
     key = repr(
         (
@@ -374,47 +378,62 @@ def rows_apart(
     )
     if key in _APART:
         return _APART[key]
-    spec = {} if op.test is None or op.test.draw is None else op.test.draw(op)
-    inputs = draws(op, **spec)
-    whole = op._call_reference(inputs)
+    name = type(op).__name__
     why = None
-    for lo, hi in shares:
-        try:
-            part = op.replace(**{dimension: hi - lo})
-        except ValueError as e:
-            why = f"rows {lo} to {hi} make no {type(op).__name__}: {e}"
-            break
-        taken = {}
-        for b, made in zip(op.inputs, part.inputs):
-            axis = axis_of(b.dims, dimension, op)
-            x = inputs[b.name]
-            taken[b.name] = (
-                x
-                if axis is None
-                else np.take(np.reshape(x, b.shape), range(lo, hi), axis=axis).reshape(
-                    made.host_shape
-                )
-            )
-        try:
-            got = part._call_reference(taken)
-        except (IndexError, ValueError) as e:  # a pattern of the whole's, say
-            why = f"rows {lo} to {hi} apart are no {type(op).__name__} of them: {e}"
-            break
-        for b, made in zip(op.outputs, part.outputs):
-            axis = axis_of(b.dims, dimension, op)
-            expected = np.take(
-                np.reshape(whole[b.name], b.shape), range(lo, hi), axis=axis
-            )
-            verdict = compare(np.reshape(got[b.name], made.shape), expected)
-            if not verdict:
-                why = (
-                    f"rows {lo} to {hi} apart compute other {b.name} than together "
-                    f"({verdict.detail}): a row reads another, or a per-call value "
-                    f"places it"
-                )
+    try:
+        spec = {} if op.test is None or op.test.draw is None else op.test.draw(op)
+        inputs = draws(op, **spec)
+        whole = op._call_reference(inputs)
+        for lo, hi in shares:
+            try:
+                part = op.replace(**{dimension: hi - lo})
+            except ValueError as e:
+                why = f"rows {lo} to {hi} make no {name}: {e}"
                 break
-        if why is not None:
-            break
+            taken = {
+                b.name: (
+                    inputs[b.name]
+                    if (axis := axis_of(b.dims, dimension, op)) is None
+                    else np.take(
+                        np.reshape(inputs[b.name], b.shape), range(lo, hi), axis=axis
+                    ).reshape(made.host_shape)
+                )
+                for b, made in zip(op.inputs, part.inputs)
+            }
+            try:
+                got = part._call_reference(taken)
+            except (IndexError, ValueError) as e:  # a pattern of the whole's, say
+                why = f"rows {lo} to {hi} apart are no {name} of them: {e}"
+                break
+            for b, made in zip(op.outputs, part.outputs):
+                axis = axis_of(b.dims, dimension, op)
+                expected = np.take(
+                    np.reshape(whole[b.name], b.shape), range(lo, hi), axis=axis
+                )
+                dtype = np.dtype(made.host_dtype)
+                scale = float(np.max(np.abs(expected), initial=0.0))
+                tight = (
+                    Tolerance.bf16_ulps(2, atol=scale * 2.0**-7)
+                    if dtype == np.dtype(bfloat16)
+                    else (
+                        Tolerance.relative(1e-5, atol=scale * 1e-6)
+                        if dtype.kind == "f"
+                        else Tolerance.exact()
+                    )
+                )
+                verdict = compare(np.reshape(got[b.name], made.shape), expected, tight)
+                if not verdict:
+                    why = (
+                        f"rows {lo} to {hi} apart compute other {b.name} than "
+                        f"together ({verdict.detail}): a row reads another, or a "
+                        f"per-call value places it"
+                    )
+                    break
+            if why is not None:
+                break
+    except (IndexError, NotImplementedError, ValueError) as e:
+        why = f"its reference refuses its rows apart or together: {e}"
+        logger.info("%s along %s: %s", name, dimension, why)
     _APART[key] = why
     return why
 
