@@ -6,6 +6,7 @@
 No toolchain and no NPU above the "On the device" line.
 """
 
+import dataclasses
 import re
 import statistics
 from pathlib import Path
@@ -14,12 +15,13 @@ import aie.utils as aie_utils
 import numpy as np
 import pytest
 from aie import ir
+from aie.helpers.taplib import TensorAccessPattern
 from aie.utils.verify import Tolerance, compare
 from ml_dtypes import bfloat16
 
 import iron
 from iron import Profile, Scratchpad
-from iron.common.declare.operand import Staging
+from iron.common.declare.operand import Join, Staging
 from iron.common.design import BuiltArray, OperatorDesign
 from iron.common.graph.fusion import candidates
 from iron.common.graph.fusion import fusions as graph_fusions
@@ -367,6 +369,38 @@ def test_gemm_cores_held_on_a_norm_core_land_each_core_s_tiles_in_its_rows():
         piece: (walk.sizes, walk.strides) for piece, walk in plan.placed.items()
     } == {(0, 0): ((4, 32, 32), (32, 128, 1)), (1, 0): ((4, 32, 32), (32, 128, 1))}
     assert "past a core tile's descriptor" in plan.held_gap()
+
+
+def test_cores_joined_side_by_side_move_their_columns_whichever_way_the_lane_walks():
+    """Two cores' 32x16 column halves joined side by side into a 32x32 lane object: each core moves its own columns, as the lane's walk places them.
+
+    Walked across the object a row at a time, a core's elements are spread
+    over the lane's stream, not a run of it; walked a slot at a time, each
+    core's run, in the walk's order.
+    """
+    half = np.ndarray[(512,), np.dtype[bfloat16]]
+    rows, cols = np.divmod(np.arange(512), 16)
+    columns = [rows * 32 + core * 16 + cols for core in (0, 1)]
+    across = Join(
+        [0, 512],
+        [half, half],
+        [2, 2],
+        [None],
+        TensorAccessPattern((1024,), 0, [32, 2, 16], [16, 512, 1]),
+    )
+    # The lane's stream is the 32x32 rows in order.
+    for got, want in zip(across.core_streams([np.arange(1024)], 1024), columns):
+        assert np.array_equal(got, want)
+    assert across.core_walk is None
+    # Walked a slot at a time, column by column, the lane's stream is each
+    # core's columns in turn, and so is the core's own walk.
+    by_slot = dataclasses.replace(
+        across, walk=TensorAccessPattern((512,), 0, [16, 32], [1, 16])
+    )
+    stream = np.concatenate([c.reshape(32, 16).T.reshape(-1) for c in columns])
+    for got, want in zip(by_slot.core_streams([stream], 1024), columns):
+        assert np.array_equal(got, want.reshape(32, 16).T.reshape(-1))
+    assert by_slot.core_walk is by_slot.walk
 
 
 def test_column_halves_join_and_are_read_off_the_memtile_in_rows():

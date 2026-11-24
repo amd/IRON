@@ -65,30 +65,69 @@ class Join:
     tiles: list[Any]
     walk: TensorAccessPattern | None = None
 
+    @property
+    def core_walk(self) -> TensorAccessPattern | None:
+        """The walk each core's own fifo moves its slot by, as the lane's fifo moves it, or None.
+
+        The lane's ``walk`` where it walks one slot, as a join's fifo walks
+        each in turn; else none, the slot read in order.
+        """
+        sizes = {math.prod(np_ndarray_type_get_shape(t)) for t in self.obj_types}
+        if self.walk is None or {math.prod(self.walk.tensor_dims)} != sizes:
+            return None
+        return self.walk
+
     def core_streams(self, streams: Sequence[np.ndarray], obj: int) -> list[np.ndarray]:
         """Return the elements each core moves, in order, given each lane's (``streams``) in objects of ``obj``.
 
-        A lane's fifo walks each core's slot of its object in turn, by its
-        ``walk``, so a core fifo walking its objects so moves its slot of
-        each of the lane's objects. Cores are numbered lane by lane, as an
-        output's ``core_fifos``.
+        The lane's fifo moves each object as its ``walk`` reads it: slot by
+        slot in the cores' order where it walks one slot, across the object
+        where it walks a whole one, else each slot in order. A core's own
+        fifo moves its slot as ``core_walk`` reads it, so a core moves the
+        elements at the places its slot's elements take in the lane's
+        stream. Cores are numbered lane by lane, as an output's
+        ``core_fifos``.
 
         Raises:
-            NotImplementedError: The slots do not follow one another, in the
-                cores' order, from the start of an object.
+            NotImplementedError: The slots do not cover an object once, or the
+                walk reads neither one slot nor a whole object.
         """
         sizes = [math.prod(np_ndarray_type_get_shape(t)) for t in self.obj_types]
-        starts = list(itertools.accumulate(sizes, initial=0))
-        if self.offsets != starts[:-1] or starts[-1] != obj:
+        index = np.arange(obj)
+        slots = [at + np.arange(size) for at, size in zip(self.offsets, sizes)]
+        walk = self.core_walk
+        if walk is not None:
+            read = [
+                at + walk.gather(np.arange(size))
+                for at, size in zip(self.offsets, sizes)
+            ]
+            emitted = np.concatenate(read)
+        elif self.walk is not None and math.prod(self.walk.tensor_dims) == obj:
+            read, emitted = slots, self.walk.gather(index)
+        elif self.walk is None:
+            read = slots
+            emitted = np.concatenate(slots)
+        else:
+            raise NotImplementedError(
+                f"a join of slots {sizes} in objects of {obj} whose lane walks "
+                f"{self.walk}, neither one slot nor an object: a restage held in "
+                f"L1 of its cores is not built yet"
+            )
+        if not np.array_equal(np.sort(np.concatenate(slots)), index) or not (
+            np.array_equal(np.sort(emitted), index)
+        ):
             raise NotImplementedError(
                 f"a join at offsets {self.offsets} of slots {sizes} in objects of "
-                f"{obj}: a restage held in L1 of cores whose slots do not follow "
-                f"one another is not built yet"
+                f"{obj}: a restage held in L1 of cores whose slots do not cover an "
+                f"object once is not built yet"
             )
+        # Each place of an object, by where the lane's stream moves it.
+        place = np.empty(obj, dtype=np.int64)
+        place[emitted] = index
         return [
-            stream.reshape(-1, obj)[:, at : at + size].reshape(-1)
+            stream.reshape(-1, obj)[:, place[positions]].reshape(-1)
             for stream in streams
-            for at, size in zip(self.offsets, sizes, strict=True)
+            for positions in read
         ]
 
 
@@ -420,7 +459,7 @@ class Operand:
                             ObjectFifo(
                                 t,
                                 depth=max(d, self.chosen_depth or 0),
-                                to_stream=join.walk if walked else None,
+                                to_stream=join.core_walk if walked else None,
                                 consumer_obj_type=reads[lane * cores + c],
                             )
                             for c, (t, d) in enumerate(
@@ -1593,7 +1632,7 @@ class Staging:
         in its run of the sink lane's slot by no walk of a core tile's, or a
         lane's whole slot lands by one.
         """
-        walk = None if self.cores is None else self.cores.walk
+        walk = None if self.cores is None else self.cores.core_walk
         if walk is not None and not self.sink.op.dev.dma_bd_fits(
             0, self.core, walk, self.source.dtype, iteration=False
         ):
