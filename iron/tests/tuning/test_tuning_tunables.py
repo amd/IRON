@@ -25,6 +25,7 @@ from iron.operators.gemv import GEMV
 from iron.operators.sample import Sample
 from iron.tests.support.declared import declared
 from iron.tests.support.tools import DEVICES
+from iron.tests.support.toys_base_operators import alone
 from iron.tests.support.toys_composition import decode_attention_ops
 from iron.tests.support.toys_edges import member
 from iron.tests.support.tuning import unbuilt
@@ -73,7 +74,7 @@ def test_declared_domains_are_resolvable_candidates(cls, case, tmp_path, device)
         op = cls(**_dims_only(cls, case.kwargs)).resolved(device)
     except Unresolvable as e:  # a kernel this device's ISA has not
         pytest.skip(str(e))
-    recording = Recording.of_step(op)
+    recording = alone(op)
     domains = op._domains(device)
     profile = Profile()
     if cls.declaration.tunables:
@@ -179,7 +180,7 @@ def test_each_tunable_moved_alone_is_held_to_its_own_refinement(cls, case, devic
         recorded = cls(**case.kwargs).resolved(device)
     except Unresolvable as e:  # a kernel this device's ISA has not
         pytest.skip(str(e))
-    recording = Recording.of_step(recorded)
+    recording = alone(recorded)
     given = {n: vars(recorded)[n] for n in cls.declaration.tunables}
     base = Profile()
     base.add(cls, **given)
