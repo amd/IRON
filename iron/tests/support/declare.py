@@ -4,6 +4,8 @@
 """Operators for the declaration and the analysis: rows a graph may bound, and runs of growing length."""
 
 import numpy as np
+from aie.extras.dialects import arith
+from aie.helpers.util import np_dtype_to_mlir_type
 from aie.iron import In, Out, Worker
 from aie.iron.controlflow import range_
 from aie.iron.kernels import datamovement
@@ -51,6 +53,55 @@ class Triangle(Operator):
         def core_fn(of_in, of_out, convert):
             for run in range_(self.runs):
                 for _ in range_(run + 1):
+                    a, o = of_in.acquire(1), of_out.acquire(1)
+                    convert(a, o, self.tile)
+                    of_in.release(1)
+                    of_out.release(1)
+
+        kernel = datamovement.convert_copy(self.tile)
+        return Built([Worker(core_fn, [x_end, y_end, kernel])])
+
+    def reference(self, x):
+        return np.asarray(x, np.float32).astype(bfloat16)
+
+
+class Coded(Operator):
+    """Float32 tiles rounded to bf16 in ``len(rows)`` runs of ``rows[r]`` tiles each.
+
+    The core decodes run ``r``'s count from three words: ``rows[0]`` for the
+    first run, and for each other ``base`` plus its 2-bit code, ``codes``
+    sixteen runs a word, by comparisons, selects, shifts and masks on the
+    run's index.
+    """
+
+    rows: tuple[int, ...] = param(array=True)
+    tile: int = param(default=64, array=True)
+    tiles: int = param(derive=lambda op: sum(op.rows), repr=False)
+    x = In(tiles, tile, dtype=np.float32, obj_shape=(tile,))
+    y = Out(tiles, tile, dtype=bfloat16, obj_shape=(tile,))
+
+    def validate(self) -> None:
+        base = min(self.rows[1:], default=0)
+        if len(self.rows) > 16 or any(n - base > 3 for n in self.rows[1:]):
+            raise ValueError(
+                f"Coded: {self.rows} past the first are not 2-bit codes over "
+                f"{base}, sixteen runs at most"
+            )
+
+    def build(self) -> Built:
+        (x_end,) = self.x.fifos(2)
+        (y_end,) = self.y.fifos(2)
+        base = min(self.rows[1:], default=0)
+        codes = sum((n - base) << 2 * r for r, n in enumerate(self.rows) if r)
+
+        def core_fn(of_in, of_out, convert):
+            i32 = np_dtype_to_mlir_type(np.int32)
+            first, low = arith.constant(self.rows[0], i32), arith.constant(base, i32)
+            word = arith.constant(codes, i32)
+            for run in range_(len(self.rows)):
+                r = arith.index_cast(run, to=i32)
+                code = arith.shrsi(word, r * 2) & 3
+                for _ in range_(arith.select(r == 0, first, low + code)):
                     a, o = of_in.acquire(1), of_out.acquire(1)
                     convert(a, o, self.tile)
                     of_in.release(1)

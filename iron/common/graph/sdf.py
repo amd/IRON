@@ -1184,6 +1184,29 @@ class Derivation:
             return min(args)
         if name in ("arith.maxsi", "arith.maxui"):
             return max(args)
+        if name in ("arith.remsi", "arith.remui") and args[1] != 0:
+            remainder = abs(args[0]) % abs(args[1])
+            return -remainder if args[0] < 0 else remainder
+        if name == "arith.shrsi":
+            return args[0] >> args[1]
+        if name == "arith.andi":
+            return args[0] & args[1]
+        if name == "arith.ori":
+            return args[0] | args[1]
+        if name == "arith.select":
+            return args[1] if args[0] else args[2]
+        if name == "arith.cmpi":
+            predicate = ir.IntegerAttr(operation.attributes["predicate"]).value
+            # arith's CmpIPredicate: eq, ne, then slt, sle, sgt, sge, then
+            # their unsigned forms, which read a negative word as large.
+            if predicate >= 6 and min(args) < 0:
+                return None
+            a, b = args
+            return int(
+                (a == b, a != b, a < b, a <= b, a > b, a >= b)[
+                    predicate if predicate < 6 else predicate - 4
+                ]
+            )
         return None
 
     def _through_links(self, links: Sequence[ObjectFifoLink]) -> None:
