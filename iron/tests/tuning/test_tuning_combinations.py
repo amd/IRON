@@ -70,6 +70,7 @@ _BUILT_COMBOS = {
             "same",
             "recorded",
         ),
+        (HandOff.LAYOUT, "through_memory", "l1", "knee", "different", "smaller"),
         (HandOff.LAYOUT, "feedback", "memtile", "min", "same", "recorded"),
         (HandOff.EQUAL, "chain", "l1", "min_minus_one", "same", "recorded"),
         (HandOff.EQUAL, "fan_in", "l1", "min_minus_one", "same", "recorded"),
