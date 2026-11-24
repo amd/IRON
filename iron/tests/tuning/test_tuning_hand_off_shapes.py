@@ -600,21 +600,41 @@ def _core_bytes(recording, region, device) -> dict[tuple[int, int], int]:
 
 
 @pytest.mark.parametrize("device", WIDE, indirect=True)
-def test_a_staged_round_whose_memtile_walk_needs_a_chain_fits_and_builds_it(device):
-    """GEMM's two column lanes into RMSNorm's 128 rows through a memtile: each round is read off it by a chain of two descriptors.
+def _restage_bds(text: str) -> list[int]:
+    """Return each memtile's descriptors moving a restage's own fifos (the ones a composition names ``fifo_*``) in lowered module ``text``, sorted."""
+    memtiles = set(re.findall(r"(%\w+) = aie\.tile\(\d+, 1\)", text))
+    counts: dict[str, int] = {}
+    tile = None
+    for line in text.splitlines():
+        opened = re.search(r"aie\.memtile_dma\((%\w+)\)", line)
+        if opened:
+            tile = opened.group(1) if opened.group(1) in memtiles else None
+        elif tile is not None and re.search(r"aie\.dma_bd\(%fifo_", line):
+            counts[tile] = counts.get(tile, 0) + 1
+        elif line.startswith("    }"):
+            tile = None
+    return sorted(counts.values())
 
-    Fit counts them and fits, and the composed module builds them, a pair
-    for each of its pool's two rounds.
+
+def test_a_staged_round_whose_memtile_walk_needs_a_chain_fits_and_builds_it(device):
+    """GEMM's two column lanes into RMSNorm's 128 rows through memtiles: each round is joined on one and read off another by a chain of two descriptors.
+
+    Fit counts each memtile's descriptors as the composed module lays them
+    out, its pools two rounds deep: the join's two lanes in and two slots
+    out, 8; the walk's one in and its chain of two out, 6.
     """
     recording, region = layout_transpose(rows=128, columns=2)
     profile = Profile()
     profile.add_entry(Entry(region))
     result = fit(profile, [Timed(recording)], device)
     assert result.ok, result.why
-    pieces = re.findall(
-        r"aie\.dma_bd\([^)]*sizes = \[64, 2, 2, 32\]", _lowered(recording, region)
-    )
+    text = _lowered(recording, region)
+    pieces = re.findall(r"aie\.dma_bd\([^)]*sizes = \[64, 2, 2, 32\]", text)
     assert len(pieces) == 2 * 2
+    assert _restage_bds(text) == [6, 8]
+    gemm, norm = (step.op.resolved(device) for step in recording.steps)
+    (made,) = [b for b in BuiltArray(OperatorDesign(gemm)).op.buffers if b.name == "C"]
+    assert Staging(made, norm.x).descriptors([1]) == max(_restage_bds(text))
 
 
 @pytest.mark.parametrize("device", WIDE, indirect=True)
@@ -669,10 +689,11 @@ def test_fit_counts_a_rank_two_reader_s_end_as_the_composed_module_allocates(dev
 
 
 def test_a_ratio_pool_takes_a_descriptor_for_each_end_in_and_out_a_round(device):
-    """Two lanes restaged into three through one memtile pool: five descriptors a round.
+    """Two lanes restaged into three: joined on one memtile and split on another, each counted against its own.
 
-    One for each of the two ends joined in and each of the three sent out,
-    not one plus the larger side.
+    The join takes a descriptor a round for each of its two ends in and each
+    slot it sends on, the split one for each slot it takes in and each of
+    its three ends out: 6 a round on the split's memtile, the most.
     """
     recording, _ = ratio_two_into_three_rows()
     source, sink = (step.op.resolved(device) for step in recording.steps)
@@ -683,8 +704,9 @@ def test_a_ratio_pool_takes_a_descriptor_for_each_end_in_and_out_a_round(device)
     staging = Staging(made, taken)
     ((ins, _, outs, _),) = staging.groups
     assert (len(ins), len(outs)) == (2, 3)
-    assert staging.descriptors([1]) == 5
-    assert staging.descriptors([4]) == 20
+    # One round deep is a pool of the two a round fits.
+    assert staging.descriptors([1]) == 2 * 6
+    assert staging.descriptors([4]) == 4 * 6
 
 
 def test_a_restage_past_a_core_is_refused_though_an_earlier_one_waits(device):

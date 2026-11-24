@@ -1601,21 +1601,43 @@ class Staging:
         return fifos
 
     def descriptors(self, pools: Sequence[int]) -> int:
-        """Return the buffer descriptors the memtile holding most takes, each group's pool ``pools`` rounds deep.
+        """Return the buffer descriptors the memtile holding most takes, each group's last pool ``pools`` rounds deep.
 
-        A pool's round takes a descriptor for each end it joins in and each
-        it sends out, a ratio's both on its one pool, and a round read in
-        another order its walk's chain (``round_bds``) where one sent; a join
-        of more ends than a memtile takes, or a split to more than it sends,
-        joins or splits in parts on other memtiles first, so a memtile takes
-        its fan-in and fan-out at most.
+        Counted memtile by memtile, each against its own, as ``build`` lays a
+        group out: a join of several ends takes a descriptor a round for
+        each end in and each slot it sends on; a forward, one in and its
+        walk's chain out (``round_bds``); a split, one for each slot in and
+        each end out. A round read by a walk across several ends is joined
+        on one memtile and walked out of another. The last pool holds
+        ``pools``' rounds, one before it as few as a round's two
+        (``joined``). A join of more ends than a memtile takes, or a split to
+        more than it sends, joins or splits in parts on other memtiles first,
+        so a memtile takes its fan-in and fan-out at most.
         """
-        return max(
-            pool * (min(len(ins), self.fan_in) + min(len(outs), self.fan_out) + bds - 1)
-            for pool, (ins, _, outs, _), bds in zip(
-                pools, self.groups, self.round_bds, strict=True
-            )
-        )
+        most = 0
+        for pool, (ins, taken, outs, _), walk, bds in zip(
+            pools, self.groups, self.walks, self.round_bds, strict=True
+        ):
+            least = 2 if 2 * sum(taken) * self.item <= self.capacity else 1
+            last = max(pool, least)
+            joins = 2 * min(len(ins), self.fan_in)
+            levels = []
+            # A split of a source lane's own objects takes no join first.
+            if not (
+                len(outs) > 1
+                and walk is None
+                and not self.later
+                and len(ins) == 1
+                and taken[0] == self.produce
+            ):
+                if walk is not None and len(ins) > 1:
+                    levels += [least * joins, last * (1 + bds)]
+                else:
+                    levels.append(last * (joins if len(ins) > 1 else 1 + bds))
+            if len(outs) > 1:
+                levels.append(last * 2 * min(len(outs), self.fan_out))
+            most = max(most, *levels)
+        return most
 
     def held_fifos(self) -> list[ObjectFifo]:
         """Make each lane of ``sink``'s fifo, held in L1 lane by lane, and plan the links ``wire`` makes.

@@ -364,7 +364,8 @@ def test_a_round_read_by_a_walk_past_a_memtile_descriptor_moves_as_a_chain():
     (walk,) = plan.walks
     assert (walk.sizes, walk.strides) == ((2, 64, 2, 2, 32), (2048, 32, 4096, 8192, 1))
     assert plan.round_bds == [2]
-    # A round: the two lanes joined in, and the chain of two sent out.
+    # Two rounds deep: the join's memtile takes two lanes in and two slots
+    # out a round, 8; the walk's, one in and the chain of two out, 6.
     assert plan.descriptors([2]) == 2 * (2 + 2)
 
 
