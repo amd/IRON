@@ -49,6 +49,11 @@ from .clock import kernel_cycles
 from .fusion import composed
 from .record import Recording
 
+# The most values of a per-call value a region is analysed at to hold its
+# balance, or its least depths, over the range (``Derivation.balanced_at``);
+# past it, the region waits.
+BALANCED_POINTS = 512
+
 
 @dataclass(frozen=True)
 class Event:
@@ -1020,6 +1025,94 @@ class Derivation:
                 )
             self.values[name] = admitted[1]
         return expression.evaluate(self.values)
+
+    def balanced_at(self, name: str, lo: int, hi: int) -> list[int] | None:
+        """Return the values of ``name`` in ``[lo, hi]`` at which a region's balance holds it at every one.
+
+        What a call moves varies with ``name`` only through its steps' per-call
+        words and the objects each lane a word sizes moves, each a step function
+        of it: past its first ``s`` values, ``f(n + p) - f(n)`` is constant for
+        some ``p``, both read off the function's own values (where its
+        differences settle into repeating, and their period), the pair taking
+        the fewest analyses. With ``S`` the most values any takes to settle and
+        ``L`` the least common multiple of every such ``p``, past the first
+        ``S`` a count an edge's two ends move differs by a polynomial in ``k``
+        on each class ``r + kL``, of degree two at most where two of a call's
+        varying counts multiply (a loop's trips by the objects in it): the
+        analysis at the first ``S`` values, then at three of each class's, ``L``
+        at each end of what is left and ``L`` from its middle, holds every
+        value. The whole range where that is no fewer.
+
+        Returns:
+            The values, in order; None where more than ``BALANCED_POINTS``.
+        """
+        match, *_ = self.recording.occurrences(Entry(self.region))
+        others = {k: v for k, v in self.values.items() if k != name}
+        series: list[list[int]] = []
+        for s, op, (array, _) in zip(match, self.ops, self.recorded):
+            bound = {
+                b.member.name: b.expression
+                for b in self.recording.bindings
+                if b.op is self.recording.steps[s].op
+            }
+            if not any(e.value.name == name for e in bound.values()):
+                continue
+            rows: list[list[int]] = []
+            for n in range(lo, hi + 1):
+                values = {**others, name: n}
+                try:
+                    extents = {e: bound[e].evaluate(values) for e in op.bound_extents}
+                    words = {
+                        v.name: (
+                            bound[v.name].evaluate(values)
+                            if v.name in bound
+                            else op.derived_at(v.name, **extents)
+                        )
+                        for v in op.values
+                        if v.name in bound or v.derive is not None
+                    }
+                except (ValueError, TypeError):
+                    return (
+                        None
+                        if hi - lo + 1 > BALANCED_POINTS
+                        else list(range(lo, hi + 1))
+                    )
+                row = [words[k] for k in sorted(words)]
+                for b in array.op.buffers:
+                    if not b.streamed or not b.lane_handles:
+                        continue
+                    for _, _, length, unit in b.transfers():
+                        if length is not None and length.name in words:
+                            row.append(
+                                -(-words[length.name] * unit // math.prod(b.obj_shape))
+                            )
+                rows.append(row)
+            series += [list(column) for column in zip(*rows)]
+        settled, period = 0, 1
+        for values in series:
+            steps = np.diff(values)
+            # Per p, the s past which steps[i] == steps[i + p]: one past their
+            # last difference. p = len(steps) always holds, from s = 0.
+            found = [(0, max(len(steps), 1))]
+            for p in range(1, min(len(steps), BALANCED_POINTS // 3) + 1):
+                differ = np.flatnonzero(steps[:-p] != steps[p:])
+                found.append((int(differ[-1]) + 1 if len(differ) else 0, p))
+            s, p = min(found, key=lambda sp: sp[0] + 3 * sp[1])
+            settled, period = max(settled, s), math.lcm(period, p)
+        start = lo + settled
+        size = hi - start + 1
+        if 3 * period >= size:
+            points = list(range(lo, hi + 1))
+        else:
+            middle = start + (size // 2 // period) * period
+            points = sorted(
+                {
+                    *range(lo, start + period),
+                    *range(middle, middle + period),
+                    *range(hi - period + 1, hi + 1),
+                }
+            )
+        return points if len(points) <= BALANCED_POINTS else None
 
     def _read_trips(
         self, module: ir.Module, cores: Sequence[Scope], words: Mapping[str, int]
@@ -2643,6 +2736,49 @@ def _priced(
             else tuple(call for span in between for call in span)
         )
     return priced
+
+
+def least_depths(
+    region: Region, recording: Recording, device: Device
+) -> dict[Edge, int]:
+    """Return each of ``region``'s edges' least depth over every value of ``recording`` it is built for: one image serves every call.
+
+    The analysis at each per-call value's top admitted value, then, one value
+    its steps read at a time, at each of its balance points
+    (``Derivation.balanced_at``) the others at their tops; each edge at the
+    most any asks.
+
+    Raises:
+        NotImplementedError: What the analysis does not model at one of
+            them, or a value's balance points past ``BALANCED_POINTS``.
+        ValueError: A per-call value no limit of the recording bounds
+            (``Derivation``).
+    """
+    derivation = Derivation(region, recording, device)
+    least = dict(derivation.analysis().min_depth)
+    read = {
+        b.expression.value.name
+        for b in recording.bindings
+        if any(b.op is recording.steps[s].op for s in derivation.match)
+    }
+    for name in sorted(read):
+        admitted = recording.value_range(name)
+        if admitted is None:
+            continue
+        points = derivation.balanced_at(name, *admitted)
+        if points is None:
+            raise NotImplementedError(
+                f"holding {region}'s least depths over {name} in "
+                f"{list(admitted)} takes more than {BALANCED_POINTS} analyses"
+            )
+        for at in points:
+            if at == derivation.values.get(name):
+                continue
+            values = {**derivation.values, name: at}
+            at_point = Derivation(region, recording, device, values).analysis()
+            for edge, depth in at_point.min_depth.items():
+                least[edge] = max(least.get(edge, 0), depth)
+    return least
 
 
 def analyze(

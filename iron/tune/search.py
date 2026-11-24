@@ -65,7 +65,7 @@ from ..common.graph.compiled import CompiledGraph, _words
 from ..common.graph.fold import apply_folds, composed_folds, fold_candidates
 from ..common.graph.fusion import composed, in_turn, narrowed
 from ..common.graph.record import Limit, NotLegalAtCapacity, Recording, rows_apart
-from ..common.graph.sdf import Derivation
+from ..common.graph.sdf import BALANCED_POINTS, Derivation
 from ..common.image.compose import ANNEALED, SEQUENTIAL
 from ..common.image.packaging import SCRATCHPAD_WORDS, attached_part
 from ..common.image.step import Edge, EdgeKind, FusionKind, HandOff
@@ -422,9 +422,6 @@ logger = logging.getLogger(__name__)
 
 # A measured ratio under this gains: past the paired timing's noise.
 GAINS = 0.95
-# The most values of a per-call value fit analyses a region at to hold its
-# balance over the range (``_balanced_at``); past it, the region waits.
-BALANCED_POINTS = 512
 # How an edit is priced: IRON's verify timing, lighter than measure's own.
 PRICING = Timing(rounds=4, calls=10)
 
@@ -2915,7 +2912,7 @@ def fit(
                     admitted = recording.value_range(name)
                     if admitted is None:
                         continue
-                    points = _balanced_at(derivation, recording, name, *admitted)
+                    points = derivation.balanced_at(name, *admitted)
                     if points is None:
                         waits = waits or (
                             f"holding its balance over {name} in "
@@ -3240,7 +3237,7 @@ def fit(
                 alone.add_entry(entry)
                 try:
                     with set_current_device(device):
-                        _, fused = composed(recording, alone, device, timed.values)
+                        _, fused = composed(recording, alone, device)
                     for f in fused:
                         if set(f.steps) == set(found[0]):
                             phases, filled = f.phases, f.filled
@@ -3256,6 +3253,10 @@ def fit(
                             }
                 except NotImplementedError as e:
                     unplaceable.append(str(e))
+                except ValueError as e:
+                    # One image serves every call: its depths hold at every
+                    # value it is built for, so one bounded nowhere refuses it.
+                    return Fit(False, "analysis", str(e))
             if unplaceable:
                 waiting += unplaceable
                 continue
@@ -3582,95 +3583,6 @@ def _untiled(
     if held != whole:
         return f"they hold {held} of the {whole} values within {tuple(space)}"
     return None
-
-
-def _balanced_at(
-    derivation: Derivation, recording: Recording, name: str, lo: int, hi: int
-) -> list[int] | None:
-    """Return the values of ``name`` in ``[lo, hi]`` at which a region's balance holds it at every one.
-
-    What a call moves varies with ``name`` only through its steps' per-call
-    words and the objects each lane a word sizes moves, each a step function
-    of it: past its first ``s`` values, ``f(n + p) - f(n)`` is constant for
-    some ``p``, both read off the function's own values (where its
-    differences settle into repeating, and their period), the pair taking
-    the fewest analyses. With ``S`` the most values any takes to settle and
-    ``L`` the least common multiple of every such ``p``, past the first
-    ``S`` a count an edge's two ends move differs by a polynomial in ``k``
-    on each class ``r + kL``, of degree two at most where two of a call's
-    varying counts multiply (a loop's trips by the objects in it): the
-    analysis at the first ``S`` values, then at three of each class's, ``L``
-    at each end of what is left and ``L`` from its middle, holds every
-    value. The whole range where that is no fewer.
-
-    Returns:
-        The values, in order; None where more than ``BALANCED_POINTS``.
-    """
-    match, *_ = recording.occurrences(Entry(derivation.region))
-    others = {k: v for k, v in derivation.values.items() if k != name}
-    series: list[list[int]] = []
-    for s, op, (array, _) in zip(match, derivation.ops, derivation.recorded):
-        bound = {
-            b.member.name: b.expression
-            for b in recording.bindings
-            if b.op is recording.steps[s].op
-        }
-        if not any(e.value.name == name for e in bound.values()):
-            continue
-        rows: list[list[int]] = []
-        for n in range(lo, hi + 1):
-            values = {**others, name: n}
-            try:
-                extents = {e: bound[e].evaluate(values) for e in op.bound_extents}
-                words = {
-                    v.name: (
-                        bound[v.name].evaluate(values)
-                        if v.name in bound
-                        else op.derived_at(v.name, **extents)
-                    )
-                    for v in op.values
-                    if v.name in bound or v.derive is not None
-                }
-            except (ValueError, TypeError):
-                return (
-                    None if hi - lo + 1 > BALANCED_POINTS else list(range(lo, hi + 1))
-                )
-            row = [words[k] for k in sorted(words)]
-            for b in array.op.buffers:
-                if not b.streamed or not b.lane_handles:
-                    continue
-                for _, _, length, unit in b.transfers():
-                    if length is not None and length.name in words:
-                        row.append(
-                            -(-words[length.name] * unit // math.prod(b.obj_shape))
-                        )
-            rows.append(row)
-        series += [list(column) for column in zip(*rows)]
-    settled, period = 0, 1
-    for values in series:
-        steps = np.diff(values)
-        # Per p, the s past which steps[i] == steps[i + p]: one past their
-        # last difference. p = len(steps) always holds, from s = 0.
-        found = [(0, max(len(steps), 1))]
-        for p in range(1, min(len(steps), BALANCED_POINTS // 3) + 1):
-            differ = np.flatnonzero(steps[:-p] != steps[p:])
-            found.append((int(differ[-1]) + 1 if len(differ) else 0, p))
-        s, p = min(found, key=lambda sp: sp[0] + 3 * sp[1])
-        settled, period = max(settled, s), math.lcm(period, p)
-    start = lo + settled
-    size = hi - start + 1
-    if 3 * period >= size:
-        points = list(range(lo, hi + 1))
-    else:
-        middle = start + (size // 2 // period) * period
-        points = sorted(
-            {
-                *range(lo, start + period),
-                *range(middle, middle + period),
-                *range(hi - period + 1, hi + 1),
-            }
-        )
-    return points if len(points) <= BALANCED_POINTS else None
 
 
 def _held_past(

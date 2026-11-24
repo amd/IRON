@@ -12,6 +12,8 @@ import pytest
 from aie.dialects.aie import get_target_model
 from aie.utils import set_current_device
 
+import iron
+from iron import Scratchpad
 from iron.common.declare import Profile
 from iron.common.declare.composition import Edge, Entry, Hold, Refinement, Region
 from iron.common.design import OperatorDesign
@@ -20,7 +22,7 @@ from iron.common.graph.record import Recording
 from iron.common.graph.sdf import analyze
 from iron.common.image.compose import fused_configuration
 from iron.common.image.step import EdgeKind, FusionKind, HandOff
-from iron.operators import ElementwiseAdd, RMSNorm
+from iron.operators import ElementwiseAdd, ElementwiseMul, RMSNorm
 from iron.tests.support import sequences, toys_edges
 from iron.tests.support import toys_dataflow as toys
 from iron.tests.support.tools import DEVICES
@@ -460,6 +462,33 @@ def test_a_least_depth_reads_the_steps_as_tunable_entries_set_them(device):
     (fusion,) = Applied.of(Timed(recording), profile, device).fused
     assert dict(zip(fusion.edges, fusion.least))[fusion.edges[1]] == 4
     assert analyze(region, recording, device).min_depth[region.edges[1]] == 1
+
+
+class _UnboundedValid(iron.Graph):
+    """An add whose per-call valid length is given it whole, no slice bounding it, into a multiply."""
+
+    def body(self, a, b, c, *, n: Scratchpad[np.int32]):
+        h = ElementwiseAdd.step(
+            a, b, size=1024, tile_size=128, num_aie_columns=1, valid=n
+        )
+        return ElementwiseMul.step(h, c, size=1024, tile_size=128, num_aie_columns=1)
+
+
+def test_a_region_reading_a_value_bound_nowhere_is_refused_at_fit(device):
+    """One image serves every call, its depths held at every value it is built for: a value bound nowhere is refused at fit."""
+    recording = _UnboundedValid().record(a=(1024,), b=(1024,), c=(1024,))
+    profile = Profile()
+    profile.add_entry(
+        Entry(
+            Region(
+                tuple(member(s.op) for s in recording.steps), (Edge(0, "y", 1, "a"),)
+            )
+        )
+    )
+    result = fit(profile, [Timed(recording, values={"n": 512})], device)
+    assert not result.ok
+    assert result.stage == "analysis"
+    assert "no limit of the recording bounds it" in (result.why or "")
 
 
 def test_a_chosen_depth_names_its_own_edge_in_what_fit_places(device):

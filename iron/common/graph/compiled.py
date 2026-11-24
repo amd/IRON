@@ -810,19 +810,16 @@ class Graph:
 
 
 def apply_profile(
-    recording: Recording,
-    profile: Profile,
-    dev,
-    values: Mapping[str, int] | None = None,
+    recording: Recording, profile: Profile, dev
 ) -> tuple[Recording, tuple[Fusion, ...], Packing]:
-    """Return ``recording`` as ``profile`` compiles it on ``dev``, for a call at ``values``.
+    """Return ``recording`` as ``profile`` compiles it on ``dev``.
 
     Its folds applied, its tunable entries' settings (``Profile.tunables_for``,
     each one its step's caller did not pin and that moves it), its
     composition entries' tunables and regions (``composed``, analysed with
-    the tunable entries applied, at ``values``), which win over a tunable
-    entry's, its fusions and their steps' tunables, and its packings and
-    configurations (``configured``). A fusion entry's fusion overlapping a
+    the tunable entries applied), which win over a tunable entry's, its
+    fusions and their steps' tunables, and its packings and configurations
+    (``configured``). A fusion entry's fusion overlapping a
     composed region gives way to it. An entry scoped to a device part
     applies only on that part (``attached_part``).
     """
@@ -847,7 +844,7 @@ def apply_profile(
             entries[i] = moved
     # Its regions' least depths read the steps as the tunable entries set them.
     tuned = rebuild(recording, entries, dev) if entries else recording
-    tunables, regions = composed(tuned, profile, dev, values)
+    tunables, regions = composed(tuned, profile, dev)
     recording = rebuild(
         recording,
         {
