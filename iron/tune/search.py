@@ -3633,8 +3633,9 @@ def _bds_past(
     fills that one core reads, or outputs only the host drains, each a
     static count a call. A shared end holds a pool of a call's objects (its
     depth at least) on the core, an object and a buffer descriptor each,
-    and a shared fill as many on a memtile, a descriptor each way. A lower
-    bound: what the placer adds it counts itself.
+    and a shared fill as many on a memtile, a descriptor each way; of ends
+    sharing one channel, all but one must hold their calls however built. A
+    lower bound: what the placer adds it counts itself.
 
     Args:
         derivation: The region's derivation, each step built alone.
@@ -3834,12 +3835,12 @@ def _bds_past(
         need = len(taking) - most + 1
         shareable = sorted(t for t in taking if t[4] is None)
         if need > len(shareable):
-            # The fewest ends that must share one channel, their calls held.
-            least = sum(sorted(t[2] for t in taking)[:need])
+            # Of the ends sharing one channel, all but one hold their calls.
+            least = sum(sorted(t[2] for t in taking)[: len(taking) - most])
             if least > memory:
                 return (
-                    f"{where}, and sharing one by packets holds each fifo's call, "
-                    f"{least} bytes at the least; a core tile holds {memory}"
+                    f"{where}, and sharing one by packets holds a call of each fifo "
+                    f"but one, {least} bytes at the least; a core tile holds {memory}"
                 )
             gaps = sorted({t[4] for t in taking if t[4] is not None})
             waits.append(f"{where}: sharing a core's channel with {gaps[0]}")

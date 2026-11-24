@@ -98,8 +98,9 @@ _BUILT_COMBOS = {
 }
 
 # A norm and the two GEMVs reading it on one core: the norm's input and both
-# weights, three input channels where a core has two, two sharing one only by
-# holding a call of weights each, past a core's memory.
+# weights, three input channels where a core has two. Two share one, each
+# holding its call on a memtile as the composer pools it: a call of weights,
+# past a memtile's memory.
 _PAST_A_CORE = {
     (HandOff.RATIO, "fan_out", "later_phase", "min_minus_one", "same", "recorded")
 }

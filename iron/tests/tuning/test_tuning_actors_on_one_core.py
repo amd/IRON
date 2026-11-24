@@ -369,3 +369,29 @@ def test_a_consumer_spliced_into_a_gemms_cores_is_bit_identical(device):
     profile.add_entry(Entry(root=region))
     result = check(profile, Profile(), [Timed(recording)], device, Refinement.EXACT)
     assert result.ok, result.why
+
+
+@pytest.mark.parametrize(
+    "size,refused",
+    [(24576, None), (40960, "81920 bytes at the least")],
+    ids=["one_call_held", "one_call_past"],
+)
+def test_three_outputs_past_a_core_s_two_channels_hold_one_call_at_the_least(
+    size, refused, device
+):
+    """A chain on one core drains three outputs where it has two channels: two share one, only one of them holding its call.
+
+    Two of the outputs are read on chip and kept. That one call within the
+    core's memory, sharing them waits (not built yet); past it, the core is
+    refused, naming that one call.
+    """
+    recording, region = toys.kept_outputs_on_one_core("kept_chain", size, False)
+    profile = Profile()
+    profile.add_entry(Entry(root=region))
+    if refused is None:
+        with pytest.raises(NotImplementedError, match="an output read on chip or kept"):
+            fit(profile, [Timed(recording)], device)
+        return
+    verdict = fit(profile, [Timed(recording)], device)
+    assert not verdict.ok and verdict.stage == "counts"
+    assert refused in (verdict.why or "")
