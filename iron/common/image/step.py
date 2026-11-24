@@ -146,6 +146,11 @@ class Fusion:
     chosen rather than derived (``compose.phases``). ``slices`` names each
     ``(consumer, input, at)`` of an edge whose consumer reads part of what its
     producer makes, from the producer's element ``at`` on (``Slicing``).
+    ``inflows`` names each ``(source, input, reader, input, depth)`` of two
+    members reading one host buffer: the reader's input reads the stream the
+    host fills the source's with, so one read of the buffer feeds both, its
+    end ``depth`` objects deep (None: a call's objects, as an output's later
+    reader's, ``Operand.reader``).
     ``burst`` is the shim DMA burst length, in bytes, every host transfer of
     its members takes; None leaves it to mlir-aie (the longest).
     """
@@ -161,6 +166,7 @@ class Fusion:
     phases: tuple[int, ...] | None = None
     drains: int | None = None
     slices: tuple[tuple[int, str, int], ...] = ()
+    inflows: tuple[tuple[int, str, int, str, int | None], ...] = ()
     burst: int | None = None
 
     def __post_init__(self) -> None:
@@ -203,6 +209,14 @@ class Fusion:
                     f"step {edge.consumer}'s input {edge.input!r} is fed twice"
                 )
             fed.add((edge.consumer, edge.input))
+        for source, _, reader, input, _ in self.inflows:
+            if source not in members or reader not in members or source >= reader:
+                raise ValueError(
+                    f"inflow ({source}, {reader}) is no forward pair of {self.steps}"
+                )
+            if (reader, input) in fed:
+                raise ValueError(f"step {reader}'s input {input!r} is fed twice")
+            fed.add((reader, input))
         if self.drains is not None and self.drains < 1:
             raise ValueError(
                 f"fusion {self.steps} joins drains in runs of {self.drains}; a run "
@@ -275,15 +289,18 @@ class Fusion:
         )
 
     def host_refs(self, steps: Sequence[SequenceStep]) -> tuple[BufferRef, ...]:
-        """Its members' buffers in ``steps`` the host sees, in member order: all but those an edge feeds on-chip, a kept output included.
+        """Its members' buffers in ``steps`` the host sees, in member order: all but those an edge or an inflow feeds on-chip, a kept output included.
 
         A member dissolved into its neighbour's DMA (``dissolved``) shows the
         host nothing: its neighbour's operand moves its other buffer instead.
         """
         through = self.dissolved([steps[j].op for j in self.steps])
-        elided = {(e.producer, e.output) for e in self.edges if e not in through} - set(
-            self.kept
-        ) | {(e.consumer, e.input) for e in self.edges if e not in through}
+        elided = (
+            {(e.producer, e.output) for e in self.edges if e not in through}
+            - set(self.kept)
+            | {(e.consumer, e.input) for e in self.edges if e not in through}
+            | {(reader, input) for _, _, reader, input, _ in self.inflows}
+        )
         moved: dict[tuple[int, str], BufferRef] = {}
         for e, j in through.items():
             near, neighbour = (
@@ -329,6 +346,11 @@ class Fusion:
         )
         if self.phases is not None:
             wiring += "%" + ",".join(map(str, self.phases))
+        wiring += "".join(
+            f"&{self.steps.index(s)}:{a}>{self.steps.index(r)}:{b}"
+            + ("" if d is None else f"={d}")
+            for s, a, r, b, d in self.inflows
+        )
         if self.burst is not None:
             wiring += f"^{self.burst}"
         kind = f"{self.kind.value}/phased" if self.phased else self.kind.value
@@ -394,3 +416,18 @@ class SequenceStep:
             if b.drains:
                 writes.append(ref.root)
         return reads, writes
+
+    def conflicts(self, other: SequenceStep) -> bool:
+        """Whether one of the two steps writes bytes the other reads or writes: two parts of one buffer meet only where their runs do."""
+        return any(
+            a.root == b.root
+            and (x.drains or y.drains)
+            and (
+                a.nbytes is None
+                or b.nbytes is None
+                or a.start < b.start + b.nbytes
+                and b.start < a.start + a.nbytes
+            )
+            for a, x in zip(self.buffers, self.op.buffers)
+            for b, y in zip(other.buffers, other.op.buffers)
+        )

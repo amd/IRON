@@ -31,7 +31,7 @@ from aie.iron import (
 from aie.iron.runtime.dmatask import emit_shim_transfer
 
 from ..declare import Built, Operator, Value
-from ..declare.operand import Operand, active_runtime, concrete
+from ..declare.operand import Operand, active_runtime, concrete, sized_transfers
 
 
 class OperatorRuntime(Runtime):
@@ -248,6 +248,14 @@ class OperatorRuntime(Runtime):
             lane = 0
         buffer = operand if source is None else source
         tap = buffer.tap if tap is None else tap
+        # A sequence naming its own lanes, not the host lanes a drain join
+        # folds them into (``Operand.transfers``), names one past them.
+        if operand.drain_join > 1 and lane >= len(operand.handles):
+            raise NotImplementedError(
+                f"{type(self.op).__name__}.{operand.name}: its sequence drains its "
+                f"lane {lane} itself, which lanes joined in a memtile into "
+                f"{len(operand.handles)} host lanes (a drain join) do not take yet"
+            )
         handle = operand.handles[lane]
         pinned = isinstance(handle, DmaEndpoint)
         symbol = f"{operand.name}_{lane}"
@@ -322,6 +330,9 @@ class OperatorRuntime(Runtime):
                 raise ValueError("an unmanaged transfer joins no group")
             common = dict(wait=wait, managed=False)
         common["burst_length"] = self.burst_length
+        listening = sized_transfers.get()
+        if listening is not None and length_parameter is not None and not pinned:
+            listening.append((handle.object_fifo, length_parameter, length_unit))
         # A per-call size lands in one descriptor's length, a repeat count in
         # its push; an offset patches every split piece.
         per_call = length_parameter is not None or repeat_parameter is not None

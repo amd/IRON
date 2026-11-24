@@ -26,12 +26,23 @@ from iron.operators.copy import Copy
 from iron.tests.support import sequences
 from iron.tests.support.tools import DEVICES
 from iron.tests.support.toys_edges import (
+    add_into_clamp,
     chain,
     fan_in_gate_up_mul,
     fan_out_norm_projections,
     fan_out_norm_qkv,
+    gemm_into_rowwise_add,
+    gemv_into_gelu,
+    layer_norm_into_gemv,
+    magnitude_into_log,
     member,
+    resample_beside_patch_positions,
+    resample_taps_at_once,
+    rms_norm_into_rowwise_mul,
     scan_with_state_output,
+    shared_input_read_once,
+    shared_input_read_once_joined,
+    shared_input_read_once_restaged,
     shared_input_two_reads,
     skip_edge,
     wide_mlp_window,
@@ -39,7 +50,15 @@ from iron.tests.support.toys_edges import (
 )
 from iron.tests.support.tuning import unbuilt
 from iron.tune.autotune import Timed
-from iron.tune.search import BUILT_PLACERS, candidates, check, fit, measure, search
+from iron.tune.search import (
+    BUILT_PLACERS,
+    DepthInflow,
+    candidates,
+    check,
+    fit,
+    measure,
+    search,
+)
 
 
 def _outside_reader_window():
@@ -56,6 +75,18 @@ WINDOWS = {
     "fan_in": fan_in_gate_up_mul,
     "fan_out": fan_out_norm_qkv,
     "shared_input_two_reads": shared_input_two_reads,
+    "shared_input_read_once": shared_input_read_once,
+    "shared_input_read_once_joined": shared_input_read_once_joined,
+    "shared_input_read_once_restaged": shared_input_read_once_restaged,
+    # One toy for each base operator that appeared in no composition toy.
+    "add_into_clamp": add_into_clamp,
+    "gemv_into_gelu": gemv_into_gelu,
+    "magnitude_into_log": magnitude_into_log,
+    "layer_norm_into_gemv": layer_norm_into_gemv,
+    "rms_norm_into_rowwise_mul": rms_norm_into_rowwise_mul,
+    "gemm_into_rowwise_add": gemm_into_rowwise_add,
+    "resample_taps_at_once": resample_taps_at_once,
+    "resample_beside_patch_positions": resample_beside_patch_positions,
     "several_outputs": scan_with_state_output,
     "outside_reader_and_final_output": _outside_reader_window,
 }
@@ -102,6 +133,36 @@ def test_window_is_bit_identical_to_its_steps_run_apart(window, device):
     profile.add_entry(Entry(region))
     base = Profile()
     result = check(profile, base, [Timed(recording)], device, Refinement.EXACT)
+    assert result.ok, result.why
+
+
+def test_an_inflow_s_chosen_depth_round_trips_and_is_proposed(tmp_path, device):
+    """The multiply's end of the stream it shares with the add, at its least depth, round-trips.
+
+    ``candidates`` proposes it of the region read at a call's depth.
+    """
+    recording, region = shared_input_read_once_joined()
+    _, deepened = shared_input_read_once_joined(depth=1)
+    entry = Entry(deepened)
+    profile = Profile()
+    profile.add_entry(entry)
+    profile.save(tmp_path / "profile.json")
+    assert Profile.load(tmp_path / "profile.json").entries() == [entry]
+    start = Profile()
+    start.add_entry(Entry(region))
+    assert any(
+        isinstance(edit, DepthInflow) and edit.apply(start).entries() == [entry]
+        for edit in candidates([Timed(recording)], start, device)
+    )
+
+
+@pytest.mark.supported_devices("npu1", "npu2")
+def test_an_inflow_at_its_chosen_depth_is_bit_identical(device):
+    """The add and the multiply reading ``x`` once, the multiply's end at its least depth: bit-identical to the steps run apart."""
+    recording, region = shared_input_read_once_joined(depth=1)
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    result = check(profile, Profile(), [Timed(recording)], device, Refinement.EXACT)
     assert result.ok, result.why
 
 

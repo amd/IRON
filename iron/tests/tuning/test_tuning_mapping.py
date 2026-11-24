@@ -109,21 +109,20 @@ def test_attention_fired_out_of_order_on_one_worker_is_refused_statically(device
     assert "deadlocks" in result.why
 
 
-@unbuilt
 def test_one_actor_split_across_workers_round_trips(device):
-    """``mul``'s work split by rows into two fissioned parts, each on its own worker: a fission named by ``Member.part``, and it fits."""
+    """``mul``'s work split in halves of its elements, two fissioned parts each on its own worker: a fission named by ``Member.part``, and it fits."""
     add, silu, mul = toys.add_silu_mul(size=512, tile=256)
     lo = Member(
         cls=type(mul),
         dims={"size": mul.size},
         tunables={"tile_size": mul.tile_size},
-        part=("rows", 0, 256),
+        part=("size", 0, 256),
     )
     hi = Member(
         cls=type(mul),
         dims={"size": mul.size},
         tunables={"tile_size": mul.tile_size},
-        part=("rows", 256, 512),
+        part=("size", 256, 512),
     )
     region = Region(parts=(lo, hi), workers=((0,), (1,)))
     profile = Profile()
