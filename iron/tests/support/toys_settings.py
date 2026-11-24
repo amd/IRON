@@ -89,6 +89,13 @@ def coded_consumer_recording_with_weight(
     return CodedConsumer(weight).record(x=shape)
 
 
+class BoundRows(iron.Graph):
+    """An add over the first ``n`` rows of 256 of ``x`` and ``b``: one per-call value bounding one extent, taking a few values (0 to the rows given)."""
+
+    def body(self, x, b, *, n: Scratchpad[np.int32]):
+        return ElementwiseAdd.step(x[:n], b[:n], tile_size=256)
+
+
 class RangedPair(iron.Graph):
     """A projection over the first ``rows`` of ``x``, and a copy of the first ``valid`` rows of eight of ``y``.
 

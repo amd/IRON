@@ -38,6 +38,7 @@ from iron.tests.support import toys_schedule
 from iron.tests.support.fusable import gemv_silu_mul, gemv_silu_mul_recording
 from iron.tests.support.toys_edges import member
 from iron.tests.support.toys_settings import (
+    BoundRows,
     RangedPair,
     coded_consumer_recording_with_weight,
     small_integer_weight,
@@ -48,6 +49,7 @@ from iron.tune.fusions import Applied
 from iron.tune.search import (
     AddEntry,
     AddVariants,
+    BindValue,
     Switches,
     candidates,
     check,
@@ -189,6 +191,59 @@ def test_an_entry_scoped_to_one_run_composes_that_run_alone(device):
     assert [f.steps for f in composed(recording, profile)[1]] == [(6, 7)]
     result = check(profile, Profile(), [Timed(recording)], device, Refinement.EXACT)
     assert result.ok, result.why
+
+
+def test_a_value_bound_at_compile_time_is_fixed_in_a_design_per_value(device):
+    """``candidates`` binds a value taking three values at compile time, a design each; each fixes it, reading no word for it, but at 0, where the call idles.
+
+    ``BoundRows``'s ``n`` takes 0, 1 or 2: the design at 1 and at 2 is the add
+    over that many rows whole, and at 0 the add as recorded, ``n`` read per
+    call so the call runs none of it (``Plan.idle``).
+    """
+    recording = BoundRows().record(x=(2, 256), b=(2, 256))
+    (edit,) = itertools.islice(
+        (
+            e
+            for e in candidates([Timed(recording)], Profile(), device)
+            if isinstance(e, BindValue) and e.binding == Binding("n", "compile")
+        ),
+        1,
+    )
+    profile = edit.apply(Profile())
+    assert profile.bindings() == [Binding("n", "compile")]
+    (variants,) = profile.variants()
+    assert [box for box, _ in variants.ranges] == [((0, 0),), ((1, 1),), ((2, 2),)]
+    assert fit(profile, [Timed(recording, values={"n": 2})], device).ok
+    for n, size, read in ((0, 512, ["valid"]), (1, 256, []), (2, 512, [])):
+        design, chosen = recording.selected(profile, {"n": n})
+        (step,) = design.steps
+        assert step.op.size == size
+        assert [v.name for v in step.op.values if v.name == "valid"] == read
+        assert chosen.bindings() == []
+
+
+@pytest.mark.supported_devices("npu1", "npu2")
+def test_a_value_bound_at_compile_time_is_bit_identical_to_run_time(device):
+    """``n`` bound at compile time, a design per value, is bit-identical to the one design reading it per call, at each value (0 idling)."""
+    recording = BoundRows().record(x=(2, 256), b=(2, 256))
+    entries = [
+        Entry(root=Member(cls=ElementwiseAdd, dims={"size": size}))
+        for size in (512, 256, 512)
+    ]
+    profile = Profile()
+    profile.add_variants(
+        Variants(
+            values=("n",),
+            ranges=tuple(
+                (((n, n),), entry) for n, entry in zip(range(3), entries, strict=True)
+            ),
+        )
+    )
+    profile.add_binding(Binding("n", "compile"))
+    for n in (2, 1, 0):
+        call = Timed(recording, values={"n": n})
+        result = check(profile, Profile(), [call], device, Refinement.EXACT)
+        assert result.ok, f"n = {n}: {result.why}"
 
 
 @unbuilt

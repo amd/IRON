@@ -1097,7 +1097,8 @@ class Recording:
         set of variants over values this version takes: this version at
         those ranges' capacity (``at_capacity``, each value at its range's
         top), and ``profile`` with its variants replaced by those ranges'
-        entries; an entry rooted at a step gives that step's tunables as a
+        entries, each value it binds at compile time fixed at its range's one
+        number (``fixed``; at 0, its steps idle, read per call); an entry rooted at a step gives that step's tunables as a
         tunable entry does (``Profile.add``). A composition entry of
         ``profile`` that matches this recording's steps and not those at the
         capacity names the same steps there (each member's dims taken from
@@ -1136,7 +1137,32 @@ class Recording:
             for variants, (box, _) in zip(sets, held, strict=True)
             for n, (_, hi) in zip(variants.values, box, strict=True)
         }
+        # A value bound at compile time takes one number a design (fit holds
+        # its ranges to one). At 0 a call runs none of the steps it bounds
+        # (``Plan.idle``): that design is this version, the value read per call.
+        compiled = [
+            b for b in profile.bindings() if b.how == "compile" and b.value in names
+        ]
+        fixed: dict[str, int] = {}
+        for binding in compiled:
+            chosen.remove_binding(binding)
+            if binding.value in bounds:
+                at = bounds[binding.value]
+            else:
+                span = self.value_range(binding.value)
+                if span is None or span[0] != span[1]:
+                    raise NotImplementedError(
+                        f"{self.name}: {binding.value} is bound at compile time but "
+                        f"takes more than one value, which one design does not fix"
+                    )
+                at = span[1]
+            if at == 0:
+                bounds.pop(binding.value, None)
+            else:
+                fixed[binding.value] = at
         recording = self.at_capacity(bounds) if bounds else self
+        if fixed:
+            recording = recording.fixed(fixed)
         if recording is not self:
             for entry in profile.entries():
                 found = self.occurrences(entry)
@@ -1174,6 +1200,63 @@ class Recording:
             if root.tunables:
                 chosen.add(root.cls, **root.dims, **root.tunables)
         return recording, chosen
+
+    def fixed(self, values: Mapping[str, int]) -> Recording:
+        """Return this recording with each per-call value in ``values`` fixed at its number: each extent it bounds taken whole, reading no word for it.
+
+        This version at its capacity there (``at_capacity``), so each
+        operator an extent of which a value bounds is built for that extent
+        alone: a design per value, the value a compile-time constant.
+
+        Raises:
+            NotImplementedError: An operator reads a value other than as an
+                extent its capacity holds whole (a word its cores or an
+                offset read), which a design per value does not fix yet.
+        """
+        steps = list(self.steps)
+        replaced: dict[int, Operator] = {}
+        for i, step in enumerate(self.steps):
+            op = step.op
+            reading = {
+                name: e
+                for name, e in op.bound_values.items()
+                if e is not None and e.value.name in values
+            }
+            if not reading:
+                continue
+            if id(op) not in replaced:
+                extents = {
+                    m.name: m.bounds.name
+                    for m in op.declaration.per_calls
+                    if m.bounds is not None
+                }
+                for name, e in reading.items():
+                    whole = vars(op).get(extents.get(name, ""))
+                    if name not in extents or whole != e.evaluate(values):
+                        raise NotImplementedError(
+                            f"{self.name}: {type(op).__name__}.{name} reads "
+                            f"{e.value.name} other than as an extent its capacity "
+                            f"holds whole; fixing it at {values[e.value.name]} is "
+                            f"not built yet"
+                        )
+                replaced[id(op)] = op.replace(
+                    bound_values={
+                        n: e for n, e in op.bound_values.items() if n not in reading
+                    }
+                ).resolved()
+            steps[i] = dataclasses.replace(step, op=replaced[id(op)])
+        if not replaced:
+            return self
+        bindings = []
+        for b in self.bindings:
+            new = replaced.get(id(b.op))
+            if new is None:
+                bindings.append(b)
+            elif b.member.name in new.bound_values:
+                bindings.append(
+                    dataclasses.replace(b, op=new, member=new.value(b.member.name))
+                )
+        return dataclasses.replace(self, steps=steps, bindings=bindings)
 
     def ordered(self, profile: Profile) -> Recording:
         """Return this recording reordered so each region the composer builds runs its steps together.

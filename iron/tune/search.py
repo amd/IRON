@@ -333,25 +333,38 @@ class BindValue:
         touches: The steps reading the value, by index in the recording it
             was found in.
         refinement: How the edited build relates to the untuned build.
+        variants: The designs the binding needs (at compile time, one a
+            value), in place of any set the profile holds over the value;
+            None keeps the profile's.
     """
 
     binding: Binding
     touches: frozenset[int]
     refinement: Refinement = Refinement.EXACT
+    variants: Variants | None = None
 
     def apply(self, profile: Profile) -> Profile:
-        """Return a copy of ``profile`` with ``binding`` its value's one binding."""
+        """Return a copy of ``profile`` with ``binding`` its value's one binding, and ``variants`` its sets over the value where given."""
         edited = profile.copy()
         for held in profile.bindings():
             if held.value == self.binding.value:
                 edited.remove_binding(held)
         edited.add_binding(self.binding)
+        if self.variants is not None:
+            for held in profile.variants():
+                if self.binding.value in held.values:
+                    edited.remove_variants(held)
+            edited.add_variants(self.variants)
         return edited
 
 
 # A chosen depth is an edge's minimum times a power of two up to this many
 # doublings, beside its knee; past what a core or memtile holds, fit refuses.
 DEPTH_DOUBLINGS = 4
+
+# The most values a per-call value may take for candidates to bind it at
+# compile time: a design, an image, each.
+COMPILE_VALUES = 4
 
 # Each value's splits a two-value set of variants is tried at: those nearest
 # halving the call's timed weight.
@@ -382,7 +395,6 @@ _NOT_GENERATED = (
     "inflows",
     "a runtime plan's transfer sizes",
     "a configuration's residency and switch",
-    "a value bound at compile time",
     "state layouts",
     "nested regions",
     "fission",
@@ -1147,8 +1159,10 @@ def _chosen(calls: Sequence[Timed], profile: Profile, device: Device) -> Iterato
     names what None leaves to mlir-aie) (``PlanRegion``).
 
     Beside the entries, each per-call value bound each other way it builds
-    (``BindValue``): at run time, and per range where the profile's
-    variants range over it.
+    (``BindValue``): at run time; per range where the profile's variants
+    range over it; and at compile time where it takes at most
+    COMPILE_VALUES values, with a design per value (its variants: the steps
+    whose design a value changes, each at that value's capacity).
     """
     model = get_target_model(device.resolve())
     part = attached_part()
@@ -1369,15 +1383,63 @@ def _chosen(calls: Sequence[Timed], profile: Profile, device: Device) -> Iterato
         for value in recording.values:
             name = value.name
             held = held_bindings.get(name)
+            current = "runtime" if held is None else held.how
             hows: list[Literal["runtime", "per_range"]] = ["runtime"]
             if any(name in v.values for v in profile.variants()):
                 hows.append("per_range")
             for how in hows:
-                current = "runtime" if held is None else held.how
                 if how == current or ("binding", name, how) in offered:
                     continue
                 offered.append(("binding", name, how))
                 yield BindValue(Binding(name, how), frozenset(range(len(steps))))
+            # At compile time, a design a value: where the value takes few
+            # enough for an image each, the steps whose design a value changes
+            # each at its capacity (at 0, as recorded: a call at 0 idles them).
+            span = recording.value_range(name)
+            if (
+                current == "compile"
+                or ("binding", name, "compile") in offered
+                or span is None
+                or span[1] - span[0] + 1 > COMPILE_VALUES
+            ):
+                continue
+            offered.append(("binding", name, "compile"))
+            sized: list[Recording] = []
+            try:
+                with set_current_device(device):
+                    for at in range(span[0], span[1] + 1):
+                        sized.append(
+                            recording.at_capacity({name: at}) if at else recording
+                        )
+            except (NotImplementedError, NotLegalAtCapacity):
+                continue
+            changed = sorted(
+                {
+                    i
+                    for r in sized
+                    for i, (a, c) in enumerate(
+                        zip(recording.steps, r.steps, strict=True)
+                    )
+                    if a.op.design_key() != c.op.design_key()
+                }
+            )
+            if not changed:
+                continue
+            ops = [r.steps[changed[0]].op for r in sized]
+            yield BindValue(
+                Binding(name, "compile"),
+                frozenset(changed),
+                variants=Variants(
+                    values=(name,),
+                    ranges=tuple(
+                        (
+                            ((at, at),),
+                            Entry(Member(type(op), Profile.dims(type(op), vars(op)))),
+                        )
+                        for at, op in zip(range(span[0], span[1] + 1), ops, strict=True)
+                    ),
+                ),
+            )
 
 
 def fit(
@@ -1505,8 +1567,9 @@ def fit(
         NotImplementedError: What is not fitted yet, where nothing refuses:
             a state laid out other than as recorded,
             a schedule's choices past its packaging, a range's design at a
-            capacity ``Recording.selected`` does not record, a value bound
-            at compile time, fusion or packing entries, a configuration
+            capacity ``Recording.selected`` does not record or fix (a value
+            bound at compile time read other than as an extent), fusion or
+            packing entries, a configuration
             the composer does not build, an entry rooted at a step, splitting a step by
             fission, a placer setting the build does not take
             (``BUILT_PLACERS``), a region the composer does not build, and
@@ -1544,10 +1607,6 @@ def fit(
     waiting = [
         f"fitting {kind} is not built yet"
         for kind, kept in (
-            (
-                "a value bound at compile time",
-                any(b.how == "compile" for b in profile.bindings()),
-            ),
             ("fusion entries", profile.fusions()),
             ("packing entries", profile.packings()),
         )

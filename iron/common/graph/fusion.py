@@ -500,8 +500,9 @@ def composed(
             profile's schedules beyond their packaging, calls a command
             (``Recording.repeated``), merged calls (``Recording.merged``) and
             commands in flight (the host's, ``CarriedLoop``), variants,
-            values bound at compile time (one bound at run time or per range
-            builds as recorded, the variants choosing the design per range),
+            values bound at compile time (``Recording.selected`` fixes them,
+            a design per value; one bound at run time or per range builds as
+            recorded, the variants choosing the design per range),
             a state laid out other than as recorded (``StateLayout.kept``;
             one so laid out builds as recorded), steps run at once that are
             not consecutive, a
