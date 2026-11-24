@@ -3483,8 +3483,8 @@ def _restaged_on_cores(
         held[core[j]] += deep * consume * item
         locks[core[j]] += 2 * taking[j]
     # Pieces moved by DMA take a channel each on circuits. Out of order over
-    # packets, those into one core share one channel (and those out of one
-    # core could, a queue pushed as the core releases): each pool holds a
+    # packets, those into one core share one channel, and those out of one
+    # core share one too, a queue pushed as the core releases: each pool holds a
     # call, so no packet waits on a full pool and stalls the others.
     taken, sent = [0] * len(on_core), [0] * len(on_core)
     # A join shares its channel only into a pool its core reads in place, of
@@ -3531,8 +3531,6 @@ def _restaged_on_cores(
                 )
         if inputs[k] + taken[k] > most_in and not shares[k]:
             waits.append(f"{taken[k]} pieces joined on core {k} into one input channel")
-        if outputs[k] + sent[k] > most_out:
-            waits.append(f"{sent[k]} pieces sent from core {k} on one output channel")
     if waits:
         raise NotImplementedError(
             f"{edge}: a restage held in L1 on packet-shared core channels "

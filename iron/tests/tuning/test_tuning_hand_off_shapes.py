@@ -288,6 +288,7 @@ HELD_IN_L1 = {
     "halves_in_one_object": halves_in_one_object,
     "join_rows_into_one": join_rows_into_one,
     "split_into_rows": split_into_rows,
+    "split_into_four_rows": lambda: split_into_rows(size=64, rows=4),
     "ratio_two_into_three_rows": ratio_two_into_three_rows,
     "layout_transpose": layout_transpose,
     "slices_qkv": slices_qkv,
@@ -301,6 +302,8 @@ _BUILT_IN_L1: dict[str, set[str]] = {
         "join_rows_into_one",
         "ratio_two_into_three_rows",
         "split_into_rows",
+        # Its three pieces leaving the SiLU's core share one output channel.
+        "split_into_four_rows",
     },
 }
 
@@ -373,15 +376,15 @@ def test_a_split_held_in_l1_past_a_cores_buffer_descriptors_is_refused_however_i
     )
 
 
-def test_a_split_held_in_l1_past_a_cores_output_channels_waits_for_packet_shared_channels(
+def test_a_split_held_in_l1_past_a_cores_output_channels_shares_one_by_packets(
     device,
 ):
-    """One lane split into four held in L1 sends three pieces, past a core's output channels on circuits, within one packet-shared channel not built yet."""
+    """One lane split into four held in L1 sends three pieces, past a core's output channels on circuits: fit counts them one packet-shared channel."""
     recording, region = held_in_l1(*split_into_rows(size=64, rows=4))
     profile = Profile()
     profile.add_entry(Entry(region))
-    with pytest.raises(NotImplementedError, match="packet-shared core channels"):
-        fit(profile, [Timed(recording)], device)
+    result = fit(profile, [Timed(recording)], device)
+    assert result.ok, result.why
 
 
 def test_a_join_held_in_l1_past_a_cores_buffer_descriptors_is_refused_before_any_build(
