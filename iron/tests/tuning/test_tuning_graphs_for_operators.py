@@ -21,15 +21,25 @@ from iron.common.declare.composition import (
     Substitution,
 )
 from iron.common.declare.profile import Profile
+from iron.common.graph.record import Recording
 from iron.common.graph.sdf import analyze
 from iron.common.image.step import EdgeKind
 from iron.operators import GEMM, GEMV, ElementwiseAdd, ElementwiseMul, Softmax
+from iron.tests.support import sequences
 from iron.tests.support import toys_composition as toys
 from iron.tests.support.tools import DEVICES
 from iron.tests.support.toys_edges import member
 from iron.tests.support.tuning import unbuilt, waits_on_a_kernel
 from iron.tune.autotune import Timed
-from iron.tune.search import Substitute, candidates, check, fit, measure, search
+from iron.tune.search import (
+    AddEntry,
+    Substitute,
+    candidates,
+    check,
+    fit,
+    measure,
+    search,
+)
 
 pytestmark = pytest.mark.usefixtures("device")
 
@@ -235,6 +245,78 @@ def test_the_fused_mha_is_proposed_as_its_graph(which, tmp_path, device):
     assert [type(step.op) for step in substituted.steps] == graph
     assert {h.name for h in substituted.inputs} == {"Q", "K", "V"}
     assert fit(profile, calls, device).ok
+
+
+def _proposed(calls, profile, device) -> list:
+    """Return every edit ``candidates`` yields, up to the kinds it does not generate yet."""
+    found = []
+    try:
+        for edit in candidates(calls, profile, device):
+            found.append(edit)
+    except NotImplementedError:
+        pass  # raised after every edit it does generate
+    return found
+
+
+def test_a_region_and_a_substitution_of_its_step_are_refused_together(device):
+    """A region and a substitution of one of its steps, both proposed from blank, are refused together by ``fit``, and none is proposed beside the region."""
+    qk, softmax, pv = toys.decode_attention_ops(KV_LEN, HEAD_DIM, ROWS)
+    recording = toys.decode_attention_recording("decode_both", qk, softmax, pv)
+    calls = [Timed(recording)]
+    blank = _proposed(calls, Profile(), device)
+    (region,) = [
+        edit
+        for edit in blank
+        if isinstance(edit, AddEntry)
+        and isinstance(edit.entry.root, Region)
+        and [m.cls for m in edit.entry.root.steps()] == [GEMV, Softmax, GEMV]
+        and not any(m.tunables for m in edit.entry.root.steps())
+    ]
+    (substitute,) = [
+        edit
+        for edit in blank
+        if isinstance(edit, Substitute) and edit.substitution.member == member(pv)
+    ]
+    verdict = fit(substitute.apply(region.apply(Profile())), calls, device)
+    assert not verdict.ok and verdict.stage == "counts"
+    assert "which a substitution runs as" in (verdict.why or "")
+    assert not any(
+        isinstance(edit, Substitute)
+        for edit in _proposed(calls, region.apply(Profile()), device)
+    )
+
+
+def test_a_later_shape_s_graph_is_proposed_beside_an_earlier_substitution(device):
+    """With decode's MHA run as its graph, the prefill MHA beside it is still proposed as its graph composed."""
+    decode = toys.decode_attention_operator(KV_LEN, HEAD_DIM, ROWS)
+    prefill = toys.prefill_attention_operator(PREFILL_SEQ, KV_LEN, HEAD_DIM)
+    recording = Recording.of_steps(
+        "two_mhas",
+        sequences.steps(
+            (decode, "Qd", "Kd", "Vd", "out_d"), (prefill, "Qp", "Kp", "Vp", "out_p")
+        ),
+        ["Qd", "Kd", "Vd", "Qp", "Kp", "Vp"],
+        ["out_d", "out_p"],
+    )
+    profile = Profile()
+    profile.add_substitution(Substitution(member(decode), "graph"))
+    composed = [
+        edit
+        for edit in _proposed([Timed(recording)], profile, device)
+        if isinstance(edit, Substitute)
+        and edit.substitution.member == member(prefill)
+        and edit.entries
+    ]
+    assert composed
+    for edit in composed:
+        (entry,) = edit.entries
+        assert [m.cls for m in entry.root.steps()] == [
+            ElementwiseMul,
+            GEMM,
+            ElementwiseAdd,
+            Softmax,
+            GEMM,
+        ]
 
 
 # npu1's waits on host 203.

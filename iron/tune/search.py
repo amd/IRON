@@ -499,7 +499,10 @@ BUILT_PLACERS: Mapping[str, str] = {"sequential": SEQUENTIAL, "sa:1": ANNEALED}
 
 
 def candidates(
-    calls: Sequence[Timed], profile: Profile, device: Device
+    calls: Sequence[Timed],
+    profile: Profile,
+    device: Device,
+    substitutes: bool = True,
 ) -> Iterator[Edit]:
     """Yield every edit of ``profile`` that ``calls`` admit on ``device``.
 
@@ -610,6 +613,9 @@ def candidates(
         calls: The graph's calls, every version.
         profile: The profile the edits are of.
         device: The device.
+        substitutes: Whether to propose substitutions; False where a
+            substitution's own regions are sought, so one graph's proposal
+            never runs another's.
 
     Raises:
         NotImplementedError: After every edit it yields: the kinds of edit
@@ -961,15 +967,25 @@ def candidates(
                     )
         # ---- Substitutions: each shape of the call as recorded run as each
         # graph its operator declares equivalent (``Operator.equivalents``),
-        # where the profile runs that shape as none yet.
+        # where the profile neither runs that shape as one yet nor names it in
+        # an entry (which the graph's steps would leave matching none).
         replaced = [s.member for s in profile.substitutions()]
+        entered = [m for e in profile.entries() for m in e.root.steps()]
         named = [
             Member(type(step.op), Profile.dims(type(step.op), vars(step.op)))
             for step in timed.recording.steps
         ]
         running = {id(step.op) for step in recording.steps}
         for i, m in enumerate(named):
-            if m in replaced or any(named[k] == m for k in range(i)):
+            if (
+                not substitutes
+                or m in replaced
+                or any(named[k] == m for k in range(i))
+                or any(
+                    issubclass(m.cls, n.cls) and Profile.matches(n.dims, m.dims)
+                    for n in entered
+                )
+            ):
                 continue
             at = frozenset(k for k, n in enumerate(named) if n == m)
             for name, exact in timed.recording.steps[i].op.equivalents().items():
@@ -980,9 +996,13 @@ def candidates(
                 refined = Refinement.EXACT if exact else Refinement.NO_WORSE
                 with_graph = profile.copy()
                 with_graph.add_substitution(substitution)
+                # Onto the steps the profile's substitutions already record,
+                # so the graph's own are the steps it alone makes.
+                alone = Profile()
+                alone.add_substitution(substitution)
                 try:
                     with set_current_device(device):
-                        graph = timed.recording.substituted(with_graph)
+                        graph = recording.substituted(alone)
                 except (NotImplementedError, ValueError):
                     yield Substitute(substitution, at, refined)  # for fit to say
                     continue
@@ -1011,6 +1031,7 @@ def candidates(
                     [dataclasses.replace(timed, recording=timed.recording)],
                     with_graph,
                     device,
+                    substitutes=False,
                 )
                 for edit in inner:
                     if not isinstance(edit, AddEntry) or not isinstance(
@@ -2243,6 +2264,22 @@ def fit(
     shim_row = next(r for r in rows if model.is_shim_noc_tile(0, r))
     queue = model.get_dma_task_queue_depth()
     entries = profile.entries()
+    # An entry naming a shape a substitution replaces names steps its graph
+    # leaves no call holding: its graph's steps are the ones to name.
+    for entry in entries:
+        for n in entry.root.steps():
+            for substitution in profile.substitutions():
+                m = substitution.member
+                common = n.dims.keys() & m.dims.keys()
+                if issubclass(n.cls, m.cls) and Profile.matches(
+                    {k: n.dims[k] for k in common}, m.dims
+                ):
+                    return Fit(
+                        False,
+                        "counts",
+                        f"an entry names {n.cls.__name__} {n.dims}, which a "
+                        f"substitution runs as {substitution.by!r}",
+                    )
     concurrent: dict[int, list[Configuration]] = {}
     for entry in entries:
         root = entry.root
