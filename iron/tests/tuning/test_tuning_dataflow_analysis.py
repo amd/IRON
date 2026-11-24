@@ -6,7 +6,7 @@
 import pytest
 from aie.dialects.aie import get_target_model
 
-from iron.common.declare.composition import Edge, Entry, Region
+from iron.common.declare.composition import Edge, Entry, Refinement, Region
 from iron.common.declare.profile import Profile
 from iron.common.graph.record import Recording
 from iron.common.graph.sdf import Derivation, analyze
@@ -17,7 +17,7 @@ from iron.tests.support import toys_dataflow as toys
 from iron.tests.support.llama_model import small
 from iron.tests.support.toys_edges import member
 from iron.tune.autotune import Timed
-from iron.tune.search import fit
+from iron.tune.search import check, fit
 
 pytestmark = pytest.mark.usefixtures("device")
 
@@ -62,6 +62,18 @@ def test_a_call_bounded_at_0_moves_nothing_and_its_region_fits(device):
     profile = Profile()
     profile.add_entry(Entry(root=region))
     result = fit(profile, [Timed(recording, {"n": 1024})], device)
+    assert result.ok, result.why
+
+
+@pytest.mark.supported_devices("npu2")
+def test_a_call_bounded_at_0_runs_bit_identical_on_the_device(device):
+    """The same ``add -> mul`` streamed core to core, called at ``n = 0``: its zero-length transfers run, no core fires, and it matches the steps run apart."""
+    recording = toys.BoundedChain().record(a=(1024,), b=(1024,), c=(1024,))
+    profile = Profile()
+    profile.add_entry(Entry(root=toys.bounded_chain_region(recording)))
+    result = check(
+        profile, Profile(), [Timed(recording, {"n": 0})], device, Refinement.EXACT
+    )
     assert result.ok, result.why
 
 

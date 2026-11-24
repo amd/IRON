@@ -35,6 +35,7 @@ from iron.tests.support.toys_edges import (
     join_of_two_streams,
     join_rows_after_rows,
     join_rows_into_one,
+    kept_split_beside_a_deep_join,
     layout_transpose,
     ratio_three_into_two,
     ratio_two_into_three,
@@ -448,6 +449,20 @@ def test_a_restage_held_in_l1_of_an_output_kept_too_waits(device):
     profile.add_entry(Entry(region))
     with pytest.raises(NotImplementedError, match="read elsewhere too"):
         fit(profile, [Timed(recording)], device)
+
+
+def test_a_restage_past_a_core_is_refused_though_an_earlier_one_waits(device):
+    """A join held in L1 forty rounds deep, past a core tile's buffer descriptors, is refused though a restage before it waits.
+
+    A refusal anywhere in a region wins over what is not built yet.
+    """
+    recording, region = kept_split_beside_a_deep_join()
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    result = fit(profile, [Timed(recording)], device)
+    assert not result.ok
+    assert result.stage == "counts"
+    assert "buffer descriptors on core" in (result.why or "")
 
 
 @pytest.mark.parametrize(

@@ -163,10 +163,13 @@ class BuiltArray:
         staged: A fed input whose lanes do not meet its source's is staged
             through memtiles rather than refused.
         held: Fed inputs whose restage is held in L1 (``Operand.feed``).
+        later: Fed inputs read a phase after their source writes them, whose
+            restage through memtiles holds a call (``Operand.feed``).
         depths: Operand name -> the depth a composition chose for an edge's
             reading end (``Operand.chosen_depth``): a fed input's own end,
             the end an output's lanes bind for their first on-chip reader, or
-            an unfed input's fifos (the cascade fills it).
+            an unfed input's fifos (the cascade fills it, or the host a DDR
+            edge's).
         packeted: Operand names whose host fills, or a held restage's
             pieces, ride packet flows (``Operand.packeted``).
         splices: Output names a composition splices a stage into, where
@@ -194,6 +197,7 @@ class BuiltArray:
         fed: Mapping[str, Operand | ObjectFifo] | None = None,
         staged: bool = False,
         held: Collection[str] = (),
+        later: Collection[str] = (),
         depths: Mapping[str, int] | None = None,
         packeted: Collection[str] = (),
         splices: Collection[str] = (),
@@ -232,7 +236,9 @@ class BuiltArray:
             # A restage held in L1 holds its rounds at the edge's chosen depth.
             operands[name].chosen_depth = (depths or {}).get(name)
             operands[name].packeted = name in packeted
-            operands[name].feed(source, staged=staged, held=name in held)
+            operands[name].feed(
+                source, staged=staged, held=name in held, later=name in later
+            )
         for mine, built in zip(op.buffers, view.buffers):
             built.fed_from, built.staged = mine.fed_from, mine.staged
             built.chosen_depth = (depths or {}).get(mine.name)

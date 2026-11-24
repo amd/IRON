@@ -13,10 +13,11 @@ from typing import Any, Mapping
 import numpy as np
 from aie.helpers.taplib import TensorAccessPattern
 from aie.iron.device import Device
+from aie.iron.kernels import sample as sample_kernels
 from ml_dtypes import bfloat16
 
 import iron
-from iron import Precision, Scratchpad
+from iron import Carried, Precision, Scratchpad
 from iron.common.declare import Profile
 from iron.common.declare.composition import Hold, Inflow, Member, Region
 from iron.common.graph.record import Recording
@@ -36,6 +37,7 @@ from iron.operators.rms_norm import RMSNorm
 from iron.operators.sample import Sample
 from iron.operators.selective_scan import SelectiveScan
 from iron.operators.silu import SiLU
+from iron.operators.state_slices import SLICE
 from iron.tests.support import sequences
 from iron.tests.support.graphs import Trail
 
@@ -572,24 +574,74 @@ def scan_state_cycle(heads=2, head_dim=16, state_size=16):
     return recording, members, forward, cycle
 
 
-def sample_token_cycle(size=256, vocab=256):
-    """Return a projection into ``Sample``, the drawn token fed back as the next call's record: the token across decode steps.
+def scan_bounded(rows=8, block_rows=2) -> tuple[Recording, Region]:
+    """Return ``SelectiveScan`` over ``rows`` rows, ``xbc`` and ``dt`` bounded per call to ``n``, ``block_rows`` a kernel call, and its region.
 
-    ``Sample``'s own ``tokens``/``token`` is the cross-call carry; the edge's
-    ``producer`` and ``consumer`` are again the same part.
+    Each core computes a block's live rows from ``n`` as it runs: the
+    kernel's ``valid`` scalar, ``clamp(n - b * block_rows, 0, block_rows)``.
     """
-    proj = GEMV(M=vocab, K=size, feed_b=True, num_aie_columns=1)
-    sample = Sample(vocab=vocab, k_max=4, cores=1)
-    steps = sequences.steps(
-        (proj, "A", "x", "logits"), (sample, "logits", "draws", "tokens", "token")
+    shape = dict(
+        rows=rows,
+        heads=2,
+        head_dim=16,
+        state_size=16,
+        columns=1,
+        block=block_rows * SLICE,
     )
-    recording = Recording.of_steps(
-        "toy_sample_cycle", steps, ["A", "x", "draws"], ["tokens", "token"]
+    scan = SelectiveScan(**shape)
+
+    class _Bounded(iron.Graph):
+        def body(self, xbc, dt, head, state, *, n: Scratchpad[np.int32]):
+            return SelectiveScan.step(xbc[:n], dt[:n], head, state, **shape)
+
+    recording = _Bounded().record(
+        xbc=(scan.rows, scan.width),
+        dt=(scan.rows, scan.heads),
+        head=((scan.heads, 3), np.float32),
+        state=((scan.heads, scan.head_dim, scan.state_size), np.float32),
     )
-    members = (member(proj), member(sample))
-    cycle = Edge(1, "token", 1, "tokens")
-    forward = (Edge(0, "C", 1, "logits"),)
-    return recording, members, forward, cycle
+    return recording, Region((member(scan),))
+
+
+def sample_token_cycle(
+    size=256, vocab=256, positions=4
+) -> tuple[Recording, tuple[Member, ...], tuple[Edge, ...]]:
+    """Return a decode step as Llama's records it: the token drawn in a call is the next call's, through Sample.
+
+    The carried ``token``'s embedding row is looked up and written to a
+    cache at the carried ``position`` (``Copy``), projected to logits
+    (``GEMV``), and ``Sample`` draws from them into its ``draws`` and
+    ``drawn`` states, the drawn token carried with the next position
+    (``iron.carry``). Returns the recording, the projection's and the
+    draw's members, and the edge staging the logits into the draw.
+    """
+    rows = sample_kernels.ROW_WORDS
+
+    class _DecodeDraw(iron.Graph):
+        def __init__(self):
+            self.cache = iron.state((positions, size))
+            self.draws = iron.state((positions, rows), np.int32)
+            self.drawn = iron.state((positions,), np.int32)
+
+        def body(self, E, A, *, token: Carried[np.int32], position: Carried[np.int32]):
+            x = Copy.step(E[token])
+            Copy.step(x, self.cache[position])
+            logits = GEMV.step(A, x.reshape(size), num_aie_columns=1)
+            _, drawn = Sample.step(
+                logits,
+                self.draws,
+                self.drawn,
+                row=position * rows,
+                at=position,
+                k_max=4,
+                cores=1,
+            )
+            return iron.carry(token=drawn, position=position + 1)
+
+    recording = _DecodeDraw().record(E=(vocab, size), A=(vocab, size))
+    project, draw = (s.op for s in recording.steps[2:])
+    members = (member(project), member(draw))
+    return recording, members, (Edge(0, "C", 1, "logits", kind=EdgeKind.STAGED),)
 
 
 def cross_call_trail(successor_len=8, steps=4):
@@ -794,6 +846,32 @@ def split_into_rows(size=256, rows=2, keep=False):
         "toy_split_rows", steps, ["x"], ["out", "mid"] if keep else ["out"]
     )
     region = Region((member(silu), member(norm)), (Edge(0, "y", 1, "x"),))
+    return recording, region
+
+
+def kept_split_beside_a_deep_join(size=256, depth=40):
+    """Two restages held in L1 in one region: a split the host drains too, then a join ``depth`` rounds deep.
+
+    SiLU's lane splits into RMSNorm's two rows, not built yet (an output read
+    elsewhere too); another RMSNorm's two rows join into a SiLU lane, whose
+    pool takes a buffer descriptor a round on its core, past a core tile's at
+    the default ``depth``.
+    """
+    split = SiLU(size=2 * size, num_aie_columns=1, tile_size=2 * size)
+    rows = RMSNorm(rows=2, tile_size=size, num_aie_columns=2)
+    norm = RMSNorm(rows=2, tile_size=size, num_aie_columns=2)
+    join = SiLU(size=2 * size, num_aie_columns=1, tile_size=2 * size)
+    steps = sequences.steps(
+        (split, "x", "mid"), (rows, "mid", "out"), (norm, "u", "v"), (join, "v", "w")
+    )
+    recording = Recording.of_steps(
+        "toy_kept_split_beside_a_deep_join", steps, ["x", "u"], ["out", "mid", "w"]
+    )
+    region = Region(
+        (member(split), member(rows), member(norm), member(join)),
+        (Edge(0, "y", 1, "x"), Edge(2, "y", 3, "x")),
+    )
+    region = region.held(0, Hold.L1).held(1, Hold.L1).deepened(1, depth)
     return recording, region
 
 
