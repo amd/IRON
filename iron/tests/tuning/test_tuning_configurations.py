@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import logging
+
 import pytest
 from aie.dialects.aie import get_target_model
 
@@ -21,6 +23,7 @@ from iron.common.declare.composition import (
     Edge as CompositionEdge,
 )
 from iron.common.declare.profile import Profile
+from iron.common.graph.fusion import composed
 from iron.common.graph.record import Recording
 from iron.common.image.step import EdgeKind, HandOff
 from iron.operators import GEMV, SiLU
@@ -253,8 +256,8 @@ def test_concurrency_at_once_of_consecutive_steps_is_bit_identical(device):
     assert result.ok, result.why
 
 
-def test_concurrent_configurations_a_region_holds_give_way(device):
-    """A GEMV and the SiLU reading it, concurrent: refused alone, as they depend; after the region of both, their pack gives way to it."""
+def test_concurrent_configurations_a_region_holds_give_way(device, caplog):
+    """A GEMV and the SiLU reading it, concurrent: refused alone, as they depend; after the region of both, their pack gives way to it, logged."""
     recording = independent_regions_recording("config_concurrent_held")
     gemv, silu = (member(step.op) for step in recording.steps[:2])
     at_once = [
@@ -272,6 +275,10 @@ def test_concurrent_configurations_a_region_holds_give_way(device):
     for entry in at_once:
         profile.add_entry(entry)
     assert fit(profile, [Timed(recording)], device).ok
+    with caplog.at_level(logging.INFO, logger="iron.common.graph.fusion"):
+        _, fused = composed(recording.ordered(profile), profile)
+    assert [f.steps for f in fused] == [(0, 1), (2, 3)]
+    assert "give way to the regions holding" in caplog.text
 
 
 def test_a_later_match_depending_on_another_concurrent_step_is_refused(device):
