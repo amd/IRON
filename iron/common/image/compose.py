@@ -1076,7 +1076,8 @@ def short_channels(
     one channel out of order (a held join's pieces, ``Staging.shared``)
     take that one. On a core past a core tile's input or output channels,
     its steps' host fills, their outputs the host alone drains, each lane's
-    fifo with no other end on a core, and the pieces a restage held in L1
+    fifo with no other end on a core and its call's count known (not
+    ``Operator.repeated``), and the pieces a restage held in L1
     sends off it share one channel, the pieces first (their pools hold a
     call already), then the fewest bytes a call, as many as bring the core
     within its channels (``Operand.shared_depths``,
@@ -1118,11 +1119,12 @@ def short_channels(
     hosted: dict[int, tuple[int, str, int]] = {}
     for j, array in arrays.items():
         for b in array.op.buffers:
+            # A walk run a per-call count of times sizes no pool a call deep.
             if (
                 (j, b.name) not in drained or b.drain_join > 1
                 if b.drains
                 else not b.fills or b.fed_from is not None or b.cascade is not None
-            ):
+            ) or array.op.repeated(b):
                 continue
             try:
                 moved = b.moved_per_lane()

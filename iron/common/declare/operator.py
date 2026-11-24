@@ -493,6 +493,10 @@ class Operator(jit.Operator, library=True):
         """
         return None
 
+    def repeated(self, operand: Operand) -> bool:
+        """Return whether ``sequence(rt)`` runs ``operand``'s walk a per-call count of times (``fill``'s ``repeat_parameter``), so a call moves more than ``Operand.transfers`` says."""
+        return False
+
     def design_key(self):
         """Identity for sharing a build: equal keys generate byte-identical MLIR.
 
