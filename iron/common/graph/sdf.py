@@ -27,8 +27,8 @@ from typing import Any, get_origin
 import numpy as np
 from aie import ir
 from aie.dialects._aie_enum_gen import ObjectFifoLinkMode, ObjectFifoPort
-from aie.iron import DmaEndpoint, Program, Worker
-from aie.iron.dataflow.objectfifo import ObjectFifo, ObjectFifoLink
+from aie.iron import Program, Worker
+from aie.iron.dataflow.objectfifo import ObjectFifo, ObjectFifoHandle, ObjectFifoLink
 from aie.iron.device import Device
 from aie.iron.kernel import ExternalFunction
 from aie.iron.kernels import Param
@@ -764,16 +764,21 @@ class Derivation:
         for group in sorted(set(part.values()), key=min):
             steps = sorted(group)
             arrays = {j: self.recorded[j][0] for j in steps}
+            # A lane no object fifo carries: shim channels (a DmaEndpoint) or
+            # a flow its build places itself.
             pinned = [
-                (type(arrays[j].op).__name__, b.name)
+                (type(arrays[j].op).__name__, b.name, type(h).__name__)
                 for j in steps
                 for b in arrays[j].op.buffers
-                if any(isinstance(h, DmaEndpoint) for h in b.lane_handles)
+                if b.streamed
+                for h in b.lane_handles
+                if not isinstance(h, ObjectFifoHandle)
             ]
             if pinned:
                 raise NotImplementedError(
-                    f"{pinned[0][0]}.{pinned[0][1]} is pinned to shim channels its "
-                    f"build places itself; analysing it is not modelled yet"
+                    f"{pinned[0][0]}.{pinned[0][1]} moves over a {pinned[0][2]} its "
+                    f"build places itself, no object fifo; analysing it is not "
+                    f"modelled yet"
                 )
             owner = {id(w): j for j in steps for w in arrays[j].workers}
             for c, (p, made) in spliced_into.items():

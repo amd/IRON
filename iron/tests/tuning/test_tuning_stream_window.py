@@ -30,6 +30,7 @@ from iron.common.image.step import Edge, Fusion, FusionKind
 from iron.operators.copy import Copy
 from iron.tests.support import sequences
 from iron.tests.support import toys_composition as toys
+from iron.tests.support.llama_model import small
 from iron.tests.support.tools import DEVICES
 from iron.tests.support.toys_edges import (
     add_into_clamp,
@@ -328,7 +329,7 @@ def test_a_lane_pinned_to_shim_channels_waits_in_the_analysis(device):
     table = np.arange(64 * 256).astype(bfloat16).reshape(64, 256)
     recording = toys.Lookup(table).record(ids=((16,), np.int32))
     (gather,) = [step.op for step in recording.steps if step.gather is not None]
-    with pytest.raises(NotImplementedError, match="pinned to shim channels"):
+    with pytest.raises(NotImplementedError, match="DmaEndpoint its build places"):
         Derivation(Region((member(gather),)), recording, device)
 
 
@@ -344,3 +345,37 @@ def test_a_sequence_draining_its_own_lanes_waits_under_a_drain_join(device):
             Program.compose(
                 [configured], entry=configured.runtimes[0]
             ).resolve_program()
+
+
+def _small_prompt():
+    """Return the small model's prompt recording, at npu2's tune's widths."""
+    model = small()
+    # Each device resolves its own widths: the small model's profile is npu2's tune.
+    model.profile = Profile()
+    _, prefill = model.shapes()
+    return model.record(**prefill)
+
+
+def test_a_lane_over_a_flow_waits_in_the_analysis(device):
+    """A prompt projection's ``B`` moves over flows its build routes itself, no object fifo: the analysis waits, naming them."""
+    recording = _small_prompt()
+    projection = next(
+        step.op
+        for step in recording.steps
+        if type(step.op).__name__ == "ProjectionGEMM"
+    )
+    with pytest.raises(NotImplementedError, match="Flow its build places"):
+        Derivation(Region((member(projection),)), recording, device)
+
+
+@pytest.mark.extensive
+def test_candidates_finish_a_prompt(device):
+    """``candidates`` over the small model's prompt run to their end.
+
+    Its projections' flows wait, and their ``A``, moved by their own
+    sequence, shares no read.
+    """
+    edits = []
+    with pytest.raises(NotImplementedError, match="does not generate yet"):
+        edits.extend(candidates([Timed(_small_prompt())], Profile(), device))
+    assert edits

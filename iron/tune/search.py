@@ -1195,14 +1195,15 @@ def candidates(
                     ]
                     if not b.streamed:
                         continue
+                    # One its own sequence moves, in no declared order, waits.
+                    try:
+                        taps = tuple(str(tap) for _, tap, _, _ in b.transfers())
+                    except ValueError:
+                        continue
                     through[s] = (
                         name,
                         (b.elements, np.dtype(b.dtype).name),
-                        (
-                            b.lanes,
-                            b.obj_type,
-                            tuple(str(tap) for _, tap, _, _ in b.transfers()),
-                        ),
+                        (b.lanes, b.obj_type, taps),
                     )
             together: list[int] = []
             for s in through:
