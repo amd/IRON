@@ -1457,10 +1457,10 @@ class Recording:
             ValueError: A run's parts do not reach its dimension's extent,
                 its operator has no such dimension, a part makes no operator
                 or takes another share of a buffer than its operator declares,
-                one output takes a share of the dimension and another none, or
-                a sum's step finishes its output.
-            NotImplementedError: A split step gathers, a bounded output it
-                sums is bounded past its leading axis, a part's share of a
+                one output takes a share of the dimension and another none, a
+                sum's step finishes its output, or a split step gathers.
+            NotImplementedError: A bounded output a split step sums is
+                bounded past its leading axis, a part's share of a
                 bound is one count whatever the call, it splits a coded
                 operand, or a bounded view in another shape than its own.
         """
@@ -1507,9 +1507,9 @@ class Recording:
                     f"splits all of it"
                 )
             if step.gather is not None:
-                raise NotImplementedError(
-                    f"{self.name}: splitting step {s} ({name}), which gathers, by "
-                    f"fission is not built yet"
+                raise ValueError(
+                    f"{self.name}: step {s} ({name}) gathers, all DMA, which its "
+                    f"feeds already spread over shim pairs: split, it gains nothing"
                 )
             bound = [b for b in self.bindings if b.op is op]
             outputs = [b for b in op.buffers if b.drains]
