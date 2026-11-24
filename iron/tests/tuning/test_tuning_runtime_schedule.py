@@ -24,12 +24,14 @@ from iron.common.declare.composition import (
 from iron.common.declare.profile import Profile
 from iron.common.design import OperatorDesign
 from iron.common.graph.fusion import composed
+from iron.common.graph.record import Recording
 from iron.common.image.compose import fused_configuration
 from iron.common.image.step import EdgeKind
 from iron.operators.elementwise_add import ElementwiseAdd
+from iron.operators.elementwise_mul import ElementwiseMul
 from iron.operators.gemv import GEMV
 from iron.operators.rms_norm import RMSNorm
-from iron.tests.support import toys_dataflow, toys_schedule
+from iron.tests.support import sequences, toys_dataflow, toys_schedule
 from iron.tests.support.fusable import gemv_silu_mul, gemv_silu_mul_recording
 from iron.tests.support.toys_edges import member
 from iron.tests.support.tuning import planned_by_candidates, unbuilt
@@ -433,6 +435,62 @@ def test_a_first_reader_a_phase_later_holds_the_call_at_a_chosen_depth(device):
     assert min(sink.restage.rounds) > 2
 
 
+def _add_into_mul_a_phase_later(size, tile, reader_tile):
+    """Return an add's output staged into a multiply a phase later, each on two columns, and its recording."""
+    add = ElementwiseAdd(size=size, num_aie_columns=2, tile_size=tile)
+    mul = ElementwiseMul(size=size, num_aie_columns=2, tile_size=reader_tile)
+    steps = sequences.steps((add, "a", "b", "s"), (mul, "s", "u", "out"))
+    recording = Recording.of_steps(
+        "add_into_mul_a_phase_later", steps, ["a", "b", "u"], ["out"]
+    )
+    region = Region(
+        (member(add), member(mul)),
+        (CompositionEdge(0, "y", 1, "a", kind=EdgeKind.STAGED),),
+        phases=(1,),
+    )
+    return region, recording
+
+
+def test_a_staged_reader_a_phase_later_whose_lanes_meet_holds_the_call_in_its_core(
+    device,
+):
+    """A staged edge whose lanes meet, a phase later: the call waits in the reader's own end, filled by DMA, so a core tile bounds it, not a memtile.
+
+    Its 32 objects a lane need 32 buffer descriptors on the reader's core,
+    past a core tile's, so fit waits, naming the call held elsewhere.
+    """
+    region, recording = _add_into_mul_a_phase_later(65536, 1024, 1024)
+    profile = Profile()
+    profile.add_entry(Entry(root=region))
+    with pytest.raises(NotImplementedError, match="its reader's end holds 32 objects"):
+        fit(profile, [Timed(recording)], device)
+
+
+def test_a_restage_a_phase_later_counts_a_descriptor_for_each_end_of_a_round(device):
+    """An add's 16-element tiles restaged into a multiply's 32-element ones a phase later: 32 rounds a lane, each a descriptor in and one out.
+
+    64 descriptors, past a memtile's, though the rounds alone are fewer.
+    """
+    region, recording = _add_into_mul_a_phase_later(2048, 16, 32)
+    profile = Profile()
+    profile.add_entry(Entry(root=region))
+    with pytest.raises(NotImplementedError, match="64 buffer descriptors"):
+        fit(profile, [Timed(recording)], device)
+
+
+def test_a_restage_a_phase_later_for_a_reader_not_the_first_waits(device):
+    """The skip edge restaged into the second add a phase later, the add's output read first by the norm: fit waits.
+
+    The restage's memtile would take the add's call at its end in, in the
+    add's own objects, which is not built.
+    """
+    region, recording = _skip_a_phase_later(tile=64, skip=EdgeKind.STAGED)
+    profile = Profile()
+    profile.add_entry(Entry(root=region))
+    with pytest.raises(NotImplementedError, match="a reader not its output's first"):
+        fit(profile, [Timed(recording)], device)
+
+
 def test_a_reader_a_phase_later_whose_call_is_past_a_memtile_waits(device):
     """The second add in 16-element tiles: the GEMV's call is 64 memtile rounds a lane, past a memtile's buffer descriptors.
 
@@ -442,5 +500,5 @@ def test_a_reader_a_phase_later_whose_call_is_past_a_memtile_waits(device):
     region, recording = _skip_a_phase_later(tile=16, skip=EdgeKind.STAGED)
     profile = Profile()
     profile.add_entry(Entry(root=region))
-    with pytest.raises(NotImplementedError, match="holding the call in its reader"):
+    with pytest.raises(NotImplementedError, match="holding the call elsewhere"):
         fit(profile, [Timed(recording)], device)

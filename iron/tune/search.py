@@ -2791,16 +2791,21 @@ def fit(
                     continue
                 if counted is not None:
                     past.append(counted)
-            # A reader of several objects restaged a phase after its producer
-            # is built with memtile pools holding the producer's call, whatever
-            # depth is chosen (compose.fused_configuration's later): counted as
-            # built. Past a memtile, the call could still wait in the reader's
-            # own end, which the composer does not build.
+            # A reader of several objects a phase after its producer holds the
+            # producer's call, whatever depth is chosen (compose.fused_
+            # configuration): counted as built. Where the lanes meet, the
+            # reader's own end on its core, filled by DMA; restaged, the
+            # memtile pools (Staging's later), each round a descriptor for
+            # each end joined in and each sent out. Past either, the call
+            # could still wait elsewhere, which the composer does not build.
             position = {s: i for i, s in enumerate(found[0])}
             phase = region.step_phases(
                 (position[a], position[b])
                 for a, b in recording.memory_waits(found[0], region.edges)
             )
+            firsts: dict[tuple[int, str], Edge] = {}
+            for edge, p, c in sorted(derivation.wired, key=lambda w: w[2]):
+                firsts.setdefault((p, edge.output), edge)
             for edge, p, c in derivation.wired:
                 if (
                     phase is None
@@ -2824,14 +2829,95 @@ def fit(
                     continue
                 written = math.prod(source.obj_shape)
                 call = max(-(-n // written) for n in source.moved_per_lane().values())
-                why = _held_past(
-                    derivation, edge, p, max(edge.depth or 0, call), held_in, locks
-                )
-                if why is not None:
+                item = bfp.itemsize(source.dtype)
+                if sink.mismatch(source) is None:
+                    depth = max(edge.depth or 0, call)
+                    where, tile = (
+                        f"its reader's end holds {depth} objects",
+                        "a core tile",
+                    )
+                    counts = [
+                        (
+                            "bytes",
+                            depth * written * item,
+                            model.get_local_memory_size(),
+                        ),
+                        ("buffer descriptors", depth, core_bds),
+                        ("objects", depth, locks),
+                    ]
+                elif firsts[(p, edge.output)] is not edge or (p, edge.output) in kept:
                     unbuilt.append(
-                        f"{edge} is read a phase after it is written, its memtile "
-                        f"pools holding the call: {why}; holding the call in its "
-                        f"reader's end is not built yet"
+                        f"{edge} is read a phase after it is written, restaged for "
+                        f"a reader not its output's first: its memtile takes the "
+                        f"call in the producer's objects at its end in; holding "
+                        f"the call elsewhere is not built yet"
+                    )
+                    continue
+                else:
+                    try:
+                        with set_current_device(derivation.device):
+                            staging = Staging(source, sink, later=True)
+                    except ValueError:
+                        continue  # fit's Staging counts and the composer refuse it
+                    pools = [
+                        max(
+                            k,
+                            (
+                                2
+                                if 2 * sum(slots) * staging.item <= staging.capacity
+                                else 1
+                            ),
+                        )
+                        for k, (_, slots, _, _) in zip(
+                            staging.rounds, staging.groups, strict=True
+                        )
+                    ]
+                    where = f"its memtile pools hold {max(pools)} rounds"
+                    tile = "a memtile"
+                    counts = [
+                        (
+                            "bytes",
+                            staging.item
+                            * max(
+                                pool * sum(slots)
+                                for pool, (_, slots, _, _) in zip(
+                                    pools, staging.groups, strict=True
+                                )
+                            ),
+                            held_in[EdgeKind.STAGED][1],
+                        ),
+                        (
+                            "buffer descriptors",
+                            max(
+                                pool
+                                * (
+                                    1
+                                    + max(
+                                        min(len(ins), staging.fan_in),
+                                        min(len(outs), staging.fan_out),
+                                    )
+                                )
+                                for pool, (ins, _, outs, _) in zip(
+                                    pools, staging.groups, strict=True
+                                )
+                            ),
+                            held_in[EdgeKind.STAGED][2],
+                        ),
+                        ("rounds", max(pools), locks),
+                    ]
+                over = [
+                    (
+                        f"{n} {what}; {tile} has {most}"
+                        if what in ("bytes", "buffer descriptors")
+                        else f"more {what} than a lock counts ({most})"
+                    )
+                    for what, n, most in counts
+                    if n > most
+                ]
+                if over:
+                    unbuilt.append(
+                        f"{edge} is read a phase after it is written: {where}, "
+                        f"{over[0]}; holding the call elsewhere is not built yet"
                     )
             firm = [why for what, why in past if not what.endswith("channels")]
             if firm:
