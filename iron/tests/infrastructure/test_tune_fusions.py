@@ -362,13 +362,15 @@ def test_fed_widths_only_tries_feed_b_true():
 
 
 def test_fed_widths_offers_only_widths_that_resolve_fed(npu1):
-    """On npu1 a fed B is one more shim stream: Q's own four columns at two channels no longer fit, so narrowing never builds them."""
+    """On npu1 a fed B is one more shim stream: Q's own four columns at two channels no longer fit, so its four columns are offered at one channel."""
     gemv = LLAMA_NPU1_PROFILE.make(GEMV, M=2048, K=2048).resolved(npu1)
     found = _fed_widths(gemv, npu1)
     assert found
     for s in found:
         gemv._with_tunables(**s).resolved(npu1)
-    assert vars(gemv)["num_aie_columns"] not in [s["num_aie_columns"] for s in found]
+    own = (vars(gemv)["num_aie_columns"], vars(gemv)["num_channels"])
+    assert own == (4, 2)
+    assert (4, 1) in [(s["num_aie_columns"], s["num_channels"]) for s in found]
 
 
 def test_fed_widths_is_plain_widths_without_feed_b():
