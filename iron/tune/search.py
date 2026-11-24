@@ -2775,19 +2775,30 @@ def fit(
                     )
                 }
             )
-            try:
-                past = [
-                    _restaged_on_cores(
+            # Every restage is counted: one past a core's memory, descriptors
+            # or locks is refused whatever another waits on. One past its
+            # channels is refused only where none waits: what shares a core's
+            # channel (packets, turns) is not counted yet, so that count is no
+            # lower bound to set against a wait.
+            past, unbuilt = [], []
+            for edge, p, c in on_cores:
+                try:
+                    counted = _restaged_on_cores(
                         derivation, edge, (p, c), (p, edge.output) in kept, model
                     )
-                    for edge, p, c in on_cores
-                ]
-            except NotImplementedError as e:
-                waiting.append(str(e))
+                except NotImplementedError as e:
+                    unbuilt.append(str(e))
+                    continue
+                if counted is not None:
+                    past.append(counted)
+            firm = [why for what, why in past if not what.endswith("channels")]
+            if firm:
+                return Fit(False, "counts", firm[0])
+            if unbuilt:
+                waiting.append(unbuilt[0])
                 continue
-            why = next((w for w in past if w is not None), None)
-            if why is not None:
-                return Fit(False, "counts", why)
+            if past:
+                return Fit(False, "counts", past[0][1])
             for edge, p, c in derivation.wired:
                 made = derivation.obj_elements[p].get(edge.output)
                 taken = derivation.obj_elements[c].get(edge.input)
@@ -3319,8 +3330,8 @@ def _restaged_on_cores(
     ends: tuple[int, int],
     kept: bool,
     model,
-) -> str | None:
-    """Return why ``edge``'s restage, held in L1 on the cores its two steps share, is past one of them under every placement; else None.
+) -> tuple[str, str] | None:
+    """Return what of a core ``edge``'s restage, held in L1 on the cores its two steps share, is past under every placement, and why; else None.
 
     Counted as ``Staging`` holds it lane by lane: a source lane cut into
     several pieces distributes them from its core, and a sink lane taking
@@ -3348,8 +3359,8 @@ def _restaged_on_cores(
         model: The device's target model.
 
     Returns:
-        The first core past a core tile's input or output channels,
-        memory, buffer descriptors or locks, or None.
+        For the first core past a core tile's, its input or output channels,
+        bytes, buffer descriptors or locks, and why; or None.
 
     Raises:
         NotImplementedError: What ``Staging.held_fifos`` or the composer
@@ -3529,7 +3540,7 @@ def _restaged_on_cores(
                 shared = " even with its pieces sharing one by packets" * (
                     what.endswith("channels")
                 )
-                return (
+                return what, (
                     f"{edge}, restaged in L1, takes {n} {what}{shared} on core {k} "
                     f"of its steps' worker, however it is placed; a core tile has "
                     f"{most}"

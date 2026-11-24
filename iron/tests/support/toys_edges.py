@@ -841,6 +841,32 @@ def split_into_rows(size=256, rows=2, keep=False):
     return recording, region
 
 
+def kept_split_beside_a_deep_join(size=256, depth=40):
+    """Two restages held in L1 in one region: a split the host drains too, then a join ``depth`` rounds deep.
+
+    SiLU's lane splits into RMSNorm's two rows, not built yet (an output read
+    elsewhere too); another RMSNorm's two rows join into a SiLU lane, whose
+    pool takes a buffer descriptor a round on its core, past a core tile's at
+    the default ``depth``.
+    """
+    split = SiLU(size=2 * size, num_aie_columns=1, tile_size=2 * size)
+    rows = RMSNorm(rows=2, tile_size=size, num_aie_columns=2)
+    norm = RMSNorm(rows=2, tile_size=size, num_aie_columns=2)
+    join = SiLU(size=2 * size, num_aie_columns=1, tile_size=2 * size)
+    steps = sequences.steps(
+        (split, "x", "mid"), (rows, "mid", "out"), (norm, "u", "v"), (join, "v", "w")
+    )
+    recording = Recording.of_steps(
+        "toy_kept_split_beside_a_deep_join", steps, ["x", "u"], ["out", "mid", "w"]
+    )
+    region = Region(
+        (member(split), member(rows), member(norm), member(join)),
+        (Edge(0, "y", 1, "x"), Edge(2, "y", 3, "x")),
+    )
+    region = region.held(0, Hold.L1).held(1, Hold.L1).deepened(1, depth)
+    return recording, region
+
+
 def join_rows_after_rows(size=256):
     """SiLU's two lanes into RMSNorm's two rows, joined into one SiLU lane: a join whose producer is not first on its cores, held in L1 with its input."""
     first = SiLU(size=2 * size, num_aie_columns=2, tile_size=size)
