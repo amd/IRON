@@ -465,10 +465,28 @@ class SplicedRuntime(OperatorRuntime):
             stage.preamble()
 
 
+class OtherPhase(Runtime):
+    """A step another phase of a fusion runs, in a phase's sequence: its host buffers, taken and left alone.
+
+    Each phase's sequence takes every step's host buffers, so the phases take
+    one argument list, as the entries of an xclbin do.
+
+    Args:
+        op: The step's resolved operator, its array built.
+    """
+
+    def __init__(self, op: Operator) -> None:
+        super().__init__(self.body, [b.flat_type for b in op.buffers if not b.on_chip])
+
+    def body(self, *args) -> None:
+        """Run nothing: the step's own phase runs it."""
+
+
 class MergedRuntime(Runtime):
     """Operator runtimes run back to back as one sequence (``Runtime.merge``).
 
-    Declaring each array's pins and buffers once.
+    Declaring each array's pins and buffers once. A step another phase runs
+    (``OtherPhase``) only takes its arguments.
     """
 
     runtimes: list[OperatorRuntime]
@@ -485,6 +503,8 @@ class MergedRuntime(Runtime):
         merged = cast(MergedRuntime, super().merge(runtimes, name, run))
         checked: list[OperatorRuntime] = []
         for runtime in runtimes:
+            if isinstance(runtime, OtherPhase):
+                continue
             assert isinstance(
                 runtime, OperatorRuntime
             ), "MergedRuntime merges OperatorRuntime steps"
@@ -515,6 +535,7 @@ class MergedRuntime(Runtime):
         """
 
         def run(calls) -> None:
+            calls = [(r, args) for r, args in calls if isinstance(r, OperatorRuntime)]
             for runtime, args in calls:
                 runtime.take(*args)
                 token = active_runtime.set(runtime)

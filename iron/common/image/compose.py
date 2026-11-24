@@ -1476,9 +1476,9 @@ class Composition:
         configurations: dict[str, DeviceConfiguration] = {}
         runtimes: dict[str, Runtime] = {}
         types: dict[str, list] = {}
-        # A phased fusion's sequences, each with the span of the fusion's buffers its
-        # members take, run in turn where the fusion's step runs.
-        phased: dict[str, list[tuple[Runtime, int, int]]] = {}
+        # A phased fusion's sequences, each taking all of the fusion's buffers, run
+        # in turn where the fusion's step runs.
+        phased: dict[str, list[Runtime]] = {}
         packed: set[str] = set()
         for symbol, members in packing.devices(self.designs).items():
             windows = [m for m in members if m in self.fusions]
@@ -1518,24 +1518,13 @@ class Composition:
                     types[m] = [
                         b.flat_type for b in arrays[m].op.buffers if not b.on_chip
                     ]
-                taken = [
-                    [b.flat_type for b in array.op.buffers if not b.on_chip]
+                types[window] = [
+                    b.flat_type
                     for array in fused_members
+                    for b in array.op.buffers
+                    if not b.on_chip
                 ]
-                types[window] = [t for each in taken for t in each]
-                if n_phases > 1:
-                    ends = list(itertools.accumulate(len(each) for each in taken))
-                    per = phases(fusion, dict(zip(fusion.steps, fused_members)))
-                    last = {per[j]: k for k, j in enumerate(fusion.steps)}
-                    firsts = [0, *(ends[last[p]] for p in sorted(last))]
-                    phased[window] = list(
-                        zip(
-                            configured.runtimes[:n_phases],
-                            firsts[:-1],
-                            firsts[1:],
-                            strict=True,
-                        )
-                    )
+                phased[window] = configured.runtimes[:n_phases]
                 packed.add(window)
             else:
                 configured = configuration(
@@ -1560,19 +1549,13 @@ class Composition:
             )
             configurations[symbol] = configured
             runtimes[symbol] = configured.runtimes[0]
-            taken = [
-                [b.flat_type for b in array.op.buffers if not b.on_chip]
+            phased[symbol] = configured.runtimes
+            types[symbol] = [
+                b.flat_type
                 for array in members
+                for b in array.op.buffers
+                if not b.on_chip
             ]
-            types[symbol] = [t for each in taken for t in each]
-            if len(configured.runtimes) > 1:
-                ends = list(itertools.accumulate(len(each) for each in taken))
-                per = phases(fusion, dict(zip(fusion.steps, members)))
-                last = {per[j]: k for k, j in enumerate(fusion.steps)}
-                firsts = [0, *(ends[last[p]] for p in sorted(last))]
-                phased[symbol] = list(
-                    zip(configured.runtimes, firsts[:-1], firsts[1:], strict=True)
-                )
 
         calls = [
             (
@@ -1604,10 +1587,8 @@ class Composition:
                                 )
                                 for kind, offset, view_type in views
                             ]
-                            for sequence, a, b in phased.get(
-                                name, [(runtime, 0, len(args))]
-                            ):
-                                sequence.call(*args[a:b])
+                            for sequence in phased.get(name, [runtime]):
+                                sequence.call(*args)
 
             return sequence
 

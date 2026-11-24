@@ -33,7 +33,7 @@ from aie.utils.compile.jit.compilabledesign import CompilableDesign
 
 from ..declare import Built, Operator
 from ..declare.operand import Operand
-from .runtime import MergedRuntime, OperatorRuntime, SplicedRuntime
+from .runtime import MergedRuntime, OperatorRuntime, OtherPhase, SplicedRuntime
 
 
 class OperatorDesign:
@@ -472,7 +472,8 @@ def configuration(
     ``fuse``, in one task group (``MergedRuntime.fuse``), each step on an array of its
     own; with ``phases`` (``steps`` split, in order), one fused sequence per phase,
     ``sequence`` then ``sequence_<k>``, which a caller runs in turn: no shim end is in
-    flight in two of them, so the phases take the shim's channels in turn. A key of
+    flight in two of them, so the phases take the shim's channels in turn. Each
+    takes every step's host buffers, running its own steps (``OtherPhase``). A key of
     ``arrays`` outside ``steps`` takes its own sequence beside them, named for its key,
     identity-shared with another such key the same way as when no ``steps`` are given.
     ``burst`` is the shim DMA burst length, in bytes, the fused steps' host
@@ -533,10 +534,19 @@ def configuration(
         if fuse
         else MergedRuntime.merge
     )
+    # A phase's sequence takes the other phases' steps' buffers too: the phases
+    # take one argument list, as an xclbin's entries do.
     runtimes = (
         [
             merge(
-                [owners[of[k]].runtime(arrays[k], None) for k in phase],
+                [
+                    (
+                        owners[of[k]].runtime(arrays[k], None)
+                        if k in phase
+                        else OtherPhase(arrays[k].op)
+                    )
+                    for k in steps
+                ],
                 "sequence" if p == 0 else f"sequence_{p}",
             )
             for p, phase in enumerate(phases or (steps,))

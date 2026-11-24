@@ -20,7 +20,7 @@ from ml_dtypes import bfloat16
 import iron
 from iron import Profile, Scratchpad
 from iron.common.declare.operand import Staging
-from iron.common.design import BuiltArray, OperatorDesign
+from iron.common.design import BuiltArray, OperatorDesign, configuration
 from iron.common.graph.fusion import candidates
 from iron.common.graph.fusion import fusions as graph_fusions
 from iron.common.graph.record import Recording
@@ -612,6 +612,23 @@ def test_a_phase_awaits_its_fills_before_the_next_phase_takes_its_channels():
     assert first.rindex("aiex.dma_await_task") < first.index(
         "aiex.dma_free_task"
     ), first
+
+
+def test_a_phased_fusions_sequences_take_one_argument_list():
+    """Run each phase's steps in a sequence of its own, each taking every step's host buffers: the phases take one argument list, as an xclbin's entries do."""
+    mul, down = _mul_down()
+    arrays = {
+        str(j): BuiltArray(OperatorDesign(op.resolved()))
+        for j, op in enumerate((mul, down))
+    }
+    configured = configuration(
+        "phases", arrays, steps=["0", "1"], fuse=True, phases=[["0"], ["1"]]
+    )
+    first, second = configured.runtimes
+    assert (first.name, second.name) == ("sequence", "sequence_1")
+    assert first.arg_types == second.arg_types
+    assert [r.op for r in first.runtimes] == [arrays["0"].op]
+    assert [r.op for r in second.runtimes] == [arrays["1"].op]
 
 
 def test_a_phased_fusion_is_refused_on_an_xclbin():
