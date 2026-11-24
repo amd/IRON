@@ -22,7 +22,7 @@ import math
 import subprocess
 import time
 from collections import Counter
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Hashable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from fractions import Fraction
 from typing import Literal, Protocol
@@ -1593,25 +1593,41 @@ def _host_lanes(
     return lanes
 
 
-def _laid_waits(
+# Each laid-out design composed alone, by design key: what refuses or waits
+# (``ValueError``, ``NotImplementedError``), or None where it composes.
+_LAID_COMPOSED: dict[Hashable, tuple[bool, str] | None] = {}
+
+
+def _laid_fit(
     recording: Recording, layout: StateLayout, device: Device
-) -> str | None:
-    """Return why ``recording`` laid out so does not build yet, or None.
+) -> Fit | str | None:
+    """Return ``recording`` laid out so as its build composes it: a ``Fit`` refusing it, why it waits, or None.
 
     Applied (``Recording.laid``), each design walking the state composed
-    alone, its sequence issued as the build issues it.
+    alone, its sequence issued as the build issues it, once a process
+    (``_LAID_COMPOSED``): a walk no descriptor takes refuses it (the build's
+    ``ValueError``), one not built yet waits.
     """
     try:
         with set_current_device(device):
             laid = recording.laid([layout])
-            composed_designs = {}
-            for step in laid.steps:
-                if step.op.relaid:
-                    composed_designs.setdefault(step.op.design_key(), step.op)
-            for op in composed_designs.values():
-                BuiltArray(OperatorDesign(op)).program().resolve_program()
     except NotImplementedError as e:
         return str(e)
+    designs = {step.op.design_key(): step.op for step in laid.steps if step.op.relaid}
+    for key, op in designs.items():
+        if key not in _LAID_COMPOSED:
+            try:
+                with set_current_device(device):
+                    BuiltArray(OperatorDesign(op)).program().resolve_program()
+                _LAID_COMPOSED[key] = None
+            except NotImplementedError as e:
+                _LAID_COMPOSED[key] = (False, str(e))
+            except ValueError as e:
+                _LAID_COMPOSED[key] = (True, str(e))
+        found = _LAID_COMPOSED[key]
+        if found is not None:
+            refused, why = found
+            return Fit(False, "counts", why) if refused else why
     return None
 
 
@@ -2028,8 +2044,8 @@ def _chosen(calls: Sequence[Timed], profile: Profile, device: Device) -> Iterato
                         or ("layout", layout) in offered
                     ):
                         continue
-                    if _laid_waits(recording, layout, device) is not None:
-                        continue  # a step walks it as it does not build yet
+                    if _laid_fit(recording, layout, device) is not None:
+                        continue  # a step walks it as it does not build
                     offered.append(("layout", layout))
                     yield LayOutState(layout, frozenset(touching))
 
@@ -2266,9 +2282,11 @@ def fit(
                 f"is a pattern",
             )
         for timed in calls:
-            why = _laid_waits(timed.recording, layout, device)
-            if why is not None:
-                waiting.append(why)
+            found = _laid_fit(timed.recording, layout, device)
+            if isinstance(found, Fit):
+                return found
+            if found is not None:
+                waiting.append(found)
     images = 0
     versions: set[Version] = set()
     ranged: list[tuple[Timed, Variants]] = []

@@ -271,6 +271,29 @@ def test_a_walk_sized_per_call_in_units_inside_a_run_waits(device):
         fit(profile, [Timed(recording, values={"pos": 0, "n": 8})], device)
 
 
+def test_a_laid_walk_no_descriptor_takes_is_refused(device):
+    """A cache of rows of 4096 laid out in runs of 2, its rows read back sized per call: the laid walk is past one descriptor, so fit refuses it.
+
+    As the build would: a walk sized per call must fit one buffer
+    descriptor (its ``ValueError``), not escape fit.
+    """
+    cache = iron.state((8, 4096), name="cache")
+
+    class Long(iron.Graph):
+        def body(self, x, *, pos: Scratchpad[np.int32], n: Scratchpad[np.int32]):
+            cache[pos] = x
+            return Copy.step(cache[:n])
+
+    recording = Long().record(x=(4096,))
+    profile = Profile()
+    profile.add_state_layout(
+        StateLayout(buffer="cache", order=("position", "element"), tile=(2,))
+    )
+    result = fit(profile, [Timed(recording, values={"pos": 0, "n": 8})], device)
+    assert not result.ok and result.stage == "counts"
+    assert "fit one buffer descriptor" in (result.why or "")
+
+
 def test_a_layout_of_runs_short_of_a_word_is_refused(device):
     """``kv`` transposed, each element alone between positions: runs of 2 bytes, where the shim's DMA moves whole 4-byte words, refused by the counts."""
     graph = shared_kv_state(tile=32, positions=4)
