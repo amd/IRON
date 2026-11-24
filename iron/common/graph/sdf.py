@@ -556,6 +556,8 @@ def _bits(kind: ir.Type) -> int | None:
     if isinstance(kind, ir.IntegerType):
         return kind.width
     if isinstance(kind, ir.IndexType):
+        # aiecc lowers a core's index to i64 on aie2 and aie2p alike: the
+        # device sets no data layout, so MLIR's default width holds.
         return 64
     return None
 
