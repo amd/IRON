@@ -105,6 +105,9 @@ class Operator(jit.Operator, library=True):
         given: The dimensions (``param()`` fields) its caller gave a value,
             which a profile entry matches on (``Profile.dims``); one that
             ``replace`` resets to ``None`` is no longer given.
+        burst_length: The shim DMA burst length, in bytes, its sequence's
+            host transfers take; 0 for mlir-aie's own (the longest). Part of
+            its design, not its array.
     """
 
     _external: ClassVar[Any] = None
@@ -128,6 +131,7 @@ class Operator(jit.Operator, library=True):
     bound_values: dict[str, Affine | None] = {}
     pinned: frozenset[str] = frozenset()
     given: frozenset[str] = frozenset()
+    burst_length: int = 0
     _image: OperatorImage | None = None
 
     def __init_subclass__(cls, image=None, **kwargs) -> None:
@@ -496,7 +500,8 @@ class Operator(jit.Operator, library=True):
     def design_key(self):
         """Identity for sharing a build: equal keys generate byte-identical MLIR.
 
-        A graph's bound per-call values add their names.
+        A graph's bound per-call values add their names, and a chosen burst
+        length its number.
         """
         cls, own = super().design_key()
         if self.bound_values:
@@ -504,6 +509,8 @@ class Operator(jit.Operator, library=True):
                 k: None if v is None else v.name for k, v in self.bound_values.items()
             }
             own += (("values", tuple(sorted(names.items()))),)
+        if self.burst_length:
+            own += (("burst_length", self.burst_length),)
         return cls, own
 
     def resolved(self, dev: Device | None = None) -> Self:
@@ -538,17 +545,19 @@ class Operator(jit.Operator, library=True):
     def replace(self, **changes: Any) -> Self:
         """Return a copy with ``changes``, checked against the device once complete.
 
-        ``changes`` may name any parameter, the ``bound_values`` or the
-        ``pinned`` tunables.
+        ``changes`` may name any parameter, the ``bound_values``, the
+        ``pinned`` tunables or the ``burst_length``.
         """
         bound_values = changes.pop("bound_values", self.bound_values)
         pinned = changes.pop("pinned", self.pinned)
+        burst_length = changes.pop("burst_length", self.burst_length)
         new = super().replace(**changes)
         reset = {n for n, v in changes.items() if v is None}
-        new.bound_values, new.pinned, new.given = (
+        new.bound_values, new.pinned, new.given, new.burst_length = (
             bound_values,
             pinned,
             self.given - reset,
+            burst_length,
         )
         new._check_complete()
         return new

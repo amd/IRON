@@ -29,7 +29,7 @@ from aie.utils import bfp
 from ml_dtypes import bfloat16
 from numpy.typing import DTypeLike
 
-from ..declare.composition import Configuration
+from ..declare.composition import Configuration, Region
 from ..declare.operator import device_fit, graph_recorder
 from ..declare.profile import Profile, Version
 from ..declare.value import ExtentWord
@@ -817,8 +817,10 @@ def apply_profile(
     composition entries' tunables and regions (``composed``), which win over
     a tunable entry's, its fusions and their steps' tunables, and its
     packings and configurations (``configured``). A fusion entry's fusion
-    overlapping a composed region gives way to it. An entry scoped to a device
-    part applies only on that part (``attached_part``).
+    overlapping a composed region gives way to it. A region of one step whose
+    runtime plan chooses a burst length gives it to its step's operator
+    (``Operator.burst_length``). An entry scoped to a device part applies only
+    on that part (``attached_part``).
     """
     profile = profile.for_part(attached_part())
     folds = chosen_folds(recording, profile)
@@ -848,6 +850,28 @@ def apply_profile(
         },
         dev,
     )
+    # A region of one step whose runtime plan chooses a burst length: its
+    # operator's sequence takes it, the first entry naming the step winning.
+    bursts: dict[int, int] = {}
+    for entry in profile.entries():
+        root = entry.root
+        if (
+            isinstance(root, Region)
+            and len(root.steps()) == 1
+            and root.runtime is not None
+            and root.runtime.burst is not None
+        ):
+            for (s,) in recording.occurrences(entry):
+                bursts.setdefault(s, root.runtime.burst)
+    if bursts:
+        steps = list(recording.steps)
+        rebuilt: dict[int, list] = {}
+        for s, burst in bursts.items():
+            op = steps[s].op.replace(burst_length=burst).resolved(dev)
+            rebuilt.setdefault(id(recording.steps[s].op), []).append(op)
+            steps[s] = dataclasses.replace(steps[s], op=op)
+        recording = dataclasses.replace(recording, steps=steps)
+        recording.rebind(rebuilt)
     taken = {s for f in regions for s in f.steps}
     fused = regions + tuple(
         f for f in graph_fusions(recording, profile) if not taken & set(f.steps)

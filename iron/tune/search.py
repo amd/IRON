@@ -1136,9 +1136,8 @@ def _chosen(calls: Sequence[Timed], profile: Profile, device: Device) -> Iterato
     lanes no longer meet as they are (``AddEntry`` in its place), but where
     the dataflow analysis prices both at a call, one it says runs no faster
     there (a tie too: timed alone, it never gains). Its runtime
-    plan's each burst length the target model lists, where it fuses several
-    steps (its longest too, which names what None leaves to mlir-aie)
-    (``PlanRegion``).
+    plan's each burst length the target model lists (its longest too, which
+    names what None leaves to mlir-aie) (``PlanRegion``).
 
     Beside the entries, each per-call value bound each other way it builds
     (``BindValue``): at run time, and per range where the profile's
@@ -1355,7 +1354,7 @@ def _chosen(calls: Sequence[Timed], profile: Profile, device: Device) -> Iterato
                             offered.append(("width", revised))
                             yield AddEntry(revised, touches, replaces=entry)
             plan = root.runtime or RuntimePlan()
-            for value in model.get_shim_burst_lengths() if len(match) > 1 else ():
+            for value in model.get_shim_burst_lengths():
                 if value == plan.burst or (entry, "burst", value) in offered:
                     continue
                 offered.append((entry, "burst", value))

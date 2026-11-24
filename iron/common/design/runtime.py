@@ -65,8 +65,9 @@ class OperatorRuntime(Runtime):
         # A phased fusion's phase awaits its fills too: its descriptors and shim
         # channels are reused by the next phase's sequence only once they complete.
         self.await_fills = False
-        # A fused region's chosen shim burst length, in bytes; 0 for the longest.
-        self.burst_length = 0
+        # The shim burst length its transfers take, in bytes (0: the longest):
+        # its operator's, or a fused region's while it runs.
+        self.burst_length = op.burst_length
         # Raises if any stream of a built array is unbound. A stream kept
         # on-chip has no host end.
         lanes = [
@@ -496,7 +497,8 @@ class MergedRuntime(Runtime):
         later operator drains. With ``await_fills`` (a phase of a phased fusion) the
         group awaits the fills as well as the drains, so the next phase's sequence,
         which may take the same shim channels and descriptors, runs once they are done.
-        Every transfer takes ``burst_length`` bytes a burst (0: the longest).
+        Every transfer takes ``burst_length`` bytes a burst; 0 leaves each
+        operator's own (``Operator.burst_length``).
         An unmanaged fill (a sequence an operator writes itself, GEMV's) is never freed,
         so its descriptors are never reused; its channel's next tasks queue behind it,
         and ``compose.phases`` keeps every member a phase feeds able to finish without
@@ -517,13 +519,13 @@ class MergedRuntime(Runtime):
                 token = active_runtime.set(runtime)
                 runtime.group = tg
                 runtime.await_fills = await_fills
-                runtime.burst_length = burst_length
+                runtime.burst_length = burst_length or runtime.op.burst_length
                 try:
                     runtime.run()
                 finally:
                     runtime.group = None
                     runtime.await_fills = False
-                    runtime.burst_length = 0
+                    runtime.burst_length = runtime.op.burst_length
                     active_runtime.reset(token)
             tg.finish()
             for runtime, _ in calls:

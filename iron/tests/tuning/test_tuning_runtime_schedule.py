@@ -22,6 +22,7 @@ from iron.common.declare.composition import (
     Schedule,
 )
 from iron.common.declare.profile import Profile
+from iron.common.graph.compiled import apply_profile
 from iron.common.image.step import EdgeKind
 from iron.tests.support import toys_schedule
 from iron.tests.support.fusable import gemv_silu_mul, gemv_silu_mul_recording
@@ -218,6 +219,36 @@ def test_each_burst_length_is_bit_identical_with_no_hang(device):
             profile, base_profile, [Timed(recording)], device, Refinement.EXACT
         )
         assert result.ok, f"burst {burst}: {result.why}"
+
+
+@pytest.mark.supported_devices("npu1", "npu2")
+def test_each_burst_length_on_one_step_is_bit_identical_with_no_hang(device):
+    """One step's host transfers at each burst length its device's shim DMA has (a one-step region's plan): bit-identical to mlir-aie's own, no hang."""
+    gemv, silu, mul = gemv_silu_mul(M=256, cols=4, tile=64)
+    recording = gemv_silu_mul_recording("runtime_one_step_burst", gemv, silu, mul)
+    for burst in get_target_model(device.resolve()).get_shim_burst_lengths():
+        profile = Profile()
+        profile.add_entry(
+            Entry(root=Region(parts=(member(gemv),), runtime=RuntimePlan(burst=burst)))
+        )
+        result = check(profile, Profile(), [Timed(recording)], device, Refinement.EXACT)
+        assert result.ok, f"burst {burst}: {result.why}"
+
+
+def test_a_burst_on_one_step_is_its_operators_own(device):
+    """A one-step region's burst length becomes its step's operator's (``Operator.burst_length``), a design of its own; the other steps keep mlir-aie's."""
+    gemv, silu, mul = gemv_silu_mul(M=256, cols=4, tile=64)
+    recording = gemv_silu_mul_recording("one_step_burst_op", gemv, silu, mul)
+    shortest = get_target_model(device.resolve()).get_shim_burst_lengths()[0]
+    profile = Profile()
+    profile.add_entry(
+        Entry(root=Region(parts=(member(gemv),), runtime=RuntimePlan(burst=shortest)))
+    )
+    built, _, _ = apply_profile(recording, profile, device)
+    assert built.steps[0].op.burst_length == shortest
+    assert [s.op.burst_length for s in built.steps[1:]] == [0, 0]
+    plain, _, _ = apply_profile(recording, Profile(), device)
+    assert built.steps[0].op.design_key() != plain.steps[0].op.design_key()
 
 
 def test_a_burst_length_the_shim_dma_does_not_have_is_refused(device):
