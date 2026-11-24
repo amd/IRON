@@ -10,15 +10,25 @@ as the device leaves its activation no core.
 
 from __future__ import annotations
 
+import dataclasses
+
 import pytest
 
 from iron.common.declare import Profile
+from iron.common.declare.composition import (
+    Configuration,
+    Entry,
+    Hold,
+    Refinement,
+)
 from iron.common.image.step import EdgeKind
 from iron.operators import SiLU
 from iron.operators.flm.gemm.design import compute_rows
 from iron.tests.support.toys_base_operators import embedded, pair, projected
+from iron.tests.support.toys_edges import member
+from iron.tests.support.tuning import unbuilt
 from iron.tune.autotune import Timed
-from iron.tune.search import AddEntry, candidates, fit
+from iron.tune.search import AddEntry, HoldEdge, candidates, check, fit
 
 
 @pytest.mark.parametrize(
@@ -58,3 +68,52 @@ def test_a_projection_as_wide_as_the_device_leaves_its_activation_no_core(device
     assert not result.ok
     assert result.stage == "counts"
     assert f"take {cores + 1} cores" in (result.why or ""), result.why
+
+
+@unbuilt
+@pytest.mark.supported_devices("npu1", "npu2")
+def test_an_embedding_lookup_held_in_ddr_into_its_add_is_bit_identical(device):
+    """The embedding lookup's rows, held in DDR into the residual add (a hold ``candidates`` proposes), run bit-identical to the two steps apart.
+
+    Its rows drain on pinned shim channels, no fifo a core could read, so
+    the staged form waits; held in DDR the add reads them a phase later.
+    Gather writes its feed shims' buffer descriptors by control packets,
+    which the configuration it shares does not see: built so, it timed out
+    on npu2, so fit waits on it.
+    """
+    recording = embedded()
+    staged = pair(recording, "y", "a", EdgeKind.STAGED)
+    held = Entry(staged.root.held(0, Hold.DDR))
+    reached = Profile()
+    reached.add_entry(staged)
+    reached = next(
+        edit
+        for edit in candidates([Timed(recording)], reached, device)
+        if isinstance(edit, HoldEdge) and edit.place is Hold.DDR
+    ).apply(reached)
+    assert reached.entries() == [held]
+    calls = [Timed(recording)]
+    assert fit(reached, calls, device).ok
+    result = check(reached, Profile(), calls, device, Refinement.EXACT)
+    assert result.ok, result.why
+
+
+@pytest.mark.supported_devices("npu2")
+def test_a_narrowed_projection_and_its_activation_in_one_configuration_are_bit_identical(
+    device,
+):
+    """A projection at half the device's width and its SiLU at one column, loaded as one configuration, run bit-identical to the two steps apart."""
+    recording = projected()
+    gemm, silu = (member(step.op) for step in recording.steps)
+    configuration = Configuration(
+        (
+            dataclasses.replace(gemm, tunables={"cols": device.cols // 2}),
+            dataclasses.replace(silu, tunables={"num_aie_columns": 1}),
+        )
+    )
+    profile = Profile()
+    profile.add_entry(Entry(configuration))
+    calls = [Timed(recording)]
+    assert fit(profile, calls, device).ok
+    result = check(profile, Profile(), calls, device, Refinement.EXACT)
+    assert result.ok, result.why

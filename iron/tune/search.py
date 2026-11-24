@@ -1587,6 +1587,17 @@ def fit(
         for index, entry in enumerate(profile.entries()):
             region = entry.root
             turns: tuple[tuple[int, int], ...] = ()
+            # Measured: Gather -> ElementwiseAdd held in DDR passed every stage
+            # here and timed out on npu2.
+            programs = [m.cls.__name__ for m in region.steps() if m.cls.programs_shims]
+            if programs and len(region.steps()) > 1:
+                matched.add(index)
+                waiting.append(
+                    f"a configuration shared with {programs[0]}, whose sequence "
+                    f"writes its shims' buffer descriptors by control packets, "
+                    f"is not built yet"
+                )
+                continue
             if any(m.part is not None for m in region.steps()):
                 matched.add(index)
                 waiting.append(
