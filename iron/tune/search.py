@@ -3705,10 +3705,21 @@ def _restaged_on_cores(
         for k, f in enumerate(lanes[0])
     ]
     released = [(id(f), "prod") in calls for f in lanes[0]]
+    # Its other readers drain whole-object segments of a distribute's pool
+    # kept in place: one each on the lane's own core (a step of its worker),
+    # and one at least for those elsewhere (in place beside it, or the
+    # broadcast to them).
+    others = [
+        e.consumer
+        for e in region.edges
+        if (e.producer, e.output) == (edge.producer, edge.output) and e != edge
+    ]
+    worker = next((g for g in region.workers if edge.producer in g), ())
+    readers = sum(r in worker for r in others) + any(r not in worker for r in others)
     for k in cut:
         if cut[k] > 1:
             held[k] += deep * produce * item
-            locks[k] += 2 * cut[k] + 2 * (fanned and pooled[k])
+            locks[k] += 2 * cut[k] + 2 * readers * pooled[k]
     leads = {k for k, _ in pairs}
     for k in range(len(lanes[0])):
         if k in cut and (cut[k] > 1 or k in leads) and not pooled[k]:
