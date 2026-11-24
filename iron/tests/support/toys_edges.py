@@ -30,6 +30,7 @@ from iron.operators.rms_norm import RMSNorm
 from iron.operators.sample import Sample
 from iron.operators.selective_scan import SelectiveScan
 from iron.operators.silu import SiLU
+from iron.operators.state_slices import SLICE
 from iron.tests.support import sequences
 from iron.tests.support.graphs import Trail
 
@@ -387,6 +388,35 @@ def scan_state_cycle(heads=2, head_dim=16, state_size=16):
     # The scan's lanes join into the multiply's one, through a memtile.
     forward = (Edge(0, "y", 1, "a", kind=EdgeKind.STAGED),)
     return recording, members, forward, cycle
+
+
+def scan_bounded(rows=8, block_rows=2) -> tuple[Recording, Region]:
+    """Return ``SelectiveScan`` over ``rows`` rows, ``xbc`` and ``dt`` bounded per call to ``n``, ``block_rows`` a kernel call, and its region.
+
+    Each core computes a block's live rows from ``n`` as it runs: the
+    kernel's ``valid`` scalar, ``clamp(n - b * block_rows, 0, block_rows)``.
+    """
+    shape = dict(
+        rows=rows,
+        heads=2,
+        head_dim=16,
+        state_size=16,
+        columns=1,
+        block=block_rows * SLICE,
+    )
+    scan = SelectiveScan(**shape)
+
+    class _Bounded(iron.Graph):
+        def body(self, xbc, dt, head, state, *, n: Scratchpad[np.int32]):
+            return SelectiveScan.step(xbc[:n], dt[:n], head, state, **shape)
+
+    recording = _Bounded().record(
+        xbc=(scan.rows, scan.width),
+        dt=(scan.rows, scan.heads),
+        head=((scan.heads, 3), np.float32),
+        state=((scan.heads, scan.head_dim, scan.state_size), np.float32),
+    )
+    return recording, Region((member(scan),))
 
 
 def sample_token_cycle(size=256, vocab=256):

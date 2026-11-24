@@ -358,8 +358,11 @@ class Analysis:
         fixed: The channels an operator's own build holds at a depth.
         kernels: Per actor, the kernels its core calls; none for a memtile
             link, which takes no time of a core's.
-        scalars: Per actor, each of its kernels' scalar arguments its
-            contract leaves unbound, as its operator passes them.
+        scalars: Per actor, for each access of its work, the scalar
+            arguments each kernel ``fired`` names takes there, those its
+            contract leaves unbound: as its core computes them for the call
+            before the access (its words read off the program, a loop's
+            index at its trip), else as its operator passes them.
         work: Per actor, the accesses its work comes before: each output
             it releases (once, not again for each reader a broadcast writes
             to), or, where it writes none, each input it frees; for steps on
@@ -390,7 +393,7 @@ class Analysis:
     channels: dict[Edge, list[int]] = field(repr=False, compare=False)
     fixed: dict[int, int] = field(repr=False, compare=False)
     kernels: list[tuple[ExternalFunction, ...]] = field(repr=False, compare=False)
-    scalars: list[tuple[tuple, ...]] = field(repr=False, compare=False)
+    scalars: list[list[tuple[tuple, ...]]] = field(repr=False, compare=False)
     work: list[list[int]] = field(repr=False, compare=False)
     fired: list[list[tuple[int, ...]]] = field(repr=False, compare=False)
     transfers: dict[int, int] = field(repr=False, compare=False)
@@ -422,7 +425,8 @@ class Analysis:
         Raises:
             NotImplementedError: One core's body calls several kernels, in an
                 order its accesses do not record, a kernel takes scalars its
-                core computes at run time (its operator passes none), a
+                core computes from what the program does not read off the
+                call's words (its operator passes none), a
                 kernel is built for an NPU other than the one attached
                 (``kernel_cycles``), or the call runs in phases and the
                 device's DDR rates are not measured.
@@ -445,14 +449,14 @@ class Analysis:
             strict=True,
         ):
             row = [Fraction(0)] * len(program)
-            for i, ks in zip(work, fired, strict=True):
+            for i, ks, taken in zip(work, fired, scalars, strict=True):
                 if len(ks) > 1:
                     raise NotImplementedError(
                         f"pricing a core whose body calls {len(ks)} kernels "
                         f"({', '.join(kernels[k].name for k in ks)}), in an order "
                         f"its accesses do not record, is not modelled yet"
                     )
-                for k in ks:
+                for k, given in zip(ks, taken, strict=True):
                     contract = kernels[k].contract
                     types = kernels[k].arg_types()
                     bound = dict(contract.parameter_bindings)
@@ -461,12 +465,12 @@ class Analysis:
                         for n, r in enumerate(contract.roles)
                         if n not in bound
                     )
-                    if free and not scalars[k]:
+                    if free and not given:
                         raise NotImplementedError(
                             f"pricing {kernels[k].name}, whose {free} scalar(s) its "
                             f"core computes at run time, is not modelled yet"
                         )
-                    row[i] = Fraction(kernel_cycles(kernels[k], scalars[k]))
+                    row[i] = Fraction(kernel_cycles(kernels[k], given))
             costs.append(row)
         for actor, nbytes in self.transfers.items():
             n = streams[phases[actor]]
@@ -743,6 +747,10 @@ class Derivation:
                     pass
         # A loop's trips the program reads off this call's words, by id of its scope.
         self.read: dict[int, int] = {}
+        # Per core, by id of its scope, each kernel's operands at its latest
+        # call before each of its accesses, else its first, in program order
+        # (``_called``).
+        self.called: dict[int, list[dict[str, tuple[int | None, ...]]]] = {}
         part = {i: frozenset([i]) for i in range(len(self.recorded))}
         for p, c in [(p, c) for c, (p, _) in spliced_into.items()] + [
             (p, c) for _, p, c in relayed
@@ -960,17 +968,29 @@ class Derivation:
         source line; a core where they differ is not read. A bound is
         followed back through ``arith`` to constants, the words its
         sequence writes to a buffer (``aiex.npu.rtp_write``), and the
-        scratchpad parameters ``words`` gives (``Value.symbol``).
+        scratchpad parameters ``words`` gives (``Value.symbol``). A core
+        whose loops are all read, and whose kernel calls pass a scalar,
+        notes too its calls' operands before each of its accesses
+        (``_called``), by ``id`` of its scope.
         """
         written: dict[tuple[str, int], int | None] = {}
         programs: list[list[ir.Operation]] = []
+        bodies: list[ir.Operation] = []
+        # Per core, whether a kernel call of its passes a scalar.
+        scalar = []
         stack = [module.operation]
         while stack:
             operation = stack.pop()
             if operation.name == "aie.core":
                 programs.append([])
+                bodies.append(operation)
+                scalar.append(False)
             elif operation.name == "scf.for" and programs:
                 programs[-1].append(operation)
+            elif operation.name == "func.call" and programs:
+                scalar[-1] = scalar[-1] or any(
+                    not isinstance(v.type, ir.MemRefType) for v in operation.operands
+                )
             elif operation.name == "aiex.npu.rtp_write":
                 key = (
                     ir.FlatSymbolRefAttr(operation.attributes["buffer"]).value,
@@ -988,7 +1008,7 @@ class Derivation:
             )
         if len(programs) != len(cores):
             return
-        for core, loops in zip(cores, programs):
+        for core, loops, body, calls in zip(cores, programs, bodies, scalar):
             scopes: list[Scope] = []
             nested = [core]
             while nested:
@@ -1007,17 +1027,108 @@ class Derivation:
                 bounds = [self._word(v, written, words) for v in loop.operands[:3]]
                 if None not in bounds:
                     self.read[id(scope)] = len(range(*bounds))
+            if not calls or any(id(scope) not in self.read for scope in scopes):
+                continue
+            accesses: list[tuple[str, dict[str, tuple[int | None, ...]]]] = []
+            if self._called(body, written, words, {}, accesses, {}) is None or [
+                kind for kind, _ in accesses if kind != "call"
+            ] != [a.kind for a in self._events(core.body, self.read)]:
+                continue
+            # An access before a kernel's first call takes that call's: what
+            # it frees is what the call reads.
+            first: dict[str, tuple[int | None, ...]] = {}
+            for kind, latest in accesses:
+                if kind == "call":
+                    first = {**latest, **first}
+            self.called[id(core)] = [
+                {**first, **latest} for kind, latest in accesses if kind != "call"
+            ]
+
+    def _called(
+        self,
+        operation: ir.Operation,
+        written: Mapping[tuple[str, int], int | None],
+        words: Mapping[str, int],
+        bindings: dict[int, int],
+        accesses: list[tuple[str, dict[str, tuple[int | None, ...]]]],
+        latest: dict[str, tuple[int | None, ...]],
+    ) -> dict[str, tuple[int | None, ...]] | None:
+        """Note each objectFIFO access and kernel call ``operation`` makes, loops unrolled, with each kernel's operands at its latest call, by symbol.
+
+        Args:
+            operation: An op of a core's program.
+            written: The words the sequence writes to a buffer (``_word``).
+            words: The scratchpad parameters' words (``_word``).
+            bindings: Each enclosing loop's induction variable at this trip,
+                by its value's hash (an index value's ``==`` builds an op).
+            accesses: Where each access or call (``"call"``), its kind and
+                the calls up to it, is noted in program order.
+            latest: Each kernel's operands at its latest call so far, an
+                operand None where it is not read off the call's words.
+
+        Returns:
+            ``latest`` past ``operation``, or None where a loop's bounds or a
+            branch are not read.
+        """
+        name = operation.name
+        if name in ("aie.objectfifo.acquire", "aie.objectfifo.release"):
+            accesses.append((name.rsplit(".", 1)[1], latest))
+            return latest
+        if name == "func.call":
+            callee = ir.FlatSymbolRefAttr(operation.attributes["callee"]).value
+            latest = {
+                **latest,
+                callee: tuple(
+                    self._word(v, written, words, bindings) for v in operation.operands
+                ),
+            }
+            accesses.append(("call", latest))
+            return latest
+        if name == "scf.if":
+            return None
+        # Only what accesses a fifo, calls a kernel or nests either is walked.
+        inner = [
+            op.operation
+            for region in operation.regions
+            for block in region.blocks
+            for op in block.operations
+            if op.operation.name
+            in ("aie.objectfifo.acquire", "aie.objectfifo.release", "func.call")
+            or len(op.operation.regions)
+        ]
+        trips: Sequence[int | None] = [None]
+        if name == "scf.for":
+            bounds = [
+                self._word(v, written, words, bindings) for v in operation.operands[:3]
+            ]
+            if None in bounds:
+                return None
+            trips = range(*bounds)
+        for trip in trips:
+            if trip is not None:
+                bindings[hash(operation.regions[0].blocks[0].arguments[0])] = trip
+            for op in inner:
+                found = self._called(op, written, words, bindings, accesses, latest)
+                if found is None:
+                    return None
+                latest = found
+        return latest
 
     def _word(
         self,
         value: ir.Value,
         written: Mapping[tuple[str, int], int | None],
         words: Mapping[str, int],
+        bindings: Mapping[int, int] | None = None,
     ) -> int | None:
-        """Return ``value`` at this call as the program computes it, None where a word it reads is not known."""
+        """Return ``value`` at this call as the program computes it, None where a word it reads is not known.
+
+        ``bindings`` gives each enclosing loop's induction variable at its
+        trip, by its value's hash; any other block argument is not known.
+        """
         owner = value.owner
         if not isinstance(owner, ir.OpView):
-            return None  # a block argument: a loop's index
+            return (bindings or {}).get(hash(value))
         operation = owner.operation
         name = operation.name
         if name == "arith.constant":
@@ -1034,13 +1145,15 @@ class Derivation:
                 or buffer.operation.name != "aie.buffer"
             ):
                 return None
-            index = [self._word(v, written, words) for v in operation.operands[1:]]
+            index = [
+                self._word(v, written, words, bindings) for v in operation.operands[1:]
+            ]
             if len(index) != 1 or index[0] is None:
                 return None
             return written.get(
                 (ir.StringAttr(buffer.operation.attributes["sym_name"]).value, index[0])
             )
-        args = [self._word(v, written, words) for v in operation.operands]
+        args = [self._word(v, written, words, bindings) for v in operation.operands]
         if None in args:
             return None
         # An unsigned op reads a negative word as a large one: not modelled.
@@ -1516,10 +1629,11 @@ class Derivation:
         """
         programs: list[list[tuple[ObjectFifo, bool, bool, int]]] = []
         actor_kernels: list[tuple[ExternalFunction, ...]] = []
-        actor_scalars: list[tuple[tuple, ...]] = []
         # Per actor, for each access, the kernels one of which comes before it,
-        # and the actor whose core makes it, before steps on one core join.
+        # the scalars each takes there, and the actor whose core makes it,
+        # before steps on one core join.
         fires: list[list[tuple[int, ...]]] = []
+        given_at: list[list[dict[int, tuple]]] = []
         made_by: list[list[int]] = []
         repetition: dict[int, int] = {}
         # Per actor, the step whose core it is; None for a link.
@@ -1535,12 +1649,11 @@ class Derivation:
                 actor_of[id(core.owner)] = len(programs)
                 actor_step.append(i)
                 of_step.append(i)
-                actor_kernels.append(
-                    tuple(
-                        f for f in core.owner.fn_args if isinstance(f, ExternalFunction)
-                    )
+                kernels = tuple(
+                    f for f in core.owner.fn_args if isinstance(f, ExternalFunction)
                 )
-                actor_scalars.append((given,) * len(actor_kernels[-1]))
+                actor_kernels.append(kernels)
+                events = self._events(core.body, trips)
                 programs.append(
                     [
                         (
@@ -1549,21 +1662,53 @@ class Derivation:
                             a.kind == "acquire",
                             a.count,
                         )
-                        for a in self._events(core.body, trips)
+                        for a in events
                     ]
                 )
-                fires.append([tuple(range(len(actor_kernels[-1])))] * len(programs[-1]))
+                fires.append([tuple(range(len(kernels)))] * len(programs[-1]))
+                # Each kernel's scalars at an access: those its contract leaves
+                # unbound, from its latest call's words, else as its operator
+                # passes them.
+                unbound = []
+                for kernel in kernels:
+                    types = kernel.arg_types()
+                    bound = dict(kernel.contract.parameter_bindings)
+                    unbound.append(
+                        [
+                            n
+                            for n, r in enumerate(kernel.contract.roles)
+                            if r is Param
+                            and get_origin(types[n]) is not np.ndarray
+                            and n not in bound
+                        ]
+                    )
+                called = self.called.get(id(core))
+                if called is None or len(called) != len(events):
+                    called = [{}] * len(events)
+                at: list[dict[int, tuple]] = []
+                for latest in called:
+                    scalars = {}
+                    for index, (kernel, free) in enumerate(zip(kernels, unbound)):
+                        operands = latest.get(kernel.name, ())
+                        read = (
+                            tuple(operands[n] for n in free)
+                            if len(operands) == len(kernel.arg_types())
+                            else None
+                        )
+                        scalars[index] = given if read is None or None in read else read
+                    at.append(scalars)
+                given_at.append(at)
                 made_by.append([len(programs) - 1] * len(programs[-1]))
                 if k == 0:
                     outermost = [s for s in core.body if isinstance(s, Scope)]
                     repetition[i] = trips[id(outermost[0])] if outermost else 1
             for link in recorded.links:
                 actor_kernels.append(())
-                actor_scalars.append(())
                 actor_step.append(None)
                 of_step.append(i)
                 programs.append(self._link_events(link))
                 fires.append([()] * len(programs[-1]))
+                given_at.append([{}] * len(programs[-1]))
                 made_by.append([len(programs) - 1] * len(programs[-1]))
         writer: dict[ObjectFifo, int] = {}
         readers: dict[ObjectFifo, list[int]] = {}
@@ -1656,15 +1801,19 @@ class Derivation:
                 for ks in fires[a]
             ]
             made_by[first] = [m for a in ordered for m in made_by[a]]
+            given_at[first] = [
+                {k + at: scalars for k, scalars in given.items()}
+                for a, at in zip(ordered, offsets)
+                for given in given_at[a]
+            ]
             actor_kernels[first] = tuple(f for a in ordered for f in actor_kernels[a])
-            actor_scalars[first] = tuple(s for a in ordered for s in actor_scalars[a])
             for a in members:
                 if a != first:
                     programs[a] = []
                     fires[a] = []
+                    given_at[a] = []
                     made_by[a] = []
                     actor_kernels[a] = ()
-                    actor_scalars[a] = ()
         if lead:
             writer, readers = {}, {}
             for actor, program in enumerate(programs):
@@ -1917,12 +2066,13 @@ class Derivation:
                 if fifo.depth is not None:
                     fixed[e] = fifo.depth
         actor_kernels += [()] * (len(programs) - len(actor_kernels))
-        actor_scalars += [()] * (len(programs) - len(actor_scalars))
         fires += [[()] * len(p) for p in programs[len(fires) :]]
+        given_at += [[{}] * len(p) for p in programs[len(given_at) :]]
         made_by += [[a] * len(programs[a]) for a in range(len(made_by), len(programs))]
         events: list[list[Event]] = []
         work: list[list[int]] = []
         fired: list[list[tuple[int, ...]]] = []
+        priced: list[list[tuple[tuple, ...]]] = []
         for actor, program in enumerate(programs):
             expanded: list[Event] = []
             # By the core that makes them, the outputs it releases and the
@@ -1930,8 +2080,9 @@ class Derivation:
             outputs: dict[int, list[int]] = {}
             inputs: dict[int, list[int]] = {}
             follows: list[tuple[int, ...]] = []
-            for (fifo, producer, acquire, count), ks, maker in zip(
-                program, fires[actor], made_by[actor], strict=True
+            taking: list[tuple[tuple, ...]] = []
+            for (fifo, producer, acquire, count), ks, given, maker in zip(
+                program, fires[actor], given_at[actor], made_by[actor], strict=True
             ):
                 ends = (
                     writes.get(fifo, [])
@@ -1944,6 +2095,7 @@ class Derivation:
                     )
                 expanded += [Event(e, producer, acquire, count) for e in ends]
                 follows += [ks] * len(ends)
+                taking += [tuple(given[k] for k in ks)] * len(ends)
             events.append(expanded)
             work.append(
                 sorted(
@@ -1953,6 +2105,7 @@ class Derivation:
                 )
             )
             fired.append([follows[i] for i in work[-1]])
+            priced.append([taking[i] for i in work[-1]])
         flow = Flow(
             channels,
             events,
@@ -2006,7 +2159,7 @@ class Derivation:
             channels=edge_channels,
             fixed=fixed,
             kernels=actor_kernels,
-            scalars=actor_scalars,
+            scalars=priced,
             work=work,
             fired=fired,
             transfers={
