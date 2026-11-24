@@ -9,7 +9,7 @@ import pytest
 from aie import ir
 from aie.dialects.aie import get_target_model
 from aie.iron import ObjectFifo, Program, Runtime, Worker
-from aie.iron.device import NPU2Col1
+from aie.iron.device import NPU2Col1, NPU2Col2
 
 from iron.common.declare import Profile
 from iron.common.declare.composition import Entry, Member, Refinement, Region
@@ -296,3 +296,54 @@ def test_fifos_over_packets_into_a_memtile_share_its_channel():
     device = NPU2Col1()
     with ir.Context(), ir.Location.unknown():
         assert memtile_shortfall(ir.Module.parse(text), device) is None
+
+
+def test_a_fifo_in_two_time_links_takes_one_channel_at_each():
+    """Seven fifos a dispatch writes on one memtile and a merge reads on another take one output channel there and one input channel here: within one memtile's six."""
+    names = ", ".join(f"@m{k}" for k in range(7))
+    mids = "\n".join(
+        f"    aie.objectfifo @m{k}(%a, {{%b}}, 2 : i32) : "
+        f"!aie.objectfifo<memref<64xi32>>"
+        for k in range(7)
+    )
+    text = f"""module {{
+  aie.device(npu2_1col) {{
+    %shim = aie.logical_tile<ShimNOCTile>(?, ?)
+    %a = aie.logical_tile<MemTile>(?, ?)
+    %b = aie.logical_tile<MemTile>(?, ?)
+    aie.objectfifo @x(%shim, {{%a}}, 2 : i32) : !aie.objectfifo<memref<64xi32>>
+{mids}
+    aie.objectfifo @y(%b, {{%shim}}, 2 : i32) : !aie.objectfifo<memref<64xi32>>
+    aie.objectfifo.link [@x] -> [{names}]([] []) {{mode = #aie.link_mode<time>}}
+    aie.objectfifo.link [{names}] -> [@y]([] []) {{mode = #aie.link_mode<time>}}
+  }}
+}}"""
+    device = NPU2Col1()
+    with ir.Context(), ir.Location.unknown():
+        assert memtile_shortfall(ir.Module.parse(text), device) is None
+
+
+@pytest.mark.parametrize("pinned", [True, False])
+def test_packets_into_two_memtiles_share_a_channel_only_on_one(pinned):
+    """Fifos over packets into two memtiles take a channel on each where pinned to both, past two memtiles' twelve beside eleven plain reading ends; unplaced, they may share one, within it."""
+    at = [f"({c}, 1)" if pinned else "(?, ?)" for c in range(2)]
+    tiles = "\n".join(
+        [f"    %c{k} = aie.logical_tile<CoreTile>(?, ?)" for k in range(13)]
+        + [f"    %mem{c} = aie.logical_tile<MemTile>{at[c]}" for c in range(2)]
+    )
+    packet = "{transport = #aie.transport<dma, packet = #aie.packet_info<>>} "
+    fifos = "\n".join(
+        f"    aie.objectfifo @f{k}(%c{k}, {{%mem{k % 2}}}, 2 : i32) "
+        f"{packet if k < 2 else ''}: !aie.objectfifo<memref<64xi32>>"
+        for k in range(13)
+    )
+    text = f"""module {{
+  aie.device(npu2_2col) {{
+{tiles}
+{fifos}
+  }}
+}}"""
+    device = NPU2Col2()
+    with ir.Context(), ir.Location.unknown():
+        why = memtile_shortfall(ir.Module.parse(text), device)
+    assert (MEMTILE_PAST in (why or "")) is pinned
