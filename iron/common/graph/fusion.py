@@ -26,7 +26,7 @@ from ..declare.composition import (
 from ..declare.operand import Slicing
 from ..declare.profile import Profile
 from ..design import BuiltArray, OperatorDesign
-from ..image.step import Edge, EdgeKind, Fusion, FusionKind
+from ..image.step import Edge, EdgeKind, Fusion, FusionKind, dissolved
 from .record import Recording
 
 # How a producer's output can feed a consumer's input, by the pair's
@@ -220,6 +220,69 @@ def _stream_runs(recording: Recording) -> list[Fusion]:
             kind = FusionKind.STAGED if staged else FusionKind.STREAM
             fusion = Fusion(kind, tuple(window), tuple(edges))
             found.append(fusion)
+    return found
+
+
+def dissolves(
+    recording: Recording, match: Sequence[int], region: Region
+) -> dict[Edge, int]:
+    """Return each of ``region``'s edges, matched at ``match``, whose step at one end dissolves into its neighbour's DMA, and that step (``step.dissolved``).
+
+    Raises:
+        NotImplementedError: What the composer does not build of one: the
+            dissolved step on another edge, or its neighbour's operand on
+            another; the buffer between them read by any other step or held
+            by the host; or the step's other buffer one its neighbour also
+            reads or writes.
+    """
+    found = dissolved(
+        region.edges,
+        region.workers,
+        {i: recording.steps[s].op for i, s in enumerate(match)},
+    )
+    readers, _ = recording.users()
+    for e, j in found.items():
+        near, (neighbour, name) = (
+            (e.input, (e.producer, e.output))
+            if j == e.consumer
+            else (e.output, (e.consumer, e.input))
+        )
+        roots = {
+            b.name: ref.root
+            for b, ref in zip(
+                recording.steps[match[j]].op.buffers,
+                recording.steps[match[j]].refs(),
+            )
+        }
+        (far,) = [root for b, root in roots.items() if b != near]
+        between = roots[near]
+        others = {
+            ref.root
+            for b, ref in zip(
+                recording.steps[match[neighbour]].op.buffers,
+                recording.steps[match[neighbour]].refs(),
+            )
+            if b.name != name
+        }
+        if (
+            any(
+                d != e
+                and (
+                    j in (d.producer, d.consumer)
+                    or (neighbour, name)
+                    in ((d.producer, d.output), (d.consumer, d.input))
+                )
+                for d in region.edges
+            )
+            or between in recording.held
+            or set(readers.get(between, [])) != {match[e.consumer]}
+            or far in others
+        ):
+            raise NotImplementedError(
+                f"{e}: a step dissolved into its neighbour's DMA whose buffers "
+                f"another edge, step or the host also reads, or whose other "
+                f"buffer its neighbour also moves, is not built yet"
+            )
     return found
 
 
@@ -694,6 +757,7 @@ def composed(
                         f"reads {sorted(read)}: a carry across calls is a buffer "
                         f"the recording carries, read where it was written"
                     )
+            dissolves(recording, match, root)
             ordered = (
                 *memory_waits(recording, match, root.edges),
                 *((match[a], match[b]) for a, b in turns),

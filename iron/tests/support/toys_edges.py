@@ -1255,6 +1255,36 @@ def _through_memory_bounded_recording(
     return dataclasses.replace(recording, name="combo_through_memory_bounded")
 
 
+def copies_through_memory(lanes: tuple[int, int]) -> tuple[Recording, Region]:
+    """Return four Copies moving a buffer through a cache, a write ordered before a read, at ``lanes`` channels at either end.
+
+    The through-memory toy as data movers alone, its two edges through
+    memtiles: no step computes, so no hold in L1 has a core to hold on.
+    """
+    p_cols, c_cols = lanes
+    producer = Copy(input_buffer_size=_EDGE_SIZE, dtype=np.int32, num_channels=p_cols)
+    write = Copy(input_buffer_size=_EDGE_SIZE, dtype=np.int32)
+    read = Copy(input_buffer_size=_EDGE_SIZE, dtype=np.int32)
+    consumer = Copy(input_buffer_size=_EDGE_SIZE, dtype=np.int32, num_channels=c_cols)
+    steps = sequences.steps(
+        (producer, "src", "pre"),
+        (write, "pre", "cache"),
+        (read, "cache", "post"),
+        (consumer, "post", "out"),
+    )
+    recording = Recording.of_steps("copies_through_memory", steps, ["src"], ["out"])
+    edges, workers, phases = realize_helds(
+        (Edge(0, "y", 1, "x"), Edge(2, "y", 3, "x")), {0: "memtile", 1: "memtile"}
+    )
+    region = Region(
+        tuple(member(s.op) for s in recording.steps),
+        edges,
+        workers=workers,
+        phases=phases,
+    )
+    return recording, region
+
+
 def _feedback_combo(lanes, held, rate, bounded):
     """Return a carried accumulator (``acc = acc + x``) into a multiply; the distinguished edge is the accumulator's own self-loop."""
     p_cols, c_cols = lanes

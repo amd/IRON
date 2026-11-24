@@ -43,9 +43,9 @@ from ..design import BuiltArray, OperatorDesign, configuration
 from ..elementwise import Elementwise
 from ..image import compose
 from ..image.compose import Spliced, cascade_cores, splice
-from ..image.step import BufferRef, Edge, EdgeKind, HandOff, dissolved
+from ..image.step import BufferRef, Edge, EdgeKind, HandOff
 from .clock import kernel_cycles
-from .fusion import composed
+from .fusion import composed, dissolves
 from .record import Recording
 
 
@@ -616,17 +616,7 @@ class Derivation:
         # A step that passes through, held in L1 beside one that computes, is
         # that step's DMA: it has no actors, and its edge is the neighbour's
         # host stream.
-        self.dissolved = dissolved(
-            [e for e, _, _ in self.wired],
-            region.workers,
-            {i: recording.steps[s].op for i, s in enumerate(self.match)},
-        )
-        for e, j in self.dissolved.items():
-            if any(d != e and j in (d.producer, d.consumer) for d, _, _ in self.wired):
-                raise NotImplementedError(
-                    f"{e}: a step dissolved into its neighbour's DMA with another "
-                    f"edge of its own is not modelled yet"
-                )
+        self.dissolved = dissolves(recording, self.match, region)
         # A carry across calls is no splice within the call: its initial
         # objects model it.
         one_core = [

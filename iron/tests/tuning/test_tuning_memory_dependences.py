@@ -11,9 +11,12 @@ composition contract before any compile, build or device use; a test is ``@unbui
 
 from __future__ import annotations
 
+import numpy as np
 import pytest
 from aie import ir
 
+import iron
+from iron import Scratchpad
 from iron.common.declare import Profile
 from iron.common.declare.composition import (
     Configuration,
@@ -23,15 +26,23 @@ from iron.common.declare.composition import (
     Region,
 )
 from iron.common.graph.fusion import composed
+from iron.common.graph.record import Recording
 from iron.common.image.compose import Composition, places
 from iron.common.image.link import FullELF
 from iron.common.image.sequence import Image
+from iron.common.image.step import Edge as CompositionEdge
 from iron.common.image.step import HandOff
+from iron.operators.copy import Copy
+from iron.operators.silu import SiLU
+from iron.tests.support import sequences
 from iron.tests.support.tools import DEVICES
 from iron.tests.support.toys_edges import (
     combination_toy,
+    copies_through_memory,
     interleaved_kv_write,
     kv_write_then_read,
+    lane_counts,
+    member,
     realize_helds,
 )
 from iron.tests.support.tuning import unbuilt
@@ -224,6 +235,70 @@ def test_candidates_hold_the_cache_write_in_l1_beside_its_producer(device):
         if isinstance(edit, HoldEdge) and edit.index == 0 and edit.place is Hold.L1
     )
     assert fit(held.apply(start), calls, device).ok
+
+
+def _write_held_in_l1(recording: Recording) -> Profile:
+    profile = Profile()
+    profile.add_entry(
+        Entry(
+            Region(
+                tuple(member(step.op) for step in recording.steps),
+                (CompositionEdge(0, "y", 1, "x"),),
+            ).held(0, Hold.L1)
+        )
+    )
+    return profile
+
+
+def test_a_cache_write_bounded_beside_an_unbounded_producer_does_not_dissolve(device):
+    """A cache write of a call's first rows beside a SiLU writing every row is no move of the SiLU's: held in L1 it does not dissolve, and fit waits.
+
+    Dissolved, the SiLU's drain would write every row of the cache, past
+    the rows the write moves.
+    """
+    size = 1536
+
+    class _Rows(iron.Graph):
+        def body(self, src, *, n: Scratchpad[np.int32]):
+            pre = SiLU.step(src, size=size, num_aie_columns=1, tile_size=size)
+            return Copy.step(pre.reshape(size // 8, 8)[:n], input_buffer_size=size)
+
+    recording = _Rows().record(src=(size,))
+    profile = _write_held_in_l1(recording)
+    _, (fusion,) = composed(recording, profile)
+    assert fusion.dissolved([step.op for step in recording.steps]) == {}
+    with pytest.raises(NotImplementedError, match="not modelled yet"):
+        fit(profile, [Timed(recording)], device)
+
+
+@pytest.mark.parametrize("past", ["held", "aliased"])
+def test_a_cache_write_whose_buffers_another_reads_waits(past, device):
+    """A cache write held in L1 beside the SiLU writing it waits where its buffer is the host's too, or where the SiLU reads the cache it writes."""
+    silu = SiLU(size=1536, num_aie_columns=1, tile_size=1536)
+    write = Copy(input_buffer_size=1536)
+    # Held, the host reads the SiLU's output too; aliased, the SiLU reads the
+    # cache its write writes.
+    recording = Recording.of_steps(
+        f"cache_{past}",
+        sequences.steps(
+            (silu, "src" if past == "held" else "cache", "pre"),
+            (write, "pre", "cache"),
+        ),
+        ["src" if past == "held" else "cache"],
+        ["cache", "pre"] if past == "held" else ["cache"],
+    )
+    with pytest.raises(NotImplementedError, match="dissolved into its neighbour"):
+        fit(_write_held_in_l1(recording), [Timed(recording)], device)
+
+
+@pytest.mark.supported_devices("npu2")
+def test_copies_through_memory_through_memtiles_are_bit_identical(device):
+    """Four Copies moving a buffer through a cache, both edges through memtiles: bit-identical to the steps run apart."""
+    recording, region = copies_through_memory(lane_counts(HandOff.SPLIT, device.cols))
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    result = check(profile, Profile(), [Timed(recording)], device, Refinement.EXACT)
+    assert result.ok, result.why
 
 
 @pytest.mark.parametrize("shape", [HandOff.LAYOUT, HandOff.EQUAL], ids=str)

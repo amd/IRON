@@ -12,7 +12,7 @@ from typing import Any, ClassVar
 import numpy as np
 from aie.dialects.aie import DMAChannelDir, WireBundle
 from aie.dialects.aiex import shim_dims
-from aie.helpers.taplib import TensorAccessPattern
+from aie.helpers.taplib import Affine, TensorAccessPattern
 from aie.iron import (
     DmaEndpoint,
     ExternalFunction,
@@ -769,9 +769,18 @@ class Copy(Operator):
                     f"counts whole 16-byte units"
                 )
 
-    def passes_through(self) -> bool:
-        """Return whether ``src`` and ``dst`` each walk their whole buffer in order, alike, at no per-call offset or repeat."""
-        return (
+    def passes_through(self, neighbour: Operand) -> bool:
+        """Return whether this copy moves ``neighbour``'s elements unchanged.
+
+        ``src`` and ``dst`` each walk their whole buffer in order, alike, at
+        no per-call offset or repeat; and bounded per call, by one graph
+        value, as ``neighbour`` is: the rows of ``src``'s bounded axis the
+        elements ``neighbour``'s bound moves, or neither bounded.
+
+        Args:
+            neighbour: The operand of the step beside it that its edge joins.
+        """
+        if not (
             isinstance(self.src, TensorAccessPattern)
             and isinstance(self.dst, TensorAccessPattern)
             and self.src == TensorAccessPattern.full(self.src.tensor_dims)
@@ -781,6 +790,24 @@ class Copy(Operator):
             and not self.src_repeat
             and not self.in_offset.per_call
             and not self.out_offset.per_call
+        ):
+            return False
+        try:
+            bounded = neighbour.bounded
+        except ValueError:  # its own sequence moves it, by words no bound names
+            return False
+        if self.src_bound is None or bounded is None:
+            return self.src_bound is None and bounded is None
+        extent, axis, _ = bounded
+        ours = self.bound_values.get("src_valid")
+        theirs = neighbour.op.bound_values.get(extent.name)
+        return (
+            isinstance(ours, Affine)
+            and isinstance(theirs, Affine)
+            and ours.linear
+            and theirs.linear
+            and ours * prod(concrete(self.src.sizes, self.src)[self.src_bound + 1 :])
+            == theirs * prod(neighbour.shape[axis + 1 :])
         )
 
     def _row_shares(self) -> list[int]:
