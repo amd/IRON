@@ -26,11 +26,19 @@ from iron.operators.copy import Copy
 from iron.tests.support import sequences
 from iron.tests.support.tools import DEVICES
 from iron.tests.support.toys_edges import (
+    add_into_clamp,
     chain,
     fan_in_gate_up_mul,
     fan_out_norm_projections,
     fan_out_norm_qkv,
+    gemm_into_rowwise_add,
+    gemv_into_gelu,
+    layer_norm_into_gemv,
+    magnitude_into_log,
     member,
+    resample_beside_patch_positions,
+    resample_taps_at_once,
+    rms_norm_into_rowwise_mul,
     scan_with_state_output,
     shared_input_read_once,
     shared_input_read_once_joined,
@@ -70,6 +78,15 @@ WINDOWS = {
     "shared_input_read_once": shared_input_read_once,
     "shared_input_read_once_joined": shared_input_read_once_joined,
     "shared_input_read_once_restaged": shared_input_read_once_restaged,
+    # One toy for each base operator that appeared in no composition toy.
+    "add_into_clamp": add_into_clamp,
+    "gemv_into_gelu": gemv_into_gelu,
+    "magnitude_into_log": magnitude_into_log,
+    "layer_norm_into_gemv": layer_norm_into_gemv,
+    "rms_norm_into_rowwise_mul": rms_norm_into_rowwise_mul,
+    "gemm_into_rowwise_add": gemm_into_rowwise_add,
+    "resample_taps_at_once": resample_taps_at_once,
+    "resample_beside_patch_positions": resample_beside_patch_positions,
     "several_outputs": scan_with_state_output,
     "outside_reader_and_final_output": _outside_reader_window,
 }
