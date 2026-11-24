@@ -9,6 +9,7 @@ import dataclasses
 
 import pytest
 
+import iron
 from iron.common.declare.composition import (
     Edge,
     Entry,
@@ -21,16 +22,22 @@ from iron.common.declare.composition import (
     Schedule,
 )
 from iron.common.declare.profile import Profile
-from iron.operators import GEMV, ElementwiseAdd
+from iron.common.elementwise import FinishStep
+from iron.common.graph.record import HostStep, Recording
+from iron.common.image.link import FullELF
+from iron.common.image.sequence import Image
+from iron.operators import GEMV, ElementwiseAdd, ReLU, SiLU, Tanh
+from iron.tests.support import sequences, toys_dataflow, toys_settings
 from iron.tests.support import toys_composition as toys
-from iron.tests.support import toys_dataflow
 from iron.tests.support.llama_model import small
 from iron.tests.support.toys_edges import member
 from iron.tests.support.tuning import unbuilt
 from iron.tune.autotune import Timed
 from iron.tune.search import (
+    AddEntry,
     HoldEdge,
     PlanRegion,
+    ScheduleVersion,
     candidates,
     check,
     fit,
@@ -516,3 +523,203 @@ def test_a_cyclic_contraction_is_refused(device):
     verdict = fit(profile, [Timed(recording)], device)
     assert not verdict.ok and verdict.stage == "analysis"
     assert "cyclic" in (verdict.why or "")
+
+
+class StagedAfterARead(iron.Graph):
+    """A SiLU of ``staged``, read by a Tanh; the host then stages the input into ``staged``, and a ReLU reads the SiLU's output."""
+
+    def __init__(self):
+        self.staged = iron.state((M,))
+
+    def body(self, x):
+        s = SiLU.step(self.staged, tile_size=32)
+        t = Tanh.step(s, tile_size=32)
+        iron.on_host(self.stage, x, writes=(self.staged,))
+        return t, ReLU.step(s, tile_size=32)
+
+    def stage(self, x, staged):
+        staged[:] = x
+
+
+def test_a_step_run_again_keeps_a_host_step_after_its_reader(device):
+    """The host copies the ReLU's output after it: the SiLU run again before the Tanh and the ReLU, the host step still runs after the ReLU."""
+    recording = toys.SharedReadThenHost().record(x=(M,))
+    again = recording.recomputed([0])
+    assert [type(s.op) for s in again.steps] == [SiLU, Tanh, SiLU, ReLU]
+    assert [h.at for h in again.host] == [4]
+
+
+@pytest.mark.supported_devices("npu1", "npu2")
+def test_a_step_run_again_before_a_host_step_is_bit_identical(device):
+    """The SiLU run again for each reader, the host then copying the ReLU's output into a state: bit-identical, that state too."""
+    recording = toys.SharedReadThenHost().record(x=(M,))
+    profile = Profile()
+    profile.add_schedule(Schedule(version=recording.version, recompute=(0,)))
+    result = check(profile, Profile(), [Timed(recording)], device, Refinement.EXACT)
+    assert result.ok, result.why
+
+
+def test_a_step_reading_what_a_later_host_step_writes_is_not_run_again(device):
+    """The host writes the SiLU's input between its readers: neither run again nor proposed.
+
+    Run again before the ReLU, the SiLU would read what the host wrote.
+    """
+    recording = StagedAfterARead().record(x=(M,))
+    with pytest.raises(ValueError, match="a host step after it writes"):
+        recording.recomputed([0])
+    edits = []
+    with pytest.raises(NotImplementedError, match="does not generate yet"):
+        edits.extend(candidates([Timed(recording)], Profile(), device))
+    assert not any(
+        isinstance(e, ScheduleVersion) and e.field == "recompute" for e in edits
+    )
+
+
+def test_a_schedule_running_a_part_past_a_host_step_is_refused(device):
+    """The second GEMV -> SiLU window scheduled first, a host step between the windows: refused and not proposed.
+
+    No step moves past a host step. With the host step after both windows,
+    the order keeps it there.
+    """
+    recording = toys.independent_regions_recording("past_host")
+    gemv, silu = (step.op for step in recording.steps[:2])
+    window = Entry(Region((member(gemv), member(silu)), (Edge(0, "C", 1, "x"),)))
+    start = Profile()
+    start.add_entry(window)
+    ordered = start.copy()
+    ordered.add_schedule(Schedule(version=recording.version, order=((2, 0),)))
+    after = dataclasses.replace(recording, host=[HostStep(4, print, (), ())])
+    assert [h.at for h in after.ordered(ordered).host] == [4]
+    between = dataclasses.replace(recording, host=[HostStep(2, print, (), ())])
+    with pytest.raises(ValueError, match="past a host step"):
+        between.ordered(ordered)
+    edits = []
+    with pytest.raises(NotImplementedError, match="does not generate yet"):
+        edits.extend(candidates([Timed(between)], start, device))
+    assert not any(isinstance(e, ScheduleVersion) and e.field == "order" for e in edits)
+
+
+def _flat_halves(recording) -> Entry:
+    """Return ``RowsThenHost``'s multiply split in halves of the 512 elements it walks."""
+    mul = member(recording.steps[0].op)
+    return Entry(
+        Region(
+            tuple(
+                dataclasses.replace(mul, part=("size", lo, lo + 256)) for lo in (0, 256)
+            )
+        )
+    )
+
+
+def test_fission_takes_its_share_as_its_operator_walks_it(device):
+    """A multiply handed ``(2, 256)`` walks 512 elements flat: each half takes 256 of them (512 bytes).
+
+    Whatever rows the graph handed it in; the host step after it runs after
+    both halves.
+    """
+    recording = toys.RowsThenHost().record(a=(2, 256), b=(2, 256))
+    profile = Profile()
+    profile.add_entry(_flat_halves(recording))
+    split = recording.fissioned(profile)
+    assert [str(s.slots[0].ref()) for s in split.steps] == ["a[0:512]", "a[512:1024]"]
+    assert [h.at for h in split.host] == [2]
+
+
+@pytest.mark.supported_devices("npu1", "npu2")
+def test_fission_of_a_flat_step_handed_rows_is_bit_identical(device):
+    """The multiply's halves, the host then copying its output into a state: bit-identical, that state too."""
+    recording = toys.RowsThenHost().record(a=(2, 256), b=(2, 256))
+    profile = Profile()
+    profile.add_entry(_flat_halves(recording))
+    result = check(profile, Profile(), [Timed(recording)], device, Refinement.EXACT)
+    assert result.ok, result.why
+
+
+def test_a_part_naming_fewer_bytes_than_its_operator_declares_is_refused(device):
+    """A half of the multiply named with a quarter of ``a``: parts of one buffer are independent only by their bytes, so the image refuses it."""
+    recording = toys.RowsThenHost().record(a=(2, 256), b=(2, 256))
+    profile = Profile()
+    profile.add_entry(_flat_halves(recording))
+    split = recording.fissioned(profile)
+    first = split.steps[0]
+    narrow = first.slots[0][0:128]
+    broken = dataclasses.replace(
+        first, slots=[narrow, *first.slots[1:]], inputs=[narrow, *first.inputs[1:]]
+    )
+    split = dataclasses.replace(split, steps=[broken, *split.steps[1:]])
+    with pytest.raises(ValueError, match="256 bytes; it declares 512"):
+        Image(split, FullELF()).prepare()
+
+
+def _fissions(recording, device) -> list[Entry]:
+    """Return the entries ``candidates`` proposes from an empty profile whose members name a share."""
+    edits = []
+    with pytest.raises(NotImplementedError, match="does not generate yet"):
+        edits.extend(candidates([Timed(recording)], Profile(), device))
+    return [
+        e.entry
+        for e in edits
+        if isinstance(e, AddEntry)
+        and any(isinstance(p, Member) and p.part for p in e.entry.root.parts)
+    ]
+
+
+def _halves(op, dimension: str, extent: int) -> Profile:
+    """Return a profile splitting ``op`` in halves of ``dimension``."""
+    profile = Profile()
+    profile.add_entry(
+        Entry(
+            Region(
+                tuple(
+                    dataclasses.replace(
+                        member(op), part=(dimension, lo, lo + extent // 2)
+                    )
+                    for lo in (0, extent // 2)
+                )
+            )
+        )
+    )
+    return profile
+
+
+def test_fission_refuses_a_sum_of_finished_parts(device):
+    """A GEMV finishing its output with a SiLU: a sum of its halves of ``K``, each finished, is not it finished. Its rows still split."""
+    gemv = GEMV(
+        M=M,
+        K=M,
+        tile_size_input=4,
+        tile_size_output=32,
+        finish=(FinishStep.of(SiLU(size=M, tile_size=32), 0),),
+    )
+    recording = Recording.of_steps(
+        "finished", sequences.steps((gemv, "A", "B", "C")), ["A", "B"], ["C"]
+    )
+    with pytest.raises(ValueError, match="each finished"):
+        recording.fissioned(_halves(gemv, "K", M))
+    assert [
+        [p.part[0] for p in e.root.parts] for e in _fissions(recording, device)
+    ] == [["M", "M"]]
+
+
+def test_fission_refuses_an_output_no_part_takes_a_share_of(device):
+    """A scan's ``y`` leads with its rows, its ``final`` state does not: each half would write all of ``final``, so its rows neither split nor are proposed."""
+    recording = toys.multi_output_recording("scan_rows", rows=2)
+    scan = recording.steps[0].op
+    with pytest.raises(ValueError, match="takes no share of rows"):
+        recording.fissioned(_halves(scan, "rows", 2))
+    assert not any(
+        p.cls is type(scan) for e in _fissions(recording, device) for p in e.root.parts
+    )
+
+
+def test_fission_refuses_a_coded_operand(device):
+    """A ``Decode``'s coded ``A`` holds its rows as bytes, not its elements: its rows neither split nor are proposed."""
+    decode, gemv = toys_settings.coded_consumer(M, M, rows=2)
+    recording = toys_settings.coded_consumer_recording("coded_rows", decode, gemv)
+    with pytest.raises(NotImplementedError, match="coded rows are bytes"):
+        recording.fissioned(_halves(decode, "M", M))
+    assert not any(
+        p.cls is type(decode)
+        for e in _fissions(recording, device)
+        for p in e.root.parts
+    )

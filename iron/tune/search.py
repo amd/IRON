@@ -1100,9 +1100,10 @@ def candidates(
                 proposed.append(entry)
                 yield AddEntry(entry, touches)
         # Fission (#18): each shape's step split in halves run at once, along
-        # a dimension every buffer it sizes leads with past its batches (its
-        # rows), exact, or along one no output takes, a contraction's sum,
-        # held no worse.
+        # a dimension every buffer it sizes leads with past its batches, every
+        # output among them (its rows), exact, or along one no output takes in
+        # a contraction finishing nothing (a sum), held no worse; no coded
+        # operand split.
         for s, step in enumerate(steps):
             op = step.op
             if step.part is not None or step.gather is not None:
@@ -1122,15 +1123,19 @@ def candidates(
                 # A buffer's rows lead it past its batches.
                 lead = {b.name: b.batch_axes for b in op.buffers}
                 outputs = [b.name for b in op.buffers if b.drains]
-                rows = all(a is None or a == lead[n] for n, a in axes.items()) and any(
+                # Every output led by it (each part writes its own share), or
+                # none sized by it in a contraction finishing nothing (a sum).
+                rows = all(a is None or a == lead[n] for n, a in axes.items()) and all(
                     axes[b] == lead[b] for b in outputs
                 )
                 summed = (
                     "output_dtype" in op.declaration.params
+                    and not ("finish" in op.declaration.params and vars(op)["finish"])
                     and any(a is not None for a in axes.values())
                     and all(axes[b] is None for b in outputs)
                 )
-                if not rows and not summed:
+                coded = any(b.coded and axes[b.name] is not None for b in op.buffers)
+                if not rows and not summed or coded:
                     continue
                 half = value // 2
                 entry = Entry(
@@ -1168,7 +1173,10 @@ def candidates(
                 (name, _), member = named[0], members[s]
                 lone = Region((member,), inflows=(Inflow(root, 0, name),))
                 with set_current_device(device):
-                    op = steps[s].op._with_tunables(**lone.step_tunables()[0])
+                    try:
+                        op = steps[s].op._with_tunables(**lone.step_tunables()[0])
+                    except ValueError:  # its operator refuses the flag here
+                        continue
                     (b,) = [
                         b
                         for b in OperatorDesign(op.resolved(device)).op.buffers
@@ -1427,9 +1435,9 @@ def candidates(
                 )
     # ---------------------------------------------------------- region shape
     # A schedule's recomputed steps and its order (#18): each step that reads
-    # only what no step writes, read whole by a later step, run again where it
-    # is read; and each two parts of different entries no path joins, the
-    # later run first.
+    # only what no step writes (nor a host step after it), read whole by a
+    # later step, run again where it is read; and each two parts of different
+    # entries no path joins nor a host step parts, the later run first.
     for timed in calls:
         recording = timed.recording
         version = recording.version
@@ -1445,6 +1453,11 @@ def candidates(
                 or not later
                 or set(writes) & recording.held
                 or any(set(writers.get(root, [])) - {-1} for root in reads)
+                or any(
+                    h.at > s and w.ref().root in reads
+                    for h in recording.host
+                    for w in h.writes
+                )
                 or any(h.ref().nbytes is not None for h in step.outputs)
                 or any(
                     h.ref().root in writes and h.ref().nbytes is not None
@@ -1472,6 +1485,7 @@ def candidates(
                 if (
                     k == n
                     or min(first) >= min(second)
+                    or recording.crosses_host(min(first), max(second))
                     or any(set(second) & reach[i] for i in first)
                     or any(set(first) & reach[j] for j in second)
                 ):

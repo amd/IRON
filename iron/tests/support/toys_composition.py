@@ -707,11 +707,45 @@ def shared_read_recording(name: str, M: int = 64) -> Recording:
     return Recording.of_steps(name, steps, ["x"], ["t", "r"])
 
 
+class SharedReadThenHost(iron.Graph):
+    """``shared_read_recording``'s steps, then the host copying the ReLU's output into ``copied``: a host step after a step a schedule runs again."""
+
+    def __init__(self, M: int = 64):
+        self.copied = iron.state((M,))
+
+    def body(self, x):
+        s = SiLU.step(x, tile_size=32)
+        t = Tanh.step(s, tile_size=32)
+        r = ReLU.step(s, tile_size=32)
+        iron.on_host(self.copy, r, writes=(self.copied,))
+        return t, r
+
+    def copy(self, r, copied):
+        copied[:] = r
+
+
+class RowsThenHost(iron.Graph):
+    """A multiply handed ``(2, 256)``, then the host copying its output into ``copied``.
+
+    Fission splits it along ``size``, which it walks flat; the host step
+    runs after it.
+    """
+
+    def __init__(self):
+        self.copied = iron.state((2, 256))
+
+    def body(self, a, b):
+        y = ElementwiseMul.step(a, b, tile_size=128, num_aie_columns=1)
+        iron.on_host(self.copy, y, writes=(self.copied,))
+        return y
+
+    def copy(self, y, copied):
+        copied[:] = y
+
+
 def batched_gemv_recording(name: str, M: int = 64, batches: int = 2) -> Recording:
     """Return a GEMV over ``batches`` matrices into a SiLU: its rows split in halves are no contiguous run of A or C, each batch's half apart."""
-    gemv = GEMV(
-        M=M, K=M, num_batches=batches, tile_size_input=4, tile_size_output=32
-    )
+    gemv = GEMV(M=M, K=M, num_batches=batches, tile_size_input=4, tile_size_output=32)
     silu = SiLU(size=batches * M, tile_size=32)
     steps = sequences.steps((gemv, "A", "B", "C"), (silu, "C", "y"))
     return Recording.of_steps(name, steps, ["A", "B"], ["y"])

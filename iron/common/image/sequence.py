@@ -282,6 +282,13 @@ class Image:
                 )
             for ref, b in zip(s.buffers, s.op.buffers):
                 if ref.nbytes is not None:
+                    # A part's bytes are its operator's buffer's, no fewer:
+                    # parts of one buffer are independent only by their runs.
+                    if ref.nbytes != b.nbytes:
+                        raise ValueError(
+                            f"{s.op!r} names {ref} as its {b.name}, {ref.nbytes} "
+                            f"bytes; it declares {b.nbytes}"
+                        )
                     parts.append(ref)
                     continue
                 seen = declared.setdefault(ref.root, b)

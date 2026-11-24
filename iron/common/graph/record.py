@@ -1316,13 +1316,15 @@ class Recording:
         Each copy writes buffers of its own (``AGAIN_SUFFIX``), which its
         reader then reads; the step itself runs only where a buffer it writes
         is held (an output, a state) or a host step reads it. A step run
-        again reads only what no step of the call writes, so each copy
-        computes what it did.
+        again reads only what no step of the call writes, nor a host step
+        after it, so each copy computes what it did. A host step keeps its
+        place among the steps: before the copies run for the step it ran
+        before.
 
         Raises:
             ValueError: A step of ``again`` is not one of its steps, reads a
-                buffer a step of the call writes, writes one in part, or is
-                read in part.
+                buffer a step of the call or a host step after it writes,
+                writes one in part, or is read in part.
         """
         readers, writers = self.users()
         held = self.held
@@ -1336,12 +1338,14 @@ class Recording:
                 )
             step = self.steps[s]
             reads, writes = step.roots()
-            written = [r for r in reads if set(writers.get(r, [])) - {-1}]
+            # A host step before it wrote what it read before each copy too.
+            after = {w.ref().root for h in self.host if h.at > s for w in h.writes}
+            written = [r for r in reads if set(writers.get(r, [])) - {-1} or r in after]
             if written:
                 raise ValueError(
                     f"{self.name}: step {s} ({type(step.op).__name__}) reads "
-                    f"{written[0]}, which a step of the call writes, so run "
-                    f"again it may compute something else"
+                    f"{written[0]}, which a step of the call or a host step after "
+                    f"it writes, so run again it may compute something else"
                 )
             if any(h.ref().nbytes is not None for h in step.outputs):
                 raise ValueError(
@@ -1412,13 +1416,16 @@ class Recording:
                 -1 in readers.get(root, []) for root in writes
             ):
                 dropped.add(s)
+        groups = [
+            [*copies.get(r, ()), *(() if r in dropped else (step,))]
+            for r, step in enumerate(steps)
+        ]
+        # Where each step's group starts: a host step stays before its own.
+        start = list(itertools.accumulate((len(g) for g in groups), initial=0))
         return dataclasses.replace(
             self,
-            steps=[
-                t
-                for r, step in enumerate(steps)
-                for t in (*copies.get(r, ()), *(() if r in dropped else (step,)))
-            ],
+            steps=[t for group in groups for t in group],
+            host=[dataclasses.replace(h, at=start[h.at]) for h in self.host],
         )
 
     def fissioned(self, profile: Profile) -> Recording:
@@ -1439,18 +1446,23 @@ class Recording:
         ``Convert`` rounding a float32 sum once into the output. A part
         names the step it is a part of and its share (``Step.whole``,
         ``Step.part``), which a member naming that part matches. A buffer
-        the parts name only in part is pinned at its whole size. A step
+        the parts name only in part is pinned at its whole size. A host step
+        keeps its place among the steps: before the steps the step it ran
+        before is split into. A step
         bounded per call keeps its bounds in each part, one bounding the
         split dimension clamped to the part's share (``Affine.clamp``), and
         a sum of its bounded output adds the valid rows alone.
 
         Raises:
             ValueError: A run's parts do not reach its dimension's extent,
-                its operator has no such dimension, or a part makes no
-                operator.
+                its operator has no such dimension, a part makes no operator
+                or takes another share of a buffer than its operator declares,
+                one output takes a share of the dimension and another none, or
+                a sum's step finishes its output.
             NotImplementedError: A split step gathers, a bounded output it
-                sums is bounded past its leading axis, or a part's share of a
-                bound is one count whatever the call.
+                sums is bounded past its leading axis, a part's share of a
+                bound is one count whatever the call, it splits a coded
+                operand, or a bounded view in another shape than its own.
         """
         split: dict[int, list[Member]] = {}
         for entry in profile.entries():
@@ -1469,7 +1481,10 @@ class Recording:
         bindings: list[Binding] = []
         # A buffer the parts name only in part is sized whole.
         pinned = dict(self.pinned)
+        # Where each step's steps start: a host step stays before its own.
+        start: list[int] = []
         for s, step in enumerate(self.steps):
+            start.append(len(steps))
             if s not in split:
                 steps.append(step)
                 continue
@@ -1497,11 +1512,33 @@ class Recording:
                     f"fission is not built yet"
                 )
             bound = [b for b in self.bindings if b.op is op]
-            summed = not any(
-                axis_of(b.dims, dimension, op) is not None
+            outputs = [b for b in op.buffers if b.drains]
+            unsized = [
+                b.name for b in outputs if axis_of(b.dims, dimension, op) is None
+            ]
+            if unsized and len(unsized) < len(outputs):
+                raise ValueError(
+                    f"{self.name}: step {s} ({name})'s {unsized[0]} takes no share of "
+                    f"{dimension}, which its other outputs do: each part would write "
+                    f"all of it"
+                )
+            summed = bool(unsized)
+            if summed and "finish" in op.declaration.params and vars(op)["finish"]:
+                raise ValueError(
+                    f"{self.name}: step {s} ({name}) finishes each output it writes; "
+                    f"a sum of its parts, each finished, is not it finished"
+                )
+            coded = [
+                b.name
                 for b in op.buffers
-                if b.drains
-            )
+                if b.coded and axis_of(b.dims, dimension, op) is not None
+            ]
+            if coded:
+                raise NotImplementedError(
+                    f"{self.name}: splitting step {s} ({name})'s coded {coded[0]} "
+                    f"along {dimension} by fission is not built yet: its coded "
+                    f"rows are bytes, not its elements"
+                )
             partial = (
                 {"output_dtype": np.float32}
                 if summed and "output_dtype" in op.declaration.params
@@ -1554,17 +1591,31 @@ class Recording:
                     if axis is None:
                         slots.append(h)
                         continue
+                    # Its share as the operator walks it: in the buffer's own
+                    # shape, whatever shape the graph handed it in.
+                    whole = dataclasses.replace(h, valid={})
+                    if h.shape != tuple(b.shape):
+                        if h.valid:
+                            raise NotImplementedError(
+                                f"{self.name}: splitting step {s} ({name})'s "
+                                f"{b.name}, bounded per call in a shape other than "
+                                f"its own, by fission is not built yet"
+                            )
+                        whole = whole.reshape(*b.shape)
                     # Bounded on the split axis, the part's share of the bound.
                     valid = {
                         a: (n - lo).clamp(0, hi - lo) if a == axis else n
                         for a, n in h.valid.items()
                     }
                     view = dataclasses.replace(
-                        dataclasses.replace(h, valid={})[
-                            (slice(None),) * axis + (slice(lo, hi),)
-                        ],
-                        valid=valid,
+                        whole[(slice(None),) * axis + (slice(lo, hi),)], valid=valid
                     )
+                    if view.elements != made.elements:
+                        raise ValueError(
+                            f"{self.name}: step {s}'s part {dimension}[{lo}:{hi}] "
+                            f"takes {view.elements} elements of {b.name}; its "
+                            f"{type(part).__name__} declares {made.elements}"
+                        )
                     if isinstance(view.layout, Dense):
                         pinned.setdefault(view.name, view.buffer.nbytes)
                         slots.append(view)
@@ -1663,12 +1714,14 @@ class Recording:
                         binding = _binding(adder, "valid", count)
                         adder.use_value("valid", binding.expression)
                         bindings.append(binding)
+        start.append(len(steps))
         running = {id(step.op) for step in steps}
         return dataclasses.replace(
             self,
             steps=steps,
             pinned=pinned,
             bindings=[b for b in self.bindings if id(b.op) in running] + bindings,
+            host=[dataclasses.replace(h, at=start[h.at]) for h in self.host],
         )
 
     def parts(self, profile: Profile) -> list[tuple[tuple[int, ...], tuple[int, ...]]]:
@@ -1850,34 +1903,65 @@ class Recording:
             members[steps[0]] = phased.get(steps, steps)
             for s in steps[1:]:
                 del members[s]
-        after: dict[int, set[int]] = {n: set() for n in members}
-        needs = {n: 0 for n in members}
         ordering = [(i, j) for a, b in before for i in parts[a] for j in parts[b]]
-        for i, j in [*self.dependences(), *ordering]:
-            a, b = node[i], node[j]
-            if a != b and b not in after[a]:
-                after[a].add(b)
-                needs[b] += 1
-        ready = [n for n, k in needs.items() if k == 0]
-        heapq.heapify(ready)
-        order: list[int] = []
-        while ready:
-            n = heapq.heappop(ready)
-            order += members[n]
-            for m in after[n]:
-                needs[m] -= 1
-                if needs[m] == 0:
-                    heapq.heappush(ready, m)
-        if len(order) < len(self.steps):
-            stuck = [members[n] for n, k in needs.items() if k and len(members[n]) > 1]
-            raise ValueError(
-                f"{self.name}: the regions over steps {stuck[0]} and "
-                f"{stuck[-1]} each depend on the other: their contraction is "
-                f"cyclic, so no order runs each one's steps together"
+        contraction = [(node[i], node[j]) for i, j in [*self.dependences(), *ordering]]
+        # A host step is a node every step before it runs before and every
+        # step after it after: no step moves past one.
+        barrier = {len(self.steps) + k: h.at for k, h in enumerate(self.host)}
+        crossing = [
+            (node[i], n) if i < at else (n, node[i])
+            for n, at in barrier.items()
+            for i in range(len(self.steps))
+        ]
+        # Kahn's order, first over the steps alone (a cyclic contraction),
+        # then with the host steps among them.
+        passes = [(contraction, members)]
+        if barrier:
+            passes.append(
+                (contraction + crossing, {**members, **dict.fromkeys(barrier, ())})
             )
+        for edges, nodes in passes:
+            after: dict[int, set[int]] = {n: set() for n in nodes}
+            needs = dict.fromkeys(nodes, 0)
+            for a, b in edges:
+                if a != b and b not in after[a]:
+                    after[a].add(b)
+                    needs[b] += 1
+            ready = [n for n, k in needs.items() if k == 0]
+            heapq.heapify(ready)
+            order: list[int] = []
+            host_at: dict[int, int] = {}
+            while ready:
+                n = heapq.heappop(ready)
+                if n in barrier:
+                    host_at[n] = len(order)
+                order += nodes[n]
+                for m in after[n]:
+                    needs[m] -= 1
+                    if needs[m] == 0:
+                        heapq.heappush(ready, m)
+            if len(order) < len(self.steps) and edges is contraction:
+                stuck = [nodes[n] for n, k in needs.items() if k and len(nodes[n]) > 1]
+                raise ValueError(
+                    f"{self.name}: the regions over steps {stuck[0]} and "
+                    f"{stuck[-1]} each depend on the other: their contraction is "
+                    f"cyclic, so no order runs each one's steps together"
+                )
+            if len(order) < len(self.steps):
+                raise ValueError(
+                    f"{self.name}: its schedule runs a part past a host step, "
+                    f"which no step moves past"
+                )
         if order == list(range(len(self.steps))):
             return self
-        return dataclasses.replace(self, steps=[self.steps[s] for s in order])
+        return dataclasses.replace(
+            self,
+            steps=[self.steps[s] for s in order],
+            host=[
+                dataclasses.replace(h, at=host_at[len(self.steps) + k])
+                for k, h in enumerate(self.host)
+            ],
+        )
 
     def spanned(self, entry: Entry) -> tuple[Region, tuple[int, ...]] | None:
         """Return the region one command of this repeated version runs for ``entry``, and its steps, where ``entry`` carries a value across calls.
