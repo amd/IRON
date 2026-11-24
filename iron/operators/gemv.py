@@ -594,6 +594,10 @@ class GEMV(Finishing):
         ]
         return Built(workers, rtps)
 
+    def resident_settings(self, operand: str) -> dict[str, Any]:
+        """``feed_b`` for ``A``: B's own stream, not its head tile on A's lanes."""
+        return {"feed_b": True} if operand == "A" else {}
+
     def sequence(self, rt):
         """Sequence per batch and lane: B's head tile (``feed_b``: one fill to B's own stream instead), then A's rows.
 

@@ -226,6 +226,7 @@ class BuiltArray:
             else:
                 value.param = dispatch[value.symbol]
         view = op.layout()
+        resident = {name: (symbol, counts) for name, symbol, counts in op.resident}
         # feed() reads host shapes, which the layout view does not carry.
         operands = {b.name: b for b in op.buffers}
         for name, source in fed.items():
@@ -240,6 +241,7 @@ class BuiltArray:
             built.splices = mine.name in splices
             mine.drain_join = built.drain_join = (joined_drains or {}).get(mine.name, 1)
             mine.delivers = built.delivers = (delivers or {}).get(mine.name)
+            mine.resident = built.resident = resident.get(mine.name)
         self.built = view.build()
         for mine, built in zip(op.buffers, view.buffers):
             chosen = built.chosen_depth

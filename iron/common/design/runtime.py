@@ -33,7 +33,13 @@ from aie.iron import (
 from aie.iron.runtime.dmatask import emit_shim_transfer
 
 from ..declare import Built, Operator, Value
-from ..declare.operand import Operand, active_runtime, concrete, sized_transfers
+from ..declare.operand import (
+    Operand,
+    active_runtime,
+    concrete,
+    lane_streams,
+    sized_transfers,
+)
 
 
 def laid_out(
@@ -439,6 +445,25 @@ class OperatorRuntime(Runtime):
                     f"out otherwise, repeated per call or placed per call from other "
                     f"than its start, is not built yet"
                 )
+        streams = lane_streams.get()
+        if streams is not None and operand.name in streams:
+            streams[operand.name].append(
+                (
+                    lane,
+                    buffer.name,
+                    tap,
+                    (offset_parameter, length_parameter, repeat_parameter)
+                    != (None,) * 3,
+                )
+            )
+        if operand.resident is not None:
+            if buffer is not operand:
+                raise NotImplementedError(
+                    f"{type(self.op).__name__}.{operand.name}: its lanes also "
+                    f"carry {buffer.name}, which keeping {operand.name} on chip "
+                    f"would freeze"
+                )
+            return None  # a memtile sends it (``Operand.resident``)
         # A sequence naming its own lanes, not the host lanes a drain join
         # folds them into (``Operand.transfers``), names one past them.
         if operand.drain_join > 1 and lane >= len(operand.handles):

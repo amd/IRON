@@ -5,9 +5,13 @@
 
 from __future__ import annotations
 
+import re
+
+import aie.utils as aie_utils
 import pytest
 from aie.dialects.aie import get_target_model
 
+import iron
 from iron.common.declare.composition import (
     Configuration,
     Entry,
@@ -21,8 +25,13 @@ from iron.common.declare.composition import (
     Edge as CompositionEdge,
 )
 from iron.common.declare.profile import Profile
+from iron.common.graph.compiled import apply_profile
 from iron.common.graph.record import Recording
+from iron.common.image.compose import Composition
+from iron.common.image.link import FullELF
+from iron.common.image.sequence import Image
 from iron.common.image.step import EdgeKind, HandOff
+from iron.operators.gemv import GEMV
 from iron.operators.relu import ReLU
 from iron.operators.sigmoid import Sigmoid
 from iron.operators.tanh import Tanh
@@ -31,9 +40,17 @@ from iron.tests.support.fusable import gemv_silu_mul, gemv_silu_mul_recording
 from iron.tests.support.tools import DEVICES
 from iron.tests.support.toys_composition import independent_regions_recording
 from iron.tests.support.toys_edges import combination_toy, member
+from iron.tests.support.toys_settings import small_integer_weight
 from iron.tests.support.tuning import reached_by_candidates, unbuilt
 from iron.tune.autotune import Timed
-from iron.tune.search import AddEntry, candidates, check, fit, search
+from iron.tune.search import (
+    AddEntry,
+    ConfigureEntries,
+    candidates,
+    check,
+    fit,
+    search,
+)
 
 
 def _alternating_configuration(device) -> tuple[Configuration, object]:
@@ -335,7 +352,14 @@ def test_teardown_true_and_false_are_bit_identical(device):
         assert result.ok, result.why
 
 
-@unbuilt
+@pytest.mark.parametrize(
+    "device",
+    [
+        pytest.param(name, id=f"device_{name}", marks=() if name == "npu2" else unbuilt)
+        for name in sorted(DEVICES)
+    ],
+    indirect=True,
+)
 @pytest.mark.supported_devices("npu1", "npu2")
 def test_residency_keeps_a_buffer_on_chip_and_is_bit_identical(device):
     """``Configuration.resident`` (weights kept on chip into the next configuration) is bit-identical to reloading them."""
@@ -553,6 +577,155 @@ def test_residency_across_a_teardown_is_refused(device):
     assert not result.ok
     assert result.stage == "analysis"
     assert "teardown" in (result.why or "")
+
+
+# Kept on chip across a full ELF's configurations, which npu1 does not dispatch.
+_FULL_ELF = pytest.mark.parametrize(
+    "device", [pytest.param("npu2", id="device_npu2")], indirect=True
+)
+
+
+def _kept_on_chip(gemv, mul, buffer="A", tunables=None) -> Profile:
+    """Return GEMV's configuration keeping ``buffer`` on chip, then the multiply's."""
+    profile = Profile()
+    profile.add_entry(
+        Entry(
+            root=Configuration(
+                parts=(Member(type(gemv), {"M": gemv.M, "K": gemv.K}, tunables),),
+                resident=(buffer,),
+            )
+        )
+    )
+    profile.add_entry(
+        Entry(root=Configuration(parts=(Member(type(mul), {"size": mul.size}),)))
+    )
+    return profile
+
+
+@_FULL_ELF
+def test_a_buffer_kept_on_chip_is_filled_before_its_reader_each_command(device):
+    """GEMV's ``A`` kept on chip: memtiles send its lanes, which a configuration of its own fills first in each command, and GEMV's sequence fills no ``A``.
+
+    GEMV reads ``A`` alone on its lanes once B is a stream of its own
+    (``feed_b``, ``GEMV.resident_settings``).
+    """
+    gemv, silu, mul = gemv_silu_mul(M=256, cols=4, tile=64)
+    recording = gemv_silu_mul_recording("config_kept", gemv, silu, mul)
+    with aie_utils.set_current_device(device):
+        applied, fused, packing = apply_profile(
+            recording, _kept_on_chip(gemv, mul), device
+        )
+        composition = Composition(
+            Image(applied, FullELF(packing=packing), fusions=fused).prepare()
+        )
+        text = composition.text()
+    reader = applied.steps[0].op
+    assert reader.feed_b
+    assert reader.resident == (("A", "kept_A", (16384,) * 4),)
+    configured = re.findall(r"aiex\.configure @(\w+)", text)
+    assert configured[:2] == [Composition.kept_device, composition.steps[0][0]]
+    assert "@kept_A_3" in text and "@A_0" not in text
+
+
+@_FULL_ELF
+def test_a_buffer_kept_on_chip_whose_readers_lanes_carry_another_waits(device):
+    """GEMV given ``feed_b=False`` sends B's head on A's lanes, which keeping ``A`` on chip would freeze: fit waits."""
+    gemv, silu, mul = gemv_silu_mul(M=256, cols=4, tile=64)
+    recording = gemv_silu_mul_recording("config_kept_mixed", gemv, silu, mul)
+    profile = _kept_on_chip(gemv, mul, tunables={"feed_b": False})
+    with pytest.raises(NotImplementedError, match="its lanes also carry B"):
+        fit(profile, [Timed(recording)], device)
+
+
+@_FULL_ELF
+def test_a_buffer_kept_on_chip_that_a_step_writes_waits(device):
+    """GEMV's output kept on chip, a buffer a step writes (a state's or a carry's kind), is not built: fit waits."""
+    gemv, silu, mul = gemv_silu_mul(M=256, cols=4, tile=64)
+    recording = gemv_silu_mul_recording("config_kept_written", gemv, silu, mul)
+    with pytest.raises(NotImplementedError, match="mid1, which step 0 writes"):
+        fit(_kept_on_chip(gemv, mul, buffer="mid1"), [Timed(recording)], device)
+
+
+def _kept_edits(calls, profile, device) -> list[ConfigureEntries]:
+    """Return the edits ``candidates`` yields keeping a buffer on chip."""
+    kept = []
+    try:
+        for edit in candidates(calls, profile, device):
+            if isinstance(edit, ConfigureEntries) and edit.field == "resident":
+                kept.append(edit)
+    except NotImplementedError:
+        pass  # raised after every edit: the kinds it does not generate yet
+    return kept
+
+
+class _Projection(iron.Graph):
+    """One held weight's GEMV: what a decode step's projection reads each call."""
+
+    def __init__(self, M: int, K: int):
+        self.w = iron.param(small_integer_weight((M, K), 0))
+
+    def body(self, x):
+        return GEMV.step(self.w, x, tile_size_input=4, tile_size_output=64)
+
+
+@_FULL_ELF
+@pytest.mark.supported_devices("npu2")
+def test_a_weight_kept_on_chip_over_a_commands_calls_is_bit_identical(device):
+    """A weight kept on chip, filled once a command of two calls, is bit-identical to each call reading it from DDR."""
+    recording = _Projection(256, 256).record(x=(256,))
+    (weight,) = (h.name for _, h in recording.weights.values())
+    profiles = []
+    for resident in ((), (weight,)):
+        profile = Profile()
+        profile.add_entry(
+            Entry(
+                Configuration(parts=(member(recording.steps[0].op),), resident=resident)
+            )
+        )
+        profile.add_schedule(Schedule(version=recording.version, calls_per_command=2))
+        profiles.append(profile)
+    base, kept = profiles
+    result = check(kept, base, [Timed(recording)], device, Refinement.EXACT)
+    assert result.ok, result.why
+
+
+@pytest.mark.parametrize(
+    "device", [pytest.param("npu1", id="device_npu1")], indirect=True
+)
+def test_a_buffer_kept_on_chip_where_no_full_elf_dispatches_waits(device):
+    """npu1 dispatches an xclbin per step, whose steps each load their own: keeping ``A`` on chip waits."""
+    gemv, silu, mul = gemv_silu_mul(M=256, cols=4, tile=64)
+    recording = gemv_silu_mul_recording("config_kept_npu1", gemv, silu, mul)
+    with pytest.raises(NotImplementedError, match="dispatches no full ELF"):
+        fit(_kept_on_chip(gemv, mul), [Timed(recording)], device)
+
+
+@_FULL_ELF
+def test_a_weight_read_by_each_call_of_a_command_is_proposed_kept_on_chip(device):
+    """A weight is proposed kept on chip where a command reads it twice (two calls), and not where once."""
+    recording = _Projection(256, 256).record(x=(256,))
+    (weight,) = (h.name for _, h in recording.weights.values())
+    profile = Profile()
+    profile.add_entry(Entry(Configuration(parts=(member(recording.steps[0].op),))))
+    calls = [Timed(recording)]
+    assert _kept_edits(calls, profile, device) == []
+    profile.add_schedule(Schedule(version=recording.version, calls_per_command=2))
+    kept = _kept_edits(calls, profile, device)
+    assert [edit.value for edit in kept] == [(weight,)]
+    assert fit(kept[0].apply(profile), calls, device).ok
+
+
+@_FULL_ELF
+def test_a_buffer_kept_on_chip_on_an_xclbin_per_step_is_refused(device):
+    """A configuration keeping a buffer on chip, its version packaged an xclbin per step, is refused before any build: each step loads its own."""
+    gemv, silu, mul = gemv_silu_mul(M=256, cols=4, tile=64)
+    recording = gemv_silu_mul_recording("config_kept_xclbin", gemv, silu, mul)
+    profile = _kept_on_chip(gemv, mul)
+    profile.add_schedule(Schedule(version=recording.version, packaging="xclbin"))
+    result = fit(profile, [Timed(recording)], device)
+    assert not result.ok
+    assert result.stage == "analysis"
+    assert "each load their own" in (result.why or "")
 
 
 def test_overlapping_columns_at_once_is_refused(device):

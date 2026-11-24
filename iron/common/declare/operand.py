@@ -17,10 +17,20 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 from aie.dialects.aie import DMAChannelDir, WireBundle, get_target_model
+from aie.helpers.npdtypes import np_ndarray_type_get_dtype
 from aie.helpers.taplib import TensorAccessPattern
-from aie.iron import DmaEndpoint, ObjectFifo, Packet, Port, TaskGroup, Transport
+from aie.iron import (
+    DmaEndpoint,
+    ObjectFifo,
+    Packet,
+    Port,
+    Resident,
+    TaskGroup,
+    Transport,
+)
+from aie.iron.dataflow.endpoint import ObjectFifoEndpoint
 from aie.iron.dataflow.objectfifo import ObjectFifoLink
-from aie.iron.device import AnyMemTile
+from aie.iron.device import AnyMemTile, Tile
 from aie.utils import bfp, coded
 from aie.utils.compile.jit.operator import Unresolvable
 from aie.utils.compile.jit.params import OperatorParam, PerCallMember, Select, resolve
@@ -42,6 +52,13 @@ active_runtime: ContextVar[OperatorRuntime | None] = ContextVar(
 sized_transfers: ContextVar[list[tuple[Any, Value, int]] | None] = ContextVar(
     "sized_transfers", default=None
 )
+# Where a build keeps what a sequence sends on each named operand's lanes, in
+# issue order: the lane, the buffer it reads, its walk, and whether a per-call
+# value places, sizes or repeats it (``OperatorRuntime.transfer``); None
+# where none listens.
+lane_streams: ContextVar[
+    dict[str, list[tuple[int, str, TensorAccessPattern, bool]]] | None
+] = ContextVar("lane_streams", default=None)
 
 
 @dataclasses.dataclass
@@ -91,7 +108,10 @@ class Operand:
     on-chip reader takes other objects than its own, either a whole number
     of the other, ``delivers`` that reader's object type: each lane's fifo
     sends its own objects and its reader receives its own (the dialect's
-    asymmetric fifo).
+    asymmetric fifo). An input ``resident`` on chip (``Operator.resident``)
+    holds the symbol its lanes' data is kept by and each lane's elements a
+    call: each lane is a memtile sending what an earlier configuration left
+    there, again each call, rather than a host fill.
     """
 
     def __init__(self, member: Any, op: Operator) -> None:
@@ -116,6 +136,7 @@ class Operand:
         self.read_lanes: set[int] = set()
         self.drain_join = 1
         self.delivers: type[np.ndarray] | None = None
+        self.resident: tuple[str, tuple[int, ...]] | None = None
         self._decl = member.of(op)
 
     def __getattr__(self, name: str) -> Any:
@@ -304,6 +325,30 @@ class Operand:
             depth = self.chosen_depth
         depth = self.l1_depth if depth is None else depth
         obj_type = self.obj_type if obj_type is None else obj_type
+        if self.resident is not None:
+            symbol, counts = self.resident
+            made = []
+            for lane, count in enumerate(counts):
+                kept = np.ndarray[
+                    (count,), np.dtype[np_ndarray_type_get_dtype(obj_type)]
+                ]
+                made.append(
+                    ObjectFifo(
+                        kept,
+                        depth=1,
+                        consumer_obj_type=obj_type,
+                        resident=Resident(kept, f"{symbol}_{lane}"),
+                        **objectfifo_kwargs,
+                    )
+                )
+            ends = [f.prod() for f in made]
+            for end in ends:
+                end.endpoint = ObjectFifoEndpoint(Tile(tile_type=AnyMemTile.tile_type))
+            self.lane_fifos = made
+            self.bind(ends)
+            if readers is None:
+                return [f.cons(depth) for f in made]
+            return [[f.cons(depth) for _ in range(readers)] for f in made]
         lane_tiles = [None] * self.lanes if tiles is None else tiles
         if len(lane_tiles) != self.lanes:
             raise ValueError(

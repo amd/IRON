@@ -342,10 +342,13 @@ def test_a_field_resolve_computes_is_kept_by_copies_and_checked_once_known():
         Derived(M=1024, K=128).resolved(NPU2)
 
 
-def test_a_copy_of_a_resolved_operator_keeps_its_access_and_layout_resolved_again():
+def test_a_copy_of_a_resolved_operator_keeps_its_access_layout_and_residency_resolved_again():
     layout = StateLayout(buffer="A", order=("row", "element"), tile=(32,))
     access = dict(
-        burst_length=256, transfer_bytes=4096, relaid=(("A", layout, (1024, 128)),)
+        burst_length=256,
+        transfer_bytes=4096,
+        relaid=(("A", layout, (1024, 128)),),
+        resident=(("B", "kept_B", (128,)),),
     )
     again = MV(M=1024, K=128).resolved(NPU2).replace(**access).resolved(NPU2)
     assert {n: vars(again)[n] for n in access} == access

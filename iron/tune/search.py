@@ -65,7 +65,12 @@ from ..common.graph.coded import CodedWeight, encode_all
 from ..common.graph.compiled import CompiledGraph, _words
 from ..common.graph.fold import apply_folds, composed_folds, fold_candidates
 from ..common.graph.fusion import composed, in_turn, memory_waits, narrowed
-from ..common.graph.record import Limit, NotLegalAtCapacity, Recording
+from ..common.graph.record import (
+    Limit,
+    NotLegalAtCapacity,
+    Recording,
+    kept_on_chip,
+)
 from ..common.graph.sdf import Derivation
 from ..common.image.compose import ANNEALED, SEQUENTIAL
 from ..common.image.packaging import SCRATCHPAD_WORDS, attached_part
@@ -453,7 +458,7 @@ NO_WORSE_QUANTILE = 0.999
 
 # What candidates does not propose yet, named where it stops.
 _NOT_GENERATED = (
-    "a configuration's residency and switch",
+    "a configuration's switch",
     "substitution",
 )
 
@@ -575,10 +580,10 @@ def candidates(
     call's timed weight, each capacity recorded once.
 
     Last, the edits of what ``profile`` holds beyond its regions' edges and
-    plans (its entries' scopes, its configurations' teardown, widths and
-    concurrency, its regions' member widths, transfer sizes and burst
-    lengths) and of its values' bindings and states' layouts, as ``_chosen``
-    lists them.
+    plans (its entries' scopes, its configurations' teardown, widths,
+    concurrency and residency, its regions' member widths, transfer sizes
+    and burst lengths) and of its values' bindings and states' layouts, as
+    ``_chosen`` lists them.
 
     Before the schedules, after each call's tunables, its configurations,
     each the designs it loads together (``Configuration``): designs that
@@ -1609,9 +1614,12 @@ def _chosen(calls: Sequence[Timed], profile: Profile, device: Device) -> Iterato
     and the last of several runs (a region or configuration of several
     steps: a shape's tunables apply to every run), and the attached part
     (``attached_part``). A configuration's each other teardown and partial
-    width (a power of two below the device's columns, or none)
-    (``ConfigureEntries``); and with each later configuration
-    independent of it, running at once under an id neither uses. A region
+    width (a power of two below the device's columns, or none), and each
+    buffer its steps only read, at least twice a command (a weight once a
+    call), kept on chip where each step reading it reads it alone on its
+    lanes (``kept_on_chip``) (``ConfigureEntries``); and with each later
+    configuration independent of it, running at once under an id neither
+    uses. A region
     of several steps, each member at each other column count its domain
     holds, the others as they are, each stream edge of it staged where the
     lanes no longer meet as they are (``AddEntry`` in its place), but where
@@ -1697,6 +1705,56 @@ def _chosen(calls: Sequence[Timed], profile: Profile, device: Device) -> Iterato
                             continue
                         offered.append((entry, name, value))
                         yield ConfigureEntries((entry,), name, value, touches)
+                # Each buffer its steps only read, read at least twice a
+                # command (a weight once a call), kept on chip, where each
+                # step reading it reads it alone on its lanes (``kept_on_chip``).
+                per_command = max(
+                    (
+                        sc.calls_per_command
+                        for sc in profile.schedules()
+                        if sc.version == recording.version
+                    ),
+                    default=1,
+                )
+                weights = {h.name for _, h in recording.weights.values()}
+                for name in sorted(
+                    {ref.root for s in touches for ref in steps[s].refs()}
+                    - set(writers)
+                    - set(root.resident)
+                ):
+                    reading = [
+                        match
+                        for match in found
+                        if any(
+                            ref.root == name for s in match for ref in steps[s].refs()
+                        )
+                    ]
+                    reads = len(reading) * (per_command if name in weights else 1)
+                    if reads < 2 or (entry, "resident", name) in offered:
+                        continue
+                    offered.append((entry, "resident", name))
+                    kept = (*root.resident, name)
+                    try:
+                        with set_current_device(device):
+                            narrow = narrowed(
+                                dataclasses.replace(root, resident=kept),
+                                reading[0],
+                                recording,
+                            )
+                            ops = Derivation(
+                                Region(narrow.parts), recording, device, timed.values
+                            ).ops
+                            for op, s in zip(ops, reading[0], strict=True):
+                                names = {
+                                    b.name: ref.root
+                                    for ref, b in zip(steps[s].refs(), op.buffers)
+                                    if ref.root == name
+                                }
+                                if names:
+                                    kept_on_chip(op, names)
+                    except NotImplementedError:
+                        continue
+                    yield ConfigureEntries((entry,), "resident", kept, touches)
                 if root.concurrent is None:
                     ids = [
                         e.root.concurrent
@@ -2029,8 +2087,8 @@ def fit(
     (``Recording.ordered``), nor run again a step reading what a step of the
     call writes (``Recording.recomputed``), nor
     overlap or merge calls where a step writes a buffer that outlasts the
-    call, and on an xclbin per step it takes no phased region and no
-    teardown; its calls a command (``Recording.repeated``) must write no
+    call, and on an xclbin per step it takes no phased region, no
+    teardown and no residency; its calls a command (``Recording.repeated``) must write no
     more scratchpad words than a command holds, nor, where the driver's
     watchdog is readable and every step has a cached standalone time
     (``measure.Cache``), outrun the watchdog over ``WATCHDOG_HEADROOM`` as
@@ -2633,6 +2691,13 @@ def fit(
                         "analysis",
                         "a configuration torn down after use on an xclbin per "
                         "step, which leaves no configuration to undo",
+                    )
+                if xclbin and isinstance(part, Configuration) and part.resident:
+                    return Fit(
+                        False,
+                        "analysis",
+                        "a configuration keeping buffers on chip on an xclbin per "
+                        "step, whose steps each load their own",
                     )
                 if (
                     xclbin
@@ -4012,14 +4077,47 @@ def _configuration_fit(
     unbuilt = [
         f"building a configuration with {what} is not built yet"
         for what, kept in (
-            ("buffers resident into the next", configuration.resident),
             (
                 "a switch other than a reload",
                 configuration.switch not in (None, Switch.RELOAD),
             ),
+            (
+                "buffers resident on chip and regions among its parts",
+                configuration.resident
+                and not all(isinstance(p, Member) for p in configuration.parts),
+            ),
+            (
+                f"buffers resident on chip on {device.name}, which dispatches "
+                f"no full ELF,",
+                configuration.resident and not device.can_dispatch_full_elf,
+            ),
         )
         if kept
     ]
+    # Each step reading a buffer kept on chip reads it from there, as built.
+    ops = list(derivation.ops)
+    _, writers = recording.users()
+    written = sorted(set(writers) & set(configuration.resident))
+    if written:
+        unbuilt.append(
+            f"keeping {written[0]}, which step {writers[written[0]][0]} writes, "
+            f"resident on chip across configurations is not built yet"
+        )
+    elif configuration.resident:
+        for k, s in enumerate(match):
+            names = {
+                b.name: ref.root
+                for ref, b in zip(recording.steps[s].refs(), ops[k].buffers)
+                if ref.root in configuration.resident
+            }
+            if not names:
+                continue
+            try:
+                with set_current_device(device):
+                    ops[k] = kept_on_chip(ops[k], names)
+            except NotImplementedError as e:
+                unbuilt.append(str(e))
+                break
     if (
         unbuilt
         or configuration.concurrent is not None
@@ -4029,7 +4127,7 @@ def _configuration_fit(
         # parts as the one region they run in (``in_turn``), in fit.
         return unbuilt
     with set_current_device(device):
-        designs = {OperatorDesign(op).name: op for op in derivation.ops}
+        designs = {OperatorDesign(op).name: op for op in ops}
         refused = group_fit_verdict(list(designs.values()))
     if refused is not None and set(placements) != {"sequential"}:
         return [

@@ -871,7 +871,9 @@ def apply_profile(
     packings and configurations (``configured``). A fusion entry's fusion
     overlapping a composed region gives way to it. A region of one step whose
     runtime plan chooses a burst length or a transfer size gives them to its
-    step's operator (``Operator.burst_length``, ``Operator.transfer_bytes``). An entry scoped to a device part applies only
+    step's operator (``Operator.burst_length``, ``Operator.transfer_bytes``).
+    A buffer a configuration keeps on chip is read from there by its steps
+    (``Recording.resided``). An entry scoped to a device part applies only
     on that part (``attached_part``); where no runtime reads the part, none
     applies, and the log says which.
     """
@@ -944,9 +946,10 @@ def apply_profile(
         recording = dataclasses.replace(recording, steps=steps)
         recording.rebind(rebuilt)
     # Each state laid out other than as recorded: each step walking it walks
-    # it so, the host's reads and writes going through it.
+    # it so, the host's reads and writes going through it. Each buffer a
+    # configuration keeps on chip: its steps read it from there.
     with aie_utils.set_current_device(dev):
-        recording = recording.laid(profile.state_layouts())
+        recording = recording.laid(profile.state_layouts()).resided(profile)
     taken = {s for f in regions for s in f.steps}
     fused = regions + tuple(
         f for f in graph_fusions(recording, profile) if not taken & set(f.steps)

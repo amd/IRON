@@ -115,7 +115,8 @@ def plan(
     ``SCRATCHPAD_WORDS`` (``step_words``, each step's by its shared symbol). A command
     never starts within the span of one of ``fusions``: its members are one call.
     ``teardown`` undoes each configuration of a full ELF once its steps are done,
-    rather than resetting the array before the next; refused for an xclbin per step.
+    rather than resetting the array before the next; refused for an xclbin per step,
+    as is a step reading a buffer kept on chip (``Operator.resident``).
     """
     shipped = [op for op in recording.operators if op.external is not None]
     if shipped:
@@ -147,6 +148,13 @@ def plan(
         raise ValueError(
             f"{recording.name}: teardown=True undoes a full ELF's configurations; "
             f"an xclbin per step has none to undo"
+        )
+    kept = [op for op in recording.operators if op.resident]
+    if kept and not full_elf:
+        raise NotImplementedError(
+            f"{recording.name}: {type(kept[0]).__name__} reads a buffer kept on "
+            f"chip across a full ELF's configurations, which an xclbin per step "
+            f"does not build yet"
         )
     if teardown:
         reasons.append(

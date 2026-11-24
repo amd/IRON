@@ -22,25 +22,30 @@ import numpy as np
 from aie import ir
 from aie.dialects import aie as aie_d
 from aie.dialects import memref, vector
+from aie.dialects.aie import AIETileType
 from aie.extras.dialects.arith import constant
 from aie.helpers.npdtypes import np_ndarray_type_get_dtype, np_ndarray_type_get_shape
+from aie.helpers.taplib import TensorAccessPattern
 from aie.helpers.util import np_dtype_to_mlir_type, np_ndarray_type_to_memref_type
 from aie.iron import (
+    Buffer,
     CascadeFlow,
     DeviceConfiguration,
+    Flow,
     ObjectFifo,
     Program,
+    Resident,
     Runtime,
     Worker,
 )
 from aie.iron.controlflow import range_
 from aie.iron.dataflow.objectfifo import ObjectFifoHandle
-from aie.iron.device import Device
+from aie.iron.device import Device, Tile
 from aie.passmanager import PassManager
 from aie.utils import bfp
 from aie.utils.compile.jit.compilabledesign import compile_context
 
-from ..declare.operand import Operand, Slicing, in_place
+from ..declare.operand import Operand, Slicing, in_place, lane_streams
 from ..design import (
     BuiltArray,
     OperatorDesign,
@@ -1542,6 +1547,93 @@ class Composition:
                     zip(configured.runtimes, firsts[:-1], firsts[1:], strict=True)
                 )
 
+        # Each input kept on chip (``Operator.resident``): one configuration
+        # writes each lane's memtile, as the reader's own sequence would send
+        # it, before a command's first step reading it.
+        kept: dict[
+            str, tuple[Any, list[list[TensorAccessPattern]], Any, tuple[int, ...]]
+        ] = {}
+        reads: dict[str, list[tuple[str, int]]] = {}
+        for symbol, (members, _) in self.fusions.items():
+            if any(d.op.resident for d in members):
+                raise NotImplementedError(
+                    f"{symbol}: a fusion's step reading a buffer kept on chip is "
+                    f"not built yet"
+                )
+        for name, design in self.designs.items():
+            op = design.op
+            if not op.resident:
+                continue
+            if name not in arrays:
+                raise NotImplementedError(
+                    f"{name}: an exported design reading a buffer kept on chip is "
+                    f"not built yet"
+                )
+            streams: dict[str, list] = {operand: [] for operand, _, _ in op.resident}
+            token = lane_streams.set(streams)
+            try:
+                BuiltArray(design, words).program().resolve_program()
+            finally:
+                lane_streams.reset(token)
+            hosted = [b for b in op.buffers if not b.on_chip]
+            for operand, symbol, counts in op.resident:
+                at = [b.name for b in hosted].index(operand)
+                walks = [
+                    [tap for lane, _, tap, _ in streams[operand] if lane == k]
+                    for k in range(len(counts))
+                ]
+                found = kept.setdefault(
+                    symbol, (types[name][at], walks, hosted[at].obj_type, counts)
+                )
+                if [[(t.offset, t.sizes, t.strides) for t in w] for w in found[1]] != [
+                    [(t.offset, t.sizes, t.strides) for t in w] for w in walks
+                ]:
+                    raise NotImplementedError(
+                        f"{symbol}: designs reading a buffer kept on chip in other "
+                        f"walks is not built yet"
+                    )
+                reads.setdefault(name, []).append((symbol, at))
+        fills: dict[str, Runtime] = {}
+        for symbol, (view_type, walks, obj_type, counts) in kept.items():
+            dtype = np_ndarray_type_get_dtype(obj_type)
+            lanes = []
+            for k, (lane_walks, count) in enumerate(zip(walks, counts, strict=True)):
+                lane_type = np.ndarray[(count,), np.dtype[dtype]]
+                memtile = Tile(tile_type=AIETileType.MemTile)
+                lanes.append(
+                    (
+                        Flow(Tile(tile_type=AIETileType.ShimNOCTile), memtile),
+                        memtile,
+                        Buffer(
+                            lane_type,
+                            name=f"{symbol}_{k}_fill",
+                            resident=Resident(lane_type, f"{symbol}_{k}"),
+                        ),
+                        lane_walks,
+                    )
+                )
+
+            def fill(source, lanes=lanes):
+                for into, memtile, stash, lane_walks in lanes:
+                    # Awaited at the memtile: the data is there before a switch.
+                    landed = into.endpoint(memtile).task(stash, wait=True)
+                    landed.start()
+                    sent = [
+                        into.fill(source, tap=tap, wait=True, managed=False)
+                        for tap in lane_walks
+                    ]
+                    landed.await_()
+                    for task in sent:
+                        task.await_()
+
+            fills[symbol] = Runtime(fill, [view_type], name=f"fill_{symbol}")
+            for into, _, _, _ in lanes:
+                fills[symbol].add_flow(into)
+        if fills:
+            configurations[self.kept_device] = DeviceConfiguration(
+                self.kept_device, device, runtimes=list(fills.values())
+            )
+
         calls = [
             (
                 configurations[packing.device_of(name)],
@@ -1557,8 +1649,28 @@ class Composition:
         arguments = self.buffer_sizes.arguments()
 
         def sequence_of(command):
+            filled: dict[str, tuple[str, int, Any]] = {}
+            for _, _, views, name in command:
+                for symbol, at in reads.get(name, ()):
+                    if filled.setdefault(symbol, views[at]) != views[at]:
+                        raise NotImplementedError(
+                            f"{symbol}: a buffer kept on chip that the calls of "
+                            f"one command read at other places is not built yet"
+                        )
+
             def sequence(*tensors):
                 held = dict(zip(arguments, tensors))
+                if filled:
+                    with configurations[self.kept_device].configure():
+                        for symbol, (kind, offset, view_type) in filled.items():
+                            fills[symbol].call(
+                                memref.view(
+                                    np_ndarray_type_to_memref_type(view_type),
+                                    held[kind].op,
+                                    constant(offset, index=True),
+                                    [],
+                                )
+                            )
                 # Consecutive steps in one device share its configure point.
                 for configured, steps in itertools.groupby(command, key=lambda c: c[0]):
                     with configured.configure():
@@ -1625,6 +1737,8 @@ class Composition:
 
     # The device configuration every full ELF's commands run on.
     device = "main"
+    # The one writing each buffer kept on chip, before a command's first reader.
+    kept_device = "kept_fill"
 
     @staticmethod
     def sequence_name(command: int) -> str:

@@ -11,6 +11,7 @@ import heapq
 import itertools
 import logging
 import math
+import re
 from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
@@ -29,9 +30,11 @@ from ..declare.composition import (
     Scope,
     StateLayout,
 )
-from ..declare.operand import axis_of, concrete
+from ..declare.operand import axis_of, concrete, lane_streams
 from ..declare.operator import graph_recorder
 from ..declare.profile import Profile, Version
+from ..design import OperatorDesign
+from ..design.design import BuiltArray
 from ..image.packaging import Kind, Plan
 from ..image.step import BufferRef, SequenceStep
 from .coded import CodedWeight, encode_all
@@ -592,6 +595,49 @@ def version_key(inputs: Mapping[str, tuple[tuple[int, ...], Any]]) -> Version:
         (name, tuple(int(n) for n in shape), bfp.dtype_name(dtype))
         for name, (shape, dtype) in inputs.items()
     )
+
+
+def kept_on_chip(op: Operator, names: Mapping[str, str]) -> Operator:
+    """Return ``op`` with each input ``names`` maps to the buffer it reads sent from a memtile, as that buffer's fill left it there.
+
+    Kept so (``Operator.resident``), each lane's elements a call as ``op``'s own sequence sends them
+    (``lane_streams``), kept by a symbol the buffer names. Run under the
+    device ``op`` resolves for.
+
+    Raises:
+        NotImplementedError: ``op``'s sequence sends another buffer on such
+            an input's lanes, or places, sizes or repeats it per call.
+    """
+    streams: dict[str, list[tuple[int, str, TensorAccessPattern, bool]]]
+    streams = {name: [] for name in names}
+    token = lane_streams.set(streams)
+    try:
+        BuiltArray(OperatorDesign(op.resolved())).program().resolve_program()
+    finally:
+        lane_streams.reset(token)
+    resident = []
+    for name, root in names.items():
+        counts: dict[int, int] = {}
+        for lane, source, tap, per_call in streams[name]:
+            if source != name or per_call:
+                raise NotImplementedError(
+                    f"keeping {root} resident on chip, which "
+                    f"{type(op).__name__}.{name} reads, is not built yet: "
+                    + (
+                        f"its lanes also carry {source}"
+                        if source != name
+                        else "a per-call value places, sizes or repeats it"
+                    )
+                )
+            counts[lane] = counts.get(lane, 0) + math.prod(concrete(tap.sizes, tap))
+        resident.append(
+            (
+                name,
+                "kept_" + re.sub(r"\W", "_", root),
+                tuple(counts[k] for k in sorted(counts)),
+            )
+        )
+    return op.replace(resident=tuple(resident)).resolved()
 
 
 @dataclasses.dataclass
@@ -1460,6 +1506,60 @@ class Recording:
             bindings=bindings,
             laid_out={root: (layout, shapes[root]) for root, layout in laid.items()},
         )
+
+    def resided(self, profile: Profile) -> Recording:
+        """Return this recording with each buffer a configuration keeps on chip read from there by that configuration's steps.
+
+        Each such step's inputs reading it (``Configuration.resident``) are
+        sent from memtiles (``kept_on_chip``). Run under the device the steps resolve for.
+
+        Raises:
+            NotImplementedError: A step writes a buffer kept on chip, two
+                designs reading it take other lanes, or ``kept_on_chip``
+                refuses a step reading it.
+        """
+        kept: dict[int, set[str]] = {}
+        for entry in profile.entries():
+            root = entry.root
+            if isinstance(root, Configuration) and root.resident:
+                for match in self.occurrences(entry):
+                    for s in match:
+                        kept.setdefault(s, set()).update(root.resident)
+        if not kept:
+            return self
+        _, writers = self.users()
+        written = sorted(set(writers).intersection(*kept.values()))
+        if written:
+            raise NotImplementedError(
+                f"{self.name}: keeping {written[0]}, which step "
+                f"{writers[written[0]][0]} writes, resident on chip across "
+                f"configurations is not built yet"
+            )
+        steps = list(self.steps)
+        rebuilt: dict[int, list[Operator]] = {}
+        lanes: dict[str, tuple[int, ...]] = {}
+        for s, roots in sorted(kept.items()):
+            op = steps[s].op
+            names = {
+                b.name: ref.root
+                for ref, b in zip(steps[s].refs(), op.buffers)
+                if ref.root in roots
+            }
+            if not names:
+                continue
+            new = kept_on_chip(op, names)
+            for (name, _, each), root in zip(new.resident, names.values()):
+                if lanes.setdefault(root, each) != each:
+                    raise NotImplementedError(
+                        f"{self.name}: keeping {root} resident on chip for designs "
+                        f"that read it in other lanes ({lanes[root]} and {each} "
+                        f"elements) is not built yet"
+                    )
+            rebuilt.setdefault(id(op), []).append(new)
+            steps[s] = dataclasses.replace(steps[s], op=new)
+        recording = dataclasses.replace(self, steps=steps)
+        recording.rebind(rebuilt)
+        return recording
 
     def fixed(self, values: Mapping[str, int]) -> Recording:
         """Return this recording with each per-call value in ``values`` fixed at its number: each extent it bounds taken whole, reading no word for it.
