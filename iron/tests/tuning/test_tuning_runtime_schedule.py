@@ -433,7 +433,9 @@ def _batched_projection(transfer_bytes=None):
 def test_a_lanes_later_transfers_follow_its_held_ones(device):
     """On a lane whose transfer is held past its channel's queue, every later transfer is held behind it, in order.
 
-    The queue takes no more than its depth before the first await.
+    The lane moves each batch's head of B, then the matrix in 8 KiB tasks, as
+    one task a transfer moves them; it never holds more than its queue's
+    depth of tasks unawaited.
     """
     region, recording = _batched_projection(8192)
     profile = Profile()
@@ -445,18 +447,37 @@ def test_a_lanes_later_transfers_follow_its_held_ones(device):
         Plan(full_elf=True, reasons=[], values=[]),
         fusions=applied.fused,
     )
-    issued = []
-    for line in Composition(image).text().splitlines():
-        task = re.search(r"aiex\.dma_configure_task_for @(\w+)", line)
-        if task:
-            issued.append(task.group(1))
-        elif "dma_await_task" in line:
-            issued.append(None)
+    text = Composition(image).text()
+    tasks: dict[str, tuple[str, str, int]] = {}
+    events: list[tuple[str, str]] = []
+    configured = None
+    for line in text[text.index("aie.runtime_sequence") :].splitlines():
+        found = re.search(r"(%\w+) = aiex\.dma_configure_task_for @(\w+)", line)
+        if found:
+            configured = found.groups()
+        found = re.search(r"aie\.dma_bd\(%\w+ : memref<(\d+)x\w+> offset = (\d+)", line)
+        if found and configured is not None:
+            ssa, symbol = configured
+            tasks[ssa] = (symbol, found.group(1), int(found.group(2)))
+            configured = None
+        found = re.search(r"aiex\.dma_(start|await)_task\((%\w+)\)", line)
+        if found:
+            events.append(found.groups())
+    lane = tasks[events[0][1]][0]
+    # B's 512 elements (two batches' heads), A's 65536 (one matrix, read twice).
+    moved = [(size, at) for symbol, size, at in tasks.values() if symbol == lane]
+    assert moved == [
+        entry
+        for b in range(2)
+        for entry in [("512", 256 * b), *(("65536", 4096 * k) for k in range(16))]
+    ]
     depth = get_target_model(device.resolve()).get_dma_task_queue_depth()
-    first = issued.index(None)
-    lane = issued[0]
-    assert issued[:first].count(lane) == depth
-    assert issued.count(lane) > 2 * depth
+    held, most = 0, 0
+    for kind, ssa in events:
+        if tasks[ssa][0] == lane:
+            held += 1 if kind == "start" else -1
+            most = max(most, held)
+    assert most == depth and held == 0
 
 
 @pytest.mark.supported_devices("npu1", "npu2")

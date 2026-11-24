@@ -199,8 +199,10 @@ class OperatorRuntime(Runtime):
         # Transfers' tasks past their channels' queues, issued last: the
         # channel's symbol, the operand's name, then how to issue the rest.
         self.held: list[tuple[str, str, Callable[..., Task], Any, list, dict]] = []
-        # The tasks put on each lane's channel and not yet awaited here.
+        # The tasks put on each lane's channel and not yet awaited here, and
+        # each task's channel.
         self.on_channel: dict[str, int] = {}
+        self._channel_of: dict[int, str] = {}
         # Raises if any stream of a built array is unbound. A stream kept
         # on-chip has no host end.
         lanes = [
@@ -266,7 +268,7 @@ class OperatorRuntime(Runtime):
         """Hold ``body``'s arguments: the host tensors and per-call scalars."""
         buffers = self.host_buffers
         self._tensors = {b.name: a for b, a in zip(buffers, args)}
-        self.on_channel, self.held = {}, []
+        self.on_channel, self.held, self._channel_of = {}, [], {}
         for value, arg in zip(self.op.values, args[len(buffers) + 1 :]):
             if not value.in_scratchpad:
                 value.ssa = arg
@@ -288,6 +290,13 @@ class OperatorRuntime(Runtime):
             return
         for task in issued:
             task.await_()
+            self.awaited(task)
+
+    def awaited(self, task: Task) -> None:
+        """Free ``task``'s place on its channel, awaited here."""
+        symbol = self._channel_of.pop(id(task), None)
+        if symbol is not None:
+            self.on_channel[symbol] -= 1
 
     def resolve(self, loc=None, ip=None, *, device=None, **options) -> None:
         self.declare(device)
@@ -341,8 +350,9 @@ class OperatorRuntime(Runtime):
 
         Raises:
             NotImplementedError: Two operands' transfers are past their
-                channels' queues: awaiting one's task could wait on data the
-                other has not issued.
+                channels' queues, or one operand's lanes hold unequal shares
+                of tasks past them: awaiting one's task could wait on data
+                the other has not issued.
         """
         operands = sorted(
             {
@@ -366,15 +376,26 @@ class OperatorRuntime(Runtime):
                 lanes.setdefault((id(runtime), symbol), []).extend(
                     (runtime, symbol, fn, data, tap, common) for tap in rest
                 )
+        if len({len(tasks) for tasks in lanes.values()}) > 1:
+            (a, i, x), *_ = operands
+            raise NotImplementedError(
+                f"cutting {a}.{x} (step {i}) into more tasks than a channel's "
+                f"queue holds, its lanes holding unequal shares of them, is not "
+                f"built: a core reading them in turn can wait on a lane's task "
+                f"not yet issued"
+            )
         for k in range(max((len(tasks) for tasks in lanes.values()), default=0)):
             for tasks in lanes.values():
-                if k >= len(tasks):
-                    continue
                 runtime, symbol, fn, data, tap, common = tasks[k]
                 queue = runtime._queues[symbol]
                 # A slot frees as its channel's oldest task of ours completes.
-                queue.pop(0).await_()
-                queue.append(fn(data, tap=tap, **common))
+                oldest = queue.pop(0)
+                oldest.await_()
+                runtime.awaited(oldest)
+                task = fn(data, tap=tap, **common)
+                runtime._channel_of[id(task)] = symbol
+                runtime.on_channel[symbol] += 1
+                queue.append(task)
         for runtime in runtimes:
             runtime.held = []
 
@@ -545,7 +566,9 @@ class OperatorRuntime(Runtime):
             # The image's memtiles hold depth objects: past that, wait for the oldest.
             queue = self._queues.setdefault(symbol, [])
             if len(queue) == operand.depth:
-                queue.pop(0).await_()
+                oldest = queue.pop(0)
+                oldest.await_()
+                self.awaited(oldest)
             common = dict(wait=True, managed=False)
         elif managed:
             waited = wait or (verb == "fill" and self.await_fills)
@@ -583,6 +606,8 @@ class OperatorRuntime(Runtime):
                 tasks = dict(common, wait=True, managed=False)
                 tasks.pop("group", None)
                 issued = [fn(data, tap=t, **tasks) for t in chunks[:free]]
+                for task in issued:
+                    self._channel_of[id(task)] = symbol
                 queue += issued
                 self.on_channel[symbol] = on_channel + len(issued)
                 if len(chunks) > free:
@@ -634,6 +659,7 @@ class OperatorRuntime(Runtime):
                 ),
                 **common,
             )
+            self._channel_of[id(task)] = symbol
             if pinned and managed:
                 queue.append(task)
             return task
@@ -670,6 +696,7 @@ class OperatorRuntime(Runtime):
             tap=TensorAccessPattern(tap.tensor_dims, offset, sizes, strides),
             **common,
         )
+        self._channel_of[id(task)] = symbol
         if pinned and managed:
             queue.append(task)
         return task
