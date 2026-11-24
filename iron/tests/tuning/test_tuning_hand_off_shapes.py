@@ -13,6 +13,7 @@ composition contract before any compile, build or device use; a test is ``@unbui
 from __future__ import annotations
 
 import dataclasses
+import re
 
 import numpy as np
 import pytest
@@ -531,21 +532,28 @@ def test_a_join_held_in_l1_past_the_channels_its_core_s_own_inputs_leave_waits(
         fit(profile, [Timed(recording)], device)
 
 
-def _core_bytes(recording, region, device) -> dict[tuple[int, int], int]:
-    """Return each core tile's bytes in ``region``'s composed module as aie-opt places and lowers it: its buffers (fifos', words') and its core's stack."""
+def _lowered(recording, region) -> str:
+    """Return ``region``'s composed module as aie-opt places it and lowers its objectfifos."""
     profile = Profile()
     profile.add_entry(Entry(region))
     _, fused = composed(recording, profile)
     image = Image(recording, FullELF(), fusions=fused)
     image._prepare()
-    default = get_target_model(device.resolve()).get_default_core_stack_size()
-    held: dict[tuple[int, int], int] = {}
     with ir.Context(), ir.Location.unknown():
         module = ir.Module.parse(Composition(image).text())
         PassManager.parse(
             "builtin.module(aie-canonicalize-device,aie-place-tiles,aie.device("
             "aie-assign-lock-ids,aie-objectFifo-stateful-transform))"
         ).run(module.operation)
+        return str(module)
+
+
+def _core_bytes(recording, region, device) -> dict[tuple[int, int], int]:
+    """Return each core tile's bytes in ``region``'s composed module as aie-opt places and lowers it: its buffers (fifos', words') and its core's stack."""
+    default = get_target_model(device.resolve()).get_default_core_stack_size()
+    held: dict[tuple[int, int], int] = {}
+    with ir.Context(), ir.Location.unknown():
+        module = ir.Module.parse(_lowered(recording, region))
         # Each configuration's device; the one holding the runtime has no cores.
         for op in (
             op
@@ -572,6 +580,37 @@ def _core_bytes(recording, region, device) -> dict[tuple[int, int], int]:
                 np.prod(memref.shape) * memref.element_type.width // 8
             )
     return held
+
+
+@pytest.mark.parametrize("device", WIDE, indirect=True)
+def test_a_staged_round_whose_memtile_walk_needs_a_chain_fits_and_builds_it(device):
+    """GEMM's two column lanes into RMSNorm's 128 rows through a memtile: each round is read off it by a chain of two descriptors.
+
+    Fit counts them and fits, and the composed module builds them, a pair
+    for each of its pool's two rounds.
+    """
+    recording, region = layout_transpose(rows=128, columns=2)
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    result = fit(profile, [Timed(recording)], device)
+    assert result.ok, result.why
+    pieces = re.findall(
+        r"aie\.dma_bd\([^)]*sizes = \[64, 2, 2, 32\]", _lowered(recording, region)
+    )
+    assert len(pieces) == 2 * 2
+
+
+@pytest.mark.parametrize("device", WIDE, indirect=True)
+@pytest.mark.supported_devices("npu2")
+def test_a_staged_round_read_by_a_memtile_chain_is_bit_identical_to_the_steps_run_apart(
+    device,
+):
+    """GEMM's two column lanes into RMSNorm's 128 rows, each round read off the memtile by a chain of two descriptors, match the steps run apart."""
+    recording, region = layout_transpose(rows=128, columns=2)
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    result = check(profile, Profile(), [Timed(recording)], device, Refinement.EXACT)
+    assert result.ok, result.why
 
 
 @pytest.mark.parametrize("device", WIDE, indirect=True)

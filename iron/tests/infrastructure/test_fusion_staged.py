@@ -352,6 +352,39 @@ def test_gemm_tiles_are_read_off_the_memtile_in_row_order():
     assert (walk.sizes, walk.strides) == ((64, 4, 32), (32, 2048, 1))
 
 
+def test_a_round_read_by_a_walk_past_a_memtile_descriptor_moves_as_a_chain():
+    """GEMM's two column lanes into RMSNorm's 128 rows: the memtile reads each round as a chain of two descriptors, which its pool's descriptors count.
+
+    The round's walk, its 128 rows past a memtile descriptor's outermost
+    field, is split into two runs of 64 for the chain to peel.
+    """
+    recording, _ = toys_edges.layout_transpose(rows=128, columns=2)
+    gemm, norm = (s.op.resolved() for s in recording.steps)
+    plan = Staging(gemm.C, norm.x)
+    (walk,) = plan.walks
+    assert (walk.sizes, walk.strides) == ((2, 64, 2, 2, 32), (2048, 32, 4096, 8192, 1))
+    assert plan.round_bds == [2]
+    # A round: the two lanes joined in, and the chain of two sent out.
+    assert plan.descriptors([2]) == 2 * (2 + 2)
+
+
+def test_a_round_held_in_l1_is_not_held_to_a_memtile_walk():
+    """GEMM's eight cores into RMSNorm's rows held in L1: no memtile walks the round, so a walk no memtile descriptor reads at once refuses nothing.
+
+    The round, in five dimensions, lands piece by piece, waiting only on
+    draining in pieces.
+    """
+    recording, _ = toys_edges.layout_transpose(rows=128, columns=2)
+    gemm, norm = (s.op.resolved() for s in recording.steps)
+    joined = BuiltArray(OperatorDesign(gemm), splices=["C"]).op.C
+    plan = Staging(joined, norm.x, held=True, cores=joined.join)
+    ((ins, *_),) = plan.groups
+    assert sorted(ins) == list(range(8))
+    (walk,) = plan.walks
+    assert len(walk.sizes) == 5
+    assert "draining it in pieces" in plan.held_gap()
+
+
 def test_gemm_cores_held_on_a_norm_core_land_each_core_s_tiles_in_its_rows():
     """GEMM's two cores' 32x32 tiles held in L1 as RMSNorm's rows: each core's four tiles a slot of one round, landing in its band of rows by a walk of its own.
 

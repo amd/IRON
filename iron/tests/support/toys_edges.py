@@ -779,18 +779,19 @@ def ratio_three_into_two(dev: Device, size=288):
     return recording, region
 
 
-def layout_transpose(rows=64, cols=128, tile=32):
+def layout_transpose(rows=64, cols=128, tile=32, columns=1):
     """GEMM's ``tile`` x ``tile`` output tiles read by RMSNorm as whole rows: realizes ``HandOff.LAYOUT``.
 
     A tile narrower than a row is not a run of whole rows, so the rows a
-    norm reads need the tiles' elements reordered on the way.
+    norm reads need the tiles' elements reordered on the way. GEMM runs on
+    ``columns`` columns, a lane each.
     """
     gemm = GEMM(
         M=rows,
         K=rows,
         N=cols,
         precision=Precision.MEDIUM,
-        num_aie_columns=1,
+        num_aie_columns=columns,
         tile_m=tile,
         tile_n=tile,
     )

@@ -1161,8 +1161,10 @@ class Staging:
     lanes change from object to object splits rounds of several objects. A
     round holding the sink's elements in another order is read off its
     memtile in the sink's (``walks``), as a strided walk of the joined
-    round: one GEMM's column halves into another operator's rows. A split
-    to more lanes than a memtile sends is a split of splits.
+    round: one GEMM's column halves into another operator's rows. The
+    memtile moves a round by the chain of descriptors its walk takes
+    (``round_bds``, ``Device.objectfifo_walk_bds``), one where one holds it.
+    A split to more lanes than a memtile sends is a split of splits.
     Derived from both operands' ``transfers()`` and checked element for element
     against them, so every lane of ``sink`` reads, round by round, what the host
     round trip gives it. A per-call bound is honored only where both sides move
@@ -1172,10 +1174,13 @@ class Staging:
     joins them and each one's slot of a round, in elements, then its lanes of
     ``sink`` and their slots, in the order the round splits into them;
     ``walks``, per group, the walk reading a joined round in that order, or
-    None where it is already; ``rounds``, per group, the rounds a call moves.
+    None where it is already; ``orders``, per group, each round's elements
+    by their place as joined, in that order (None where it is already);
+    ``rounds``, per group, the rounds a call moves.
 
     ``held``, the restage is held in L1 instead, each round within a core
-    tile's memory: each group's round is cut into ``pieces``, the run of a
+    tile's memory, its order kept piece by piece and no memtile walk built:
+    each group's round is cut into ``pieces``, the run of a
     source lane's slot that lands in one sink lane's, and a sink lane runs
     on its source lane's core where its first piece leads that lane's slot
     (``pairs``). ``build`` makes the sink's fifos; ``wire`` links them once
@@ -1343,6 +1348,11 @@ class Staging:
 
         self.groups: list[tuple[list[int], list[int], list[int], list[int]]] = []
         self.walks: list[TensorAccessPattern | None] = []
+        # Per group, each round's elements by their place as joined, in the
+        # order its sink lanes read them (None where in order), and the
+        # descriptors the memtile's walk of a round takes.
+        self.orders: list[np.ndarray | None] = []
+        self.round_bds: list[int] = []
         self.rounds: list[int] = []
         owner = np.empty(source.elements, dtype=np.int64)
         for lane, stream in enumerate(produced):
@@ -1377,6 +1387,7 @@ class Staging:
             )
             # The most rounds, so the smallest memtile object, whose slots
             # must still be whole 32-bit words.
+            unwalked: str | None = None
             for k in range(rounds, 0, -1):
                 taken = [len(produced[i]) // k for i in ins]
                 given = [len(consumed[j]) // k for j in outs]
@@ -1389,7 +1400,7 @@ class Staging:
                     [consumed[j].reshape(k, -1) for j in outs], axis=1
                 )
                 if np.array_equal(joined, wanted):
-                    walk = None
+                    walk, order, bds = None, None, 1
                     break
                 # Each round's elements, read off the memtile in the sink's
                 # order: one walk, the same every round.
@@ -1404,27 +1415,63 @@ class Staging:
                     ).clip(0, joined.shape[1] - 1),
                     axis=1,
                 )
-                found = _walk(at[0])
                 if (
                     not np.array_equal(np.take_along_axis(joined, at, axis=1), wanted)
                     or (at != at[0]).any()
-                    or found is None
-                    or found[0] != 0
-                    or len(found[1]) > 4
                 ):
                     continue
-                walk = TensorAccessPattern((joined.shape[1],), 0, found[1], found[2])
-                # The memtile sends a round by one descriptor, as its pools'
-                # descriptors are counted (descriptors): a chain is not.
-                try:
-                    one = dev.objectfifo_walk_bds(
-                        0, row, walk, sink.dtype, length=joined.shape[1]
-                    )
-                except ValueError:
-                    continue
-                if one == 1:
+                order, bds = at[0], 1
+                found = _walk(order)
+                walk = (
+                    None
+                    if found is None or found[0] != 0
+                    else TensorAccessPattern((joined.shape[1],), 0, found[1], found[2])
+                )
+                # Held, a round lands piece by piece (placed): no memtile
+                # walks it.
+                if held:
                     break
+                if walk is None:
+                    continue
+                # The memtile moves a round by the chain of descriptors its
+                # walk takes, one where it holds it. A dimension past its
+                # field is split, outermost first, for the chain to peel.
+                sizes, strides = list(walk.sizes), list(walk.strides)
+                splits = [(sizes, strides)] + [
+                    (
+                        [*sizes[:d], n // q, q, *sizes[d + 1 :]],
+                        [*strides[:d], strides[d] * q, strides[d], *strides[d + 1 :]],
+                    )
+                    for d, n in enumerate(sizes)
+                    for q in range(n - 1, 1, -1)
+                    if n % q == 0
+                ]
+                chained = None
+                for split_sizes, split_strides in splits:
+                    tried = TensorAccessPattern(
+                        (joined.shape[1],), 0, split_sizes, split_strides
+                    )
+                    try:
+                        bds = dev.objectfifo_walk_bds(
+                            0, row, tried, sink.dtype, length=joined.shape[1]
+                        )
+                    except ValueError as e:
+                        unwalked = unwalked or f"{walk}: {e}"
+                        continue
+                    chained = tried
+                    break
+                if chained is None:
+                    continue
+                walk = chained
+                break
             else:
+                if unwalked is not None:
+                    raise NotImplementedError(
+                        f"{edge}: a round of lanes {ins} of {source.name} read "
+                        f"off its memtile in {sink.name}'s order by a walk no "
+                        f"chain of a memtile's descriptors takes is not built "
+                        f"yet: {unwalked}"
+                    )
                 raise ValueError(
                     f"{edge}: no round of lanes {ins} of {source.name}, joined "
                     f"in turn, holds lanes {outs} of {sink.name} in an order "
@@ -1447,6 +1494,8 @@ class Staging:
                 )
             self.groups.append((ins, taken, outs, given))
             self.walks.append(walk)
+            self.orders.append(order)
+            self.round_bds.append(bds)
             self.rounds.append(k)
         # Per piece: its source lane, sink lane, offsets in each one's slot
         # of a round, and elements. A round read in another order lands each
@@ -1469,15 +1518,15 @@ class Staging:
                 )
             except ValueError as e:
                 self.unwalked = str(e)
-        for (ins, taken, outs, given), walk in zip(
-            self.groups, self.walks, strict=True
+        for (ins, taken, outs, given), order in zip(
+            self.groups, self.orders, strict=True
         ):
             starts = list(itertools.accumulate(taken[:-1], initial=0))
             ends = list(itertools.accumulate(given[:-1], initial=0))
             # Each element of a round, by its place as joined: its place as read.
             lands = np.arange(sum(taken))
-            if walk is not None:
-                lands[walk.gather(np.arange(sum(taken)))] = np.arange(sum(taken))
+            if order is not None:
+                lands[order] = np.arange(sum(taken))
             for k, at, slot in zip(ins, starts, taken):
                 mine = lands[at : at + slot]
                 for j, to, size in zip(outs, ends, given):
@@ -1555,14 +1604,17 @@ class Staging:
         """Return the buffer descriptors the memtile holding most takes, each group's pool ``pools`` rounds deep.
 
         A pool's round takes a descriptor for each end it joins in and each
-        it sends out, a ratio's both on its one pool; a join of more ends than
-        a memtile takes, or a split to more than it sends, joins or splits in
-        parts on other memtiles first, so a memtile takes its fan-in and
-        fan-out at most.
+        it sends out, a ratio's both on its one pool, and a round read in
+        another order its walk's chain (``round_bds``) where one sent; a join
+        of more ends than a memtile takes, or a split to more than it sends,
+        joins or splits in parts on other memtiles first, so a memtile takes
+        its fan-in and fan-out at most.
         """
         return max(
-            pool * (min(len(ins), self.fan_in) + min(len(outs), self.fan_out))
-            for pool, (ins, _, outs, _) in zip(pools, self.groups, strict=True)
+            pool * (min(len(ins), self.fan_in) + min(len(outs), self.fan_out) + bds - 1)
+            for pool, (ins, _, outs, _), bds in zip(
+                pools, self.groups, self.round_bds, strict=True
+            )
         )
 
     def held_fifos(self) -> list[ObjectFifo]:
