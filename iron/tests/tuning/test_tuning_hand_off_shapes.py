@@ -453,16 +453,16 @@ def test_a_restage_held_in_l1_of_an_output_kept_too_waits(device):
         fit(profile, [Timed(recording)], device)
 
 
-def test_gemm_cores_restaged_on_their_reader_s_core_wait_on_a_walk_past_a_core_descriptor(
+def test_gemm_cores_restaged_on_their_reader_s_core_wait_on_draining_its_pool_in_pieces(
     device,
 ):
-    """GEMM's tiles held in L1 as RMSNorm's rows: GEMM's cores restaged on RMSNorm's walk their tiles past a core tile's descriptor.
+    """GEMM's tiles held in L1 as RMSNorm's rows: GEMM's cores restaged on RMSNorm's core, whose rows are read off the round's pool in pieces.
 
     RMSNorm is no splice, so GEMM's cores are restaged on its core, each
-    de-blocking its tiles in four dimensions as their join would, which an
-    objectfifo walks only on a memtile: the composer waits.
+    de-blocking its tiles as their join would (a chain of four descriptors
+    a tile); RMSNorm's rows wait on draining the pool in pieces in place.
     """
-    with pytest.raises(NotImplementedError, match="past a core tile's descriptor"):
+    with pytest.raises(NotImplementedError, match="draining it in pieces"):
         _composed_in_l1(*held_in_l1(*layout_transpose()))
 
 
@@ -473,12 +473,12 @@ def test_gemm_cores_held_on_their_reader_s_core_are_the_restage_s_lanes(device):
     assert analyze(region, recording, device).hand_off[edge] is HandOff.JOIN
 
 
-def test_fit_waits_on_gemm_cores_walking_past_a_core_descriptor(device):
-    """Fit waits, by name, on what the composer does not build: GEMM's cores walking their tiles past a core tile's descriptor."""
+def test_fit_waits_on_gemm_cores_restaged_on_a_pool_drained_in_pieces(device):
+    """Fit waits, by name, on what the composer does not build: RMSNorm's rows drained in pieces off the pool GEMM's cores fill."""
     recording, region = held_in_l1(*layout_transpose())
     profile = Profile()
     profile.add_entry(Entry(region))
-    with pytest.raises(NotImplementedError, match="past a core tile's descriptor"):
+    with pytest.raises(NotImplementedError, match="draining it in pieces"):
         fit(profile, [Timed(recording)], device)
 
 

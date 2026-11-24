@@ -3674,15 +3674,14 @@ def _restaged_on_cores(
     # A join shares its channel only into a pool its core reads in place, of
     # pieces a distribute sends: a whole source lane's fifo is its producer's.
     shares = [True] * len(on_core)
-    # A joined output's core walking its objects as its lane does, or
-    # delivering several a round, moves by DMA, as does a piece landing by
-    # a walk.
+    # A joined output's core walking its objects as its lane does (a chain
+    # of descriptors an object where deeper than one), or delivering several
+    # a round, moves by DMA, as does a piece landing by a walk.
     walked = (
         {
             k
             for k in range(len(lanes[0]))
-            if source.lane_fifos[k // len(source.join.obj_types)].to_stream is not None
-            or taken_of[k] != produce
+            if source.join.core_walk is not None or taken_of[k] != produce
         }
         if joined
         else set()
@@ -3700,8 +3699,8 @@ def _restaged_on_cores(
         taken[core[j]] += 1
         if taking[j] > 1 and (whole or len(sink.obj_shape) != 1):
             shares[core[j]] = False
-        bds[k] += deep
-        bds[core[j]] += deep
+        bds[k] += deep * (staging.walk_bds.get(None, 1) if k in walked else 1)
+        bds[core[j]] += deep * staging.walk_bds.get((k, j), 1)
         if whole:
             held[k] += deep * produce * item
             locks[k] += 2

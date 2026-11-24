@@ -1436,7 +1436,20 @@ class Staging:
         # its source lane's slot.
         self.pieces: list[tuple[int, int, int, int, int]] = []
         self.placed: dict[tuple[int, int], TensorAccessPattern | None] = {}
-        self.core = core = next(r for r in range(tm.rows()) if tm.is_core_tile(0, r))
+        # Each walk's descriptors an object on a core tile, a chain where it
+        # is deeper than one (Device.objectfifo_walk_bds); a walk no chain
+        # takes, why not.
+        self.walk_bds: dict[tuple[int, int] | None, int] = {}
+        self.unwalked: str | None = None
+        core = next(r for r in range(tm.rows()) if tm.is_core_tile(0, r))
+        walk = None if cores is None else cores.core_walk
+        if walk is not None:
+            try:
+                self.walk_bds[None] = dev.objectfifo_walk_bds(
+                    0, core, walk, source.dtype
+                )
+            except ValueError as e:
+                self.unwalked = str(e)
         for (ins, taken, outs, given), walk in zip(
             self.groups, self.walks, strict=True
         ):
@@ -1460,19 +1473,22 @@ class Staging:
                     if np.array_equal(where, run):
                         continue
                     found = _walk(where - first)
-                    tap = (
-                        None
-                        if found is None or found[0] != 0
-                        else TensorAccessPattern((hi - lo,), 0, found[1], found[2])
-                    )
-                    self.placed[(k, j)] = (
-                        tap
-                        if tap is not None
-                        and len(inside) == hi - lo
-                        and np.array_equal(np.sort(where), run)
-                        and dev.dma_bd_fits(0, core, tap, sink.dtype, iteration=False)
-                        else None
-                    )
+                    self.placed[(k, j)] = None
+                    if (
+                        found is None
+                        or found[0] != 0
+                        or len(inside) != hi - lo
+                        or not np.array_equal(np.sort(where), run)
+                    ):
+                        continue
+                    tap = TensorAccessPattern((hi - lo,), 0, found[1], found[2])
+                    try:
+                        self.walk_bds[(k, j)] = dev.objectfifo_walk_bds(
+                            0, core, tap, sink.dtype
+                        )
+                    except ValueError:
+                        continue
+                    self.placed[(k, j)] = tap
         self.pairs = [(k, j) for k, j, p, c, _ in self.pieces if p == 0 and c == 0]
         self.links: list[tuple[Any, ...]] = []
 
@@ -1624,24 +1640,28 @@ class Staging:
     def held_gap(self) -> str | None:
         """Return what of this restage ``held_fifos`` does not build yet, or None.
 
-        A joined output's cores walking their objects past a core tile's
-        descriptor, a sink lane reading several of its objects a round off
-        its pool (draining it in pieces in place), a source lane's slot of a
-        round of several of its objects (a joined output's cores deliver
-        theirs whole), or a round read in another order where a piece lands
-        in its run of the sink lane's slot by no walk of a core tile's, or a
-        lane's whole slot lands by one.
+        A joined output's cores walking their objects by no chain of a core
+        tile's descriptors, a sink lane reading several of its objects a
+        round off its pool (draining it in pieces in place), a source lane's
+        slot of a round of several of its objects (a joined output's cores
+        deliver theirs whole), a round read in another order where a piece
+        lands in its run of the sink lane's slot by no walk of a core tile's
+        descriptors, or a lane's whole slot lands by one, or a packet-shared
+        piece lands by a chain (which an out-of-order end does not take).
         """
-        walk = None if self.cores is None else self.cores.core_walk
-        if walk is not None and not self.sink.op.dev.dma_bd_fits(
-            0, self.core, walk, self.source.dtype, iteration=False
+        if self.unwalked is not None:
+            return (
+                f"{self.source.name} -> {self.sink.name}: a restage held in L1 "
+                f"of cores walking each object as no chain of a core tile's "
+                f"descriptors does is not built yet: {self.unwalked}"
+            )
+        if self.sink.packeted and any(
+            n > 1 for piece, n in self.walk_bds.items() if piece is not None
         ):
             return (
                 f"{self.source.name} -> {self.sink.name}: a restage held in L1 "
-                f"of cores walking each object in {len(walk.sizes)} dimensions "
-                f"({walk}), past a core tile's descriptor, is not built yet: "
-                f"the dialect walks a core's object in one descriptor, not a "
-                f"chain of them"
+                f"whose packet-shared pieces land by a chain of descriptors, "
+                f"which an out-of-order end does not take, is not built yet"
             )
         consume = math.prod(self.sink.obj_shape)
         if any(g != consume for _, _, _, given in self.groups for g in given):

@@ -355,8 +355,9 @@ def test_gemm_tiles_are_read_off_the_memtile_in_row_order():
 def test_gemm_cores_held_on_a_norm_core_land_each_core_s_tiles_in_its_rows():
     """GEMM's two cores' 32x32 tiles held in L1 as RMSNorm's rows: each core's four tiles a slot of one round, landing in its band of rows by a walk of its own.
 
-    The cores walk each tile as their join would, de-blocked in four
-    dimensions, past a core tile's descriptor: not built yet.
+    Each core de-blocks its tiles as their join would, in four dimensions,
+    which a core tile's descriptors walk as a chain of four; RMSNorm reads
+    its rows off the round's pool, which waits on draining it in pieces.
     """
     recording, _ = toys_edges.layout_transpose()
     gemm, norm = (s.op.resolved() for s in recording.steps)
@@ -368,7 +369,8 @@ def test_gemm_cores_held_on_a_norm_core_land_each_core_s_tiles_in_its_rows():
     assert {
         piece: (walk.sizes, walk.strides) for piece, walk in plan.placed.items()
     } == {(0, 0): ((4, 32, 32), (32, 128, 1)), (1, 0): ((4, 32, 32), (32, 128, 1))}
-    assert "past a core tile's descriptor" in plan.held_gap()
+    assert plan.walk_bds == {None: 4, (0, 0): 1, (1, 0): 1}
+    assert "draining it in pieces" in plan.held_gap()
 
 
 def test_cores_joined_side_by_side_move_their_columns_whichever_way_the_lane_walks():
