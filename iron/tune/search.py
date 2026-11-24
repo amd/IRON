@@ -2662,6 +2662,13 @@ def fit(
             waiting.append(str(e))
         except ValueError as e:
             return Fit(False, "counts", f"{single.name} as its schedule builds it: {e}")
+        # Its states laid out as built: each region composed below walks them
+        # so, under its own runtime plan.
+        try:
+            with set_current_device(device):
+                recording = recording.laid(profile.state_layouts())
+        except NotImplementedError as e:
+            waiting.append(str(e))
         readers, writers = recording.users()
         applied: list[Configuration | Region | Member] = []
         together: dict[int, list[tuple[tuple[tuple[int, ...], ...], Entry]]] = {}
@@ -3458,6 +3465,8 @@ def fit(
                 except NotImplementedError as e:
                     waiting.append(str(e))
                     continue
+                except ValueError as e:  # a walk the build's descriptors refuse
+                    return Fit(False, "placer", f"composing it: {e}")
             if len(refusals) < len(tried):
                 continue
             untried = [s for s in placements if s not in BUILT_PLACERS]
