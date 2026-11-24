@@ -385,7 +385,7 @@ def fused_configuration(
     slicings: dict[tuple[int, str], Slicing] = {}
     for design, j, own in zip(designs, fusion.steps, scalars, strict=True):
         if j in through.values():
-            arrays[j] = DissolvedArray(design)
+            arrays[j] = DissolvedArray(design, words, own)
             continue
         into = [
             e
@@ -656,6 +656,13 @@ def fused_configuration(
         )
     for send, receive in relays:
         CascadeFlow(joined[id(send)], joined[id(receive)])
+    # The neighbour's operand moves through the dissolved step's walk.
+    for e, j in through.items():
+        neighbour, name = (
+            (e.producer, e.output) if j == e.consumer else (e.consumer, e.input)
+        )
+        (moved,) = [b for b in arrays[neighbour].op.buffers if b.name == name]
+        moved.through = arrays[j].op.moved_through(moved)
     running = [j for j in fusion.steps if j not in through.values()]
     grouped: dict[int, list[str]] = {}
     if fusion.phased:

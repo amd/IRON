@@ -31,6 +31,7 @@ from ml_dtypes import bfloat16
 
 from iron.common import Built, Operand, Operator, Rtp, Unresolvable
 from iron.common.declare.operand import concrete
+from iron.common.declare.value import Value
 from iron.common.testing import Case, Testing
 
 # kDDRAIEAddrOffset (TxnEncoding.h)
@@ -769,46 +770,62 @@ class Copy(Operator):
                     f"counts whole 16-byte units"
                 )
 
-    def passes_through(self, neighbour: Operand) -> bool:
-        """Return whether this copy moves ``neighbour``'s elements unchanged.
+    def moved_through(
+        self, neighbour: Operand
+    ) -> tuple[TensorAccessPattern, Value | None] | None:
+        """Return the walk of its other buffer this copy moves ``neighbour``'s elements along, and the per-call value offsetting it; else None.
 
-        ``src`` and ``dst`` each walk their whole buffer in order, alike, at
-        no per-call offset or repeat; and bounded per call, by one graph
-        value, as ``neighbour`` is: the rows of ``src``'s bounded axis the
-        elements ``neighbour``'s bound moves, or neither bounded.
+        The side ``neighbour`` meets walks its whole buffer in order at no
+        per-call offset; the other side is one pattern, at a per-call offset
+        where a view gave one; no repeat. Bounded per call, by one graph
+        value, as ``neighbour`` is (the rows of the bounded axis the
+        elements ``neighbour``'s bound moves, the other side whole), or
+        neither bounded. Away from its whole buffer in order, ``neighbour``'s
+        operator derives its own sequence, which takes the walk.
 
         Args:
             neighbour: The operand of the step beside it that its edge joins.
         """
-        if not (
-            isinstance(self.src, TensorAccessPattern)
-            and isinstance(self.dst, TensorAccessPattern)
-            and self.src == TensorAccessPattern.full(self.src.tensor_dims)
-            and self.dst == TensorAccessPattern.full(self.dst.tensor_dims)
-            and prod(self.src.tensor_dims) == prod(self.dst.tensor_dims)
-            and self.src_bound == self.dst_bound
-            and not self.src_repeat
-            and not self.in_offset.per_call
-            and not self.out_offset.per_call
+        near, far, near_offset, far_offset = (
+            (self.src, self.dst, self.in_offset, self.out_offset)
+            if neighbour.drains
+            else (self.dst, self.src, self.out_offset, self.in_offset)
+        )
+        if (
+            not isinstance(near, TensorAccessPattern)
+            or not isinstance(far, TensorAccessPattern)
+            or near != TensorAccessPattern.full(near.tensor_dims)
+            or prod(concrete(near.sizes, near)) != prod(concrete(far.sizes, far))
+            or self.src_bound != self.dst_bound
+            or self.src_repeat
+            or near_offset.per_call
         ):
-            return False
+            return None
+        offset = far_offset if far_offset.per_call else None
+        whole = far == TensorAccessPattern.full(far.tensor_dims)
+        if (not whole or offset is not None) and (
+            neighbour.op.has_sequence_override() or self.src_bound is not None
+        ):
+            return None
         try:
             bounded = neighbour.bounded
         except ValueError:  # its own sequence moves it, by words no bound names
-            return False
+            return None
         if self.src_bound is None or bounded is None:
-            return self.src_bound is None and bounded is None
+            return (far, offset) if self.src_bound is None and bounded is None else None
         extent, axis, _ = bounded
         ours = self.bound_values.get("src_valid")
         theirs = neighbour.op.bound_values.get(extent.name)
-        return (
+        if (
             isinstance(ours, Affine)
             and isinstance(theirs, Affine)
             and ours.linear
             and theirs.linear
             and ours * prod(concrete(self.src.sizes, self.src)[self.src_bound + 1 :])
             == theirs * prod(neighbour.shape[axis + 1 :])
-        )
+        ):
+            return far, offset
+        return None
 
     def _row_shares(self) -> list[int]:
         """Per bounded pattern, the elements per channel one bounded row moves."""

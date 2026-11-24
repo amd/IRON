@@ -213,17 +213,24 @@ class Operator(jit.Operator, library=True):
         """
         return None
 
-    def passes_through(self, neighbour: Operand) -> bool:
-        """Return whether this operator's one output is its one input, element for element, moving just what ``neighbour`` moves.
+    def moved_through(
+        self, neighbour: Operand
+    ) -> tuple[TensorAccessPattern, Value | None] | None:
+        """Return where this operator moves ``neighbour``'s elements, where moving them is all it does; else None.
 
-        Each call, and moving it is all it does. Held in L1 beside a step that computes, such an operator builds no
-        core of its own: its neighbour's DMA moves the data straight to or
-        from its other buffer (``Fusion.dissolved``).
+        Its one output is its one input, element for element, ``neighbour``
+        moving just what it moves each call; held in L1 beside a step that
+        computes, it builds no core of its own, its neighbour's DMA moving
+        the data straight to or from its other buffer (``Fusion.dissolved``).
 
         Args:
             neighbour: The operand of the step beside it that its edge joins.
+
+        Returns:
+            The walk of its other buffer that ``neighbour``'s elements take in
+            order, and the per-call value offsetting it (None where fixed).
         """
-        return False
+        return None
 
     def merged(self, calls: int) -> Self:
         """Return this operator over ``calls`` calls' data at once, each operand the calls' stacked along its leading axis.

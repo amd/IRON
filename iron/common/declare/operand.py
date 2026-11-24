@@ -87,8 +87,10 @@ class Operand:
     sends its own objects and its reader receives its own (the dialect's
     asymmetric fifo). An operand of a step that passes through, held in L1
     beside a neighbour that computes, is ``dissolved``: the neighbour's DMA
-    moves its buffer, and it moves nothing itself (``Fusion.dissolved``); an
-    output the host drains at a dissolved edge's chosen depth builds its
+    moves its buffer, and it moves nothing itself (``Fusion.dissolved``); the
+    neighbour's operand moves ``through`` the walk of that buffer the step
+    took and the per-call value offsetting it (``Operator.moved_through``);
+    an output the host drains at a dissolved edge's chosen depth builds its
     lanes' fifos ``drain_depth`` deep.
     """
 
@@ -106,6 +108,7 @@ class Operand:
         self.packeted = False
         self.chosen_depth: int | None = None
         self.dissolved = False
+        self.through: tuple[TensorAccessPattern, Value | None] | None = None
         self.drain_depth: int | None = None
         self.cascade: Operand | None = None
         self.join: Join | None = None
@@ -178,8 +181,12 @@ class Operand:
     def flat_type(self):
         """The runtime-sequence argument type: this buffer flattened to 1-D.
 
-        In its own element units (blocks, for block float).
+        In its own element units (blocks, for block float); moving through a
+        dissolved step's walk, the buffer that walk is over.
         """
+        if self.through is not None:
+            far, _ = self.through
+            return np.ndarray[(math.prod(far.tensor_dims),), np.dtype[self.dtype]]
         return np.ndarray[(self.elements,), np.dtype[self.dtype]]
 
     @property
@@ -896,7 +903,33 @@ class Operand:
             )
         if self.drains and self.drain_join > 1:
             return self._joined_transfers(self._lane_transfers())
-        return self._lane_transfers()
+        found = self._lane_transfers()
+        if self.through is None:
+            return found
+        far, _ = self.through
+        if far == TensorAccessPattern.full(far.tensor_dims):
+            return found
+        # Where each element lands in the buffer a dissolved step moves it to.
+        landing = far.gather(np.arange(math.prod(far.tensor_dims)))
+        composed = []
+        for lane, tap, word, _ in found:
+            walk = _walk(landing[tap.gather(np.arange(self.elements))])
+            if word is not None or walk is None or len(walk[1]) > 4:
+                raise NotImplementedError(
+                    f"{name}'s lane {lane} through {far}: a lane "
+                    + ("bounded per call" if word is not None else "no one walk takes")
+                    + " moved through a dissolved step's view is not built yet"
+                )
+            offset, sizes, strides = walk
+            composed.append(
+                (
+                    lane,
+                    TensorAccessPattern(far.tensor_dims, offset, sizes, strides),
+                    None,
+                    None,
+                )
+            )
+        return composed
 
     def _joined_transfers(
         self,

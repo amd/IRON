@@ -345,7 +345,7 @@ def dissolved(
 ) -> dict[Edge, int]:
     """Return each stream edge held in L1 (its two steps in one of ``workers``) whose step at one end passes through, and that step.
 
-    Such a step (``Operator.passes_through``, of its neighbour's operand on
+    Such a step (``Operator.moved_through``, of its neighbour's operand on
     the edge) builds no core: its neighbour's DMA moves the neighbour's
     operand straight to or from the step's other buffer, element for
     element.
@@ -367,9 +367,10 @@ def dissolved(
         through = [
             s
             for s, other in ((e.producer, e.consumer), (e.consumer, e.producer))
-            if ops[s].passes_through(
+            if ops[s].moved_through(
                 next(b for b in ops[other].buffers if b.name == ends[other])
             )
+            is not None
         ]
         if len(through) == 1:
             found[e] = through[0]

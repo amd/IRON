@@ -197,10 +197,16 @@ class OperatorRuntime(Runtime):
         The drains awaited when ``tg`` finishes; an on-chip operand's fill/drain emit
         nothing.
         """
+        # Through a dissolved step's view, at the per-call offset it takes.
         for buf in self.op.inputs:
             for lane, tap, word, unit in buf.transfers():
                 buf.fill(
-                    tap, lane=lane, group=tg, length_parameter=word, length_unit=unit
+                    tap,
+                    lane=lane,
+                    group=tg,
+                    offset_parameter=None if buf.through is None else buf.through[1],
+                    length_parameter=word,
+                    length_unit=unit,
                 )
         for buf in self.op.outputs:
             for lane, tap, word, unit in buf.transfers():
@@ -209,6 +215,7 @@ class OperatorRuntime(Runtime):
                     lane=lane,
                     group=tg,
                     wait=True,
+                    offset_parameter=None if buf.through is None else buf.through[1],
                     length_parameter=word,
                     length_unit=unit,
                 )

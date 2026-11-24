@@ -147,6 +147,39 @@ class OperatorDesign:
         return design
 
 
+def _parameters(
+    op: Operator,
+    full_elf: bool,
+    words: Mapping[str, str],
+    dispatch: Mapping[str, object],
+) -> None:
+    """Give each of ``op``'s per-call values its device parameter: its scratchpad word on a full ELF, else its dispatch-time scalar.
+
+    Raises:
+        ValueError: A full ELF is asked to carry a ``DispatchTime`` value, or
+            an xclbin is given no scalar for a value.
+    """
+    for value in op.values:
+        if full_elf and not value.dispatch:
+            value.param = ScratchpadParameter(
+                words.get(value.symbol, value.symbol),
+                value.dtype,
+            )
+        elif full_elf:
+            raise ValueError(
+                f"{type(op).__name__}.{value.name} is a DispatchTime value, "
+                f"which a full ELF cannot carry (its stream is fixed at build "
+                f"time); compile with full_elf=False"
+            )
+        elif value.symbol not in dispatch:
+            raise ValueError(
+                f"{type(op).__name__}.{value.name}: no dispatch parameter "
+                f"{value.symbol!r} was handed to the build"
+            )
+        else:
+            value.param = dispatch[value.symbol]
+
+
 class BuiltArray:
     """One design's array, built on a resolved copy of its operator (``op``).
 
@@ -210,25 +243,7 @@ class BuiltArray:
         self._words, self._dispatch = words, dispatch
         op = design.op.copy()  # a build binds streams
         # Before build(), which may hand a core-read value to a worker.
-        for value in op.values:
-            if design.full_elf and not value.dispatch:
-                value.param = ScratchpadParameter(
-                    words.get(value.symbol, value.symbol),
-                    value.dtype,
-                )
-            elif design.full_elf:
-                raise ValueError(
-                    f"{type(op).__name__}.{value.name} is a DispatchTime value, "
-                    f"which a full ELF cannot carry (its stream is fixed at build "
-                    f"time); compile with full_elf=False"
-                )
-            elif value.symbol not in dispatch:
-                raise ValueError(
-                    f"{type(op).__name__}.{value.name}: no dispatch parameter "
-                    f"{value.symbol!r} was handed to the build"
-                )
-            else:
-                value.param = dispatch[value.symbol]
+        _parameters(op, design.full_elf, words, dispatch)
         view = op.layout()
         # feed() reads host shapes, which the layout view does not carry.
         operands = {b.name: b for b in op.buffers}
@@ -444,15 +459,24 @@ class DissolvedArray(BuiltArray):
     """A step that passes through, dissolved into its neighbour's DMA (``Fusion.dissolved``).
 
     It builds nothing and runs no sequence: each of its operands is
-    ``dissolved``, the neighbour's transfer moving the step's other buffer.
+    ``dissolved``, the neighbour's transfer moving the step's other buffer,
+    at the per-call offset its own value gives where it has one.
 
     Args:
         design: The step's design.
+        words: On a full ELF, design symbol -> the scratchpad word it shares.
+        dispatch: On an xclbin, each per-call value's dispatch-time scalar.
     """
 
-    def __init__(self, design: OperatorDesign):
-        self._words, self._dispatch = {}, {}
+    def __init__(
+        self,
+        design: OperatorDesign,
+        words: Mapping[str, str] | None = None,
+        dispatch: Mapping[str, object] | None = None,
+    ):
+        self._words, self._dispatch = words or {}, dispatch or {}
         op = design.op.copy()
+        _parameters(op, design.full_elf, self._words, self._dispatch)
         for b in op.buffers:
             b.dissolved = True
         self.built = Built([])

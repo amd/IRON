@@ -27,6 +27,7 @@ from iron.operators.elementwise_mul import ElementwiseMul
 from iron.operators.gemm import GEMM
 from iron.operators.gemv import GEMV
 from iron.operators.rms_norm import RMSNorm
+from iron.operators.rope import RoPE
 from iron.operators.sample import Sample
 from iron.operators.selective_scan import SelectiveScan
 from iron.operators.silu import SiLU
@@ -327,6 +328,33 @@ def kv_write_then_read(position: int, table_rows: int = 8, row: int = 8):
         _KV().record(new_row=((1, row), np.int32)), name="toy_kv_write_read"
     )
     return recording, tuple(member(s.op) for s in recording.steps)
+
+
+def rope_row_into_cache(table_rows: int = 8, groups: int = 4, head_dim: int = 64):
+    """Return a decode step's RoPE k into its KV cache: the rotated row written at a per-call position, each head's keys' slot, then the cache read up to it.
+
+    The write is a ``Copy`` into ``cache[position, :, 0]``, a view at a
+    per-call offset striding past each head's values, as a decoder's
+    ``KVCache.attend`` writes it; the region holds the RoPE and the write,
+    the edge between them in L1.
+    """
+    cache = iron.state((table_rows, groups, 2, head_dim), bfloat16, name="cache")
+
+    class _RopeIntoCache(iron.Graph):
+        def body(self, x, angles, *, position: Scratchpad[np.int32]):
+            cache[position, :, 0] = RoPE.step(
+                x, angles, rows=groups, cols=head_dim, angle_rows=1
+            )
+            return Copy.step(cache[: position + 1])
+
+    recording = dataclasses.replace(
+        _RopeIntoCache().record(x=(groups, head_dim), angles=(1, head_dim)),
+        name="toy_rope_into_cache",
+    )
+    region = Region(
+        tuple(member(s.op) for s in recording.steps[:2]), (Edge(0, "y", 1, "x"),)
+    ).held(0, Hold.L1)
+    return recording, region
 
 
 def interleaved_kv_write(position: int, table_rows: int = 8, row: int = 8):

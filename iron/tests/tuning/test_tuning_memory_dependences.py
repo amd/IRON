@@ -44,6 +44,7 @@ from iron.tests.support.toys_edges import (
     lane_counts,
     member,
     realize_helds,
+    rope_row_into_cache,
 )
 from iron.tests.support.tuning import unbuilt
 from iron.tune.autotune import Timed
@@ -311,4 +312,38 @@ def test_a_cache_written_and_read_by_steps_holding_it_in_l1_is_bit_identical(
     profile = Profile()
     profile.add_entry(Entry(region))
     result = check(profile, Profile(), [Timed(recording)], device, Refinement.EXACT)
+    assert result.ok, result.why
+
+
+def test_a_rope_row_written_into_the_cache_at_a_per_call_position_dissolves(device):
+    """A decode step's RoPE k into its KV cache, the write held in L1 beside the RoPE: the RoPE drains its rows straight into the cache.
+
+    Each head's row lands a position's stride apart, past its values' slot,
+    at the offset the call's position gives, the word the write would have
+    taken.
+    """
+    recording, region = rope_row_into_cache()
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    _, (fusion,) = composed(recording, profile)
+    image = Image(recording, FullELF(), fusions=(fusion,))
+    image._prepare()
+    text = Composition(image).text()
+    (drain,) = [
+        line for line in text.splitlines() if "sizes = [1, 1, 4, 64] strides" in line
+    ]
+    assert "strides = [0, 0, 128, 1]" in drain
+    assert "out_offset_position" in drain
+    assert fit(profile, [Timed(recording, values={"position": 5})], device).ok
+
+
+@pytest.mark.parametrize("position", sorted(POSITIONS))
+@pytest.mark.supported_devices("npu2")
+def test_a_rope_row_written_into_the_cache_dissolved_is_bit_identical(position, device):
+    """The RoPE k row written into the cache at each position, the write dissolved into the RoPE's drain: bit-identical to the steps run apart."""
+    recording, region = rope_row_into_cache()
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    call = Timed(recording, values={"position": POSITIONS[position]})
+    result = check(profile, Profile(), [call], device, Refinement.EXACT)
     assert result.ok, result.why
