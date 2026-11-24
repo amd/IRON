@@ -23,6 +23,7 @@ from iron.common.declare.composition import (
 from iron.common.declare.profile import Profile
 from iron.common.graph.record import Recording
 from iron.common.image.step import EdgeKind, HandOff
+from iron.operators import GEMV, SiLU
 from iron.operators.relu import ReLU
 from iron.operators.sigmoid import Sigmoid
 from iron.operators.tanh import Tanh
@@ -271,6 +272,27 @@ def test_concurrent_configurations_a_region_holds_give_way(device):
     for entry in at_once:
         profile.add_entry(entry)
     assert fit(profile, [Timed(recording)], device).ok
+
+
+def test_a_later_match_depending_on_another_concurrent_step_is_refused(device):
+    """A SiLU, a GEMV and a SiLU of its output, the SiLUs and the GEMV concurrent: refused, though the first matches are independent.
+
+    Every match runs at once in one pack, the second SiLU's reading the GEMV.
+    """
+    first, second = SiLU(size=64, tile_size=32), SiLU(size=64, tile_size=32)
+    gemv = GEMV(M=64, K=64, tile_size_input=4, tile_size_output=32)
+    recording = Recording.of_steps(
+        "config_concurrent_later_match",
+        sequences.steps((first, "u", "p"), (gemv, "A", "B", "q"), (second, "q", "r")),
+        ["u", "A", "B"],
+        ["p", "r"],
+    )
+    profile = Profile()
+    for op in (gemv, first):
+        profile.add_entry(Entry(root=Configuration(parts=(member(op),), concurrent=1)))
+    verdict = fit(profile, [Timed(recording)], device)
+    assert not verdict.ok and verdict.stage == "analysis"
+    assert "must be independent" in (verdict.why or "")
 
 
 @pytest.mark.supported_devices("npu1", "npu2")
