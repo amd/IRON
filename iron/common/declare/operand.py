@@ -280,7 +280,8 @@ class Operand:
                 fifo itself, one per lane, rather than an end; an input
                 returns the ends its build reads each lane through (its own
                 fifo's, or a fed one's), as without ``tiles``.
-            obj_type: The fifo element type; this operand's own when None.
+            obj_type: The fifo element type, or a list of one a lane; this
+                operand's own when None.
             join: Joins each lane of an output in a memtile from its cores'
                 fifos.
             objectfifo_kwargs: Reach every lane's ``ObjectFifo(...)``.
@@ -325,18 +326,19 @@ class Operand:
             depth = self.chosen_depth
         depth = self.l1_depth if depth is None else depth
         obj_type = self.obj_type if obj_type is None else obj_type
+        types = obj_type if isinstance(obj_type, list) else [obj_type] * self.lanes
         if self.resident is not None:
             symbol, counts = self.resident
             made = []
-            for lane, count in enumerate(counts):
+            for lane, (count, lane_type) in enumerate(zip(counts, types, strict=True)):
                 kept = np.ndarray[
-                    (count,), np.dtype[np_ndarray_type_get_dtype(obj_type)]
+                    (count,), np.dtype[np_ndarray_type_get_dtype(lane_type)]
                 ]
                 made.append(
                     ObjectFifo(
                         kept,
                         depth=1,
-                        consumer_obj_type=obj_type,
+                        consumer_obj_type=lane_type,
                         resident=Resident(kept, f"{symbol}_{lane}"),
                         **objectfifo_kwargs,
                     )
@@ -373,7 +375,7 @@ class Operand:
                 made += host.prod().join(
                     [k * elements for k in range(len(run))],
                     depths=[depth] * len(run),
-                    obj_types=[obj_type] * len(run),
+                    obj_types=[types[k] for k in run],
                 )
             self.lane_fifos = made
             self.lane_handles = [host.cons() for host in hosts]
@@ -386,7 +388,7 @@ class Operand:
             objectfifo_kwargs.setdefault("consumer_obj_type", self.delivers)
         made = [
             ObjectFifo(
-                obj_type,
+                lane_type,
                 depth=(
                     self.chosen_depth
                     if delivered and self.chosen_depth is not None
@@ -394,7 +396,7 @@ class Operand:
                 ),
                 **objectfifo_kwargs,
             )
-            for _ in range(self.lanes)
+            for lane_type in types
         ]
         self.lane_fifos = made
         if self.drains:
@@ -466,6 +468,7 @@ class Operand:
         source: Operand | ObjectFifo,
         staged: bool = False,
         held: bool = False,
+        later: bool = False,
     ) -> None:
         """Take this input's stream on-chip from ``source``, another operator's output or input, or one fifo (a lane source).
 
@@ -484,6 +487,9 @@ class Operand:
                 in L1 on the cores of both operators' lanes (``Staging``'s
                 ``held``, wired once those cores are known), rather than
                 refuse.
+            later: This input is read a phase after ``source`` writes it: a
+                restage through memtiles holds a call (``Staging``'s
+                ``later``).
 
         Raises:
             ValueError: This is not a streamed input, ``source`` not a bound
@@ -532,7 +538,7 @@ class Operand:
             # The host's drain keeps each lane's bound end.
             source.read_lanes.update(range(source.lanes))
         if mismatch is not None:
-            self.restage = Staging(source, self, held)
+            self.restage = Staging(source, self, held, later)
             self.staged = self.restage.build()
         self.fed_from = source
         source.feeds.append(self)
@@ -541,11 +547,12 @@ class Operand:
         """Return how ``source``'s lanes fail to meet this input's as they are, or None where each lane carries the same elements in order.
 
         In this input's objects: the source's own, or those it ``delivers``.
+        Read off both declarations, so either may be unbuilt.
         """
         delivered = source.obj_type if source.delivers is None else source.delivers
-        if len(source.handles) != self.lanes or delivered != self.obj_type:
+        if source.lanes != self.lanes or delivered != self.obj_type:
             return (
-                f"{source.name} streams {len(source.handles)} lanes of "
+                f"{source.name} streams {source.lanes} lanes of "
                 f"{delivered}, but {self.name} reads {self.lanes} lanes of "
                 f"{self.obj_type}"
             )
@@ -1117,6 +1124,10 @@ class Staging:
     (``pairs``). ``build`` makes the sink's fifos; ``wire`` links them once
     the cores' tiles are known.
 
+    ``later``, its reader runs a phase after its producer, so each group's
+    memtile pool holds a call's rounds: the producer's phase finishes without
+    the reader taking any.
+
     Raises:
         ValueError: The two are not one buffer, a side's lanes do not visit
             each element once or in whole objects, a bound is not honored as
@@ -1127,8 +1138,10 @@ class Staging:
             past a memtile's memory.
     """
 
-    def __init__(self, source: Operand, sink: Operand, held: bool = False) -> None:
-        self.source, self.sink, self.held = source, sink, held
+    def __init__(
+        self, source: Operand, sink: Operand, held: bool = False, later: bool = False
+    ) -> None:
+        self.source, self.sink, self.held, self.later = source, sink, held, later
         edge = (
             f"{type(source.op).__name__}.{source.name} -> "
             f"{type(sink.op).__name__}.{sink.name}"
@@ -1351,6 +1364,7 @@ class Staging:
         One sink lane is a join of its group's source lanes. Several are a
         split of a round: of the source lane's own fifo where a round is
         one of its objects, else of the source lanes joined into rounds.
+        ``later``, a group's rounds join in a pool a call deep.
 
         ``held``, the sink's fifos are made held in L1 instead
         (``held_fifos``), linked by ``wire``.
@@ -1363,19 +1377,23 @@ class Staging:
             return self.held_fifos()
         source, sink = self.source, self.sink
         fifos: list[Any] = [None] * sink.lanes
-        for (ins, taken, outs, given), walk in zip(self.groups, self.walks):
+        for (ins, taken, outs, given), walk, rounds in zip(
+            self.groups, self.walks, self.rounds
+        ):
             ends = [source.reader(k) for k in ins]
+            pool = rounds if self.later else 1
             if len(outs) == 1:
-                fifos[outs[0]] = self.joined(ends, taken, sink.obj_type, walk)
+                fifos[outs[0]] = self.joined(ends, taken, sink.obj_type, walk, pool)
                 continue
             if (
                 walk is None
+                and not self.later
                 and len(ins) == 1
                 and taken[0] == math.prod(source.obj_shape)
             ):
                 end = ends[0]
             else:
-                end = self.joined(ends, taken, None, walk).cons()
+                end = self.joined(ends, taken, None, walk, pool).cons()
             for k, out in zip(outs, self.split(end, given)):
                 fifos[k] = out
         return fifos
@@ -1559,6 +1577,7 @@ class Staging:
         slots: list[int],
         read_as: Any,
         walk: TensorAccessPattern | None = None,
+        least: int = 1,
     ) -> ObjectFifo:
         """Return a memtile fifo whose objects join ``ends``' objects.
 
@@ -1573,10 +1592,15 @@ class Staging:
             read_as: The type its consumers read objects as, where given.
             walk: How the memtile reads each joined object out, where not
                 in order.
+            least: The fewest objects the last pool holds.
         """
         if walk is not None and len(ends) > 1:
             return self.joined(
-                [self.joined(ends, slots, None).cons()], [sum(slots)], read_as, walk
+                [self.joined(ends, slots, None).cons()],
+                [sum(slots)],
+                read_as,
+                walk,
+                least,
             )
         if len(ends) > self.fan_in:
             size = math.ceil(len(ends) / math.ceil(len(ends) / self.fan_in))
@@ -1591,11 +1615,12 @@ class Staging:
                 [sum(slots[at : at + size]) for at in starts],
                 read_as,
                 walk,
+                least,
             )
         obj = np.ndarray[(sum(slots),), np.dtype[self.sink.dtype]]
         fifo = ObjectFifo(
             obj,
-            depth=2 if 2 * sum(slots) * self.item <= self.capacity else 1,
+            depth=max(least, 2 if 2 * sum(slots) * self.item <= self.capacity else 1),
             consumer_obj_type=None if read_as in (None, obj) else read_as,
             to_stream=walk,
         )

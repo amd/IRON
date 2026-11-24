@@ -171,17 +171,44 @@ class Region:
         """Return its steps depth-first through nested regions, the order its indices name them in."""
         return tuple(m for part in self.parts for m in part.steps())
 
-    def step_phases(self) -> tuple[int, ...] | None:
-        """Return each step's phase, its in-edges', else the first; None where its phases are not chosen."""
+    def step_phases(
+        self, waits: Iterable[tuple[int, int]] = ()
+    ) -> tuple[int, ...] | None:
+        """Return each step's phase, its in-edges' chosen one, else the first, lifted past ``waits``; None where its phases are not chosen.
+
+        A step waiting on another runs a phase after it, and each edge keeps
+        the gap the region chose, to a fixpoint: the one phase of each step
+        the composer builds, and fit, the analysis and the recording's order
+        read (``fusion.composed``).
+
+        Args:
+            waits: Pairs ``(earlier, later)`` of its steps the region names
+                no edge between, the later run after the earlier (it reads in
+                host memory what the earlier writes, or a configuration runs
+                its part in turn).
+        """
         if self.phases is None:
             return None
-        return tuple(
+        chosen = [
             max(
                 (p for e, p in zip(self.edges, self.phases) if e.consumer == i),
                 default=0,
             )
             for i in range(len(self.steps()))
-        )
+        ]
+        lifted, waits = list(chosen), list(waits)
+        while True:
+            before = list(lifted)
+            for earlier, later in waits:
+                lifted[later] = max(lifted[later], lifted[earlier] + 1)
+            for e in self.edges:
+                gap = chosen[e.consumer] - chosen[e.producer]
+                if e.producer != e.consumer and not e.across_calls and gap >= 0:
+                    lifted[e.consumer] = max(
+                        lifted[e.consumer], lifted[e.producer] + gap
+                    )
+            if lifted == before:
+                return tuple(lifted)
 
     def step_tunables(self) -> tuple[dict[str, Any], ...]:
         """Return each step's tunables: its member's own, and the form an edge feeding it on chip needs.
@@ -219,15 +246,16 @@ class Region:
 
         Its steps in recorded order, as a match and ``flattened`` place them.
         A phase's sequence awaits its own fills, so readers in several phases
-        read the buffer once a phase: each step's chosen phase
-        (``step_phases``), else the least its DDR edges and ``waits`` leave
-        it.
+        read the buffer once a phase: each step's chosen phase, lifted past
+        ``waits`` (``step_phases``), else the least its DDR edges and
+        ``waits`` leave it.
 
         Args:
             waits: Pairs ``(earlier, later)`` of its steps, the later reading
                 in host memory what the earlier writes (``Fusion.waits``).
         """
-        phase = self.step_phases()
+        waits = list(waits)
+        phase = self.step_phases(waits)
         if phase is None:
             least = [0] * len(self.steps())
             ordered = [*waits]
@@ -354,9 +382,14 @@ class Region:
         cascade edge. ``LATER_PHASE``
         runs its consumer a phase after its producer, and every step
         downstream of it later with it: a step's phase is the largest of its
-        producers', one more across each edge held a phase later. ``MEMORY`` drops the edge (and its phase), so the
-        edges after it move down one index. ``index`` counts edges in
-        ``wiring``'s order: past its own, a nested region's, held there.
+        producers', one more across each edge held a phase later or through
+        host memory, whose reader waits on its writer's whole call; a carry
+        into the next call is neither. Where phases are chosen, any hold
+        takes them again, so an edge held off a later phase or host memory
+        stops being a boundary.
+        ``MEMORY`` drops the edge (and its phase), so the edges after it move
+        down one index. ``index`` counts edges in ``wiring``'s order: past
+        its own, a nested region's, held there.
         """
         if index >= len(self.edges):
             return self._in_part(index - len(self.edges), False, Region.held, place)
@@ -393,21 +426,27 @@ class Region:
                     apart.append(group)
             workers = tuple(sorted([*apart, tuple(sorted(joined))]))
         phases = self.phases
-        if place is Hold.LATER_PHASE:
+        if place is Hold.LATER_PHASE or phases is not None:
             old = {e.consumer: p for e, p in zip(self.edges, self.phases or ())}
-            # Each edge whose consumer runs a phase after its producer stays a
-            # boundary as phases move; a self-loop's later read is its step's
-            # next firing, not a phase.
+            # Each other edge whose consumer runs a phase after its producer
+            # stays a boundary as phases move; a carry into the next call
+            # (``Edge.across_calls``) is read in its consumer's next call, not
+            # a phase.
             boundaries = {
                 i
                 for i, (e, p) in enumerate(zip(self.edges, self.phases or ()))
-                if e.producer != e.consumer and p > old.get(e.producer, 0)
+                if i != index and not e.across_calls and p > old.get(e.producer, 0)
             }
-            if edge.producer != edge.consumer:
+            boundaries |= {
+                i
+                for i, e in enumerate(edges)
+                if e.kind is EdgeKind.DDR and not e.across_calls
+            }
+            if place is Hold.LATER_PHASE and not edge.across_calls:
                 boundaries.add(index)
             step: dict[int, int] = {}
             for i, e in sorted(enumerate(edges), key=lambda ie: ie[1].consumer):
-                if e.producer != e.consumer:
+                if not e.across_calls:
                     step[e.consumer] = max(
                         step.get(e.consumer, 0),
                         step.get(e.producer, 0) + (i in boundaries),

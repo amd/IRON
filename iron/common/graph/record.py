@@ -20,6 +20,8 @@ from aie.helpers.taplib import Affine, PerCall, TensorAccessPattern
 from aie.iron import In, InOut, Out
 from aie.utils import bfp
 from aie.utils.compile.jit.params import OperatorParam
+from aie.utils.verify import Tolerance, compare
+from ml_dtypes import bfloat16
 
 from ..declare import Operator, Value
 from ..declare.composition import (
@@ -36,7 +38,8 @@ from ..declare.profile import Profile, Version
 from ..design import OperatorDesign
 from ..design.design import BuiltArray
 from ..image.packaging import Kind, Plan
-from ..image.step import BufferRef, SequenceStep
+from ..image.step import BufferRef, Edge, SequenceStep
+from ..testing import draws
 from .coded import CodedWeight, encode_all
 from .handle import (
     Buffer,
@@ -356,6 +359,95 @@ def _rematched(
     )
 
 
+# Each operator's split verdict (``rows_apart``), by its parameters, dimension and shares.
+_APART: dict[str, str | None] = {}
+
+
+def rows_apart(
+    op: Operator, dimension: str, shares: Sequence[tuple[int, int]]
+) -> str | None:
+    """Return why ``op``'s rows along ``dimension``, run apart in ``shares``, do not compute what they do together, or None where they do.
+
+    As its reference says, on its own test draw: each share's operator on
+    its share of each input sized by ``dimension`` (each other whole) holds
+    its share of every output to the whole's, within two bf16 ulps (a
+    float32 output within float32's own slack, an integer one exactly) of
+    the largest output: as tight as a changed summation order allows. A row
+    reading others (a causal window) or a per-call value placing it along
+    the dimension (attention's queries along the keys) fails so, without a
+    build; so does a draw or a reference that refuses the operator or a
+    share of it.
+    """
+    key = repr(
+        (
+            type(op),
+            dimension,
+            tuple(shares),
+            [vars(op)[n] for n in op.declaration.params],
+        )
+    )
+    if key in _APART:
+        return _APART[key]
+    name = type(op).__name__
+    why = None
+    try:
+        spec = {} if op.test is None or op.test.draw is None else op.test.draw(op)
+        inputs = draws(op, **spec)
+        whole = op._call_reference(inputs)
+        for lo, hi in shares:
+            try:
+                part = op.replace(**{dimension: hi - lo})
+            except ValueError as e:
+                why = f"rows {lo} to {hi} make no {name}: {e}"
+                break
+            taken = {
+                b.name: (
+                    inputs[b.name]
+                    if (axis := axis_of(b.dims, dimension, op)) is None
+                    else np.take(
+                        np.reshape(inputs[b.name], b.shape), range(lo, hi), axis=axis
+                    ).reshape(made.host_shape)
+                )
+                for b, made in zip(op.inputs, part.inputs)
+            }
+            try:
+                got = part._call_reference(taken)
+            except (IndexError, ValueError) as e:  # a pattern of the whole's, say
+                why = f"rows {lo} to {hi} apart are no {name} of them: {e}"
+                break
+            for b, made in zip(op.outputs, part.outputs):
+                axis = axis_of(b.dims, dimension, op)
+                expected = np.take(
+                    np.reshape(whole[b.name], b.shape), range(lo, hi), axis=axis
+                )
+                dtype = np.dtype(made.host_dtype)
+                scale = float(np.max(np.abs(expected), initial=0.0))
+                tight = (
+                    Tolerance.bf16_ulps(2, atol=scale * 2.0**-7)
+                    if dtype == np.dtype(bfloat16)
+                    else (
+                        Tolerance.relative(1e-5, atol=scale * 1e-6)
+                        if dtype.kind == "f"
+                        else Tolerance.exact()
+                    )
+                )
+                verdict = compare(np.reshape(got[b.name], made.shape), expected, tight)
+                if not verdict:
+                    why = (
+                        f"rows {lo} to {hi} apart compute other {b.name} than "
+                        f"together ({verdict.detail}): a row reads another, or a "
+                        f"per-call value places it"
+                    )
+                    break
+            if why is not None:
+                break
+    except (IndexError, NotImplementedError, ValueError) as e:
+        why = f"its reference refuses its rows apart or together: {e}"
+        logger.info("%s along %s: %s", name, dimension, why)
+    _APART[key] = why
+    return why
+
+
 def _binding(op: Operator, name: str, value: PerCall | Affine) -> Binding:
     """Return ``op``'s per-call value ``name`` bound to ``value``, as the recorder binds it.
 
@@ -466,6 +558,8 @@ class _Matcher:
         names: Each recorded step's buffer root by operand name.
         before: Each pair of entry steps whose first runs before the second
             in recorded order (``_in_recorded_order``).
+        places: Each recorded step's place in recorded order
+            (``Recording.places``).
     """
 
     fits: list[list[int]]
@@ -473,6 +567,7 @@ class _Matcher:
     inflows: list[tuple[str, int, str]]
     names: list[dict[str, str]]
     before: list[tuple[int, int]]
+    places: Sequence[int]
     # Each entry step's fits by the root one of its operands names, built
     # as an edge first asks for it.
     _by_root: dict[tuple[int, str], dict[str, list[int]]] = dataclasses.field(
@@ -493,7 +588,7 @@ class _Matcher:
             self._later[a] |= self._later[b] | {b}
 
     def matches(self) -> list[tuple[int, ...]]:
-        """Return every match, in ascending (lexicographic) order.
+        """Return every match, in ascending (lexicographic) order of its steps' places.
 
         A match puts each entry step on one of its fits, a step apiece, in
         the recorded order ``before`` names, each edge's producer writing
@@ -528,7 +623,7 @@ class _Matcher:
                 found.append(tuple(placed[i] for i in range(count)))
             else:
                 levels.append(iter(self.candidates(order[k + 1], placed)))
-        return sorted(found)
+        return sorted(found, key=lambda match: [self.places[s] for s in match])
 
     def candidates(self, i: int, placed: Mapping[int, int]) -> list[int]:
         """Return the steps entry step ``i`` may take beside those ``placed``.
@@ -547,16 +642,19 @@ class _Matcher:
                 root = self.names[placed[c]].get(input)
                 pool = [] if root is None else self._rooted(i, output).get(root, [])
                 break
-        lo = max((s for j, s in placed.items() if j in self._earlier[i]), default=-1)
+        lo = max(
+            (self.places[s] for j, s in placed.items() if j in self._earlier[i]),
+            default=-1,
+        )
         hi = min(
-            (s for j, s in placed.items() if j in self._later[i]),
+            (self.places[s] for j, s in placed.items() if j in self._later[i]),
             default=len(self.names),
         )
         taken = set(placed.values())
         at = dict(placed)
         kept = []
         for s in pool:
-            if not lo < s < hi or s in taken:
+            if not lo < self.places[s] < hi or s in taken:
                 continue
             at[i] = s
             if all(
@@ -691,6 +789,9 @@ class Recording:
     calls: int = 1
     derived_from: Version | None = None
     stacked: bool = False
+    # Each step's place in recorded order, where ``ordered`` moved steps out
+    # of it; empty where they run as recorded.
+    recorded_order: tuple[int, ...] = ()
     # The graph that recorded it, which records it again at other shapes
     # (``recorded_at``); None for one built of steps. Never part of a key.
     graph: Graph | None = dataclasses.field(default=None, compare=False, repr=False)
@@ -701,6 +802,16 @@ class Recording:
         if self.derived_from is not None:
             return self.derived_from
         return version_key({h.name: (h.shape, h.dtype) for h in self.inputs})
+
+    def places(self, steps: Iterable[int]) -> tuple[int, ...]:
+        """Return each of ``steps``' place in recorded order: where it was recorded, before ``ordered`` moved it.
+
+        An entry's steps match in recorded order (``occurrences``), and a
+        match's steps follow it there (``Region.flattened``).
+        """
+        if not self.recorded_order:
+            return tuple(steps)
+        return tuple(self.recorded_order[s] for s in steps)
 
     def repeated(self, calls: int) -> Recording:
         """Return the derived version running ``calls`` of this one's calls back to back, one command.
@@ -883,6 +994,11 @@ class Recording:
             limits=limits,
             calls=calls,
             derived_from=self.version,
+            recorded_order=tuple(
+                j * len(self.steps) + p
+                for j in range(calls)
+                for p in self.recorded_order
+            ),
         )
 
     def scheduled(self, profile: Profile) -> Recording:
@@ -1763,12 +1879,14 @@ class Recording:
 
         Raises:
             ValueError: A run's parts do not reach its dimension's extent,
-                its operator has no such dimension, a part makes no operator
-                or takes another share of a buffer than its operator declares,
-                one output takes a share of the dimension and another none, or
-                a sum's step finishes its output.
-            NotImplementedError: A split step gathers, a bounded output it
-                sums is bounded past its leading axis, a part's share of a
+                its operator has no such dimension or it sizes none of its
+                buffers, a part makes no operator or takes another share of a
+                buffer than its operator declares, one output takes a share of
+                the dimension and another none, a sum's step finishes its
+                output, a split step gathers, or its rows apart compute other
+                than together (``rows_apart``).
+            NotImplementedError: A bounded output a split step sums is
+                bounded past its leading axis, a part's share of a
                 bound is one count whatever the call, it splits a coded
                 operand, or a bounded view in another shape than its own.
         """
@@ -1815,9 +1933,14 @@ class Recording:
                     f"splits all of it"
                 )
             if step.gather is not None:
-                raise NotImplementedError(
-                    f"{self.name}: splitting step {s} ({name}), which gathers, by "
-                    f"fission is not built yet"
+                raise ValueError(
+                    f"{self.name}: step {s} ({name}) gathers, all DMA, which its "
+                    f"feeds already spread over shim pairs: split, it gains nothing"
+                )
+            if all(axis_of(b.dims, dimension, op) is None for b in op.buffers):
+                raise ValueError(
+                    f"{self.name}: step {s} ({name})'s {dimension} sizes none of its "
+                    f"buffers: no part takes a share of its work"
                 )
             bound = [b for b in self.bindings if b.op is op]
             outputs = [b for b in op.buffers if b.drains]
@@ -1847,6 +1970,9 @@ class Recording:
                     f"along {dimension} by fission is not built yet: its coded "
                     f"rows are bytes, not its elements"
                 )
+            apart = None if summed else rows_apart(op, dimension, shares)
+            if apart is not None:
+                raise ValueError(f"{self.name}: step {s} ({name})'s {apart}")
             partial = (
                 {"output_dtype": np.float32}
                 if summed and "output_dtype" in op.declaration.params
@@ -2071,7 +2197,9 @@ class Recording:
         order (the composer runs a phase's sequence after the one before),
         unless a dependence among them runs back: so steps move only where a
         region or the schedule needs them to. A match no order gathers stays as it is,
-        for ``fit`` to refuse or the composer to wait on.
+        for ``fit`` to refuse or the composer to wait on. Each step keeps its
+        place in recorded order (``places``), where entries match as they do
+        here.
 
         Raises:
             ValueError: Two regions each depend on the other through their
@@ -2176,8 +2304,17 @@ class Recording:
                             f"contraction is cyclic, so no order runs each one's "
                             f"steps together"
                         )
-                chosen = root.flattened(match).step_phases()
+                places = self.places(match)
+                flat = root.flattened(places)
+                place = dict(zip(match, places, strict=True))
                 match = tuple(sorted(match))
+                # The flat region's steps in its index order: the match by place.
+                by_place = sorted(match, key=place.__getitem__)
+                index = {s: k for k, s in enumerate(by_place)}
+                chosen = flat.step_phases(
+                    (index[a], index[b])
+                    for a, b in self.memory_waits(by_place, flat.edges)
+                )
                 if len(match) > 1 and self.gatherable(match):
                     regions.append(match)
                 if chosen is None:
@@ -2186,13 +2323,15 @@ class Recording:
                 # in phase order, where no dependence among them runs back.
                 if dependences is None:
                     dependences = self.dependences()
-                phase = dict(zip(match, chosen, strict=True))
+                phase = dict(zip(by_place, chosen, strict=True))
                 if all(
                     phase[i] <= phase[j]
                     for i, j in dependences
                     if i in phase and j in phase
                 ):
-                    phased[match] = tuple(sorted(match, key=lambda s: (phase[s], s)))
+                    phased[match] = tuple(
+                        sorted(match, key=lambda s: (phase[s], place[s]))
+                    )
         # Configurations run at once are the composer's one pack.
         for together in at_once.values():
             steps = tuple(sorted(together))
@@ -2269,6 +2408,7 @@ class Recording:
                 dataclasses.replace(h, at=host_at[len(self.steps) + k])
                 for k, h in enumerate(self.host)
             ],
+            recorded_order=self.places(order),
         )
 
     def spanned(self, entry: Entry) -> tuple[Region, tuple[int, ...]] | None:
@@ -2306,7 +2446,7 @@ class Recording:
         found = self.occurrences(within)
         matches = []
         for j in range(self.calls):
-            mine = [m for m in found if j * n <= m[0] and m[-1] < (j + 1) * n]
+            mine = [m for m in found if j * n <= min(m) and max(m) < (j + 1) * n]
             if not mine:
                 raise NotImplementedError(
                     f"{self.name}: call {j} holds no match of {entry}: carrying "
@@ -2418,7 +2558,8 @@ class Recording:
         """Return each match of ``entry`` in this recording: the step each of its steps is, depth-first.
 
         A match puts the entry's steps, in recorded order (a region's
-        nested regions each in it, siblings by their first steps), on steps
+        nested regions each in it, siblings by their first steps; each
+        step's place before ``ordered`` moved it, ``places``), on steps
         of their classes whose dims they name (their tunables are what the entry sets,
         not what it matches); each edge's producer writes, through its output,
         the buffer its consumer reads through its input; and each inflow's
@@ -2474,7 +2615,12 @@ class Recording:
                         f"{members[i].cls.__name__} has no operand {name!r}"
                     )
         found = _Matcher(
-            fits, edges, inflows, names, _in_recorded_order(entry.root)
+            fits,
+            edges,
+            inflows,
+            names,
+            _in_recorded_order(entry.root),
+            self.places(range(len(self.steps))),
         ).matches()
         if entry.scope.occurrences is None:
             return tuple(found)
@@ -2640,6 +2786,31 @@ class Recording:
             for h in host_step.writes:
                 writers.setdefault(h.ref().root, []).append(-1)
         return readers, writers
+
+    def memory_waits(
+        self, match: Sequence[int], edges: Sequence[Edge]
+    ) -> tuple[tuple[int, int], ...]:
+        """Each pair of a region's steps that depend through host memory with no edge between them.
+
+        Two steps depend where one writes bytes of a host buffer the other
+        reads or writes too (``Step.conflicts``). With no edge of the region
+        joining them, the later in recorded order runs a phase after the
+        earlier (``Fusion.waits``), so a reader sees the write landed and a
+        writer does not overwrite what is still to be read.
+
+        Args:
+            match: The region's steps, as indices into ``steps``.
+            edges: The region's edges, indexing ``match``.
+
+        Returns:
+            Each such pair ``(earlier, later)``, as indices into ``steps``.
+        """
+        joined = {(match[e.producer], match[e.consumer]) for e in edges}
+        return tuple(
+            (a, b)
+            for a, b in itertools.combinations(sorted(match), 2)
+            if (a, b) not in joined and self.steps[a].conflicts(self.steps[b])
+        )
 
     def dependences(self) -> set[tuple[int, int]]:
         """Index pairs ``(i, j)``, ``i < j``, whose steps are not independent: one writes bytes of a buffer the other reads or writes (``Step.conflicts``)."""

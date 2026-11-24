@@ -15,8 +15,14 @@ import pytest
 
 from iron.common.declare import Profile
 from iron.common.declare.composition import Configuration, Entry, Refinement, Region
+from iron.common.graph.fusion import composed
+from iron.common.image.step import HandOff
 from iron.tests.support.tools import DEVICES
-from iron.tests.support.toys_edges import interleaved_kv_write, kv_write_then_read
+from iron.tests.support.toys_edges import (
+    combination_toy,
+    interleaved_kv_write,
+    kv_write_then_read,
+)
 from iron.tests.support.tuning import unbuilt
 from iron.tune.autotune import Timed
 from iron.tune.search import candidates, check, fit, search
@@ -152,3 +158,23 @@ def test_two_configurations_sharing_a_memory_dependence_at_once_is_refused(devic
     assert not result.ok
     assert result.stage == "analysis"
     assert "independent" in (result.why or "") or "shared" in (result.why or "")
+
+
+def test_chosen_phases_carry_a_dependence_through_memory_the_region_names_no_edge_for(
+    device,
+):
+    """A copy through host memory into a cache write, the cache read after it, the read held a phase before its consumer: four phases.
+
+    The read reads the cache the write wrote, through memory, no edge of the
+    region naming it, so it runs a phase after the write, and its consumer,
+    a phase later than it by its chosen gap, after that.
+    """
+    _, recording, region, _ = combination_toy(
+        device, HandOff.EQUAL, "through_memory", "ddr", "min", "same", "recorded"
+    )
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    _, (fusion,) = composed(recording, profile)
+    assert fusion.phases == (0, 1, 2, 3)
+    result = fit(profile, [Timed(recording)], device)
+    assert result.ok, result.why

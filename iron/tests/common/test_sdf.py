@@ -7,7 +7,7 @@ from fractions import Fraction
 
 import pytest
 
-from iron.common.graph.sdf import Channel, Event, Flow
+from iron.common.graph.sdf import Channel, Event, Flow, _priced
 
 
 def test_a_two_to_three_edge_needs_p_plus_q_minus_their_gcd():
@@ -225,3 +225,17 @@ def test_edges_of_a_later_phase_without_the_actors_phases_are_not_timed():
     flow = Flow([Channel(0, 1, phase=1)], _timed_pair()[0].programs)
     with pytest.raises(NotImplementedError, match="the composer does not group"):
         flow.period({0: 2}, _timed_pair()[1])
+
+
+def test_calls_after_the_last_access_of_a_programs_work_are_priced_with_it():
+    """A kernel called after a program's last work access (a state update, or a joined worker's last member) is priced with that access, not dropped."""
+    call = [((0, (n,)),) for n in range(4)]
+    # Accesses 0..4; its work at 1 and 3; calls at 1, 2, 3 and after 3 (4).
+    spans = [(), call[0], call[1], call[2], call[3]]
+    assert _priced(spans, [1, 3]) == [call[0], call[1] + call[2] + call[3]]
+
+
+def test_a_span_not_read_leaves_its_work_access_unpriced():
+    """A work access with a span its program does not read among its calls is priced as the operator says (None), not by the calls read around it."""
+    spans = [((0, (1,)),), None, ((0, (2,)),)]
+    assert _priced(spans, [0, 2]) == [((0, (1,)),), None]

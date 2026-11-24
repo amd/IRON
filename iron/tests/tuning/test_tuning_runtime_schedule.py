@@ -17,23 +17,27 @@ from iron.common.declare.composition import (
 )
 from iron.common.declare.composition import (
     Entry,
-    Member,
+    Hold,
     Refinement,
     Region,
     RuntimePlan,
     Schedule,
 )
 from iron.common.declare.profile import Profile
+from iron.common.design import OperatorDesign
 from iron.common.design.runtime import chunked
 from iron.common.graph.compiled import apply_profile, unbuilt_image
+from iron.common.graph.fusion import composed
 from iron.common.graph.record import Recording
-from iron.common.image.compose import Composition
+from iron.common.image.compose import Composition, fused_configuration
 from iron.common.image.packaging import Plan
 from iron.common.image.step import EdgeKind
 from iron.operators.elementwise_add import ElementwiseAdd
+from iron.operators.elementwise_mul import ElementwiseMul
 from iron.operators.gemv import GEMV
+from iron.operators.rms_norm import RMSNorm
 from iron.operators.silu import SiLU
-from iron.tests.support import sequences, toys_schedule
+from iron.tests.support import sequences, toys_dataflow, toys_schedule
 from iron.tests.support.fusable import (
     gemv_silu_mul,
     gemv_silu_mul_recording,
@@ -41,7 +45,7 @@ from iron.tests.support.fusable import (
     silu_mul_recording,
 )
 from iron.tests.support.toys_edges import member
-from iron.tests.support.tuning import planned_by_candidates, unbuilt
+from iron.tests.support.tuning import planned_by_candidates
 from iron.tune.autotune import Timed
 from iron.tune.fusions import Applied
 from iron.tune.search import check, fit, search
@@ -198,6 +202,44 @@ def test_phase_boundaries_round_trip_and_are_proposed(tmp_path, device):
     assert planned_by_candidates(region, [Timed(recording)], device).entries() == [
         entry
     ]
+
+
+@pytest.mark.parametrize("ddr_first", [True, False])
+def test_an_edge_through_host_memory_is_a_phase_boundary_where_phases_are_chosen(
+    ddr_first,
+):
+    """``add -> SiLU`` through host memory, ``SiLU -> mul`` held a phase later, either first: the SiLU a phase after the add, the multiply after it.
+
+    The SiLU reads in host memory what the add wrote, which the composer
+    runs a phase later; chosen phases putting it in the add's it does not
+    build.
+    """
+    add, silu, mul = toys_dataflow.add_silu_mul()
+    region = toys_dataflow.add_silu_mul_region(add, silu, mul)
+    holds = [(0, Hold.DDR), (1, Hold.LATER_PHASE)]
+    for index, place in holds if ddr_first else holds[::-1]:
+        region = region.held(index, place)
+    assert region.phases == (1, 2)
+
+
+def test_a_carry_through_host_memory_is_no_phase_boundary_and_a_hold_moved_off_one_drops_it():
+    """``add -> SiLU``, ``SiLU -> mul`` a phase later, ``mul`` carried through host memory into the SiLU's next call: phases (0, 0, 1).
+
+    The carry is read in the next call, not a phase later in this one. Held
+    in a memtile instead, the later phase's edge stops being a boundary.
+    """
+    add, silu, mul = toys_dataflow.add_silu_mul()
+    region = Region(
+        toys_dataflow.add_silu_mul_region(add, silu, mul).parts,
+        (
+            CompositionEdge(0, "y", 1, "x"),
+            CompositionEdge(1, "y", 2, "a"),
+            CompositionEdge(2, "y", 1, "x"),
+        ),
+    )
+    region = region.held(2, Hold.DDR).held(1, Hold.LATER_PHASE)
+    assert region.step_phases() == (0, 0, 1)
+    assert region.held(1, Hold.MEMTILE).step_phases() == (0, 0, 0)
 
 
 @pytest.mark.supported_devices("npu1", "npu2")
@@ -484,7 +526,6 @@ def test_a_burst_length_the_shim_dma_does_not_have_is_refused(device):
     assert "bursts" in (result.why or "")
 
 
-@unbuilt
 @pytest.mark.supported_devices("npu1", "npu2")
 def test_skip_phases_are_bit_identical_with_no_hang(device):
     """The skip toy at a phase boundary past its held edge is bit-identical to the steps run apart, and does not hang."""
@@ -579,28 +620,131 @@ def test_more_buffer_descriptors_than_a_tile_has_is_refused(device):
     assert "descriptor" in (result.why or "") or "BD" in (result.why or "")
 
 
-def test_a_skip_crossing_a_phase_boundary_unheld_is_refused(device):
-    """A skip edge on the stream, held in no memtile or DDR, crossing a phase boundary is refused before any build."""
-    add, norm, proj, add2 = toys_schedule.skip()
-    members = (
-        Member(type(add), {"size": add.size}),
-        Member(type(norm), {"rows": norm.rows}),
-        Member(type(proj), {"M": proj.M, "K": proj.K}),
-        Member(type(add2), {"size": add2.size}),
-    )
+def _skip_a_phase_later(tile=256, depth=None, skip=EdgeKind.STREAM):
+    """Return the skip toy's region with its second add a phase after the GEMV, and its recording.
+
+    The second add takes ``tile``-element tiles; the GEMV's edge into it is
+    restaged, ``depth`` deep where given; the skip edge is ``skip``.
+    """
+    add = ElementwiseAdd(size=2048, num_aie_columns=2, tile_size=256)
+    norm = RMSNorm(rows=1, tile_size=2048)
+    proj = GEMV(M=2048, K=2048, feed_b=True, num_aie_columns=2)
+    add2 = ElementwiseAdd(size=2048, num_aie_columns=2, tile_size=tile)
+    members = (member(add), member(norm), member(proj), member(add2))
     edges = (
         CompositionEdge(0, "y", 1, "x", kind=EdgeKind.STAGED),
         CompositionEdge(1, "y", 2, "B", kind=EdgeKind.STAGED),
-        CompositionEdge(2, "C", 3, "a", kind=EdgeKind.STAGED),
-        CompositionEdge(0, "y", 3, "b", kind=EdgeKind.STREAM),
+        CompositionEdge(2, "C", 3, "a", kind=EdgeKind.STAGED, depth=depth),
+        CompositionEdge(0, "y", 3, "b", kind=skip),
     )
     region = Region(parts=members, edges=edges, phases=(0, 1, 2, 2))
     recording = toys_schedule.skip_recording(
         "runtime_skip_unheld", add, norm, proj, add2
     )
+    return region, recording
+
+
+@pytest.mark.supported_devices("npu1", "npu2")
+def test_a_skip_crossing_a_phase_boundary_unheld_is_bit_identical(device):
+    """A skip edge on the stream, held in no memtile or DDR, crossing a phase boundary: its reader's end holds the add's call.
+
+    The GEMV's first reader, the second add, runs a phase after it, its
+    restage's memtile pools holding the GEMV's call. Bit-identical to the
+    steps run apart, and no hang.
+    """
+    region, recording = _skip_a_phase_later()
     profile = Profile()
     profile.add_entry(Entry(root=region))
-    result = fit(profile, [Timed(recording)], device)
-    assert not result.ok
-    assert result.stage == "analysis"
-    assert "phase" in (result.why or "")
+    calls = [Timed(recording)]
+    verdict = fit(profile, calls, device)
+    assert verdict.ok, verdict.why
+    result = check(profile, Profile(), calls, device, Refinement.EXACT)
+    assert result.ok, result.why
+
+
+def test_a_first_reader_a_phase_later_holds_the_call_at_a_chosen_depth(device):
+    """The GEMV's edge into the second add a phase later, chosen one deep: its restage's memtile pools still hold the GEMV's call.
+
+    The reader waits a phase, so the GEMV's phase finishes only where its
+    whole call has somewhere to wait.
+    """
+    region, recording = _skip_a_phase_later(depth=1)
+    profile = Profile()
+    profile.add_entry(Entry(root=region))
+    _, (fusion,) = composed(recording, profile)
+    designs = [
+        OperatorDesign(recording.steps[s].op.resolved(device)) for s in fusion.steps
+    ]
+    _, arrays = fused_configuration("later", fusion, designs, device=device)
+    (sink,) = [b for b in arrays[3].op.buffers if b.name == "a"]
+    assert [f.depth for f in sink.staged] == list(sink.restage.rounds)
+    assert min(sink.restage.rounds) > 2
+
+
+def _add_into_mul_a_phase_later(size, tile, reader_tile):
+    """Return an add's output staged into a multiply a phase later, each on two columns, and its recording."""
+    add = ElementwiseAdd(size=size, num_aie_columns=2, tile_size=tile)
+    mul = ElementwiseMul(size=size, num_aie_columns=2, tile_size=reader_tile)
+    steps = sequences.steps((add, "a", "b", "s"), (mul, "s", "u", "out"))
+    recording = Recording.of_steps(
+        "add_into_mul_a_phase_later", steps, ["a", "b", "u"], ["out"]
+    )
+    region = Region(
+        (member(add), member(mul)),
+        (CompositionEdge(0, "y", 1, "a", kind=EdgeKind.STAGED),),
+        phases=(1,),
+    )
+    return region, recording
+
+
+def test_a_staged_reader_a_phase_later_whose_lanes_meet_holds_the_call_in_its_core(
+    device,
+):
+    """A staged edge whose lanes meet, a phase later: the call waits in the reader's own end, filled by DMA, so a core tile bounds it, not a memtile.
+
+    Its 32 objects a lane need 32 buffer descriptors on the reader's core,
+    past a core tile's, so fit waits, naming the call held elsewhere.
+    """
+    region, recording = _add_into_mul_a_phase_later(65536, 1024, 1024)
+    profile = Profile()
+    profile.add_entry(Entry(root=region))
+    with pytest.raises(NotImplementedError, match="its reader's end holds 32 objects"):
+        fit(profile, [Timed(recording)], device)
+
+
+def test_a_restage_a_phase_later_counts_a_descriptor_for_each_end_of_a_round(device):
+    """An add's 16-element tiles restaged into a multiply's 32-element ones a phase later: 32 rounds a lane, each a descriptor in and one out.
+
+    64 descriptors, past a memtile's, though the rounds alone are fewer.
+    """
+    region, recording = _add_into_mul_a_phase_later(2048, 16, 32)
+    profile = Profile()
+    profile.add_entry(Entry(root=region))
+    with pytest.raises(NotImplementedError, match="64 buffer descriptors"):
+        fit(profile, [Timed(recording)], device)
+
+
+def test_a_restage_a_phase_later_for_a_reader_not_the_first_waits(device):
+    """The skip edge restaged into the second add a phase later, the add's output read first by the norm: fit waits.
+
+    The restage's memtile would take the add's call at its end in, in the
+    add's own objects, which is not built.
+    """
+    region, recording = _skip_a_phase_later(tile=64, skip=EdgeKind.STAGED)
+    profile = Profile()
+    profile.add_entry(Entry(root=region))
+    with pytest.raises(NotImplementedError, match="a reader not its output's first"):
+        fit(profile, [Timed(recording)], device)
+
+
+def test_a_reader_a_phase_later_whose_call_is_past_a_memtile_waits(device):
+    """The second add in 16-element tiles: the GEMV's call is 64 memtile rounds a lane, past a memtile's buffer descriptors.
+
+    The call could wait in the reader's own end instead, which the composer
+    does not build, so fit waits, naming it.
+    """
+    region, recording = _skip_a_phase_later(tile=16, skip=EdgeKind.STAGED)
+    profile = Profile()
+    profile.add_entry(Entry(root=region))
+    with pytest.raises(NotImplementedError, match="holding the call elsewhere"):
+        fit(profile, [Timed(recording)], device)
