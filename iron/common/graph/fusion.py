@@ -503,9 +503,7 @@ def composed(
             values bound at compile time (``Recording.selected`` fixes them,
             a design per value; one bound at run time or per range builds as
             recorded, the variants choosing the design per range),
-            a state laid out other than as recorded (``StateLayout.kept``;
-            one so laid out builds as recorded), steps run at once that are
-            not consecutive, a
+            steps run at once that are not consecutive, a
             configuration keeping buffers resident, switched other than by a
             reload, holding regions or at a partial width over a step that
             declares no column count (``narrowed``), a runtime plan other than one task
@@ -546,14 +544,6 @@ def composed(
     ):
         if kept:
             raise NotImplementedError(f"building a profile's {kind} is not built yet")
-    shapes = {h.name: h.shape for _, h in recording.states.values()}
-    for layout in profile.state_layouts():
-        if layout.buffer in shapes and not layout.kept(shapes[layout.buffer]):
-            raise NotImplementedError(
-                f"building {layout} is not built yet: a state laid out other than "
-                f"as recorded is read and written through strided views, which "
-                f"only a copy takes"
-            )
     tunables: dict[int, dict[str, Any]] = {}
     fused: list[Fusion] = []
     taken: set[int] = set()

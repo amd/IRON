@@ -22,6 +22,7 @@ from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Any, Literal
 
+import numpy as np
 from aie.iron import In
 from aie.utils.compile.jit.params import Select
 
@@ -558,15 +559,35 @@ class StateLayout:
         Raises:
             ValueError: As ``walk``.
         """
+        return self.run(shape) == math.prod(shape)
+
+    def run(self, shape: tuple[int, ...]) -> int:
+        """Return the elements of each run it keeps in order: consecutive as recorded, and in memory.
+
+        Raises:
+            ValueError: As ``walk``.
+        """
         sizes, strides = self.walk(shape)
         run = 1
         for size, stride in reversed(list(zip(sizes, strides))):
             if size == 1:
                 continue
             if stride != run:
-                return False
+                break
             run *= size
-        return True
+        return run
+
+    def arrangement(self, shape: tuple[int, ...]) -> np.ndarray:
+        """Return, for each element of a buffer of ``shape`` in memory, its index as recorded (flat).
+
+        Raises:
+            ValueError: As ``walk``.
+        """
+        sizes, strides = self.walk(shape)
+        index = np.zeros((), dtype=np.int64)
+        for size, stride in zip(sizes, strides):
+            index = index[..., None] + stride * np.arange(size, dtype=np.int64)
+        return index.reshape(-1)
 
 
 def refinement(cls: type, tunable: str) -> Refinement:

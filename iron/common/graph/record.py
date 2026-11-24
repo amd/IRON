@@ -21,7 +21,14 @@ from aie.utils import bfp
 from aie.utils.compile.jit.params import OperatorParam
 
 from ..declare import Operator, Value
-from ..declare.composition import Configuration, Entry, Member, Region, Scope
+from ..declare.composition import (
+    Configuration,
+    Entry,
+    Member,
+    Region,
+    Scope,
+    StateLayout,
+)
 from ..declare.operand import concrete
 from ..declare.operator import graph_recorder
 from ..declare.profile import Profile, Version
@@ -490,6 +497,11 @@ class Recording:
     limits: list[Limit] = dataclasses.field(default_factory=list)
     # Run between the steps, each ending a full ELF's command (``on_host``).
     host: list[HostStep] = dataclasses.field(default_factory=list)
+    # Each state laid out other than as recorded, by root: its layout and
+    # shape, which the host's reads and writes of it go through.
+    laid_out: dict[str, tuple[StateLayout, tuple[int, ...]]] = dataclasses.field(
+        default_factory=dict
+    )
     # Each weight a coded read was given but which is read plain, and why.
     read_plain: dict[str, str] = dataclasses.field(default_factory=dict)
     # A derived version running this many calls of another in one command, back

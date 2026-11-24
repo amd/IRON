@@ -11,6 +11,7 @@ from collections.abc import Callable, Iterable, Sequence
 from math import prod
 from typing import Any, cast
 
+import numpy as np
 from aie.dialects.aie import get_target_model, shim_dma_allocation
 from aie.dialects.aiex import shim_dims
 from aie.extras.dialects import arith
@@ -33,6 +34,66 @@ from aie.iron.runtime.dmatask import emit_shim_transfer
 
 from ..declare import Built, Operator, Value
 from ..declare.operand import Operand, active_runtime, concrete
+
+
+def laid_out(
+    tap: TensorAccessPattern, place: np.ndarray, item: int
+) -> TensorAccessPattern:
+    """Return ``tap``'s walk of a buffer as recorded as its walk of that buffer laid out so element ``i`` lies at ``place[i]``.
+
+    The same elements, in the same order.
+
+    Raises:
+        NotImplementedError: The walk is not one of whole 4-byte words (the
+            shim's DMA moves no less), or no strided pattern makes it.
+    """
+    sizes = [n for n in tap.sizes if isinstance(n, int)]
+    strides = [n for n in tap.strides if isinstance(n, int)]
+    offset = tap.offset
+    if (
+        len(sizes) != len(tap.sizes)
+        or len(strides) != len(tap.strides)
+        or not isinstance(offset, int)
+    ):
+        raise NotImplementedError(
+            f"{tap} over a state laid out otherwise, sized per call, is not built yet"
+        )
+    index = np.full((), offset, dtype=np.int64)
+    for size, stride in zip(sizes, strides):
+        index = index[..., None] + stride * np.arange(size, dtype=np.int64)
+    starts = place[index.reshape(-1)]
+    dims: list[tuple[int, int]] = []
+    while len(starts) > 1:
+        step = int(starts[1] - starts[0])
+        longest = 1 + int(np.argmin(np.append(np.diff(starts) == step, False)))
+        for n in range(longest, 1, -1):
+            if len(starts) % n:
+                continue
+            rows = starts.reshape(-1, n)
+            if (rows == rows[:, :1] + step * np.arange(n)).all():
+                dims.append((n, step))
+                starts = rows[:, 0]
+                break
+        else:
+            raise NotImplementedError(
+                f"{tap} over a state laid out otherwise walks no strided pattern"
+            )
+    dims.reverse()
+    start = int(starts[0])
+    run = dims[-1][0] if dims and dims[-1][1] == 1 else 1
+    # Where each run starts: its offset, and each stride above the run.
+    words = [start, *(stride for size, stride in dims[: -1 if run > 1 else None])]
+    if any((w * item) % 4 for w in words) or (run * item) % 4:
+        raise NotImplementedError(
+            f"{tap} over a state laid out otherwise moves runs of {run * item} "
+            f"bytes; the shim's DMA moves whole 4-byte words"
+        )
+    return TensorAccessPattern(
+        tap.tensor_dims,
+        start,
+        [size for size, _ in dims] or [1],
+        [stride for _, stride in dims] or [1],
+    )
 
 
 def chunked(
@@ -348,6 +409,17 @@ class OperatorRuntime(Runtime):
             lane = 0
         buffer = operand if source is None else source
         tap = buffer.tap if tap is None else tap
+        laid = {name: (layout, shape) for name, layout, shape in self.op.relaid}
+        if buffer.name in laid:
+            if (offset_parameter, length_parameter, repeat_parameter) != (None,) * 3:
+                raise NotImplementedError(
+                    f"{type(self.op).__name__}.{buffer.name}: a walk of a state laid "
+                    f"out otherwise, placed or sized per call, is not built yet"
+                )
+            layout, shape = laid[buffer.name]
+            place = np.empty(prod(shape), dtype=np.int64)
+            place[layout.arrangement(shape)] = np.arange(prod(shape))
+            tap = laid_out(tap, place, buffer.nbytes // buffer.elements)
         handle = operand.handles[lane]
         pinned = isinstance(handle, DmaEndpoint)
         symbol = f"{operand.name}_{lane}"

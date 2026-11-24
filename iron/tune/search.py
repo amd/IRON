@@ -49,6 +49,7 @@ from ..common.declare.composition import (
     RuntimePlan,
     Schedule,
     Scope,
+    StateLayout,
     Switch,
     Variants,
     Version,
@@ -358,6 +359,31 @@ class BindValue:
         return edited
 
 
+@dataclass(frozen=True)
+class LayOutState:
+    """An edit choosing one persistent buffer's layout in every version (``StateLayout``), in place of the layout the profile holds for it.
+
+    Attributes:
+        layout: The layout chosen.
+        touches: The steps reading or writing the buffer, by index in the
+            recording it was found in.
+        refinement: How the edited build relates to the untuned build.
+    """
+
+    layout: StateLayout
+    touches: frozenset[int]
+    refinement: Refinement = Refinement.EXACT
+
+    def apply(self, profile: Profile) -> Profile:
+        """Return a copy of ``profile`` with ``layout`` its buffer's one layout."""
+        edited = profile.copy()
+        for held in profile.state_layouts():
+            if held.buffer == self.layout.buffer:
+                edited.remove_state_layout(held)
+        edited.add_state_layout(self.layout)
+        return edited
+
+
 # A chosen depth is an edge's minimum times a power of two up to this many
 # doublings, beside its knee; past what a core or memtile holds, fit refuses.
 DEPTH_DOUBLINGS = 4
@@ -394,7 +420,6 @@ NO_WORSE_QUANTILE = 0.999
 _NOT_GENERATED = (
     "inflows",
     "a configuration's residency and switch",
-    "state layouts",
     "nested regions",
     "fission",
     "substitution",
@@ -520,8 +545,9 @@ def candidates(
 
     Last, the edits of what ``profile`` holds beyond its regions' edges and
     plans (its entries' scopes, its configurations' teardown, widths and
-    concurrency, its regions' member widths and burst lengths) and of its
-    values' bindings, as ``_chosen`` lists them.
+    concurrency, its regions' member widths, transfer sizes and burst
+    lengths) and of its values' bindings and states' layouts, as ``_chosen``
+    lists them.
 
     Before the schedules, after each call's tunables, its configurations,
     each the designs it loads together (``Configuration``): designs that
@@ -1190,7 +1216,12 @@ def _chosen(calls: Sequence[Timed], profile: Profile, device: Device) -> Iterato
     (``BindValue``): at run time; per range where the profile's variants
     range over it; and at compile time where it takes at most
     COMPILE_VALUES values, with a design per value (its variants: the steps
-    whose design a value changes, each at that value's capacity).
+    whose design a value changes, each at that value's capacity). And each
+    persistent buffer every step walks whole and no host step touches, laid
+    out each other way that reorders it (``LayOutState``): positions then
+    elements, or elements then positions, untiled or its inner axis cut in
+    runs of each object size a step reading or writing it moves, where they
+    divide it, and the runs it keeps in order are whole 4-byte words.
     """
     model = get_target_model(device.resolve())
     queue = model.get_dma_task_queue_depth()
@@ -1490,6 +1521,46 @@ def _chosen(calls: Sequence[Timed], profile: Profile, device: Device) -> Iterato
                     ),
                 ),
             )
+        held_layouts = {layout.buffer: layout for layout in profile.state_layouts()}
+        for _, h in recording.states.values():
+            touching = sorted(
+                {*readers.get(h.name, []), *writers.get(h.name, [])} - {-1}
+            )
+            refs = [
+                ref for s in touching for ref in steps[s].refs() if ref.root == h.name
+            ]
+            # Each step walks it whole, and no host step: what builds.
+            if any(ref.start or ref.nbytes is not None for ref in refs) or any(
+                g.name == h.name
+                for host in recording.host
+                for g in (*host.reads, *host.writes)
+            ):
+                continue
+            with set_current_device(device):
+                tokens = {
+                    math.prod(operand.obj_shape)
+                    for s in touching
+                    for ref, operand in zip(
+                        steps[s].refs(), steps[s].op.resolved(device).buffers
+                    )
+                    if ref.root == h.name and operand.streamed
+                }
+            for order in (("position", "element"), ("element", "position")):
+                for tile in (None, *((t,) for t in sorted(tokens))):
+                    layout = StateLayout(h.name, order, tile)
+                    try:
+                        kept = layout.kept(h.shape)
+                    except ValueError:
+                        continue  # the tile does not divide the axis it cuts
+                    if (
+                        kept
+                        or (layout.run(h.shape) * bfp.itemsize(h.dtype)) % 4
+                        or layout == held_layouts.get(h.name)
+                        or ("layout", layout) in offered
+                    ):
+                        continue
+                    offered.append(("layout", layout))
+                    yield LayOutState(layout, frozenset(touching))
 
 
 def fit(
@@ -1685,9 +1756,11 @@ def fit(
                 f"the profile binds or varies {name!r}, which no call gives"
             )
     states: dict[str, set[tuple[int, ...]]] = {}
+    item: dict[str, int] = {}
     for timed in calls:
         for _, h in timed.recording.states.values():
             states.setdefault(h.name, set()).add(h.shape)
+            item[h.name] = bfp.itemsize(h.dtype)
     for layout in profile.state_layouts():
         if layout.buffer not in states:
             raise ValueError(
@@ -1704,12 +1777,40 @@ def fit(
             kept = layout.kept(shape)
         except ValueError as e:
             return Fit(False, "counts", str(e))
-        if not kept:
-            waiting.append(
-                f"building {layout} is not built yet: a state laid out other than "
-                f"as recorded is read and written through strided views, which "
-                f"only a copy takes"
+        if kept:
+            continue
+        run = layout.run(shape) * item[layout.buffer]
+        if run % 4:
+            return Fit(
+                False,
+                "counts",
+                f"{layout} keeps runs of {run} bytes of {layout.buffer!r} in order; "
+                f"the shim's DMA moves whole 4-byte words, so no step's walk of it "
+                f"is a pattern",
             )
+        for timed in calls:
+            recording = timed.recording
+            part = [
+                type(step.op).__name__
+                for step in recording.steps
+                for ref in step.refs()
+                if ref.root == layout.buffer and (ref.start or ref.nbytes is not None)
+            ]
+            hosted = [
+                h.name
+                for host in recording.host
+                for h in (*host.reads, *host.writes)
+                if h.name == layout.buffer
+            ]
+            if part or hosted:
+                waiting.append(
+                    f"building {layout} is not built yet: "
+                    + (
+                        f"{part[0]} walks part of {layout.buffer!r}"
+                        if part
+                        else f"a host step reads or writes {layout.buffer!r}"
+                    )
+                )
     images = 0
     versions: set[Version] = set()
     ranged: list[tuple[Timed, Variants]] = []

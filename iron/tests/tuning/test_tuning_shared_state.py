@@ -3,14 +3,24 @@
 
 """Transformation tests for shared persistent state across versions (the KV cache, an SSM state)."""
 
+import re
+
+import numpy as np
 import pytest
+from aie.helpers.taplib import TensorAccessPattern
 
 from iron.common.declare import Profile
 from iron.common.declare.composition import Refinement, StateLayout
+from iron.common.design.runtime import laid_out
+from iron.common.graph.compiled import unbuilt_image
+from iron.common.image.compose import Composition
+from iron.common.image.packaging import Plan
+from iron.tests.support.tools import DEVICES
 from iron.tests.support.toys_settings import shared_kv_state
 from iron.tests.support.tuning import unbuilt
 from iron.tune.autotune import Timed
-from iron.tune.search import candidates, check, measure, search
+from iron.tune.fusions import Applied
+from iron.tune.search import candidates, check, fit, measure, search
 
 pytestmark = pytest.mark.usefixtures("device")
 
@@ -35,13 +45,21 @@ def test_a_state_layout_round_trips_and_applies_to_every_version(tmp_path, devic
     profile.save(path)
     loaded = Profile.load(path)
     assert loaded.state_layouts() == [layout]
-    found_prefill = list(candidates([Timed(prefill)], loaded, device))
-    found_decode = list(candidates([Timed(decode)], loaded, device))
+    # Proposed for a profile not holding it yet: one holding it gets the others.
+    found_prefill = list(candidates([Timed(prefill)], Profile(), device))
+    found_decode = list(candidates([Timed(decode)], Profile(), device))
     assert any(layout in e.apply(Profile()).state_layouts() for e in found_prefill)
     assert any(layout in e.apply(Profile()).state_layouts() for e in found_decode)
 
 
-@unbuilt
+# npu1's run waits to be checked on an npu1 host.
+_LAYOUT_RUNS = [
+    pytest.param(name, id=f"device_{name}", marks=() if name == "npu2" else unbuilt)
+    for name in sorted(DEVICES)
+]
+
+
+@pytest.mark.parametrize("device", _LAYOUT_RUNS, indirect=True)
 @pytest.mark.supported_devices("npu1", "npu2")
 def test_the_layout_holds_end_to_end_over_prefill_then_decode(device):
     """A layout that reorders the state is bit-identical to the untuned build over one real prefill-then-decode call sequence, state carried between them.
@@ -91,6 +109,81 @@ def test_the_tuner_prices_both_versions_jointly_and_keeps_one_layout_for_both(de
     assert len(kv_layouts) == 1
     assert check(tuned, start, calls, device, refinement=Refinement.NO_WORSE).ok
     assert measure(tuned, start, calls, device).ratio < 1.05
+
+
+def test_a_reordering_layout_walks_each_lane_through_the_buffer_so_laid_out():
+    """A walk of ``kv``'s four positions of 64 in order, laid out in runs of 32, steps position by position within a run.
+
+    Each run of every position lies together.
+    """
+    layout = StateLayout(buffer="kv", order=("position", "element"), tile=(32,))
+    place = np.empty(256, dtype=np.int64)
+    place[layout.arrangement((4, 64))] = np.arange(256)
+    whole = laid_out(TensorAccessPattern((256,), 0, [256], [1]), place, 2)
+    assert (whole.offset, list(whole.sizes), list(whole.strides)) == (
+        0,
+        [4, 2, 32],
+        [32, 128, 1],
+    )
+    second = laid_out(TensorAccessPattern((256,), 32, [32], [1]), place, 2)
+    assert (second.offset, list(second.sizes)) == (128, [32])
+
+
+def test_each_step_walks_the_state_as_laid_out(device):
+    """Built under the reordering layout, each step's walks of ``kv`` move each run to its place in the layout, and every other walk as recorded.
+
+    What the end-to-end check runs: a device ignoring the layout would leave
+    ``kv`` as recorded, which the host, reading it through the layout, would
+    not match.
+    """
+    graph = shared_kv_state(tile=32, positions=4)
+    prefill = graph.record(x=(256,))
+    layout = StateLayout(buffer="kv", order=("position", "element"), tile=(32,))
+    tuned = Profile()
+    tuned.add_state_layout(layout)
+    place = np.empty(256, dtype=np.int64)
+    place[layout.arrangement((4, 64))] = np.arange(256)
+    walks = []
+    for profile in (Profile(), tuned):
+        applied = Applied.of(Timed(prefill), profile, device)
+        image = unbuilt_image(
+            applied.recording,
+            Plan(full_elf=True, reasons=[], values=[]),
+            fusions=applied.fused,
+        )
+        # Each design's sequence: its walks, in order.
+        walks.append(
+            [
+                [
+                    (arg, int(offset))
+                    for arg, offset in re.findall(
+                        r"aie\.dma_bd\((%arg\d+) [^)]*?offset = (\d+)", block
+                    )
+                ]
+                for block in Composition(image).text().split("aie.runtime_sequence")
+                if "aie.dma_bd(" in block
+            ]
+        )
+    (plain,), laid = walks
+    # The two adds, one design as recorded, each a design of its own laid out.
+    assert len(laid) == 2
+    for walked in laid:
+        assert len(walked) == len(plain)
+        moved = [(o, p) for (_, o), (_, p) in zip(plain, walked) if o != p]
+        assert moved
+        assert all(p == place[o] for o, p in moved)
+
+
+def test_a_layout_of_runs_short_of_a_word_is_refused(device):
+    """``kv`` transposed, each element alone between positions: runs of 2 bytes, where the shim's DMA moves whole 4-byte words, refused by the counts."""
+    graph = shared_kv_state(tile=32, positions=4)
+    prefill = graph.record(x=(256,))
+    profile = Profile()
+    profile.add_state_layout(StateLayout(buffer="kv", order=("element", "position")))
+    result = fit(profile, [Timed(prefill)], device)
+    assert not result.ok
+    assert result.stage == "counts"
+    assert "4-byte words" in (result.why or "")
 
 
 def test_two_layouts_naming_one_buffer_are_refused(tmp_path):

@@ -41,6 +41,7 @@ if TYPE_CHECKING:
     from ..graph.handle import Handle
     from ..image.artifacts import Artifacts
     from ..image.standalone import OperatorImage
+    from .composition import StateLayout
 
 graph_recorder: ContextVar[Any] = ContextVar("graph_recorder", default=None)
 # False while a graph's reference is recorded: a reference runs shapes no
@@ -111,6 +112,9 @@ class Operator(jit.Operator, library=True):
         transfer_bytes: The bytes each shim DMA task of its sequence's host
             transfers moves, a transfer cut into that many tasks; 0 for one
             task a transfer. Part of its design, not its array.
+        relaid: Each operand whose buffer, a state, is laid out otherwise
+            (``StateLayout``), with that layout and the buffer's shape: its
+            sequence walks the buffer so laid out. Part of its design.
     """
 
     _external: ClassVar[Any] = None
@@ -136,6 +140,7 @@ class Operator(jit.Operator, library=True):
     given: frozenset[str] = frozenset()
     burst_length: int = 0
     transfer_bytes: int = 0
+    relaid: tuple[tuple[str, StateLayout, tuple[int, ...]], ...] = ()
     _image: OperatorImage | None = None
 
     def __init_subclass__(cls, image=None, **kwargs) -> None:
@@ -504,8 +509,8 @@ class Operator(jit.Operator, library=True):
     def design_key(self):
         """Identity for sharing a build: equal keys generate byte-identical MLIR.
 
-        A graph's bound per-call values add their names, and a chosen burst
-        length or transfer size its number.
+        A graph's bound per-call values add their names, a chosen burst
+        length or transfer size its number, and its operands' state layouts.
         """
         cls, own = super().design_key()
         if self.bound_values:
@@ -517,6 +522,8 @@ class Operator(jit.Operator, library=True):
             own += (("burst_length", self.burst_length),)
         if self.transfer_bytes:
             own += (("transfer_bytes", self.transfer_bytes),)
+        if self.relaid:
+            own += (("relaid", self.relaid),)
         return cls, own
 
     def resolved(self, dev: Device | None = None) -> Self:
@@ -552,12 +559,14 @@ class Operator(jit.Operator, library=True):
         """Return a copy with ``changes``, checked against the device once complete.
 
         ``changes`` may name any parameter, the ``bound_values``, the
-        ``pinned`` tunables, the ``burst_length`` or the ``transfer_bytes``.
+        ``pinned`` tunables, the ``burst_length``, the ``transfer_bytes`` or
+        the ``relaid`` operands.
         """
         bound_values = changes.pop("bound_values", self.bound_values)
         pinned = changes.pop("pinned", self.pinned)
         burst_length = changes.pop("burst_length", self.burst_length)
         transfer_bytes = changes.pop("transfer_bytes", self.transfer_bytes)
+        relaid = changes.pop("relaid", self.relaid)
         new = super().replace(**changes)
         reset = {n for n, v in changes.items() if v is None}
         new.bound_values, new.pinned, new.given = (
@@ -565,7 +574,11 @@ class Operator(jit.Operator, library=True):
             pinned,
             self.given - reset,
         )
-        new.burst_length, new.transfer_bytes = burst_length, transfer_bytes
+        new.burst_length, new.transfer_bytes, new.relaid = (
+            burst_length,
+            transfer_bytes,
+            relaid,
+        )
         new._check_complete()
         return new
 
