@@ -422,7 +422,7 @@ class PerStep:
                             else None
                         ),
                     )
-                    for phase in compiled.entries[1:]
+                    for phase in (compiled.entries[1:] if fusion.phased else ())
                 ),
             )
             self.step_links[i] = base
