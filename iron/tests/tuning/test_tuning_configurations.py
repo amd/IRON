@@ -970,6 +970,47 @@ def test_a_configuration_needing_a_kept_lanes_memtile_is_refused_beside_it(enter
     assert fit(profile, [Timed(recording)], npu2, placements=("sequential",)).ok
 
 
+def test_a_staged_edge_is_held_in_what_a_kept_lane_leaves_of_its_memtile():
+    """GEMV keeps A's 384 KiB lane on npu2's one memtile; a staged edge 17 objects of 8 KiB deep is past the 128 KiB left beside it.
+
+    SiLU's 8 KiB objects restaged into Tanh's 4 KiB ones are held on the
+    memtile; without the lane the same edge fits, placer and all.
+    """
+    npu2 = from_name("npu2", n_cols=1)
+    gemv = GEMV(
+        M=768,
+        K=256,
+        tile_size_input=4,
+        tile_size_output=64,
+        num_aie_columns=1,
+        feed_b=True,
+    )
+    first = SiLU(size=1 << 16, tile_size=1 << 12, num_aie_columns=1)
+    second = Tanh(size=1 << 16, tile_size=1 << 11, num_aie_columns=1)
+    recording = Recording.of_steps(
+        "staged_beside_kept",
+        sequences.steps((gemv, "A", "B", "C"), (first, "D", "H"), (second, "H", "E")),
+        ["A", "B", "D"],
+        ["C", "E"],
+    )
+    staged = Entry(
+        Region(
+            parts=(member(first), member(second)),
+            edges=(CompositionEdge(0, "y", 1, "x", kind=EdgeKind.STAGED, depth=17),),
+        )
+    )
+    alone = Profile()
+    alone.add_entry(staged)
+    result = fit(alone, [Timed(recording)], npu2, placements=("sequential",))
+    assert result.ok, result.why
+    beside = Profile()
+    beside.add_entry(Entry(Configuration(parts=(member(gemv),), resident=("A",))))
+    beside.add_entry(staged)
+    result = fit(beside, [Timed(recording)], npu2, placements=("sequential",))
+    assert not result.ok and result.stage == "counts"
+    assert "a memtile beside the lanes kept on chip holds 131072" in (result.why or "")
+
+
 def test_kept_lanes_spread_over_memtiles_before_any_shares_one():
     """``pinned`` puts each lane on the memtile with the most bytes still free.
 

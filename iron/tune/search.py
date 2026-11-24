@@ -2462,14 +2462,6 @@ def fit(
     )
     cascade_cols = model.columns()
     cascade_rows = sum(model.is_core_tile(0, r) for r in rows)
-    held_in = {
-        EdgeKind.STREAM: ("a core tile", model.get_local_memory_size(), None),
-        EdgeKind.STAGED: (
-            "a memtile",
-            model.get_mem_tile_size(),
-            model.get_num_bds(0, mem_row),
-        ),
-    }
     core_row = next(r for r in rows if model.is_core_tile(0, r))
     core_bds = model.get_num_bds(0, core_row)
     locks = model.get_max_lock_value()
@@ -2707,6 +2699,23 @@ def fit(
             waiting.append(str(e))
         readers, writers = recording.users()
         pins, held = _resident_lanes(recording, profile, device)
+        # Every configuration holds each kept lane on its memtile.
+        on_memtile = Counter[int]()
+        for lane in held:
+            on_memtile[lane.column] += lane.count * np.dtype(lane.dtype).itemsize
+        held_in = {
+            EdgeKind.STREAM: ("a core tile", model.get_local_memory_size(), None),
+            EdgeKind.STAGED: (
+                (
+                    "a memtile"
+                    if not on_memtile
+                    else "a memtile beside the lanes kept on chip"
+                ),
+                model.get_mem_tile_size()
+                - min(on_memtile[c] for c in range(device.cols)),
+                model.get_num_bds(0, mem_row),
+            ),
+        }
         applied: list[Configuration | Region | Member] = []
         together: dict[int, list[tuple[tuple[tuple[int, ...], ...], Entry]]] = {}
         after = [
