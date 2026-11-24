@@ -12,18 +12,24 @@ from __future__ import annotations
 
 import dataclasses
 
+import numpy as np
 import pytest
 from aie.dialects.aie import WireBundle, get_target_model
+from aie.iron import Program
+from aie.utils import set_current_device
+from ml_dtypes import bfloat16
 
 from iron.common.declare import Profile
 from iron.common.declare.composition import Configuration, Entry, Refinement, Region
 from iron.common.design import OperatorDesign
 from iron.common.graph.record import Recording
 from iron.common.graph.sdf import Derivation
+from iron.common.image import compose
 from iron.common.image.compose import SHIM_SHORT, fits, transported
 from iron.common.image.step import Edge, Fusion, FusionKind
 from iron.operators.copy import Copy
 from iron.tests.support import sequences
+from iron.tests.support import toys_composition as toys
 from iron.tests.support.tools import DEVICES
 from iron.tests.support.toys_edges import (
     add_into_clamp,
@@ -315,3 +321,26 @@ def test_a_data_mover_with_no_compute_core_still_counts_shim_channels(device):
     assert not result.ok
     assert result.stage == "placer"
     assert "ShimNOCTile" in (result.why or "")
+
+
+def test_a_lane_pinned_to_shim_channels_waits_in_the_analysis(device):
+    """A gather's output lanes are shim channels its build places itself (``DmaEndpoint``): the analysis waits, naming the operand."""
+    table = np.arange(64 * 256).astype(bfloat16).reshape(64, 256)
+    recording = toys.Lookup(table).record(ids=((16,), np.int32))
+    (gather,) = [step.op for step in recording.steps if step.gather is not None]
+    with pytest.raises(NotImplementedError, match="pinned to shim channels"):
+        Derivation(Region((member(gather),)), recording, device)
+
+
+def test_a_sequence_draining_its_own_lanes_waits_under_a_drain_join(device):
+    """``ResampleTaps``' sequence drains each of its lanes by index; joined two to a host lane in a memtile, its build waits, naming the lane."""
+    recording, _ = resample_taps_at_once()
+    with set_current_device(device):
+        designs = [OperatorDesign(step.op.resolved()) for step in recording.steps]
+        configured, _ = compose.fused_configuration(
+            "joined", Fusion(FusionKind.PACK, (0, 1), drains=2), designs
+        )
+        with pytest.raises(NotImplementedError, match="a drain join"):
+            Program.compose(
+                [configured], entry=configured.runtimes[0]
+            ).resolve_program()

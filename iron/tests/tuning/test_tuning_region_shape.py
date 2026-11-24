@@ -32,7 +32,6 @@ from iron.common.image.link import FullELF
 from iron.common.image.sequence import Image
 from iron.common.image.step import BufferRef, SequenceStep
 from iron.operators import GEMV, ElementwiseAdd, ReLU, SiLU, Tanh
-from iron.operators.copy import Copy
 from iron.tests.support import sequences, toys_dataflow, toys_settings
 from iron.tests.support import toys_composition as toys
 from iron.tests.support.llama_model import small
@@ -825,20 +824,10 @@ def test_fission_refuses_a_coded_operand(device):
     )
 
 
-class Lookup(iron.Graph):
-    """Rows of a held table gathered by ``ids``."""
-
-    def __init__(self, table):
-        self.table = iron.weight(table)
-
-    def body(self, ids):
-        return Copy.step(self.table[ids])
-
-
 def test_fission_refuses_a_gather(device):
     """A gather is all DMA, its ``feeds`` already spreading it over shim pairs: split in halves of its rows it gains nothing, so neither split nor proposed."""
     table = np.arange(64 * 256).astype(bfloat16).reshape(64, 256)
-    recording = Lookup(table).record(ids=((16,), np.int32))
+    recording = toys.Lookup(table).record(ids=((16,), np.int32))
     (gather,) = [step.op for step in recording.steps if step.gather is not None]
     with pytest.raises(ValueError, match="gains nothing"):
         recording.fissioned(_halves(gather, "rows", 16))

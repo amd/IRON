@@ -782,34 +782,36 @@ class Derivation:
                     arrays[p].workers += staged
                     owner |= {id(w): c for w in staged}
             listened = sized_transfers.set(issued)
-            with set_current_device(device), record() as resolved:
-                for e, p, c in relayed:
-                    if p not in group:
-                        continue
-                    (sink,) = [b for b in arrays[c].op.buffers if b.name == e.input]
-                    pairs = cascade_cores(
-                        e,
-                        arrays[p],
-                        spliced_into[p][1] if p in spliced_into else None,
-                        spliced_into[c][1] if c in spliced_into else None,
-                        sink,
-                        {},
-                        {},
-                    )
-                    arrays[steps[0]].workers += [w for pair in pairs for w in pair]
-                if len(steps) == 1:
-                    module = arrays[steps[0]].program().resolve_program()
-                else:
-                    configured = configuration(
-                        "analysed",
-                        {str(j): arrays[j] for j in steps},
-                        steps=[str(j) for j in steps],
-                        fuse=True,
-                    )
-                    module = Program.compose(
-                        [configured], entry=configured.runtimes[0]
-                    ).resolve_program()
-            sized_transfers.reset(listened)
+            try:
+                with set_current_device(device), record() as resolved:
+                    for e, p, c in relayed:
+                        if p not in group:
+                            continue
+                        (sink,) = [b for b in arrays[c].op.buffers if b.name == e.input]
+                        pairs = cascade_cores(
+                            e,
+                            arrays[p],
+                            spliced_into[p][1] if p in spliced_into else None,
+                            spliced_into[c][1] if c in spliced_into else None,
+                            sink,
+                            {},
+                            {},
+                        )
+                        arrays[steps[0]].workers += [w for pair in pairs for w in pair]
+                    if len(steps) == 1:
+                        module = arrays[steps[0]].program().resolve_program()
+                    else:
+                        configured = configuration(
+                            "analysed",
+                            {str(j): arrays[j] for j in steps},
+                            steps=[str(j) for j in steps],
+                            fuse=True,
+                        )
+                        module = Program.compose(
+                            [configured], entry=configured.runtimes[0]
+                        ).resolve_program()
+            finally:
+                sized_transfers.reset(listened)
             self._read_trips(module, resolved.cores, words)
             # A spliced step's host operands move along its producer's lanes:
             # their transfers are its own.
