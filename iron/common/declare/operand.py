@@ -13,7 +13,7 @@ import itertools
 import math
 from collections.abc import Sequence
 from contextvars import ContextVar
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, get_args
 
 import numpy as np
 from aie.dialects.aie import DMAChannelDir, WireBundle, get_target_model
@@ -47,12 +47,15 @@ class Join:
         obj_types: Each core's object type.
         depths: Each core fifo's depth.
         tiles: Each lane's memtile.
+        from_streams: Each core's walk of its stream into its place in the
+            lane's object (a layout the memtile restores); None for none.
     """
 
     offsets: list[int]
     obj_types: list[Any]
     depths: list[int]
     tiles: list[Any]
+    from_streams: list[Any] | None = None
 
 
 class Operand:
@@ -85,7 +88,10 @@ class Operand:
     on-chip reader takes other objects than its own, either a whole number
     of the other, ``delivers`` that reader's object type: each lane's fifo
     sends its own objects and its reader receives its own (the dialect's
-    asymmetric fifo).
+    asymmetric fifo). An output whose on-chip readers walk its stream into
+    their objects (a stage joined at a ``Join``'s ``from_streams``) is
+    ``walked`` that way. A spliced output's ``pass_objects`` are the objects a
+    lane moves in a call, which each core fifo holds its share of.
     """
 
     def __init__(self, member: Any, op: Operator) -> None:
@@ -110,6 +116,8 @@ class Operand:
         self.read_lanes: set[int] = set()
         self.drain_join = 1
         self.delivers: type[np.ndarray] | None = None
+        self.walked: Any = None
+        self.pass_objects: int | None = None
         self._decl = member.of(op)
 
     def __getattr__(self, name: str) -> Any:
@@ -333,6 +341,8 @@ class Operand:
         delivered = self.drains and self.delivers is not None
         if delivered:
             objectfifo_kwargs.setdefault("consumer_obj_type", self.delivers)
+        if self.drains and self.walked is not None:
+            objectfifo_kwargs.setdefault("from_stream_per_cons", self.walked)
         made = [
             ObjectFifo(
                 obj_type,
@@ -353,11 +363,26 @@ class Operand:
             self.bind([f.cons(reading, tile=t) for f, t in zip(made, lane_tiles)])
             if join is not None:
                 self.join = join
+                # Spliced, a stage runs after its core's whole pass on one core
+                # (Worker.join): each core fifo holds the core's share of the
+                # objects its lane moves in a call, from its offset to the next.
+                passes = [0] * len(join.offsets)
+                if spliced and self.pass_objects is not None:
+                    per_object = math.prod(self.obj_shape)
+                    ends = sorted([*join.offsets, per_object])
+                    for k, (t, at) in enumerate(zip(join.obj_types, join.offsets)):
+                        share = min(e for e in ends if e > at) - at
+                        passes[k] = (
+                            self.pass_objects * share // math.prod(get_args(t)[0])
+                        )
                 self.core_fifos = [
                     (
                         [
-                            ObjectFifo(t, depth=max(d, self.chosen_depth or 0))
-                            for t, d in zip(join.obj_types, join.depths)
+                            ObjectFifo(
+                                t,
+                                depth=max(d, self.chosen_depth or 0, passes[k]),
+                            )
+                            for k, (t, d) in enumerate(zip(join.obj_types, join.depths))
                         ]
                         if spliced
                         else f.prod().join(
@@ -365,6 +390,7 @@ class Operand:
                             tile=join.tiles[lane],
                             depths=join.depths,
                             obj_types=join.obj_types,
+                            from_stream=join.from_streams,
                         )
                     )
                     for lane, f in enumerate(made)

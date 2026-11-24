@@ -51,6 +51,7 @@ from ml_dtypes import bfloat16
 
 from iron.common import Built, Operator, Precision, Rtp, Unresolvable
 from iron.common.declare import Operand
+from iron.common.declare.operand import Join
 from iron.common.declare.operator import LaneTransfers
 from iron.common.testing import Case, Testing
 from iron.operators.flm.gemm.design import (
@@ -671,24 +672,22 @@ class ProjectionGEMM(Operator):
         # column c's shim, as the shared image has them: where the placer
         # chose, a shape whose transfers differ would move them.
         HALF = ROWS // JOINS
-        c_fifos = self.C.fifos(
-            C_DEPTH, tiles=[Tile(c, 0) for c in range(COLS) for _ in range(JOINS)]
+        c_cores = self.C.fifos(
+            C_DEPTH,
+            tiles=[Tile(c, 0) for c in range(COLS) for _ in range(JOINS)],
+            join=Join(
+                offsets=[C_SLICE_LEN * p for p in range(HALF)],
+                obj_types=[ct_out_ty] * HALF,
+                depths=[C_DEPTH] * HALF,
+                tiles=[mt_tiles[c] for c in range(COLS) for _ in range(JOINS)],
+                from_streams=[gather_dims] * HALF,
+            ),
         )
         c_prod = {}
         for c in range(COLS):
             for h in range(JOINS):
-                sub = (
-                    c_fifos[c * JOINS + h]
-                    .prod()
-                    .join(
-                        [C_SLICE_LEN * p for p in range(HALF)],
-                        tile=mt_tiles[c],
-                        obj_types=[ct_out_ty] * HALF,
-                        from_stream=[gather_dims] * HALF,
-                    )
-                )
                 for p in range(HALF):
-                    c_prod[(h * HALF + p, c)] = sub[p]
+                    c_prod[(h * HALF + p, c)] = c_cores[c * JOINS + h][p]
 
         # A: shim -> memtile -> broadcast along the compute row, reblocking on
         # the forward(). One fifo per row even at M_CHUNK > 1: a second would
@@ -1399,7 +1398,8 @@ class ProjectionGEMM(Operator):
                             length_unit=HALF * M_TILE * N_TILE,
                             managed=False,
                         )
-                        if last:
+                        # Fed on-chip, C is no drain of its own to await.
+                        if last and task is not None:
                             last_c.append(task)
             for task in last_c:
                 task.await_()

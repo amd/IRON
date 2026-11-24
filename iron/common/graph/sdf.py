@@ -856,16 +856,21 @@ class Derivation:
             self.lanes.append(lanes)
             self.obj_elements.append(obj_elements)
             self._through_links(recorded.links)
-        # A joined output's core fifos each move what the lane they join into
-        # would drain (``Operand.moved_per_lane``), whatever reads them instead.
+        # A joined output's core fifos each move their share of what the lane
+        # they join into would drain (``Operand.moved_per_lane``), from their
+        # offset to the next, whatever reads them instead.
         for array, _ in self.recorded:
             for b in array.op.buffers:
                 if b.splices and b.join is not None:
                     each = b.moved_per_lane()
+                    per_object = math.prod(b.obj_shape)
+                    ends = sorted([*b.join.offsets, per_object])
                     for lane, fifos in enumerate(b.core_fifos):
-                        for f in fifos:
+                        objects = -(-each.get(lane, 0) // per_object)
+                        for f, at in zip(fifos, b.join.offsets, strict=True):
+                            share = min(e for e in ends if e > at) - at
                             self.objects.setdefault(
-                                f, -(-each.get(lane, 0) // math.prod(b.obj_shape))
+                                f, objects * share // math.prod(f.shape)
                             )
         self.links = [link for _, recorded in self.recorded for link in recorded.links]
         self._through_links(self.links)

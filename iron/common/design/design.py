@@ -175,6 +175,10 @@ class BuiltArray:
             memtile (``Operand.drain_join``).
         delivers: Output name -> the object type its first on-chip reader
             takes, either a whole number of the other (``Operand.delivers``).
+        walked: Output name -> the walk its on-chip readers take of its
+            stream into their objects (``Operand.walked``).
+        passes: Output name -> the objects each lane moves in a call, which
+            a stage spliced into its cores holds whole (``Operand.pass_objects``).
 
     Raises:
         ValueError: A full ELF is asked to carry a ``DispatchTime`` value, an
@@ -199,6 +203,8 @@ class BuiltArray:
         splices: Collection[str] = (),
         joined_drains: Mapping[str, int] | None = None,
         delivers: Mapping[str, Any] | None = None,
+        walked: Mapping[str, Any] | None = None,
+        passes: Mapping[str, int] | None = None,
     ):
         words = words or {}
         dispatch = dispatch or {}
@@ -240,6 +246,8 @@ class BuiltArray:
             built.splices = mine.name in splices
             mine.drain_join = built.drain_join = (joined_drains or {}).get(mine.name, 1)
             mine.delivers = built.delivers = (delivers or {}).get(mine.name)
+            mine.walked = built.walked = (walked or {}).get(mine.name)
+            mine.pass_objects = built.pass_objects = (passes or {}).get(mine.name)
         self.built = view.build()
         for mine, built in zip(op.buffers, view.buffers):
             chosen = built.chosen_depth

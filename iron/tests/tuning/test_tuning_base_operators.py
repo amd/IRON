@@ -120,15 +120,17 @@ def test_a_narrowed_projection_and_its_activation_in_one_configuration_are_bit_i
 
 
 @pytest.mark.supported_devices("npu2")
-def test_a_narrowed_projection_held_in_ddr_into_its_activation_is_bit_identical(
-    device,
-):
-    """flm.ProjectionGEMM at half the device's columns, its C held in DDR into SiLU (a hold ``candidates`` proposes), runs bit-identical to the two steps apart.
+@pytest.mark.parametrize("place", [Hold.DDR, Hold.L1], ids=["ddr", "spliced"])
+def test_a_narrowed_projection_held_into_its_activation_is_bit_identical(place, device):
+    """flm.ProjectionGEMM at half the device's columns, its C held into SiLU in DDR or L1, is bit-identical to the two steps apart.
 
-    The analysis reads the loops its cores bound by their own column, and
-    the forward that re-blocks A and the join that gathers C; staged on
-    chip, C's column-block lanes need a restage into SiLU's row runs that
-    one memtile walk does not read.
+    Each hold is one ``candidates`` proposes. In L1, SiLU is spliced into the projection's cores, on each core's C
+    tiles in their blocked layout before the memtile join restores it, each
+    core fifo holding the core's whole pass (the stage runs after it). The
+    analysis reads the loops its cores bound by their own column, and the
+    forward that re-blocks A and the join that gathers C. Staged on chip,
+    C's column-block lanes need a restage into SiLU's row runs that one
+    memtile walk does not read.
     """
     recording = projected()
     staged = pair(recording, "C", "x", EdgeKind.STAGED)
@@ -147,7 +149,7 @@ def test_a_narrowed_projection_held_in_ddr_into_its_activation_is_bit_identical(
     reached = next(
         edit
         for edit in candidates([Timed(recording)], reached, device)
-        if isinstance(edit, HoldEdge) and edit.place is Hold.DDR
+        if isinstance(edit, HoldEdge) and edit.place is place
     ).apply(reached)
     calls = [Timed(recording)]
     assert fit(reached, calls, device).ok
