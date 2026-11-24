@@ -42,6 +42,9 @@ class Plan:
     # A full ELF undoes each configuration once its steps are done, in place
     # of resetting the array before the next (aiecc's --reconfig-teardown).
     teardown: bool = False
+    # A full ELF's configurations each loaded by the firmware as a PDI, in
+    # place of the writes an expanded load issues (``Switch.RELOAD``).
+    reload: bool = False
 
     def idle(self, steps, values) -> frozenset[int]:
         """Return the commands a call with ``values`` leaves without work.
@@ -108,6 +111,7 @@ def plan(
     step_words: list[frozenset[str]] | None = None,
     fusions: Sequence[Fusion] = (),
     teardown: bool = False,
+    reload: bool = False,
 ) -> Plan:
     """Derive the packaging for ``recording`` on ``dev``, refusing a shipped image.
 
@@ -116,7 +120,9 @@ def plan(
     never starts within the span of one of ``fusions``: its members are one call.
     ``teardown`` undoes each configuration of a full ELF once its steps are done,
     rather than resetting the array before the next; refused for an xclbin per step,
-    as is a step reading a buffer kept on chip (``Operator.resident``).
+    as is a step reading a buffer kept on chip (``Operator.resident``). ``reload``
+    loads each of a full ELF's configurations by the firmware, as a PDI; refused
+    beside a teardown, which undoes configurations the firmware would reset.
     """
     shipped = [op for op in recording.operators if op.external is not None]
     if shipped:
@@ -155,6 +161,15 @@ def plan(
             f"{recording.name}: {type(kept[0]).__name__} reads a buffer kept on "
             f"chip across a full ELF's configurations, which an xclbin per step "
             f"does not build yet"
+        )
+    if teardown and reload:
+        raise ValueError(
+            f"{recording.name}: a firmware reload resets the array before each "
+            f"configuration, which teardown=True undoes instead; choose one"
+        )
+    if reload and full_elf:
+        reasons.append(
+            "reload=True: each configuration loaded by the firmware as a PDI"
         )
     if teardown:
         reasons.append(
@@ -215,4 +230,4 @@ def plan(
                 f"a host step runs between commands: one starts at steps "
                 f"{sorted(hosted)}"
             )
-    return Plan(full_elf, reasons, values, tuple(commands), teardown)
+    return Plan(full_elf, reasons, values, tuple(commands), teardown, reload)

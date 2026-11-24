@@ -994,6 +994,8 @@ class Applied:
         full_elf: One full ELF, else an xclbin per step; None for the
             device's default (``packaged``).
         teardown: Whether a full ELF undoes each configuration once done.
+        reload: Whether a full ELF's configurations are each loaded by the
+            firmware, as a PDI (``Switch.RELOAD``).
         commands_in_flight: The commands its version's schedule keeps in
             flight from the host (``CarriedLoop``).
     """
@@ -1003,6 +1005,7 @@ class Applied:
     packing: Packing
     full_elf: bool | None = None
     teardown: bool = False
+    reload: bool = False
     commands_in_flight: int = 1
 
     @classmethod
@@ -1059,6 +1062,7 @@ class Applied:
             self.packing,
             self.full_elf,
             self.teardown,
+            self.reload,
             self.commands_in_flight,
         )
 
@@ -1073,6 +1077,7 @@ class Applied:
             step_words=_step_words(self.recording),
             fusions=self.fused,
             teardown=self.teardown,
+            reload=self.reload,
         )
         out = CompiledGraph(
             self.recording, chosen, fusions=self.fused, packing=self.packing

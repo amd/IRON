@@ -62,7 +62,7 @@ from ..common.design import OperatorDesign
 from ..common.design.design import BuiltArray
 from ..common.graph.carried import CarriedLoop
 from ..common.graph.coded import CodedWeight, encode_all
-from ..common.graph.compiled import CompiledGraph, _words
+from ..common.graph.compiled import CompiledGraph, _words, packaged
 from ..common.graph.fold import apply_folds, composed_folds, fold_candidates
 from ..common.graph.fusion import composed, in_turn, narrowed
 from ..common.graph.record import (
@@ -459,7 +459,7 @@ NO_WORSE_QUANTILE = 0.999
 
 # What candidates does not propose yet, named where it stops.
 _NOT_GENERATED = (
-    "a configuration's switch",
+    "a configuration's switch by its changed cores or overlapped with compute",
     "substitution",
 )
 
@@ -1638,8 +1638,9 @@ def _chosen(calls: Sequence[Timed], profile: Profile, device: Device) -> Iterato
     (``AddEntry`` in its place): every run, the call's version, the first
     and the last of several runs (a region or configuration of several
     steps: a shape's tunables apply to every run), and the attached part
-    (``attached_part``). A configuration's each other teardown and partial
-    width (a power of two below the device's columns, or none), and each
+    (``attached_part``). A configuration's each other teardown, switch (a
+    firmware reload, or none) and partial width (a power of two below the
+    device's columns, or none), and each
     buffer its steps only read, at least twice a command (a weight once a
     call), kept on chip where each step reading it reads it alone on its
     lanes (``kept_on_chip``) (``ConfigureEntries``); and with each later
@@ -1712,6 +1713,7 @@ def _chosen(calls: Sequence[Timed], profile: Profile, device: Device) -> Iterato
             if isinstance(root, Configuration):
                 for name, values in (
                     ("teardown", (None, True, False)),
+                    ("switch", (None, Switch.RELOAD)),
                     (
                         "columns",
                         (
@@ -2662,6 +2664,22 @@ def fit(
             waiting.append(str(e))
         except ValueError as e:
             return Fit(False, "counts", f"{single.name} as its schedule builds it: {e}")
+        # Packaged as built: its configurations torn down and entered alike.
+        try:
+            _, torn, reloaded = packaged(single, profile)
+        except NotImplementedError as e:
+            waiting.append(str(e))
+        except ValueError as e:
+            return Fit(False, "analysis", str(e))
+        else:
+            if torn and reloaded:
+                return Fit(
+                    False,
+                    "analysis",
+                    "a configuration entered by a firmware reload beside one torn "
+                    "down after use: the reload resets the array the teardown "
+                    "would undo",
+                )
         # Its states laid out as built: each region composed below walks them
         # so, under its own runtime plan.
         try:

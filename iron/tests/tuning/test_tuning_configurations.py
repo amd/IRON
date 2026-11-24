@@ -26,11 +26,12 @@ from iron.common.declare.composition import (
     Edge as CompositionEdge,
 )
 from iron.common.declare.profile import Profile
-from iron.common.graph.compiled import apply_profile
+from iron.common.graph.compiled import apply_profile, packaged, unbuilt_image
 from iron.common.graph.fusion import composed
 from iron.common.graph.record import Recording
 from iron.common.image.compose import Composition
 from iron.common.image.link import FullELF
+from iron.common.image.packaging import Plan
 from iron.common.image.sequence import Image
 from iron.common.image.step import EdgeKind, HandOff
 from iron.operators import GEMV, SiLU
@@ -52,6 +53,12 @@ from iron.tune.search import (
     check,
     fit,
     search,
+)
+
+# A full ELF's configurations (kept on chip, entered by a reload), which npu1
+# does not dispatch.
+_FULL_ELF = pytest.mark.parametrize(
+    "device", [pytest.param("npu2", id="device_npu2")], indirect=True
 )
 
 
@@ -361,6 +368,78 @@ def test_width_partial_columns_is_bit_identical(device):
     assert result.ok, result.why
 
 
+@pytest.mark.supported_devices("npu2")
+@_FULL_ELF
+def test_a_reload_switch_is_bit_identical(device):
+    """Configurations entered by a firmware reload (``Switch.RELOAD``) are bit-identical to the expanded loads the build otherwise issues."""
+    configuration, recording = _alternating_configuration(device)
+    base = Profile()
+    base.add_entry(Entry(root=configuration))
+    profile = Profile()
+    profile.add_entry(
+        Entry(root=Configuration(parts=configuration.parts, switch=Switch.RELOAD))
+    )
+    result = check(profile, base, [Timed(recording)], device, Refinement.EXACT)
+    assert result.ok, result.why
+
+
+@_FULL_ELF
+def test_a_reload_switch_loads_each_configuration_by_the_firmware(device):
+    """A configuration entered by a reload packages its image unexpanded, each PDI the firmware's to load.
+
+    Two designs otherwise expand their loads.
+    """
+    configuration, recording = _alternating_configuration(device)
+    texts = []
+    for switch in (None, Switch.RELOAD):
+        profile = Profile()
+        profile.add_entry(
+            Entry(root=Configuration(parts=configuration.parts, switch=switch))
+        )
+        with aie_utils.set_current_device(device):
+            applied, fused, packing = apply_profile(recording, profile, device)
+            _, _, reload = packaged(applied, profile)
+            image = unbuilt_image(
+                applied,
+                Plan(full_elf=True, reasons=[], values=[], reload=reload),
+                fusions=fused,
+                packing=packing,
+            )
+            texts.append(Composition(image))
+    expanded, reloaded = texts
+    assert expanded.expands and not reloaded.expands
+    assert "iron.expand_load_pdis = true" in expanded.text()
+    assert "iron.expand_load_pdis" not in reloaded.text()
+
+
+def test_a_reload_beside_a_teardown_is_refused(device):
+    """A configuration entered by a firmware reload beside one torn down after use is refused before any build.
+
+    The reload resets the array the teardown would undo.
+    """
+    gemv, silu, mul = gemv_silu_mul(M=256, cols=4, tile=64)
+    profile = Profile()
+    profile.add_entry(
+        Entry(
+            root=Configuration(
+                parts=(Member(type(gemv), {"M": gemv.M, "K": gemv.K}),),
+                switch=Switch.RELOAD,
+            )
+        )
+    )
+    profile.add_entry(
+        Entry(
+            root=Configuration(
+                parts=(Member(type(mul), {"size": mul.size}),), teardown=True
+            )
+        )
+    )
+    recording = gemv_silu_mul_recording("config_reload_teardown", gemv, silu, mul)
+    result = fit(profile, [Timed(recording)], device)
+    assert not result.ok and result.stage == "analysis"
+    assert "the reload resets the array" in (result.why or "")
+
+
 @pytest.mark.extensive
 @unbuilt
 @pytest.mark.supported_devices("npu1", "npu2")
@@ -625,12 +704,6 @@ def test_residency_across_a_teardown_is_refused(device):
     assert not result.ok
     assert result.stage == "analysis"
     assert "teardown" in (result.why or "")
-
-
-# Kept on chip across a full ELF's configurations, which npu1 does not dispatch.
-_FULL_ELF = pytest.mark.parametrize(
-    "device", [pytest.param("npu2", id="device_npu2")], indirect=True
-)
 
 
 def _kept_on_chip(gemv, mul, buffer="A", tunables=None) -> Profile:

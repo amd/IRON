@@ -30,7 +30,7 @@ from aie.utils import bfp
 from ml_dtypes import bfloat16
 from numpy.typing import DTypeLike
 
-from ..declare.composition import Configuration, Region, RuntimePlan
+from ..declare.composition import Configuration, Region, RuntimePlan, Switch
 from ..declare.operator import device_fit, graph_recorder
 from ..declare.profile import Profile, Version
 from ..declare.value import ExtentWord
@@ -663,12 +663,12 @@ class Graph:
         for boxes, design, design_profile in designs:
             fused: tuple[Fusion, ...] = ()
             packing = Packing()
-            elf, torn = full_elf, teardown
+            elf, torn, reload = full_elf, teardown, False
             if not check and design_profile is not None:
                 design, fused, packing = apply_profile(
                     design.ordered(design_profile), design_profile, require_device()
                 )
-                chosen_elf, chosen_teardown = packaged(design, design_profile)
+                chosen_elf, chosen_teardown, reload = packaged(design, design_profile)
                 elf = chosen_elf if elf is None else elf
                 torn = torn or chosen_teardown
             chosen = plan(
@@ -679,6 +679,7 @@ class Graph:
                 step_words=_step_words(design),
                 fusions=fused,
                 teardown=torn,
+                reload=reload,
             )
             planned.append((boxes, design, chosen, fused, packing))
         return planned
@@ -960,17 +961,21 @@ def apply_profile(
     return recording, fused, configured(recording, profile, fused, packing, dev)
 
 
-def packaged(recording: Recording, profile: Profile) -> tuple[bool | None, bool]:
-    """Return the packaging ``profile`` chooses for ``recording``: a full ELF or not, and teardown.
+def packaged(recording: Recording, profile: Profile) -> tuple[bool | None, bool, bool]:
+    """Return the packaging ``profile`` chooses for ``recording``: a full ELF or not, teardown, and a firmware reload.
 
     A full ELF where its version's schedule packages one, an xclbin per step
     where it packages that, and None where it chooses neither; teardown
-    where a configuration entry it runs is torn down after use.
+    where a configuration entry it runs is torn down after use; a reload
+    where one is entered by a full reload (``Switch.RELOAD``), each
+    configuration's PDI loaded by the firmware.
 
     Raises:
         ValueError: Its version's schedules choose both packagings.
-        NotImplementedError: Its configurations differ on teardown: aiecc
-            tears down every configuration of an image or none.
+        NotImplementedError: Its configurations differ on teardown, or on
+            how a call enters them: aiecc tears down, and loads, every
+            configuration of an image alike, or one is entered other than
+            by a reload.
     """
     profile = profile.for_part(attached_part())
     chosen = {
@@ -992,9 +997,22 @@ def packaged(recording: Recording, profile: Profile) -> tuple[bool | None, bool]
             f"{recording.name}: tearing down some of its configurations and not "
             f"others is not built yet: aiecc tears down every one or none"
         )
+    switches = {
+        e.root.switch
+        for e in profile.entries()
+        if isinstance(e.root, Configuration)
+        and e.root.switch is not None
+        and recording.occurrences(e)
+    }
+    if len(switches) > 1:
+        raise NotImplementedError(
+            f"{recording.name}: entering some of its configurations one way and "
+            f"others another is not built yet: aiecc loads every one alike"
+        )
     return (
         None if not chosen else chosen == {"full_elf"},
         teardown == {True},
+        switches == {Switch.RELOAD},
     )
 
 
@@ -1021,6 +1039,7 @@ def unbuilt_image(
             shared_words=shared,
             packing=packing,
             teardown=plan.teardown,
+            reload=plan.reload,
         )
         if plan.full_elf
         else PerStep(check)

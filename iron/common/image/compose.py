@@ -1305,7 +1305,7 @@ class Composition:
         # first dispatch alone, as the firmware skips an unexpanded load of
         # the PDI it has loaded, unless the build is traced or asks to
         # reconfigure.
-        self.expands = (
+        self.expands = not full_elf.reload and (
             len(self.designs) + len(self.fusions) > 1
             or seq.traced
             or full_elf.reconfigure

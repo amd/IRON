@@ -42,6 +42,8 @@ class FullELF:
         teardown: Undo each configuration once its steps are done, in place
             of resetting the array before the next (aiecc's
             ``--reconfig-teardown``); only where loads are expanded.
+        reload: Load each configuration by the firmware, as a PDI, rather
+            than expanding its loads into writes.
     """
 
     # --get-scratchpad-parameters emits the parameter table the host writes
@@ -58,8 +60,10 @@ class FullELF:
         shared_words: Mapping[str, str] | None = None,
         packing: Packing = Packing(),
         teardown: bool = False,
+        reload: bool = False,
     ):
         self.reconfigure = reconfigure
+        self.reload = reload
         self.commands = tuple(commands)
         self.shared_words = dict(shared_words or {})
         self.packing = packing
