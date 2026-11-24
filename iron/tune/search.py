@@ -4224,7 +4224,8 @@ def check(
     buffer and state must be bit-identical (``_bit_identical``). A version
     whose schedule runs several calls a command or keeps commands in flight
     runs its draws so batched instead, against them called one at a time
-    (``_batched``). Calls that hold state run in order instead, each side at
+    (``_batched``), and a base that batches calls ``profile`` runs one at a
+    time the other way about. Calls that hold state run in order instead, each side at
     its own values, its states carried into its next call (``_in_order``).
     A call checked apart that carries values to the next
     (``Recording.carry``) and is not given them starts each at both ends of
@@ -4259,9 +4260,8 @@ def check(
         NotImplementedError: What is not checked yet: a no-worse call that
             carries state (``_no_worse``), a call checked apart that carries
             a value to the next with no range recorded to start it in, a call
-            holding state at points of several designs, a call run one at a
-            time held ``EXACT`` to a base that batches it, and what ``fit``
-            or the composer (``composed``) does not take yet.
+            holding state at points of several designs, and what ``fit`` or
+            the composer (``composed``) does not take yet.
     """
     fitted = fit(profile, calls, device)
     if not fitted.ok:
@@ -4331,14 +4331,13 @@ def check(
             if s.version == old.recording.version
             and (s.calls_per_command > 1 or s.size is not None)
         ]
-        if refinement is Refinement.EXACT and merging and not batching:
-            raise NotImplementedError(
-                f"{old.recording.name}: the base batches its calls and "
-                f"{call.recording.name}'s profile runs them one at a time; an "
-                f"exact check of calls one at a time against a batched base is "
-                f"not built yet"
-            )
-        if refinement is Refinement.EXACT and not batching:
+        # The base batching what the profile runs one at a time: held the
+        # other way about, its batches to these calls apart (bit-identity is
+        # symmetric).
+        mirrored = (
+            merging[:1] if refinement is Refinement.EXACT and not batching else []
+        )
+        if refinement is Refinement.EXACT and not batching and not mirrored:
             call, old = _started(call), _started(old)
         timed, halved = [], []
         for side in (old, call):
@@ -4403,11 +4402,11 @@ def check(
                     f"extents of {', '.join(wrong)}: a pair of points cuts each "
                     f"returned output alike"
                 )
-        checked.append((call, old, at, batching))
+        checked.append((call, old, at, batching, mirrored))
     # A call whose points select several designs (Variants) is checked as one
     # call per design, each at its own pairs of points.
     split = []
-    for call, old, at, batching in checked:
+    for call, old, at, batching, mirrored in checked:
         designs: dict[tuple, list] = {}
         for values in at:
             key = tuple(
@@ -4419,7 +4418,7 @@ def check(
             )
             designs.setdefault(key, []).append(values)
         if len(designs) == 1:
-            split.append((call, old, at, batching))
+            split.append((call, old, at, batching, mirrored))
             continue
         if call.recording.states or old.recording.states:
             raise NotImplementedError(
@@ -4433,12 +4432,13 @@ def check(
                 dataclasses.replace(old, values=pairs[0][0], points=()),
                 pairs,
                 batching,
+                mirrored,
             )
             for pairs in designs.values()
         ]
     checked = split
     if refinement is Refinement.NO_WORSE:
-        for call, old, at, batching in checked:
+        for call, old, at, batching, _ in checked:
             one, _ = _one_at_a_time(profile, call.recording.version)
             held, _ = _one_at_a_time(base, old.recording.version)
             why = _no_worse(one, held, call, old, device, at)
@@ -4456,11 +4456,16 @@ def check(
                 return Check(False, refinement, why)
         return Check(True, refinement)
     apart = []
-    for call, old, at, batching in checked:
-        if not batching:
+    for call, old, at, batching, mirrored in checked:
+        if mirrored:
+            why = _batched(
+                base, profile, old, call, device, mirrored[0], [(c, o) for o, c in at]
+            )
+        elif batching:
+            why = _batched(profile, base, call, old, device, batching[0], at)
+        else:
             apart.append((call, old, at))
             continue
-        why = _batched(profile, base, call, old, device, batching[0], at)
         if why is not None:
             return Check(False, refinement, why)
     if len(apart) > 1 and any(call.recording.states for call, _, _ in apart):

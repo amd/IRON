@@ -203,13 +203,14 @@ def test_a_merge_into_a_larger_shape_is_no_worse_where_it_reorders_a_reduction(d
     assert result.ok, result.why
 
 
-def test_an_exact_check_of_calls_one_at_a_time_against_a_batched_base_waits(device):
-    """Calls one at a time held exact to a base batching them wait (no check is built), as a take after a no-worse one over a batching take does."""
+@pytest.mark.supported_devices("npu1", "npu2")
+def test_calls_one_at_a_time_are_bit_identical_to_a_base_batching_them(device):
+    """Calls one at a time held exact to a base batching two a command: the base's batches are checked against them apart."""
     recording = _decode_recording()
     base = Profile()
     base.add_schedule(Schedule(version=recording.version, calls_per_command=2))
-    with pytest.raises(NotImplementedError, match="against a batched base"):
-        check(Profile(), base, [Timed(recording)], device, Refinement.EXACT)
+    result = check(Profile(), base, [Timed(recording)], device, Refinement.EXACT)
+    assert result.ok, result.why
 
 
 @pytest.mark.supported_devices("npu1", "npu2")
