@@ -674,6 +674,8 @@ class MHA(Operator):
             )
         if self.seq_len <= 0:
             raise ValueError(f"MHA: seq_len ({self.seq_len}) must be at least 1")
+        if self.B_q is not None and self.B_q <= 0:
+            raise ValueError(f"MHA: B_q ({self.B_q}) must be positive")
         # Before resolve() sizes the cores, which builds each P*V share's kernel.
         if self.pv_cores is not None and (
             self.pv_cores not in (1, 2) or self.d % self.pv_cores
@@ -733,7 +735,8 @@ class MHA(Operator):
             if self.B_q % 8 or self.B_q % group or 64 % self.positions:
                 raise ValueError(
                     f"MHA: B_q ({self.B_q}) must be whole groups of 8 rows and of "
-                    f"{group} heads a position, its positions dividing 64"
+                    f"{group} heads a position, and its {self.positions} positions "
+                    f"must divide 64"
                 )
             if self.seq_pad % (self.positions * self.streams):
                 raise ValueError(
@@ -1353,15 +1356,8 @@ class MHA(Operator):
         )
 
         # Each stream is blocked as the product that reads or writes it takes it.
-        qk = mm_stream_dims(
-            B_q,
-            d,
-            B_kv,
-            kernels.linalg.mha.mac_dims(  # pyright: ignore[reportFunctionMemberAccess]
-                pv=False
-            ),
-            b_col_maj=True,
-        )
+        assert isinstance(matmul_QK, kernels.linalg.MatrixKernel)
+        qk = matmul_QK.stream_dims
         pv = mm_stream_dims(
             B_q,
             B_kv,

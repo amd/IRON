@@ -341,6 +341,18 @@ class Profile:
         """Return the composition entries, in the order they were added."""
         return list(self._compositions)
 
+    def for_part(self, part: str | None) -> Profile:
+        """Return a copy holding only the composition entries that apply on device part ``part``.
+
+        An entry scoped to another part is left out; ``part`` None (no
+        runtime reads one) leaves out every entry scoped to a part.
+        """
+        kept = self.copy()
+        kept._compositions = [
+            e for e in self._compositions if e.scope.device_part in (None, part)
+        ]
+        return kept
+
     def replace_entry(self, old: Entry, new: Entry) -> None:
         """Replace the composition entry ``old`` with ``new``, in its place.
 
@@ -348,6 +360,14 @@ class Profile:
             ValueError: ``old`` is not one of its entries.
         """
         self._compositions[self._compositions.index(old)] = new
+
+    def remove_entry(self, entry: Entry) -> None:
+        """Remove the composition entry ``entry``.
+
+        Raises:
+            ValueError: ``entry`` is not one of its entries.
+        """
+        self._compositions.remove(entry)
 
     def add_schedule(self, schedule: Schedule) -> None:
         """Add a version's schedule."""
@@ -364,6 +384,14 @@ class Profile:
             ValueError: ``old`` is not one of its schedules.
         """
         self._schedules[self._schedules.index(old)] = new
+
+    def remove_schedule(self, schedule: Schedule) -> None:
+        """Remove the schedule ``schedule``.
+
+        Raises:
+            ValueError: ``schedule`` is not one of its schedules.
+        """
+        self._schedules.remove(schedule)
 
     def add_variants(self, variants: Variants) -> None:
         """Add a design per range of per-call values."""
@@ -388,6 +416,14 @@ class Profile:
     def bindings(self) -> list[Binding]:
         """Return the per-call value bindings."""
         return list(self._bindings)
+
+    def remove_binding(self, binding: Binding) -> None:
+        """Remove the binding ``binding``.
+
+        Raises:
+            ValueError: ``binding`` is not one of its bindings.
+        """
+        self._bindings.remove(binding)
 
     def add_state_layout(self, layout: StateLayout) -> None:
         """Add the one layout a persistent buffer has in every version."""

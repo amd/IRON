@@ -24,8 +24,8 @@ from iron.tune.search import check, fit
 
 pytestmark = pytest.mark.usefixtures("device")
 
-# Where GEMM composes beside another operator: npu1 builds GEMM on an array
-# narrower than the device, which a configuration beside another's does not take.
+# Where GEMM composes beside another operator on the device: npu1's runs wait to
+# be checked on an npu1 host (they compile and fit here).
 _GEMM_BESIDE = [
     pytest.param(name, id=f"device_{name}", marks=() if name == "npu2" else unbuilt)
     for name in sorted(DEVICES)
@@ -48,6 +48,29 @@ def test_a_deep_buffer_within_the_memtile_budget_is_counted_and_fits(device):
     recording = gemv_add_recording("fits", gemv, add)
     result = fit(profile, [Timed(recording)], device)
     assert result.ok
+
+
+def test_a_staged_edge_counts_the_rounds_its_memtile_pools(device):
+    """GEMV's two-element objects into an add's 256-element tile, held a call's 128 objects deep, fit.
+
+    The memtile pools the add's 256-element rounds, a buffer descriptor
+    each, not the GEMV's objects: 128 of them are one round, well inside a
+    memtile's descriptors.
+    """
+    gemv = GEMV(M=256, K=256, num_aie_columns=1)
+    add = ElementwiseAdd(size=256, tile_size=256)
+    region = Region(
+        parts=(
+            Member(cls=GEMV, dims={"M": gemv.M, "K": gemv.K}),
+            Member(cls=ElementwiseAdd, dims={"size": add.size}),
+        ),
+        edges=(Edge(0, "C", 1, "b", kind=EdgeKind.STAGED, depth=128),),
+    )
+    profile = Profile()
+    profile.add_entry(Entry(root=region))
+    recording = gemv_add_recording("rounds", gemv, add)
+    result = fit(profile, [Timed(recording)], device)
+    assert result.ok, result.why
 
 
 def test_a_strided_token_pattern_counts_its_buffer_descriptors(device):
