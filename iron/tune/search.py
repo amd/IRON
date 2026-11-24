@@ -2173,9 +2173,7 @@ def fit(
     no edges) on an xclbin per step reads no per-call value at run time: a
     dispatch parameter, which a pack's one sequence does not carry. A phased
     region on an xclbin per step (a device with no full ELF, or a schedule
-    naming one) runs its phases as the xclbin's entries, a dispatch each;
-    one whose steps read per-call values waits: those entries take no
-    dispatch-time scalar yet.
+    naming one) runs its phases as the xclbin's entries, a dispatch each.
 
     Each call's weights an operator reads coded by declaration (``Decode``),
     with no flag to read them plain, must each code within its rows'
@@ -2865,7 +2863,6 @@ def fit(
                 s.version == recording.version and s.packaging == "xclbin"
                 for s in profile.schedules()
             )
-            compiled = {b.value for b in profile.bindings() if b.how == "compile"}
             for part in (region, *(() if isinstance(region, Member) else region.parts)):
                 if xclbin and isinstance(part, Configuration) and part.teardown:
                     return Fit(
@@ -2882,39 +2879,15 @@ def fit(
                         "step, whose steps each load their own",
                     )
                 if (
-                    (xclbin or not device.can_dispatch_full_elf)
-                    and isinstance(part, Region)
-                    and (
-                        part.phases is not None
-                        or any(
-                            e.kind is EdgeKind.DDR and not e.across_calls
-                            for e in part.edges
-                        )
-                        or (
-                            part is region
-                            and recording.memory_waits(found[0], part.edges)
-                        )
-                    )
-                    and any(
-                        b.op is recording.steps[s].op
-                        and b.expression.value.name not in compiled
-                        for s in found[0]
-                        for b in recording.bindings
-                    )
-                ):
-                    waiting.append(
-                        "a phased region on an xclbin per step whose steps read "
-                        "per-call values is not built yet: its phases are the "
-                        "xclbin's entries, which mlir-aie's jit builds without "
-                        "dispatch-time scalars"
-                    )
-                if (
                     xclbin
                     and part is region
                     and isinstance(part, Region)
                     and not part.edges
                     and len(part.steps()) > 1
                 ):
+                    compiled = {
+                        b.value for b in profile.bindings() if b.how == "compile"
+                    }
                     for s in found[0]:
                         op = recording.steps[s].op
                         read = [

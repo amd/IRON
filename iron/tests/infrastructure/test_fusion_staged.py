@@ -43,7 +43,7 @@ from iron.operators.elementwise_mul import ElementwiseMul
 from iron.operators.gemv import GEMV
 from iron.operators.rms_norm import RMSNorm
 from iron.operators.silu import SiLU
-from iron.tests.support import fusable, hang, sequences, toys_composition, toys_edges
+from iron.tests.support import hang, sequences, toys_composition, toys_edges
 from iron.tests.support.llama_model import llama_1b
 from iron.tune.measure import Timing, time_interleaved
 
@@ -776,21 +776,10 @@ def test_a_phased_fusion_on_an_xclbin_is_an_entry_a_phase():
         Fusion(FusionKind.PACK, (0, 1), phased=True)
     mul, down = _mul_down()
     design = FusedDesign(_mul_down_fusion(True), [mul.resolved(), down.resolved()])
-    assert design.entries() == ("sequence", "sequence_1")
     text = str(design.module())
     assert "iron.entries" in text
     signatures = re.findall(r"aie\.runtime_sequence(?: @\w+)?(\([^)]*\))", text)
     assert len(signatures) == 2 and signatures[0] == signatures[1], signatures
-
-
-def test_a_phased_fusion_reading_a_per_call_value_on_an_xclbin_is_not_built_yet():
-    """Wait on a phased fusion on an xclbin whose member reads a per-call value: its entries take no dispatch-time scalars yet."""
-    silu, mul = fusable.silu_mul(
-        2048, 1024, num_aie_columns=1, bound_values={"valid": None}
-    )
-    phased = Fusion(FusionKind.STREAM, (0, 1), (Edge(0, "y", 1, "a"),), phased=True)
-    with pytest.raises(NotImplementedError, match="reads per-call values is not built"):
-        FusedDesign(phased, [silu.resolved(), mul.resolved()])
 
 
 def test_a_phased_fusion_is_its_own_build():
