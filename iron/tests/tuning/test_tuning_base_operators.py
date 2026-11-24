@@ -25,9 +25,10 @@ from iron.common.image.step import EdgeKind
 from iron.operators import SiLU
 from iron.operators.flm.gemm.design import compute_rows
 from iron.tests.support.toys_base_operators import embedded, pair, projected
+from iron.tests.support.tools import DEVICES
 from iron.tests.support.toys_edges import member
-from iron.tests.support.tuning import unbuilt
 from iron.tune.autotune import Timed
+from iron.tune.fusions import Applied
 from iron.tune.search import AddEntry, HoldEdge, candidates, check, fit
 
 
@@ -70,7 +71,49 @@ def test_a_projection_as_wide_as_the_device_leaves_its_activation_no_core(device
     assert f"take {cores + 1} cores" in (result.why or ""), result.why
 
 
-@unbuilt
+@pytest.mark.parametrize(
+    "device",
+    [
+        pytest.param(
+            name,
+            id=f"device_{name}",
+            marks=(
+                ()
+                if name == "npu2"
+                else pytest.mark.xfail(
+                    strict=True,
+                    raises=ValueError,
+                    reason="npu1 builds a phased fusion as an xclbin per step on "
+                    "tuning-tests (47ae6eb7), not merged here",
+                )
+            ),
+        )
+        for name in sorted(DEVICES)
+    ],
+    indirect=True,
+)
+def test_an_embedding_lookup_held_in_ddr_into_its_add_fits_and_builds(device):
+    """The embedding lookup's rows held in DDR into the residual add, one configuration: fit admits it and aiecc builds its full ELF.
+
+    Gather's reservation of its feed shims' descriptor ids ends with its own
+    phase, so the add's fill on a feed shim takes them after it.
+    """
+    recording = embedded()
+    profile = Profile()
+    profile.add_entry(
+        Entry(pair(recording, "y", "a", EdgeKind.STAGED).root.held(0, Hold.DDR))
+    )
+    calls = [Timed(recording)]
+    assert fit(profile, calls, device).ok
+    built = Applied.of(calls[0], profile, device).built(device)
+    assert built.sequence.fusions
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="fits and builds device-free; its bit-identity run waits on the NPU, "
+    "unmarked once it passes",
+)
 @pytest.mark.supported_devices("npu1", "npu2")
 def test_an_embedding_lookup_held_in_ddr_into_its_add_is_bit_identical(device):
     """The embedding lookup's rows, held in DDR into the residual add (a hold ``candidates`` proposes), run bit-identical to the two steps apart.
@@ -78,9 +121,7 @@ def test_an_embedding_lookup_held_in_ddr_into_its_add_is_bit_identical(device):
     Its rows drain on pinned shim channels, no fifo a core could read, so
     the staged form waits; held in DDR the add reads them a phase later.
     Gather reserves its feed shims' descriptor ids, which its control
-    packets write; inlined into the configuration's sequence the
-    reservation spans the add's phase too, whose fill the placer puts on a
-    feed shim, so fit waits on it.
+    packets write, for its own phase: the add's fill takes them after.
     """
     recording = embedded()
     staged = pair(recording, "y", "a", EdgeKind.STAGED)

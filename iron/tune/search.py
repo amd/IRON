@@ -2572,19 +2572,6 @@ def fit(
         for index, entry in enumerate(profile.entries()):
             region = entry.root
             turns: tuple[tuple[int, int], ...] = ()
-            # aiecc inlines each phase's sequence into the configuration's,
-            # where its reserved ids span the others', which the placer,
-            # reading each sequence apart, gives a member's tasks.
-            programs = [m.cls.__name__ for m in region.steps() if m.cls.programs_shims]
-            if programs and len(region.steps()) > 1:
-                matched.add(index)
-                waiting.append(
-                    f"a configuration shared with {programs[0]}, whose sequence "
-                    f"reserves its shims' buffer descriptor ids, is not built yet: "
-                    f"the reservation spans the configuration's whole sequence once "
-                    f"inlined, and the placer gives its other members' tasks those ids"
-                )
-                continue
             # A region its image folds is fitted as the fold.
             if isinstance(region, Region) and region.workers:
                 alone = Profile()
