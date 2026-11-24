@@ -517,6 +517,23 @@ def test_gemm_cores_handing_off_equal_to_a_reader_s_lanes_held_in_l1_are_counted
         assert "restaged in L1" in result.why and "buffer descriptors" in result.why
 
 
+@pytest.mark.parametrize(
+    "device", [pytest.param("npu1", id="device_npu1")], indirect=True
+)
+def test_a_joined_core_s_own_fifo_is_counted_as_deep_as_its_join_keeps_it(device):
+    """GEMM's cores into two norm rows held in L1 one deep: each core's own fifo is two deep all the same, as GEMM's join keeps it.
+
+    So on npu1 its chained de-block takes 2 x 8 descriptors, and core 0's 23
+    are past its 16.
+    """
+    recording, region = held_in_l1(*gemm_tiles_into_norm_rows(), depth=1)
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    result = fit(profile, [Timed(recording)], device)
+    assert not result.ok and result.stage == "counts", result
+    assert "takes 23 buffer descriptors on core 0" in (result.why or "")
+
+
 def test_a_join_held_in_l1_past_the_channels_its_core_s_own_inputs_leave_waits(
     device,
 ):

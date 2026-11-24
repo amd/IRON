@@ -3674,14 +3674,17 @@ def _restaged_on_cores(
                 ]
     inputs, outputs, held, bds, locks = ([0] * len(on_core) for _ in range(5))
     # A core's stack, its bodies' largest or the target's default, and each
-    # body's words and buffers (an Rtp's among them), as the build lays them.
+    # body's words and buffers (an Rtp's among them), as the build lays them:
+    # a buffer several cores take is placed once, on the first.
+    placed: set[int] = set()
     for k, workers in enumerate(run_on):
         stacks = [w.stack_size for w in workers.values() if w.stack_size is not None]
         held[k] += max(stacks) if stacks else model.get_default_core_stack_size()
         for w in workers.values():
             for arg in w.fn_args:
                 kept = arg.buffer if isinstance(arg, Rtp) else arg
-                if isinstance(kept, Buffer):
+                if isinstance(kept, Buffer) and id(kept) not in placed:
+                    placed.add(id(kept))
                     held[k] += math.prod(kept.shape) * bfp.itemsize(kept.dtype)
     for k, handles in enumerate(on_core):
         here = Counter(h.object_fifo for h in handles)
@@ -3727,6 +3730,18 @@ def _restaged_on_cores(
         if joined
         else set()
     )
+    # A joined output's core's own fifo is as deep as its join keeps it, the
+    # chosen depth at least (Operand.fifos): moved by DMA, its pool and its
+    # walk's descriptors are its own, once however many pieces it sends.
+    own = (
+        [
+            max(source.join.depths[k % len(source.join.depths)], deep)
+            for k in range(len(lanes[0]))
+        ]
+        if joined
+        else [deep] * len(lanes[0])
+    )
+    sends: set[int] = set()
     for k, j, at, to, size in pieces:
         # In place at best: the leading piece of a distribute a sink lane
         # reads whole, or a whole source lane leading a join.
@@ -3740,12 +3755,21 @@ def _restaged_on_cores(
         taken[core[j]] += 1
         if taking[j] > 1 and (whole or len(sink.obj_shape) != 1):
             shares[core[j]] = False
-        bds[k] += deep * (staging.walk_bds.get(None, 1) if k in walked else 1)
         bds[core[j]] += deep * staging.walk_bds.get((k, j), 1)
-        if whole:
-            held[k] += deep * produce * item
-            locks[k] += 2
-        elif taking[j] == 1:
+        if k in walked:
+            if k not in sends:
+                sends.add(k)
+                bds[k] += own[k] * staging.walk_bds.get(None, 1)
+                held[k] += own[k] * produce * item
+                locks[k] += 2
+            if not whole:
+                bds[k] += deep
+        else:
+            bds[k] += deep
+            if whole:
+                held[k] += deep * produce * item
+                locks[k] += 2
+        if not whole and taking[j] == 1:
             held[core[j]] += deep * size * item
             locks[core[j]] += 2
     # A sink lane whose objects are not of rank 1 reads its pool as its own
