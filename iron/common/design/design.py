@@ -308,6 +308,7 @@ class BuiltArray:
             mine.lane_fifos = built.lane_fifos
             mine.splices, mine.join = built.splices, built.join
             mine.core_fifos = built.core_fifos
+            mine.formed = built.formed
         self.design = design
         self.op = op
         self.workers = [w for w in self.built.objects if isinstance(w, Worker)]

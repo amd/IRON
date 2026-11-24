@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import dataclasses
 import logging
+from collections import Counter
 
 import numpy as np
 import pytest
@@ -29,11 +30,13 @@ from iron.common.declare.composition import (
 )
 from iron.common.declare.profile import Profile
 from iron.common.design import OperatorDesign
+from iron.common.design.design import BuiltArray
 from iron.common.graph.fusion import composed
 from iron.common.graph.record import Recording
 from iron.common.image.compose import (
     ANNEALED,
     SEQUENTIAL,
+    call_ends,
     core_short,
     fits,
     fused_configuration,
@@ -48,6 +51,7 @@ from iron.operators import (
     SiLU,
     Softmax,
 )
+from iron.operators.elementwise_add import RowwiseAdd
 from iron.tests.support import sequences, toys_schedule
 from iron.tests.support import toys_composition as toys
 from iron.tests.support.tools import DEVICES
@@ -408,6 +412,88 @@ def test_a_constrained_core_past_its_peers_channels_is_a_core_s_shortfall(device
     refused = places(ir.Module.parse(_CONSTRAINED_PEER, ir.Context()), SEQUENTIAL)
     assert refused is not None and "matching constraint" in refused
     assert core_short(refused, device), refused
+
+
+# A memtile distributing to seven cores: one past its six sending channels.
+_MEMTILE_SHORT = """module {
+  aie.device(npu2_1col) {
+    %s = aie.tile(0, 0)
+    %m = aie.tile(0, 1)
+    %c2 = aie.tile(0, 2)
+    %c3 = aie.tile(0, 3)
+    %c4 = aie.tile(0, 4)
+    %c5 = aie.tile(0, 5)
+    aie.objectfifo @in (%s, {%m}, 2 : i32) : !aie.objectfifo<memref<112xi32>>
+    aie.objectfifo @o0 (%m, {%c2}, 2 : i32) : !aie.objectfifo<memref<16xi32>>
+    aie.objectfifo @o1 (%m, {%c2}, 2 : i32) : !aie.objectfifo<memref<16xi32>>
+    aie.objectfifo @o2 (%m, {%c3}, 2 : i32) : !aie.objectfifo<memref<16xi32>>
+    aie.objectfifo @o3 (%m, {%c3}, 2 : i32) : !aie.objectfifo<memref<16xi32>>
+    aie.objectfifo @o4 (%m, {%c4}, 2 : i32) : !aie.objectfifo<memref<16xi32>>
+    aie.objectfifo @o5 (%m, {%c4}, 2 : i32) : !aie.objectfifo<memref<16xi32>>
+    aie.objectfifo @o6 (%m, {%c5}, 2 : i32) : !aie.objectfifo<memref<16xi32>>
+    aie.objectfifo.link [@in] -> [@o0, @o1, @o2, @o3, @o4, @o5, @o6] ([] [0, 16, 32, 48, 64, 80, 96])
+    aie.core(%c2) {
+      %o0e = aie.objectfifo.acquire @o0(Consume, 1) : memref<16xi32>
+      aie.objectfifo.release @o0(Consume, 1)
+      %o1e = aie.objectfifo.acquire @o1(Consume, 1) : memref<16xi32>
+      aie.objectfifo.release @o1(Consume, 1)
+      aie.end
+    }
+    aie.core(%c3) {
+      %o2e = aie.objectfifo.acquire @o2(Consume, 1) : memref<16xi32>
+      aie.objectfifo.release @o2(Consume, 1)
+      %o3e = aie.objectfifo.acquire @o3(Consume, 1) : memref<16xi32>
+      aie.objectfifo.release @o3(Consume, 1)
+      aie.end
+    }
+    aie.core(%c4) {
+      %o4e = aie.objectfifo.acquire @o4(Consume, 1) : memref<16xi32>
+      aie.objectfifo.release @o4(Consume, 1)
+      %o5e = aie.objectfifo.acquire @o5(Consume, 1) : memref<16xi32>
+      aie.objectfifo.release @o5(Consume, 1)
+      aie.end
+    }
+    aie.core(%c5) {
+      %o6e = aie.objectfifo.acquire @o6(Consume, 1) : memref<16xi32>
+      aie.objectfifo.release @o6(Consume, 1)
+      aie.end
+    }
+  }
+}
+"""
+
+
+@pytest.mark.parametrize(
+    "device", [pytest.param("npu2", id="device_npu2")], indirect=True
+)
+def test_a_memtile_past_its_channels_is_no_core_s_shortfall(device):
+    """The allocator's refusal of a memtile past its sending channels names the memtile in a note, so sharing a core's channel is not retried for it."""
+    refused = places(ir.Module.parse(_MEMTILE_SHORT, ir.Context()), SEQUENTIAL)
+    assert refused is not None and "DMA channel exceeded" in refused
+    assert not core_short(refused, device), refused
+
+
+def test_a_held_line_read_by_its_lane_s_readers_is_no_end_a_call_deep(device):
+    """RowwiseAdd's held row, built with a reader a core (``fifos(readers=)``), is no end that may share its core's channel.
+
+    ``fifos()`` would refuse to share it.
+    """
+    array = BuiltArray(
+        OperatorDesign(
+            RowwiseAdd(
+                rows=1, num_aie_columns=1, num_channels=1, tile_size=2048
+            ).resolved()
+        )
+    )
+    on_cores = Counter(
+        id(h.object_fifo)
+        for w in array.workers
+        for h in w.fifos
+        if isinstance(h, ObjectFifoHandle)
+    )
+    names = {b.name for b, *_ in call_ends(array, on_cores)}
+    assert "row" not in names
+    assert names, "its other lanes are still ends a call deep"
 
 
 def test_fit_and_the_build_take_one_placer_and_transport(device):

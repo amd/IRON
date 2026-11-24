@@ -119,6 +119,9 @@ class Operand:
         self.packeted = False
         self.shared_depths: list[int] | None = None
         self.shared_pieces = False
+        # Its lanes built with several readers, on given tiles or joined at a
+        # memtile (``fifos``): none shares its core's channel a call deep.
+        self.formed = False
         self.chosen_depth: int | None = None
         self.cascade: Operand | None = None
         self.join: Join | None = None
@@ -340,9 +343,8 @@ class Operand:
         if self.packeted:
             objectfifo_kwargs.setdefault("transport", Transport.dma(packet=Packet()))
         shared = self.shared_depths
-        if shared is not None and not (
-            readers is None and tiles is None and join is None
-        ):
+        self.formed = not (readers is None and tiles is None and join is None)
+        if shared is not None and self.formed:
             raise NotImplementedError(
                 f"{self.name}: a lane sharing its core's channel a call deep is not "
                 f"built yet read by several readers, on given tiles, or joined at a "

@@ -194,8 +194,14 @@ def places(
         d: ir.Diagnostic,
     ) -> bool:
         severity = ir.DiagnosticSeverity
+        # The notes name what the error is on: the allocator's, the tile.
         if d.severity == severity.ERROR:
-            diagnostics.append(f"{d.location}: {d.message}")
+            diagnostics.extend(
+                [
+                    f"{d.location}: {d.message}",
+                    *(f"{n.location}: note: {n.message}" for n in d.notes),
+                ]
+            )
         return True
 
     handler = module.context.attach_diagnostic_handler(collect)
@@ -1182,8 +1188,9 @@ def call_ends(
 
     An input its step reads off the host (each lane read on one core),
     another core or a memtile, or an output its core releases, each lane's
-    call count known (not ``Operator.repeated``): each pool may hold a
-    call, so none waits on another sharing its channel. ``short_channels``
+    call count known (not ``Operator.repeated``) and its lanes built plain
+    (not ``Operand.formed``): each pool may hold a call, so none waits on
+    another sharing its channel. ``short_channels``
     shares a core's channel among them, and fit
     (``search._restaged_on_cores``) counts them alike.
 
@@ -1209,7 +1216,7 @@ def call_ends(
         else:
             fifos = []
         # A walk run a per-call count of times sizes no pool a call deep.
-        if not fifos or b.cascade is not None or array.op.repeated(b):
+        if not fifos or b.cascade is not None or b.formed or array.op.repeated(b):
             continue
         try:
             moved = b.moved_per_lane()
