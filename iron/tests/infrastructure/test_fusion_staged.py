@@ -568,9 +568,11 @@ def test_a_later_reader_holds_its_lanes_whole_call():
     with ir.Context(), ir.Location.unknown():
         diagnostic = places(ir.Module.parse(text))
     assert diagnostic is None, diagnostic
+    # The producer's end left to the fifo's own depth: 2, or 0 where the
+    # dialect spreads it as one depth.
     later = re.findall(
         r"aie\.objectfifo @\S+\(%\w+, \{%\w+, %\w+\}, "
-        r"\[2 : i32, 2 : i32, 4 : i32\]\)",
+        r"\[[02] : i32, 2 : i32, 4 : i32\]\)",
         text,
     )
     assert len(later) == 2, text
