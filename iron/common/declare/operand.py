@@ -1531,7 +1531,7 @@ class Staging:
             if kind == "distribute":
                 tile = source_tiles[lane]
                 end = self.source.reader(lane)
-                self._shares(end, tile)
+                self._shares(end, tile, distributes=True)
                 for piece, fifo in zip(pieces, made):
                     # The leading piece a sink lane reads alone, of a rank-1
                     # pool; a joined one moves between two links' pools, by DMA.
@@ -1571,7 +1571,7 @@ class Staging:
                     continue
                 end = self.source.reader(k)
                 if at == 0:
-                    self._shares(end, tile)
+                    self._shares(end, tile, distributes=False)
                 ends.append(end)
             if made.consumer_obj_type == made.obj_type:
                 made.delegate_tile = tile
@@ -1583,14 +1583,19 @@ class Staging:
                 [],
             )
 
-    def _shares(self, end: Any, tile: Any) -> None:
-        """Keep ``end``'s fifo's objects in ``tile``'s memory where it can share a link's pool: rank 1, read as written (``in_place``)."""
+    def _shares(self, end: Any, tile: Any, distributes: bool) -> None:
+        """Keep ``end``'s fifo's objects in ``tile``'s memory where it can share a link's pool: rank 1, read as written (``in_place``).
+
+        A lane read elsewhere too shares only a distribute's pool, each other
+        reader draining a whole-object segment of it there (mlir-aie's
+        ``linkedInPlace``).
+        """
         fifo = end.object_fifo
         if (
             len(fifo.shape) == 1
             and end.from_stream is None
             and in_place(fifo)
-            and len(self.source.feeds) == 1
+            and (distributes or len(self.source.feeds) == 1)
             and not self.source.keeps_host
         ):
             fifo.delegate_tile = tile
@@ -1846,7 +1851,7 @@ class Slicing(Staging):
         self.links = []
         tile = source_tiles[lane]
         end = self.source.reader(lane)
-        self._shares(end, tile)
+        self._shares(end, tile, distributes=False)
         for fifo in fifos:
             fifo.delegate_tile = tile
         ObjectFifoLink(

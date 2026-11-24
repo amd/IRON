@@ -499,16 +499,40 @@ def test_a_restage_held_in_l1_counts_no_channel_for_edges_on_chip(device):
     assert result.ok, result.why
 
 
+def test_a_split_held_in_l1_of_an_output_read_elsewhere_too_is_its_lanes_pool(
+    device,
+):
+    """A split held in L1 of an output a third step reads too keeps the SiLU's lane as the split's pool on its core, and places.
+
+    The other SiLU drains a whole-object segment of that pool, in place
+    beside it or by a broadcast, so nothing moves back into the core.
+    """
+    recording, region = split_into_rows_read_elsewhere()
+    profile = Profile()
+    profile.add_entry(Entry(region.held(0, Hold.L1).deepened(0, 2)))
+    _, (fusion,) = composed(recording, profile)
+    designs = [OperatorDesign(recording.steps[s].op.resolved()) for s in fusion.steps]
+    _, chosen, refused = placer_and_transport(fusion, designs)
+    assert refused is None, refused
+    _, arrays = fused_configuration("l1", chosen, designs)
+    (source,) = [b for b in arrays[0].op.buffers if b.name == "y"]
+    (lane,) = source.lane_fifos
+    (writer,) = [
+        w for w in arrays[0].workers if any(h.object_fifo is lane for h in w.fifos)
+    ]
+    assert lane.delegate_tile is writer.tile
+
+
 @pytest.mark.supported_devices("npu2")
 def test_a_restage_held_in_l1_of_an_output_read_elsewhere_too_is_bit_identical(
     device,
 ):
     """A split held in L1 of an output a third step reads too is bit-identical to the steps run apart.
 
-    The SiLU's lane reaches the split on its own core by DMA, beside the
-    other SiLU, and its core's two outputs, the lane and its row's drain,
-    share one output channel by packets, the piece for the other row
-    another.
+    The SiLU's lane is the split's pool on its own core, the other SiLU
+    draining a whole-object segment of it, and its core's outputs, the
+    split's pieces and its row's drain, share one output channel by
+    packets.
     """
     recording, region = split_into_rows_read_elsewhere()
     profile = Profile()

@@ -3328,9 +3328,10 @@ def _restaged_on_cores(
     a call as the composer chooses it, and a call's rounds at least. A
     pair's leading piece (``Staging.pairs``) is a slot of its pool, in
     place; any other piece takes a buffer descriptor a round at each end
-    and a channel. A source lane of rank 1 its step alone reads is kept in
-    its link's pool; any other reaches the link by DMA, back into its own
-    core, a pool of its own. A pool holds a lock pair a slot. Each core
+    and a channel. A source lane of rank 1 is kept in its link's pool, read
+    elsewhere too only in a distribute's, its other readers a lock pair
+    there; any other reaches the link by DMA, back into its own core, a
+    pool of its own. A pool holds a lock pair a slot. Each core
     also holds its steps' other fifos, once where both ends are on it, a
     lock pair each, and a channel and descriptors for each with an end off
     the array or in a memtile; one an on-chip stream or cascade carries,
@@ -3371,9 +3372,9 @@ def _restaged_on_cores(
     # Not built, yet still counted: what is past a core under every plan is
     # refused all the same.
     unbuilt = kept
-    # An output read elsewhere too leaves its lanes out of the distributes'
-    # pools: each source lane a distribute cuts reaches it by DMA, back into
-    # its own core, beside its other readers.
+    # An output read elsewhere too shares only a distribute's pool with its
+    # other readers; a whole lane leading a join reaches it by DMA, back into
+    # its own core.
     fanned = (
         sum(
             (e.producer, e.output) == (edge.producer, edge.output) for e in region.edges
@@ -3473,6 +3474,8 @@ def _restaged_on_cores(
                 ]
     # Each step's ends a call deep, by fifo and side, that a core's channel
     # may share as the build shares them (``compose.call_ends``).
+    cut = Counter(k for k, *_ in pieces)
+    taking = Counter(j for _, j, *_ in pieces)
     on_cores = Counter(
         id(h.object_fifo)
         for step in ends
@@ -3503,22 +3506,23 @@ def _restaged_on_cores(
                 if (id(h.object_fifo), h.handle_type) not in calls:
                     way = inputs if h.handle_type == "cons" else outputs
                 way[k] += 1
-    # A source lane of rank 1 its step alone reads, moved by nothing that
-    # forces a DMA, is kept in its link's pool on its core
-    # (``Staging._shares``); any other reaches the link by DMA, back into
-    # its own core: a pool of its own, its end leaving a call deep where its
-    # output is one.
+    # A source lane of rank 1 moved by nothing that forces a DMA is kept in
+    # its link's pool on its core (``Staging._shares``), read elsewhere too
+    # only by a distribute's, each other reader a lock pair's segment of it;
+    # any other reaches the link by DMA, back into its own core: a pool of
+    # its own, its end leaving a call deep where its output is one.
     pooled = [
-        not fanned and not kept and len(source.obj_shape) == 1 and in_place(f)
-        for f in lanes[0]
+        not kept
+        and len(source.obj_shape) == 1
+        and in_place(f)
+        and (cut[k] > 1 or not fanned)
+        for k, f in enumerate(lanes[0])
     ]
     released = [(id(f), "prod") in calls for f in lanes[0]]
-    cut = Counter(k for k, *_ in pieces)
-    taking = Counter(j for _, j, *_ in pieces)
     for k in cut:
         if cut[k] > 1:
             held[k] += deep * produce * item
-            locks[k] += 2 * cut[k]
+            locks[k] += 2 * cut[k] + 2 * (fanned and pooled[k])
     leads = {k for k, _ in pairs}
     for k in range(len(lanes[0])):
         if k in cut and (cut[k] > 1 or k in leads) and not pooled[k]:
