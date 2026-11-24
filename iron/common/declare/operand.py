@@ -1446,18 +1446,100 @@ class Staging:
         return fifos
 
     def descriptors(self, pools: Sequence[int]) -> int:
-        """Return the buffer descriptors the memtile holding most takes, each group's pool ``pools`` rounds deep.
+        """Return the buffer descriptors the memtile pool taking most takes, each group's last ``pools`` rounds deep (``levels``).
 
         A pool's round takes a descriptor for each end it joins in and each
-        it sends out, a ratio's both on its one pool; a join of more ends than
-        a memtile takes, or a split to more than it sends, joins or splits in
-        parts on other memtiles first, so a memtile takes its fan-in and
-        fan-out at most.
+        it sends out, a ratio's both on its one pool.
         """
         return max(
-            pool * (min(len(ins), self.fan_in) + min(len(outs), self.fan_out))
-            for pool, (ins, _, outs, _) in zip(pools, self.groups, strict=True)
+            rounds * (ins + outs)
+            for group in self.levels(pools)
+            for ins, outs, _, rounds in group
         )
+
+    def memory(self, pools: Sequence[int]) -> int:
+        """Return the bytes the memtile pool holding most holds, each group's last ``pools`` rounds deep (``levels``)."""
+        return self.item * max(
+            rounds * elements
+            for group in self.levels(pools)
+            for _, _, elements, rounds in group
+        )
+
+    def levels(self, pools: Sequence[int]) -> list[list[tuple[int, int, int, int]]]:
+        """Return each group's memtile pools as ``build`` makes them: each pool's ends in, ends out, elements a round and rounds.
+
+        A join of more ends than a memtile takes joins in parts first, and a
+        join a walk reads out joins, then forwards; those inner pools hold
+        their own least rounds (``least``). The pool the sink's lanes read
+        holds the group's ``pools`` rounds; a split, to more lanes than a
+        memtile sends in parts, shares it with the join before it, its parts
+        that deep too. Each pool is one link's: a memtile of its own as
+        placed, or more on one, which the placer counts.
+        """
+        whole = math.prod(self.source.obj_shape)
+        found = []
+        for pool, (ins, taken, outs, given), walk in zip(
+            pools, self.groups, self.walks, strict=True
+        ):
+            direct = (
+                len(outs) > 1
+                and walk is None
+                and not self.later
+                and len(ins) == 1
+                and taken[0] == whole
+            )
+            inner, joined = ([], 1) if direct else self._join_levels(taken, walk)
+            split, sent = self._split_levels(given, pool) if len(outs) > 1 else ([], 1)
+            found.append([*inner, (joined, sent, sum(taken), pool), *split])
+        return found
+
+    def _join_levels(
+        self, slots: list[int], walk: TensorAccessPattern | None
+    ) -> tuple[list[tuple[int, int, int, int]], int]:
+        """Return the inner pools ``joined`` makes joining ends of ``slots``, and the ends its last pool joins."""
+        if walk is not None and len(slots) > 1:
+            inner, ends = self._join_levels(slots, None)
+            return [*inner, (ends, 1, sum(slots), self.least(sum(slots)))], 1
+        if len(slots) > self.fan_in:
+            parts = [
+                slots[run.start : run.stop]
+                for run in self.parts(len(slots), self.fan_in)
+            ]
+            inner = []
+            for part in parts:
+                more, ends = self._join_levels(part, None)
+                inner += [*more, (ends, 1, sum(part), self.least(sum(part)))]
+            outer, ends = self._join_levels([sum(part) for part in parts], walk)
+            return [*inner, *outer], ends
+        return [], len(slots)
+
+    def _split_levels(
+        self, given: list[int], pool: int
+    ) -> tuple[list[tuple[int, int, int, int]], int]:
+        """Return the inner pools ``split`` makes sending slots of ``given``, ``pool`` rounds deep, and the ends its first pool sends."""
+        if len(given) <= self.fan_out:
+            return [], len(given)
+        inner = []
+        runs = self.parts(len(given), self.fan_out)
+        for run in runs:
+            part = given[run.start : run.stop]
+            more, sent = self._split_levels(part, pool)
+            inner += [(1, sent, sum(part), pool), *more]
+        return inner, len(runs)
+
+    def parts(self, ends: int, most: int) -> list[range]:
+        """Return the runs of ``ends`` a join or a split takes in parts, ``most`` a memtile's fan-in or fan-out.
+
+        All of them in one where a memtile takes them.
+        """
+        if ends <= most:
+            return [range(ends)]
+        size = math.ceil(ends / math.ceil(ends / most))
+        return [range(at, min(at + size, ends)) for at in range(0, ends, size)]
+
+    def least(self, elements: int) -> int:
+        """Return the rounds of ``elements`` a pool holds at least: two where two fit a memtile, else one."""
+        return 2 if 2 * elements * self.item <= self.capacity else 1
 
     def held_fifos(self) -> list[ObjectFifo]:
         """Make each lane of ``sink``'s fifo, held in L1 lane by lane, and plan the links ``wire`` makes.
@@ -1609,8 +1691,10 @@ class Staging:
         link's output and the next's input, on another memtile.
         """
         if len(given) > self.fan_out:
-            size = math.ceil(len(given) / math.ceil(len(given) / self.fan_out))
-            parts = [given[at : at + size] for at in range(0, len(given), size)]
+            parts = [
+                given[run.start : run.stop]
+                for run in self.parts(len(given), self.fan_out)
+            ]
             spans = [sum(part) for part in parts]
             return [
                 fifo
@@ -1643,7 +1727,7 @@ class Staging:
         produce = math.prod(self.source.obj_shape)
         pools = []
         for (_, taken, _, _), rounds in zip(self.groups, self.rounds, strict=True):
-            pool = 2 if 2 * sum(taken) * self.item <= self.capacity else 1
+            pool = self.least(sum(taken))
             if depth is not None:
                 pool = max(pool, *(-(-depth * produce // slot) for slot in taken))
             pools.append(max(pool, rounds) if self.later else pool)
@@ -1659,39 +1743,43 @@ class Staging:
     ) -> ObjectFifo:
         """Return a memtile fifo whose objects join ``ends``' objects, ``pool`` of them in its memtile.
 
-        More ends than a memtile takes join in parts first, each part one
-        link's output and the next's input, on another memtile. A join's
-        output moves one end's slot at a time, so a walk across slots reads
-        the joined object out of one more memtile, forwarded whole. Its
-        consumers' ends keep the depths they take.
+        More ends than a memtile takes join in parts first (``parts``), each
+        part one link's output and the next's input, on another memtile. A
+        join's output moves one end's slot at a time, so a walk across slots
+        reads the joined object out of one more memtile, forwarded whole.
+        Those inner pools hold their own least rounds (``least``); the last
+        holds ``pool``, as ``levels`` counts them. Its consumers' ends keep
+        the depths they take.
 
         Args:
             ends: The producer ends joined into one fifo's objects.
             slots: Each end's slot of the joined object, in elements.
-            pool: The objects the memtile holds (``pooled``).
+            pool: The objects the last memtile pool holds (``pooled``).
             read_as: The type its consumers read objects as, where given.
             walk: How the memtile reads each joined object out, where not
                 in order.
         """
         if walk is not None and len(ends) > 1:
             return self.joined(
-                [self.joined(ends, slots, pool, None).cons()],
+                [self.joined(ends, slots, self.least(sum(slots)), None).cons()],
                 [sum(slots)],
                 pool,
                 read_as,
                 walk,
             )
         if len(ends) > self.fan_in:
-            size = math.ceil(len(ends) / math.ceil(len(ends) / self.fan_in))
-            starts = range(0, len(ends), size)
+            runs = self.parts(len(ends), self.fan_in)
             return self.joined(
                 [
                     self.joined(
-                        ends[at : at + size], slots[at : at + size], pool, None
+                        ends[run.start : run.stop],
+                        slots[run.start : run.stop],
+                        self.least(sum(slots[run.start : run.stop])),
+                        None,
                     ).cons()
-                    for at in starts
+                    for run in runs
                 ],
-                [sum(slots[at : at + size]) for at in starts],
+                [sum(slots[run.start : run.stop]) for run in runs],
                 pool,
                 read_as,
                 walk,
@@ -1857,7 +1945,7 @@ class Slicing(Staging):
         whole = self.joined(
             [source.reader(k) for k in self.lanes],
             self.slots,
-            2 if 2 * sum(self.slots) * self.item <= self.capacity else 1,
+            self.least(sum(self.slots)),
             None,
         )
         fifos = whole.cons().split(

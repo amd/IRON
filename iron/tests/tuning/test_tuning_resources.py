@@ -3,12 +3,18 @@
 
 """Resources a token pattern needs: locks, DMA buffer descriptors and memory banks, from the target model."""
 
+import re
+
 import pytest
 from aie.dialects.aie import get_target_model
 
 from iron.common.declare import Profile
 from iron.common.declare.composition import Entry, Member, Refinement, Region
+from iron.common.graph.fusion import composed
 from iron.common.graph.record import Recording
+from iron.common.image.compose import Composition
+from iron.common.image.link import FullELF
+from iron.common.image.sequence import Image
 from iron.common.image.step import Edge, EdgeKind
 from iron.operators.elementwise_add import ElementwiseAdd
 from iron.operators.gemv import GEMV
@@ -212,6 +218,47 @@ def test_more_buffer_descriptors_than_a_tile_holds_is_refused_before_any_build(d
     result = fit(profile, [Timed(recording)], device)
     assert not result.ok
     assert result.stage == "counts"
+
+
+def test_a_join_in_parts_counts_the_pools_it_builds(device):
+    """Eight lanes joined into one, seven rounds deep, join in two parts of four first: the parts pool their least, the last join the seven.
+
+    The memtile taking most is the last join's, two parts in and one out
+    seven rounds deep: 21 descriptors, within a memtile's 48, so it fits.
+    """
+    lanes = 8
+    if device.cols < lanes:
+        pytest.skip(f"{device.resolve()} has fewer than {lanes} columns")
+    size = lanes * 4096
+    silu = SiLU(size=size, tile_size=4096, num_aie_columns=lanes)
+    relu = ReLU(size=size, tile_size=4096, num_aie_columns=1)
+    recording = Recording.of_steps(
+        "join_in_parts",
+        sequences.steps((silu, "x", "y"), (relu, "y", "z")),
+        ["x"],
+        ["z"],
+    )
+    # A round is a call: 4096 elements a lane, one object each.
+    region = Region(
+        (member(silu), member(relu)),
+        (Edge(0, "y", 1, "x", kind=EdgeKind.STAGED, depth=7),),
+    )
+    profile = Profile()
+    profile.add_entry(Entry(root=region))
+    _, (fusion,) = composed(recording, profile)
+    image = Image(recording, FullELF(), fusions=(fusion,))
+    image._prepare()
+    # Each memtile pool: a fifo a memtile produces, its producer's depth first.
+    pools = sorted(
+        int(depth)
+        for depth in re.findall(
+            r"aie\.objectfifo @\w+\(%logical_mem\w*, \{[^}]*\}, \[?(\d+) : i32",
+            Composition(image).text(),
+        )
+    )
+    assert pools == [2, 2, 7]
+    result = fit(profile, [Timed(recording)], device)
+    assert result.ok, result.why
 
 
 @pytest.mark.parametrize("rounds", [8, 10])

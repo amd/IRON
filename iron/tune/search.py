@@ -2919,12 +2919,7 @@ def fit(
                     except ValueError:
                         continue  # fit's Staging counts and the composer refuse it
                     pools = staging.pooled(edge.depth)
-                    holds = staging.item * max(
-                        pool * sum(slots)
-                        for pool, (_, slots, _, _) in zip(
-                            pools, staging.groups, strict=True
-                        )
-                    )
+                    holds = staging.memory(pools)
                     descriptors = staging.descriptors(pools)
                     where = f"its memtile pools hold {max(pools)} rounds"
                     tile = "a memtile"
@@ -3519,10 +3514,7 @@ def _held_past(
                         f"chosen depth {tile} pools {pool}"
                     )
             pooled = max(built)
-            held = staging.item * max(
-                pool * sum(slots)
-                for pool, (_, slots, _, _) in zip(built, staging.groups, strict=True)
-            )
+            held = staging.memory(built)
             descriptors = staging.descriptors(built)
     held_as = f"{depth} objects" + (
         "" if pooled == depth else f" in {pooled} rounds of {tile}'s pool"
