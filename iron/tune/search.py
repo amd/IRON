@@ -2776,16 +2776,17 @@ def fit(
                     held = edge.kind is EdgeKind.STREAM and any(
                         {p, c} <= set(group) for group in region.workers
                     )
-                    # Lanes meeting in order, object for object, but in objects
-                    # of another shape, held on one worker, are restaged all the
-                    # same (compose.fused_configuration).
+                    # Held on one worker, a joined output's cores a reader is
+                    # not spliced into, and lanes meeting in order, object for
+                    # object, but in objects of another shape, are restaged
+                    # all the same (compose.fused_configuration).
                     if shape in (HandOff.EQUAL, HandOff.BROADCAST):
-                        if (
-                            not held
-                            or edge in derivation.spliced
-                            or (p, edge.output) in derivation.per_core
-                        ):
+                        if not held or edge in derivation.spliced:
                             continue
+                    if (
+                        shape in (HandOff.EQUAL, HandOff.BROADCAST)
+                        and (p, edge.output) not in derivation.per_core
+                    ):
                         (made,) = [
                             b
                             for b in derivation.recorded[p][0].op.buffers

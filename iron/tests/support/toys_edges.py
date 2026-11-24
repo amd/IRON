@@ -804,6 +804,30 @@ def layout_transpose(rows=64, cols=128, tile=32):
     return recording, region
 
 
+def gemm_tiles_into_norm_rows(tile=32):
+    """Return GEMM's two cores' ``tile`` x ``tile`` output tiles read by RMSNorm's two lanes, each tile one row: lanes meeting core for core, in order.
+
+    The two row-block cores' tiles are the output's two halves, each a
+    lane's row of ``tile * tile``, so the cores hand off ``HandOff.EQUAL``.
+    """
+    gemm = GEMM(
+        M=2 * tile,
+        K=2 * tile,
+        N=tile,
+        precision=Precision.MEDIUM,
+        num_aie_columns=1,
+        tile_m=tile,
+        tile_n=tile,
+    )
+    norm = RMSNorm(rows=2, tile_size=tile * tile, num_aie_columns=2)
+    steps = sequences.steps((gemm, "A", "B", "mid"), (norm, "mid", "out"))
+    recording = Recording.of_steps("toy_tiles_into_rows", steps, ["A", "B"], ["out"])
+    region = Region(
+        tuple(member(s.op) for s in recording.steps), (Edge(0, "C", 1, "x"),)
+    )
+    return recording, region
+
+
 def held_in_l1(
     recording: Recording, region: Region, depth: int = 2
 ) -> tuple[Recording, Region]:

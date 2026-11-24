@@ -40,6 +40,7 @@ from iron.tests.support.tools import DEVICES
 from iron.tests.support.toys_edges import (
     broadcast_weight_to_columns,
     fan_out_norm_qkv,
+    gemm_tiles_into_norm_rows,
     halves_in_one_object,
     held_in_l1,
     join_in_pairs,
@@ -491,6 +492,28 @@ def test_fit_waits_on_gemm_cores_restaged_on_a_pool_drained_in_pieces(device):
     profile.add_entry(Entry(region))
     with pytest.raises(NotImplementedError, match="draining it in pieces"):
         fit(profile, [Timed(recording)], device)
+
+
+def test_gemm_cores_handing_off_equal_to_a_reader_s_lanes_held_in_l1_are_counted(
+    device,
+):
+    """GEMM's two cores' tiles, each one of RMSNorm's two rows, held in L1: equal core for core, yet restaged, and fit counts it.
+
+    Each core sends its tile de-blocked, by a chain of descriptors, to its
+    reader's pool. On npu2 each GEMM core's A and B take its input channels,
+    so each core's read waits on sharing one; npu1's de-block chains into
+    more descriptors than a core has.
+    """
+    recording, region = held_in_l1(*gemm_tiles_into_norm_rows())
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    try:
+        result = fit(profile, [Timed(recording)], device)
+    except NotImplementedError as e:
+        assert "over packets or by turns" in str(e) and "core 1" in str(e), e
+    else:
+        assert not result.ok and result.stage == "counts", result
+        assert "restaged in L1" in result.why and "buffer descriptors" in result.why
 
 
 def test_a_join_held_in_l1_past_the_channels_its_core_s_own_inputs_leave_waits(
