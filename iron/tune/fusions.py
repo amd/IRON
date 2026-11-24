@@ -407,7 +407,10 @@ def memtile_shortfall(module: ir.Module, dev: Device) -> str | None:
     A fifo's reading end on a memtile takes one of its input channels, and
     its writing end on one an output channel; but a fifo between memtiles
     that no link names, whose ends may share memory (a linked fifo shares
-    none, as the objectfifo lowering holds).
+    none, as the objectfifo lowering holds). A time link's merge fills its
+    link point's one channel from all its inputs, and its dispatch drains
+    one to all its outputs (``#aie.link_mode<time>``); reading ends over
+    packets may share one channel, so they count as one.
     """
     model = get_target_model(dev.resolve())
     memtiles = [
@@ -424,17 +427,29 @@ def memtile_shortfall(module: ir.Module, dev: Device) -> str | None:
         )
     ]
     fifos, linked = [], set()
+    # Per fifo a time link's merge reads or dispatch writes, the channel it
+    # shares: its link's, by side.
+    turns: dict[str, tuple[int, int]] = {}
     stack = [module.operation]
     while stack:
         operation = stack.pop()
         if operation.name == "aie.objectfifo":
             fifos.append(operation)
         elif operation.name == "aie.objectfifo.link":
-            linked |= {
-                ir.FlatSymbolRefAttr(name).value
+            sides = [
+                [
+                    ir.FlatSymbolRefAttr(n).value
+                    for n in ir.ArrayAttr(operation.attributes[side])
+                ]
                 for side in ("fifoIns", "fifoOuts")
-                for name in ir.ArrayAttr(operation.attributes[side])
-            }
+            ]
+            linked |= {name for names in sides for name in names}
+            timed = "mode" in operation.attributes and (
+                str(operation.attributes["mode"]) == "#aie.link_mode<time>"
+            )
+            for side, names in enumerate(sides):
+                if timed and len(names) > 1:
+                    turns |= {name: (id(operation), side) for name in names}
         stack += [
             inner.operation
             for region in operation.regions
@@ -442,14 +457,27 @@ def memtile_shortfall(module: ir.Module, dev: Device) -> str | None:
             for inner in block.operations
         ]
     ends = [0, 0]
+    shared: set[tuple[int, int] | str] = set()
     for fifo in fifos:
+        name = ir.StringAttr(fifo.attributes["sym_name"]).value
         writer, *readers = [v.owner.opview.is_mem_tile() for v in fifo.operands]
-        if writer and all(readers):
-            name = ir.StringAttr(fifo.attributes["sym_name"]).value
-            if name not in linked:
-                continue
-        ends[0] += sum(readers)
-        ends[1] += writer
+        if writer and all(readers) and name not in linked:
+            continue
+        packet = "transport" in fifo.attributes and "packet" in str(
+            fifo.attributes["transport"]
+        )
+        for side, n in ((0, sum(readers)), (1, int(writer))):
+            turn = turns.get(name)
+            key = (
+                turn
+                if turn is not None and turn[1] == side
+                else "packet" if side == 0 and packet else None
+            )
+            if key is None:
+                ends[side] += n
+            elif n and key not in shared:
+                shared.add(key)
+                ends[side] += 1
     for (side, end), (n, have) in zip(
         (("input", "reading"), ("output", "writing")),
         zip(ends, channels, strict=True),
