@@ -1,12 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Operators for the declaration and the analysis: rows a graph may bound, and runs of growing length."""
+"""Operators for the declaration and the analysis: rows a graph may bound, runs of growing length, and two inputs a core takes in turn."""
 
 import numpy as np
 from aie.extras.dialects import arith
 from aie.helpers.util import np_dtype_to_mlir_type
-from aie.iron import Buffer, In, Out, Worker
+from aie.iron import Buffer, In, ObjectFifo, Out, Worker
 from aie.iron.controlflow import range_
 from aie.iron.kernels import datamovement
 from aie.utils.compile.jit.params import param, per_call, tunable, widths
@@ -172,3 +172,43 @@ class Ramp(Operator):
             rows += [w[run : run + 1], x[at : at + run + 3]]
             at += run + 3
         return np.concatenate(rows).astype(bfloat16)
+
+
+class Forwarded(Operator):
+    """Each float32 tile of ``b`` rounded to bf16, after ``burst`` tiles of ``a`` its core takes and drops; each input forwarded through a memtile.
+
+    The core takes ``burst`` of ``a``'s tiles, then ``b``'s, in one order;
+    past what the placer reads of one period (4096 uses), one channel does
+    not serve the two in turn.
+    """
+
+    tiles: int = param(array=True)
+    burst: int = param(default=1, array=True)
+    tile: int = param(default=1024, array=True)
+    bursts: int = param(derive=lambda op: op.tiles * op.burst, repr=False)
+    a = In(bursts, tile, dtype=np.float32, obj_shape=(tile,))
+    b = In(tiles, tile, dtype=np.float32, obj_shape=(tile,))
+    y = Out(tiles, tile, dtype=bfloat16, obj_shape=(tile,))
+
+    def build(self) -> Built:
+        hosts = [ObjectFifo(op.obj_type, depth=2) for op in (self.a, self.b)]
+        a_end, b_end = (host.cons().forward(depth=2) for host in hosts)
+        (y_end,) = self.y.fifos(2)
+
+        def core_fn(of_a, of_b, of_y, convert):
+            for _ in range_(self.tiles):
+                for _ in range_(self.burst):
+                    of_a.acquire(1)
+                    of_a.release(1)
+                b, o = of_b.acquire(1), of_y.acquire(1)
+                convert(b, o, self.tile)
+                of_b.release(1)
+                of_y.release(1)
+
+        kernel = datamovement.convert_copy(self.tile)
+        self.a.bind(hosts[0].prod())
+        self.b.bind(hosts[1].prod())
+        return Built([Worker(core_fn, [a_end.cons(), b_end.cons(), y_end, kernel])])
+
+    def reference(self, a, b):
+        return np.asarray(b, np.float32).astype(bfloat16)
