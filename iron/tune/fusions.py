@@ -43,6 +43,7 @@ import numpy as np
 from aie import ir
 from aie.iron import Program
 from aie.iron.device import Device
+from aie.utils.compile.jit.operator import Unresolvable
 
 from iron.common.declare import Operator, Profile
 from iron.common.declare.operand import DescriptorRefused, PastMemtile
@@ -539,7 +540,8 @@ def _fit_record(
 
     A refusal is the module's own (``MLIRError``) or a typed one: a walk no
     descriptor takes, designs that cannot share a configuration, a restage
-    past a memtile. Any other error is a bug, and raises.
+    past a memtile, a design that does not resolve here. Any other error is
+    a bug, and raises.
 
     Raises:
         NotImplementedError: Composing them is not built yet.
@@ -562,7 +564,13 @@ def _fit_record(
             filled,
             inflows,
         )
-    except (ir.MLIRError, DescriptorRefused, CoResidenceError, PastMemtile) as e:
+    except (
+        ir.MLIRError,
+        DescriptorRefused,
+        CoResidenceError,
+        PastMemtile,
+        Unresolvable,
+    ) as e:
         return str(e)
     text = str(module)
     key = hashlib.sha256(

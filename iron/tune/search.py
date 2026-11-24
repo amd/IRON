@@ -2103,8 +2103,8 @@ def fit(
     not divide the axis it cuts is refused by the counts, and one laying its
     buffer out other than as recorded waits. Then each entry's own choices:
     a configuration resident into
-    the next across its own teardown where the device's reset clears data
-    memory (``reset_keeps_data_memory``), or wider than the array; a runtime
+    the next across its own teardown on a device with no full-ELF dispatch
+    to carry it, or wider than the array; a runtime
     plan keeping more tasks in flight than a channel's queue holds, or
     chaining more chunks than a shim tile has buffer descriptors; chosen
     phases that put a consumer before its producer (a stream into a later
@@ -2470,13 +2470,13 @@ def fit(
     for entry in entries:
         root = entry.root
         if isinstance(root, Configuration):
-            if root.teardown and root.resident and not model.reset_keeps_data_memory():
+            if root.teardown and root.resident and not device.can_dispatch_full_elf:
                 return Fit(
                     False,
                     "analysis",
                     f"it keeps {', '.join(root.resident)} on chip into the next "
-                    f"configuration, across its own teardown, where "
-                    f"{device.resolve()}'s reset clears data memory",
+                    f"configuration, across its own teardown, on "
+                    f"{device.resolve()}, which dispatches no full ELF to carry it",
                 )
             if root.columns is not None and root.columns > model.columns():
                 return Fit(
@@ -4373,10 +4373,18 @@ def _configuration_fit(
                 and not all(isinstance(p, Member) for p in configuration.parts),
             ),
             (
+                # A teardown, in place of the reset between configurations,
+                # keeps what a reset clears.
                 f"buffers resident on chip on {device.name}, whose reset clears "
-                f"data memory,",
+                f"data memory, untorn down",
                 configuration.resident
+                and not configuration.teardown
                 and not get_target_model(device.resolve()).reset_keeps_data_memory(),
+            ),
+            (
+                f"buffers resident on chip on {device.name}, which dispatches "
+                f"no full ELF,",
+                configuration.resident and not device.can_dispatch_full_elf,
             ),
         )
         if kept
