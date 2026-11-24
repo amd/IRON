@@ -2862,7 +2862,7 @@ def fit(
                 ):
                     continue
                 try:
-                    region, turns = in_turn(region)
+                    region, turns = in_turn(region, recording.places(found[0]))
                 except NotImplementedError as e:
                     waiting.append(str(e))
                     continue

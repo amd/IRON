@@ -397,15 +397,22 @@ def narrowed(
 
 
 def in_turn(
-    configuration: Configuration,
+    configuration: Configuration, at: Sequence[int] | None = None
 ) -> tuple[Region, tuple[tuple[int, int], ...]]:
     """Return ``configuration``, regions among its parts, as the one region its steps run in, and the waits running its parts in turn.
 
     Each region part keeps its edges and workers among its own steps; a
     step part is a step alone. Each part runs a phase after the one before:
-    every step of it waits on the last step before it, as a step waits on
-    one it reads in host memory (``Fusion.waits``), so one device
+    every step of it waits on the last of the part before to run, as a step
+    waits on one it reads in host memory (``Fusion.waits``), so one device
     configuration runs the parts one after another.
+
+    Args:
+        configuration: The configuration.
+        at: Each of its steps' place in recorded order, depth-first
+            (``Recording.places`` of a match): a part's last to run is the
+            one recorded last, which nested regions interleaving their
+            steps need not put last depth-first. None takes depth-first.
 
     Raises:
         NotImplementedError: Its parts run at once, it takes a partial
@@ -425,19 +432,23 @@ def in_turn(
             f"building {configuration} is not built yet: regions among its parts "
             f"run at once, at a partial width, with inflows or chosen phases"
         )
-    edges, workers, turns, at = [], [], [], 0
+    edges, workers, turns, previous, first = [], [], [], 0, 0
     for part, members in zip(flat, parts):
         if isinstance(part, Region):
             edges += [
                 dataclasses.replace(
-                    e, producer=e.producer + at, consumer=e.consumer + at
+                    e, producer=e.producer + first, consumer=e.consumer + first
                 )
                 for e in part.edges
             ]
-            workers += [tuple(s + at for s in group) for group in part.workers]
-        if at:
-            turns += [(at - 1, at + k) for k in range(len(members))]
-        at += len(members)
+            workers += [tuple(s + first for s in group) for group in part.workers]
+        if first:
+            last = max(
+                range(previous, first),
+                key=lambda i: (i if at is None else at[i], i),
+            )
+            turns += [(last, first + k) for k in range(len(members))]
+        previous, first = first, first + len(members)
     region = Region(
         tuple(m for members in parts for m in members),
         tuple(edges),
@@ -555,7 +566,8 @@ def composed(
             if all(isinstance(p, Member) for p in root.parts):
                 continue
             # Regions among its parts: the one region they run in, in turn.
-            root, turns = in_turn(root)
+            found = recording.occurrences(entry)
+            root, turns = in_turn(root, recording.places(found[0]) if found else None)
         else:
             turns = ()
         if not isinstance(root, Region):

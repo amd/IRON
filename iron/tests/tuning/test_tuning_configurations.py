@@ -27,7 +27,7 @@ from iron.common.declare.composition import (
 )
 from iron.common.declare.profile import Profile
 from iron.common.graph.compiled import apply_profile, packaged, unbuilt_image
-from iron.common.graph.fusion import composed
+from iron.common.graph.fusion import composed, in_turn
 from iron.common.graph.record import Recording, kept_on_chip
 from iron.common.image.compose import Composition
 from iron.common.image.link import FullELF
@@ -930,6 +930,19 @@ def test_a_buffer_kept_on_chip_on_an_xclbin_per_step_is_refused(device):
     assert not result.ok
     assert result.stage == "analysis"
     assert "each load their own" in (result.why or "")
+
+
+def test_a_part_runs_after_the_last_step_recorded_of_the_part_before():
+    """Crossed pairs nested in one part (``{a, d}`` and ``{b, c}``): the next part waits on ``d``, recorded last, not ``c``, last depth-first."""
+    a, d, b, c, e = (
+        Member(cls, {"size": 2048}) for cls in (ReLU, Tanh, Sigmoid, ReLU, Tanh)
+    )
+    crossed = Region(parts=(Region(parts=(a, d)), Region(parts=(b, c))))
+    configuration = Configuration(parts=(crossed, e))
+    _, turns = in_turn(configuration, (0, 3, 1, 2, 4))
+    assert turns == ((1, 4),)
+    _, depth_first = in_turn(configuration)
+    assert depth_first == ((3, 4),)
 
 
 def test_overlapping_columns_at_once_is_refused(device):
