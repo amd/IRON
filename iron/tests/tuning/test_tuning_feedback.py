@@ -321,6 +321,7 @@ def test_the_recorded_initial_value_fits(device):
 
 
 # Priced on its own NPU; npu1's waits on host 203.
+@unbuilt
 @pytest.mark.supported_devices("npu2")
 def test_the_analysis_bounds_the_cycles_throughput(device):
     """The analysis's bound on a cycle's throughput is one trip around the loop.

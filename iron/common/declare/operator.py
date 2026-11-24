@@ -481,14 +481,6 @@ class Operator(jit.Operator, library=True):
     def has_sequence_override(cls) -> bool:
         return cls.sequence is not Operator.sequence
 
-    def scalars(self) -> tuple:
-        """Return the scalar arguments a call of its kernel takes that its contract leaves unbound, in order.
-
-        What its build passes; where a core computes one per call at run
-        time, its value at a whole call, as the dataflow analysis prices it.
-        """
-        return ()
-
     def lane_transfers(self, operand: Operand) -> LaneTransfers | None:
         """Return ``operand``'s per-lane host access order, where ``sequence(rt)`` is hand-written and the derived order does not hold.
 
