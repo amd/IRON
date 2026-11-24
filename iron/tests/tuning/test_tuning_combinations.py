@@ -104,6 +104,7 @@ _REFUSED_AT_ANALYSIS = {
             "at n = 0,"
         ),
         (HandOff.RATIO, "skip", "l1", "min", "same", "smaller"): "at n = 0,",
+        (HandOff.JOIN, "fan_in", "ddr", "knee", "same", "smaller"): "at n = 0,",
         **dict.fromkeys(
             (
                 (shape, role, "later_phase", depth, rate, "recorded")
