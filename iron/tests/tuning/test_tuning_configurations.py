@@ -169,28 +169,27 @@ def test_several_regions_in_one_configuration_are_bit_identical(device):
     assert result.ok, result.why
 
 
-@unbuilt
 def test_nesting_a_region_inside_a_region_round_trips_and_is_proposed(tmp_path, device):
-    """A region nested inside a region (the Alternating toy's two halves grouped, then wrapped) round-trips and is a candidate."""
+    """A region nested inside a region round-trips and is a candidate.
+
+    The Alternating toy's ReLU -> Tanh, streamed, beside a ReLU of the same
+    input that neither reads: two regions run at once, one region over both.
+    """
     size = 2048
     first = ReLU(size=size, num_aie_columns=device.cols)
     middle = Tanh(size=size, num_aie_columns=device.cols)
     last = ReLU(size=size, num_aie_columns=device.cols)
     recording = Recording.of_steps(
         "config_nested",
-        sequences.steps((first, "x", "a"), (middle, "a", "b"), (last, "b", "y")),
+        sequences.steps((first, "x", "a"), (middle, "a", "b"), (last, "x", "y")),
         ["x"],
-        ["y"],
+        ["b", "y"],
     )
     inner = Region(
-        parts=(
-            Member(ReLU, {"size": size}, {"num_aie_columns": device.cols}),
-            Member(Tanh, {"size": size}, {"num_aie_columns": device.cols}),
-        )
+        parts=(member(first), member(middle)),
+        edges=(CompositionEdge(0, "y", 1, "x", kind=EdgeKind.STREAM),),
     )
-    outer = Region(
-        parts=(inner, Member(ReLU, {"size": size}, {"num_aie_columns": device.cols}))
-    )
+    outer = Region(parts=(inner, Region(parts=(member(last),))))
     entry = Entry(root=outer)
     profile = Profile()
     profile.add_entry(entry)
