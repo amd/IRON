@@ -499,7 +499,7 @@ def composed(
             a design per value; one bound at run time or per range builds as
             recorded, the variants choosing the design per range),
             steps run at once that are not consecutive, a
-            configuration switched other than by a reload, holding regions
+            configuration switched overlapped with compute, holding regions
             or at a partial width over a step that declares no column count
             (``narrowed``), a runtime plan other than one task
             group, chosen phases a fusion's demands do not meet
@@ -552,10 +552,10 @@ def composed(
     for entry in profile.entries():
         root = entry.root
         if isinstance(root, Configuration):
-            if root.switch not in (None, Switch.RELOAD):
+            if root.switch is Switch.OVERLAPPED:
                 raise NotImplementedError(
                     f"building {entry} is not built yet: a configuration with "
-                    f"a switch other than a reload"
+                    f"a switch overlapped with compute"
                 )
             for match in recording.occurrences(entry):
                 for s, m in zip(match, narrowed(root, match, recording).steps()):

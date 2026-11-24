@@ -36,6 +36,7 @@ from iron.common.image.packaging import Plan
 from iron.common.image.sequence import Image
 from iron.common.image.step import EdgeKind, HandOff
 from iron.operators import GEMV, SiLU
+from iron.operators.elementwise_add import ElementwiseAdd
 from iron.operators.relu import ReLU
 from iron.operators.sigmoid import Sigmoid
 from iron.operators.tanh import Tanh
@@ -413,6 +414,118 @@ def test_a_reload_switch_loads_each_configuration_by_the_firmware(device):
     assert "iron.expand_load_pdis" not in reloaded.text()
 
 
+def test_changed_cores_untorn_down_is_refused(device):
+    """A configuration entered by its changed cores, not torn down, is refused before any build.
+
+    A reset between configurations leaves no core's program to keep.
+    """
+    configuration, recording = _alternating_configuration(device)
+    profile = Profile()
+    profile.add_entry(
+        Entry(
+            root=Configuration(parts=configuration.parts, switch=Switch.CHANGED_CORES)
+        )
+    )
+    result = fit(profile, [Timed(recording)], device)
+    assert not result.ok and result.stage == "analysis"
+    assert "only a teardown" in (result.why or "")
+
+
+@_FULL_ELF
+def test_changed_cores_are_offered_where_torn_down_and_a_reload_where_not(device):
+    """``candidates`` offers a torn-down configuration its changed cores, and one not torn down a firmware reload.
+
+    Each the switch its teardown builds.
+    """
+    configuration, recording = _alternating_configuration(device)
+    calls = [Timed(recording)]
+    for teardown, offered in ((True, Switch.CHANGED_CORES), (False, Switch.RELOAD)):
+        profile = Profile()
+        profile.add_entry(
+            Entry(root=Configuration(parts=configuration.parts, teardown=teardown))
+        )
+        switches = []
+        try:
+            for edit in candidates(calls, profile, device):
+                if isinstance(edit, ConfigureEntries) and edit.field == "switch":
+                    switches.append(edit.value)
+        except NotImplementedError:
+            pass  # raised after every edit: the kinds it does not generate yet
+        assert switches == [offered]
+        assert fit(
+            ConfigureEntries(
+                tuple(profile.entries()), "switch", offered, frozenset()
+            ).apply(profile),
+            calls,
+            device,
+        ).ok
+
+
+def _two_adds(
+    switch: Switch | None, teardown: bool | None
+) -> tuple[Recording, Profile]:
+    """Return two adds whose arrays differ (one and two columns), and a profile entering each configuration by ``switch``."""
+    small = ElementwiseAdd(size=2048, tile_size=256, num_aie_columns=1)
+    large = ElementwiseAdd(size=4096, tile_size=256, num_aie_columns=2)
+    recording = Recording.of_steps(
+        "config_two_adds",
+        sequences.steps((small, "a", "b", "c"), (large, "d", "e", "f")),
+        ["a", "b", "d", "e"],
+        ["c", "f"],
+    )
+    profile = Profile()
+    for op in (small, large):
+        profile.add_entry(
+            Entry(
+                root=Configuration(
+                    parts=(member(op),), switch=switch, teardown=teardown
+                )
+            )
+        )
+    return recording, profile
+
+
+@_FULL_ELF
+def test_changed_cores_compose_their_image_torn_down(device):
+    """Two configurations entered by their changed cores compose one image whose loads expand and tear down.
+
+    mlir-aie writes each configuration a teardown precedes ``after`` the one
+    before, keeping a core's program memory where its ELF matches.
+    """
+    recording, profile = _two_adds(Switch.CHANGED_CORES, True)
+    assert fit(profile, [Timed(recording)], device).ok
+    with aie_utils.set_current_device(device):
+        applied, fused, packing = apply_profile(recording, profile, device)
+        full_elf, teardown, reload = packaged(applied, profile)
+        image = unbuilt_image(
+            applied,
+            Plan(
+                full_elf=True,
+                reasons=[],
+                values=[],
+                teardown=teardown,
+                reload=reload,
+            ),
+            fusions=fused,
+            packing=packing,
+        )
+        text = Composition(image).text()
+    assert (full_elf, teardown, reload) == (None, True, False)
+    assert "iron.reconfig_teardown = true" in text
+    assert "iron.expand_load_pdis = true" in text
+    assert len(re.findall(r"aiex\.configure @", text)) == 2
+
+
+@_FULL_ELF
+@pytest.mark.supported_devices("npu2")
+def test_changed_cores_are_bit_identical_to_a_reload(device):
+    """Two configurations entered by their changed cores, torn down, are bit-identical to each reloaded whole."""
+    recording, profile = _two_adds(Switch.CHANGED_CORES, True)
+    _, base = _two_adds(Switch.RELOAD, None)
+    result = check(profile, base, [Timed(recording)], device, Refinement.EXACT)
+    assert result.ok, result.why
+
+
 def test_a_reload_beside_a_teardown_is_refused(device):
     """A configuration entered by a firmware reload beside one torn down after use is refused before any build.
 
@@ -453,8 +566,15 @@ def test_switch_kinds_are_bit_identical_and_priced_per_core(device):
     )
     for switch in (Switch.CHANGED_CORES, Switch.OVERLAPPED):
         profile = Profile()
+        # Changed cores keep what the configuration before leaves: torn down.
         profile.add_entry(
-            Entry(root=Configuration(parts=configuration.parts, switch=switch))
+            Entry(
+                root=Configuration(
+                    parts=configuration.parts,
+                    switch=switch,
+                    teardown=switch is Switch.CHANGED_CORES or None,
+                )
+            )
         )
         result = check(profile, base, [Timed(recording)], device, Refinement.EXACT)
         assert result.ok, result.why

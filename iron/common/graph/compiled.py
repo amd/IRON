@@ -968,10 +968,14 @@ def packaged(recording: Recording, profile: Profile) -> tuple[bool | None, bool,
     where it packages that, and None where it chooses neither; teardown
     where a configuration entry it runs is torn down after use; a reload
     where one is entered by a full reload (``Switch.RELOAD``), each
-    configuration's PDI loaded by the firmware.
+    configuration's PDI loaded by the firmware. One entered by its changed
+    cores (``Switch.CHANGED_CORES``) is its teardown's: each configuration a
+    teardown precedes keeps the core programs it shares with the one before
+    (mlir-aie writes it ``after`` that one).
 
     Raises:
-        ValueError: Its version's schedules choose both packagings.
+        ValueError: Its version's schedules choose both packagings, or a
+            configuration is entered by its changed cores and not torn down.
         NotImplementedError: Its configurations differ on teardown, or on
             how a call enters them: aiecc tears down, and loads, every
             configuration of an image alike, or one is entered other than
@@ -1008,6 +1012,12 @@ def packaged(recording: Recording, profile: Profile) -> tuple[bool | None, bool,
         raise NotImplementedError(
             f"{recording.name}: entering some of its configurations one way and "
             f"others another is not built yet: aiecc loads every one alike"
+        )
+    if switches == {Switch.CHANGED_CORES} and teardown != {True}:
+        raise ValueError(
+            f"{recording.name}: a configuration entered by its changed cores "
+            f"keeps the programs the one before leaves, which only a teardown, "
+            f"in place of the reset between them, leaves in place"
         )
     return (
         None if not chosen else chosen == {"full_elf"},

@@ -465,7 +465,7 @@ NO_WORSE_QUANTILE = 0.999
 
 # What candidates does not propose yet, named where it stops.
 _NOT_GENERATED = (
-    "a configuration's switch by its changed cores or overlapped with compute",
+    "a configuration's switch overlapped with compute",
     "substitution",
 )
 
@@ -1644,8 +1644,9 @@ def _chosen(calls: Sequence[Timed], profile: Profile, device: Device) -> Iterato
     (``AddEntry`` in its place): every run, the call's version, the first
     and the last of several runs (a region or configuration of several
     steps: a shape's tunables apply to every run), and the attached part
-    (``attached_part``). A configuration's each other teardown, switch (a
-    firmware reload, or none) and partial width (a power of two below the
+    (``attached_part``). A configuration's each other teardown, switch (by
+    its changed cores where it is torn down, else a firmware reload, or
+    none) and partial width (a power of two below the
     device's columns, or none), and each
     buffer its steps only read, at least twice a command (a weight once a
     call), kept on chip where each step reading it reads it alone on its
@@ -1719,7 +1720,15 @@ def _chosen(calls: Sequence[Timed], profile: Profile, device: Device) -> Iterato
             if isinstance(root, Configuration):
                 for name, values in (
                     ("teardown", (None, True, False)),
-                    ("switch", (None, Switch.RELOAD)),
+                    # A teardown keeps what the configuration before leaves:
+                    # changed cores; else a firmware reload.
+                    (
+                        "switch",
+                        (
+                            None,
+                            Switch.CHANGED_CORES if root.teardown else Switch.RELOAD,
+                        ),
+                    ),
                     (
                         "columns",
                         (
@@ -4364,8 +4373,8 @@ def _configuration_fit(
         f"building a configuration with {what} is not built yet"
         for what, kept in (
             (
-                "a switch other than a reload",
-                configuration.switch not in (None, Switch.RELOAD),
+                "a switch overlapped with compute",
+                configuration.switch is Switch.OVERLAPPED,
             ),
             (
                 "buffers resident on chip and regions among its parts",
