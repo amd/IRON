@@ -456,15 +456,7 @@ def fused_configuration(
                 and (j, e.input) not in slice_at
                 and sink.mismatch(source) is not None
             ):
-                if (
-                    (e.producer, e.output) in kept
-                    or not source.lane_fifos
-                    or sum(
-                        (d.producer, d.output) == (e.producer, e.output)
-                        for d in fusion.edges
-                    )
-                    != 1
-                ):
+                if (e.producer, e.output) in kept or not source.lane_fifos:
                     raise NotImplementedError(
                         f"{e}: a restage held in L1 of an output read elsewhere "
                         f"too, or bound without its fifos, is not built yet"
@@ -667,12 +659,6 @@ def fused_configuration(
         short = short_channels(
             {j: arrays[j] for j in fusion.steps},
             {j: [joined.get(id(w), w) for w in cores] for j, cores in built.items()},
-            {
-                (j, b.name)
-                for j in fusion.steps
-                for b in arrays[j].op.buffers
-                if b.drains and (j, b.name) not in first_reader
-            },
         )
         if short:
             return fused_configuration(
@@ -1060,9 +1046,7 @@ def share(
 
 
 def short_channels(
-    arrays: Mapping[int, BuiltArray],
-    cores_of: Mapping[int, Sequence[Worker]],
-    drained: Collection[tuple[int, str]],
+    arrays: Mapping[int, BuiltArray], cores_of: Mapping[int, Sequence[Worker]]
 ) -> dict[int, set[str]]:
     """Return, by step, the operands whose ends share a channel on a core their circuits run short of DMA channels.
 
@@ -1074,20 +1058,20 @@ def short_channels(
     memory, as the placer counts it. Ends a link on the core's own tile
     reaches are counted at the link's far side, and those pinned there to
     one channel out of order (a held join's pieces, ``Staging.shared``)
-    take that one. On a core past a core tile's input or output channels,
-    its steps' host fills, their outputs the host alone drains, each lane's
-    fifo with no other end on a core and its call's count known (not
-    ``Operator.repeated``), and the pieces a restage held in L1
-    sends off it share one channel, the pieces first (their pools hold a
-    call already), then the fewest bytes a call, as many as bring the core
-    within its channels (``Operand.shared_depths``,
+    take that one; a fifo between the core and such a link, not kept in
+    the link's pool, takes a channel each way. On a core past a core tile's input or output channels,
+    its steps' host fills, each lane's fifo with no other end on a core,
+    their outputs its core releases, each lane's call count known (not
+    ``Operator.repeated``), and the pieces a restage held in L1 sends off
+    it from a lane written in place share one channel, the pieces first
+    (their pools hold a call already), then the fewest bytes a call, as
+    many as bring the core within its channels (``Operand.shared_depths``,
     ``Operand.shared_pieces``). A core those cannot bring within them is
     left to the placer to refuse.
 
     Args:
         arrays: Each step's array.
         cores_of: Each step's cores, joined (``share``).
-        drained: Each ``(step, output)`` the host alone reads.
 
     Returns:
         Each step's operands to share, by name; empty where no core runs short.
@@ -1114,17 +1098,18 @@ def short_channels(
         for h in core.fifos
         if isinstance(h, ObjectFifoHandle)
     )
-    # Each lane fifo the host alone fills or drains: its step, operand and
-    # bytes a call.
-    hosted: dict[int, tuple[int, str, int]] = {}
+    # Each lane fifo's core end that may share, by fifo and side: a fill's
+    # the host alone makes, each lane read on one core, or an output's its
+    # core releases: its step, operand and bytes a call.
+    hosted: dict[tuple[int, str], tuple[int, str, int]] = {}
     for j, array in arrays.items():
         for b in array.op.buffers:
             # A walk run a per-call count of times sizes no pool a call deep.
             if (
-                (j, b.name) not in drained or b.drain_join > 1
+                b.join is not None or b.drain_join > 1 or b.delivers is not None
                 if b.drains
-                else not b.fills or b.fed_from is not None or b.cascade is not None
-            ) or array.op.repeated(b):
+                else not b.fills or b.fed_from is not None
+            ) or (b.cascade is not None or array.op.repeated(b)):
                 continue
             try:
                 moved = b.moved_per_lane()
@@ -1132,10 +1117,10 @@ def short_channels(
                 continue
             per_object = math.prod(b.obj_shape)
             for lane, fifo in enumerate(b.lane_fifos):
-                if on_cores[id(fifo)] != 1:
+                if not b.drains and on_cores[id(fifo)] != 1:
                     continue
                 objects = -(-moved.get(lane, 0) // per_object)
-                hosted[id(fifo)] = (
+                hosted[id(fifo), "prod" if b.drains else "cons"] = (
                     j,
                     b.name,
                     objects * per_object * bfp.itemsize(b.dtype),
@@ -1149,6 +1134,10 @@ def short_channels(
                 continue
             for kind, lane, pieces, made in b.restage.links:
                 if kind != "distribute":
+                    continue
+                # Pushed by the core filling the lane in place, the pool's only
+                # filler.
+                if b.restage.source.lane_fifos[lane].delegate_tile is None:
                     continue
                 for piece, fifo in zip(pieces, made):
                     if (lane, piece[1]) not in b.restage.pairs:
@@ -1167,23 +1156,28 @@ def short_channels(
             if not isinstance(h, ObjectFifoHandle):
                 continue
             side = h.handle_type
-            if id(h.object_fifo) in hosted:
-                ends[side].append(hosted[id(h.object_fifo)])
-                continue
+            mine = hosted.get((id(h.object_fifo), side))
             # A fifo moving by DMA reaches its ends on this core by DMA too, a
             # reader beside its writer included.
             try:
                 others = h.all_of_endpoints()
             except ValueError:  # the host's end, bound with the sequence
-                ends[side].append(None)
+                ends[side].append(mine)
                 continue
             others.remove(core)
-            if any(
+            # A fifo between the core and a link on its tile meets the link in
+            # its pool only where it is kept there; else each end moves it.
+            apart = h.object_fifo.delegate_tile is not tile and any(
+                isinstance(e, ObjectFifoLink) and e.tile is tile for e in others
+            )
+            if apart or any(
                 not isinstance(e, (Worker, ObjectFifoLink))
                 or (isinstance(e, ObjectFifoLink) and e.tile is not tile)
                 for e in others
             ):
-                ends[side].append(None)
+                ends[side].append(mine)
+            if apart:
+                ends["prod" if side == "cons" else "cons"].append(None)
             for link in others:
                 if not isinstance(link, ObjectFifoLink) or link.tile is not tile:
                     continue

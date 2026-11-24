@@ -96,8 +96,9 @@ class Operand:
     objects at least, so no packet on the channel waits on a full pool while
     its core waits on another fifo: a host fill lands in a memtile that
     forwards it out of order (a fill names no receiving slot itself) onto
-    the core's input channel 0, and a host drain leaves the core's output
-    channel 0 as a packet flow, each object pushed as the core releases it.
+    the core's input channel 0, and an output leaves the core's output
+    channel 0 as a packet flow, each object pushed as the core releases it,
+    its readers' pools a call deep too.
     An input restaged in L1 with ``shared_pieces`` sends the pieces leaving
     each source lane's core on that core's one output channel
     (``Staging.sent``).
@@ -338,7 +339,9 @@ class Operand:
                     for d in held
                 ]
                 self.lane_fifos = made
-                self.bind([f.cons(d) for f, d in zip(made, held)])
+                self.bind(
+                    [f.cons(max(d, self.chosen_depth or 0)) for f, d in zip(made, held)]
+                )
                 return [f.prod(port=Port.dma(0)) for f in made]
             hops = [ObjectFifo(obj_type, depth=d, **objectfifo_kwargs) for d in held]
             made = [
@@ -665,7 +668,10 @@ class Operand:
         moved = self.moved_per_lane().get(lane, 0)
         whole = -(-moved // math.prod(self.obj_shape))
         if exact:
-            return fifo.cons(depth)
+            # A lane its core pushes onto a shared channel lands a call deep.
+            return fifo.cons(
+                depth if self.shared_depths is None else max(depth or 1, whole)
+            )
         own = fifo.depth if depth is None else depth
         return fifo.cons(max(whole, own or 1))
 
@@ -1505,15 +1511,16 @@ class Staging:
                         and len(end.object_fifo.shape) == 1
                     ):
                         fifo.delegate_tile = tile
-                # Pieces sharing the output channel pin it, as push_queue takes.
+                # Pieces sharing the output channel pin it, as push_queue takes,
+                # the core writing their pool in place.
+                pushed = lane in self.sent and end.object_fifo.delegate_tile is tile
                 ObjectFifoLink(
                     end,
                     [
                         f.prod(
                             port=(
                                 Port.dma(0)
-                                if lane in self.sent
-                                and (lane, piece[1]) not in self.pairs
+                                if pushed and (lane, piece[1]) not in self.pairs
                                 else None
                             )
                         )
@@ -1549,7 +1556,13 @@ class Staging:
     def _shares(self, end: Any, tile: Any) -> None:
         """Keep ``end``'s fifo's objects in ``tile``'s memory where it can share a link's pool: rank 1, read as written (``in_place``)."""
         fifo = end.object_fifo
-        if len(fifo.shape) == 1 and end.from_stream is None and in_place(fifo):
+        if (
+            len(fifo.shape) == 1
+            and end.from_stream is None
+            and in_place(fifo)
+            and len(self.source.feeds) == 1
+            and not self.source.keeps_host
+        ):
             fifo.delegate_tile = tile
 
     def split(self, end: Any, given: list[int]) -> list[ObjectFifo]:

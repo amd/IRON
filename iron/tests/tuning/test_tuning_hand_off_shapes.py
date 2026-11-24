@@ -18,7 +18,7 @@ import pytest
 from aie.dialects.aie import WireBundle, get_target_model
 
 from iron.common.declare import Profile
-from iron.common.declare.composition import Entry, Refinement, Region
+from iron.common.declare.composition import Entry, Hold, Refinement, Region
 from iron.common.design import OperatorDesign
 from iron.common.graph.fusion import composed
 from iron.common.graph.sdf import analyze
@@ -42,6 +42,7 @@ from iron.tests.support.toys_edges import (
     slices_qkv,
     split_in_two,
     split_into_rows,
+    split_into_rows_read_elsewhere,
 )
 from iron.tests.support.tuning import unbuilt
 from iron.tune.autotune import Timed
@@ -441,6 +442,24 @@ def test_a_restage_held_in_l1_counts_no_channel_for_edges_on_chip(device):
     except NotImplementedError as e:
         assert "restage held in L1" not in str(e)
         return
+    assert result.ok, result.why
+
+
+@pytest.mark.supported_devices("npu2")
+def test_a_restage_held_in_l1_of_an_output_read_elsewhere_too_is_bit_identical(
+    device,
+):
+    """A split held in L1 of an output a third step reads too is bit-identical to the steps run apart.
+
+    The SiLU's lane reaches the split on its own core by DMA, beside the
+    other SiLU, and its core's two outputs, the lane and its row's drain,
+    share one output channel by packets, the piece for the other row
+    another.
+    """
+    recording, region = split_into_rows_read_elsewhere()
+    profile = Profile()
+    profile.add_entry(Entry(region.held(0, Hold.L1).deepened(0, 2)))
+    result = check(profile, Profile(), [Timed(recording)], device, Refinement.EXACT)
     assert result.ok, result.why
 
 

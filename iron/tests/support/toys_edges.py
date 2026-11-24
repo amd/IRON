@@ -789,6 +789,24 @@ def split_into_rows(size=256, rows=2, keep=False):
     return recording, region
 
 
+def split_into_rows_read_elsewhere(size=256, rows=2):
+    """One SiLU lane split into RMSNorm's ``rows`` row lanes, its output read whole by a second SiLU too: ``HandOff.SPLIT`` of an output read elsewhere."""
+    silu = SiLU(size=rows * size, num_aie_columns=1, tile_size=rows * size)
+    norm = RMSNorm(rows=rows, tile_size=size, num_aie_columns=rows)
+    other = SiLU(size=rows * size, num_aie_columns=1, tile_size=rows * size)
+    steps = sequences.steps(
+        (silu, "x", "mid"), (norm, "mid", "out"), (other, "mid", "out2")
+    )
+    recording = Recording.of_steps(
+        "toy_split_rows_read_elsewhere", steps, ["x"], ["out", "out2"]
+    )
+    region = Region(
+        (member(silu), member(norm), member(other)),
+        (Edge(0, "y", 1, "x"), Edge(0, "y", 2, "x")),
+    )
+    return recording, region
+
+
 def join_rows_after_rows(size=256):
     """SiLU's two lanes into RMSNorm's two rows, joined into one SiLU lane: a join whose producer is not first on its cores, held in L1 with its input."""
     first = SiLU(size=2 * size, num_aie_columns=2, tile_size=size)

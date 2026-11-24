@@ -3327,7 +3327,11 @@ def _restaged_on_cores(
     meet it in place (on the pool's core or a neighbour's); a distributed
     piece a sink lane joins, and any other, takes a buffer descriptor a round
     at each end and a channel, which the pieces into or out of one core share
-    out of order over packets, each pool holding a call. A pool holds a lock
+    out of order over packets, each pool holding a call. A core's own
+    outputs share one output channel, pushed as it releases them, its pieces
+    with them where it writes their pool in place; an output read elsewhere
+    too reaches each distribute by DMA, back into its own core, a pool of
+    its own, its pieces then a channel each. A pool holds a lock
     pair a slot. Each core
     also holds its steps' other fifos, once where both ends are on it, a
     lock pair each, and a channel and descriptors for each with an end off
@@ -3350,7 +3354,7 @@ def _restaged_on_cores(
         NotImplementedError: What ``Staging.held_fifos`` or the composer
             does not build: a slice, a restage ``Staging`` does not plan, a round
             read in another order than it is joined, a slot of several
-            objects, an output also read elsewhere, or pieces past a core's
+            objects, an output the host drains too, or pieces past a core's
             channels on circuits that share one only where packets are not
             built yet (out of one core, or into a join of whole source lanes
             or of a pool read through a DMA).
@@ -3359,9 +3363,12 @@ def _restaged_on_cores(
     region = derivation.region
     # Not built, yet still counted: what is past a core under every plan is
     # refused all the same.
-    unbuilt = (
-        kept
-        or sum(
+    unbuilt = kept
+    # An output read elsewhere too leaves its lanes out of the distributes'
+    # pools: each source lane a distribute cuts reaches it by DMA, back into
+    # its own core, beside its other readers.
+    fanned = (
+        sum(
             (e.producer, e.output) == (edge.producer, edge.output) for e in region.edges
         )
         != 1
@@ -3476,6 +3483,12 @@ def _restaged_on_cores(
         if cut[k] > 1:
             held[k] += deep * produce * item
             locks[k] += 2 * cut[k]
+            if fanned:
+                held[k] += deep * produce * item
+                locks[k] += 2
+                bds[k] += 2 * deep
+                inputs[k] += 1
+                outputs[k] += 1
     # A sink lane joins its pieces, or forwards a whole source lane, into a
     # pool on its core; one distributed piece alone is the sink's fifo.
     joins = {j for k, j, *_ in pieces if taking[j] > 1 or cut[k] == 1}
@@ -3513,9 +3526,13 @@ def _restaged_on_cores(
     most_out = model.get_num_source_switchbox_connections(col, row, WireBundle.DMA)
     waits = []
     for k in range(len(on_core)):
+        # A core's own outputs share one channel, pushed as it releases them,
+        # and the pieces it sends join them where it writes their pool in
+        # place; from a pool another DMA fills, each piece takes its own.
+        pushed = min(outputs[k] + (0 if fanned else sent[k]), 1)
         for what, n, most in (
             ("input channels", inputs[k] + min(taken[k], 1), most_in),
-            ("output channels", outputs[k] + min(sent[k], 1), most_out),
+            ("output channels", pushed + (sent[k] if fanned else 0), most_out),
             ("bytes", held[k], model.get_local_memory_size()),
             ("buffer descriptors", bds[k], model.get_num_bds(col, row)),
             ("locks", locks[k], model.get_num_locks(col, row)),
