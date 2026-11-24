@@ -1440,6 +1440,7 @@ class Recording:
         steps: list[Step] = []
         at: list[int] = []
         running: dict[int, list[Operator]] = {}
+        pinned = dict(self.pinned)
         with recorder:
             for step in self.steps:
                 at.append(len(steps))
@@ -1470,6 +1471,17 @@ class Recording:
                 made = recorder.steps[first:]
                 steps += made
                 running.setdefault(id(op), []).extend(s.op for s in made)
+                # A buffer the step named whole that its graph names only in
+                # part (a window of it) takes its size from here.
+                whole = {
+                    h.ref().root
+                    for s in made
+                    for h in s.slots
+                    if h.ref().nbytes is None
+                }
+                for h in step.slots:
+                    if h.buffer.name not in whole:
+                        pinned.setdefault(h.buffer.name, h.buffer.nbytes)
         kept = [b for b in self.bindings if id(b.op) not in running]
         for b in self.bindings:
             taking = [
@@ -1496,6 +1508,7 @@ class Recording:
             weights={**self.weights, **recorder.weights},
             bindings=kept + recorder.bindings,
             limits=self.limits + recorder.limits,
+            pinned=pinned,
             host=[
                 dataclasses.replace(h, at=at[h.at] if h.at < len(at) else len(steps))
                 for h in self.host

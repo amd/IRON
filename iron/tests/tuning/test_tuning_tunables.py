@@ -6,8 +6,12 @@
 import dataclasses
 import itertools
 
+import aie.utils as aie_utils
+import numpy as np
 import pytest
 from aie.utils.compile.jit.operator import Unresolvable
+from aie.utils.verify import compare
+from ml_dtypes import bfloat16
 
 from iron.common.declare import Profile
 from iron.common.declare.composition import (
@@ -23,6 +27,7 @@ from iron.common.image.step import BufferRef, SequenceStep
 from iron.operators.gemm import GEMM, Precision
 from iron.operators.gemv import GEMV
 from iron.operators.sample import Sample
+from iron.tests.support import sequences
 from iron.tests.support.declared import declared
 from iron.tests.support.tools import DEVICES
 from iron.tests.support.toys_base_operators import alone
@@ -30,6 +35,7 @@ from iron.tests.support.toys_composition import decode_attention_ops
 from iron.tests.support.toys_edges import member
 from iron.tests.support.tuning import unbuilt
 from iron.tune.autotune import Timed
+from iron.tune.fusions import Applied
 from iron.tune.packings import width_tunables
 from iron.tune.search import Substitute, candidates, check, fit, measure, search
 
@@ -142,6 +148,63 @@ def test_a_gemv_run_as_gemm_is_held_to_its_reference(device):
     assert fit(profile, calls, device).ok
     result = check(profile, Profile(), calls, device, refinement=Refinement.NO_WORSE)
     assert result.ok or "worse" in (result.why or ""), result.why
+
+
+def test_a_gemv_past_a_core_is_proposed_as_its_k_split_alone():
+    """A GEMV whose K a core cannot hold has no design of its own: its K splits are proposed as they are, beside composed; one that runs declares none."""
+    held = GEMV(M=256, K=32768)
+    recording = Recording.of_steps(
+        "past_a_core", sequences.steps((held, "A", "B", "C")), ["A", "B"], ["C"]
+    )
+    bare = {
+        edit.substitution.by
+        for edit in _substitutes_until_configurations(recording)
+        if not edit.entries
+    }
+    assert {"k_split_2", "k_split_4", "k_split_8"} <= bare
+    assert not GEMV(M=256, K=2048).equivalents()
+
+
+def _substitutes_until_configurations(recording: Recording) -> list[Substitute]:
+    """Return the ``Substitute`` edits ``candidates`` yields on ``recording`` (npu2), up to its configurations."""
+    device = DEVICES["npu2"]()
+    found = []
+    with aie_utils.set_current_device(device):
+        for edit in candidates([Timed(recording)], Profile(), device):
+            if isinstance(edit, Substitute):
+                found.append(edit)
+            elif found:
+                break
+    return found
+
+
+@pytest.mark.supported_devices("npu2")
+def test_a_gemv_past_a_core_runs_as_its_k_split_within_its_tolerance(device):
+    """A GEMV whose K (32768) a core cannot hold runs as its K split, within the GEMV's own tolerance of its reference.
+
+    Four windows copied out, their float32 partials summed in float32 and
+    rounded once, as the GEMV would round its float32 sums.
+    """
+    held = GEMV(M=256, K=32768)
+    recording = Recording.of_steps(
+        "past_a_core", sequences.steps((held, "A", "B", "C")), ["A", "B"], ["C"]
+    )
+    profile = Profile()
+    profile.add_substitution(Substitution(member(held), "k_split_4"))
+    call = Timed(recording)
+    assert fit(profile, [call], device).ok
+    rng = np.random.default_rng(0)
+    A = rng.standard_normal((256, 32768)).astype(bfloat16)
+    B = rng.standard_normal(32768).astype(bfloat16)
+    graph = Applied.of(call, profile, device).built(device)
+    try:
+        graph(A, B)
+        (C,) = recording.returned
+        got = np.array(graph.read(C))
+    finally:
+        graph.release()
+    verdict = compare(got, held.reference(A, B), held.tolerance())
+    assert verdict, verdict.detail
 
 
 def test_a_tunable_is_exact_unless_declared_otherwise():

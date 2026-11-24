@@ -521,8 +521,9 @@ def candidates(
     the graph is bit-identical and no-worse otherwise. One operator for
     another is proposed as it is. A graph of several steps run apart pays a
     configuration switch a step more than its operator (``CostModel``), so it
-    is proposed only composed: one ``Substitute`` for each region these
-    edits propose over its steps at the shape's first match, whole. Every
+    is proposed composed: one ``Substitute`` for each region these edits
+    propose over its steps at the shape's first match, whole; and as it is
+    only where the step's own operator does not resolve on the device. Every
     other edit is of the calls as the profile's substitutions record them
     (``Recording.substituted``), so a later round composes a graph's steps
     as any others.
@@ -652,11 +653,18 @@ def candidates(
         recorded = []
         for step in steps:
             # A region's widths override what a call gave, as a fusion's
-            # tunables do, so the domain is the unpinned one.
-            with set_current_device(device):
-                unpinned = step.op.replace(pinned=frozenset()).resolved(device)
-                domains = unpinned._domains(device)
-                recorded.append(vars(step.op.resolved(device)).get("num_aie_columns"))
+            # tunables do, so the domain is the unpinned one. A step its device
+            # cannot run takes no width (a substitution may run it).
+            try:
+                with set_current_device(device):
+                    unpinned = step.op.replace(pinned=frozenset()).resolved(device)
+                    domains = unpinned._domains(device)
+                    recorded.append(
+                        vars(step.op.resolved(device)).get("num_aie_columns")
+                    )
+            except ValueError:
+                domains = {}
+                recorded.append(None)
             columns.append(set(domains.get("num_aie_columns", ())))
         for lo in range(len(steps)):
             for hi in range(lo + 1, min(lo + cores, len(steps))):
@@ -861,7 +869,10 @@ def candidates(
             shapes.setdefault(first, []).append(i)
         for first, at in shapes.items():
             with set_current_device(device):
-                found = settings(steps[first].op, device)
+                try:
+                    found = settings(steps[first].op, device)
+                except ValueError:
+                    found = []  # its device cannot run it at any setting
             recorded = steps[first].op
             for setting in found:
                 entry = Entry(
@@ -915,8 +926,17 @@ def candidates(
                     if id(step.op) not in running
                 ]
                 span = made[: len(made) // len(at)]
-                if len(span) == 1:
+                # A step its device cannot run has no time a graph could lose
+                # to: its graph is proposed as it is too.
+                try:
+                    with set_current_device(device):
+                        timed.recording.steps[i].op.resolved(device)
+                    runs = True
+                except ValueError:
+                    runs = False
+                if len(span) == 1 or not runs:
                     yield Substitute(substitution, at, refined)
+                if len(span) == 1:
                     continue
                 # Run apart, a graph pays a configuration switch a step more
                 # than its operator (``CostModel``); composed as one region
@@ -950,7 +970,10 @@ def candidates(
                     piece_of.update({s: (root, match) for s in match})
                     design_of.update({s: ("region", k) for s in match})
         with set_current_device(device):
-            resolved = [step.op.resolved(device) for step in steps]
+            try:
+                resolved = [step.op.resolved(device) for step in steps]
+            except ValueError:
+                continue  # a step its device cannot run loads in no configuration
             for s, op in enumerate(resolved):
                 design_of.setdefault(s, ("array", op.array_key()))
             placed: dict[tuple, int] = {}

@@ -33,6 +33,9 @@ from iron.common.elementwise import (
     finish_reference,
 )
 from iron.common.testing import Case, Testing
+from iron.operators.cast import Cast
+from iron.operators.copy import Copy
+from iron.operators.elementwise_add import ElementwiseAdd
 from iron.operators.gemm import GEMM
 
 # Bytes [at, at + n) of B from one head tile of a coded A stream: whole
@@ -419,29 +422,72 @@ class GEMV(Finishing):
             )
         return self.replace(num_batches=batches, repeat=batches)
 
+    # The most K splits declared: the fewest windows that are whole runs of
+    # Copy's and the kernel's vectors, a few of them.
+    K_SPLITS: ClassVar[int] = 3
+
     def equivalents(self) -> dict[str, bool]:
-        # Batches of one matrix are GEMM's rows of A against it as B; a coded A
-        # or a finish step has no GEMM form.
-        if (
-            self.num_batches is None
-            or self.repeat != self.num_batches
-            or self.coded_a
-            or self.finish
-        ):
+        """GEMM where batches share one matrix; where a core cannot hold K, K split into windows whose float32 partials sum, rounded once.
+
+        A K window is copied out of A's and B's rows (``Copy`` of a view)
+        into a GEMV of its own: the one design a K past a core has. Where
+        this GEMV runs, the copies only add a pass over A and B, so no split
+        is declared. Neither is bit-identical: each sums in another order.
+        """
+        if self.coded_a or self.finish:
             return {}
-        return {"gemm": False}
+        found = {}
+        if self.num_batches is not None and self.repeat == self.num_batches:
+            found["gemm"] = False
+        try:
+            self.resolved()
+            return found
+        except ValueError:
+            pass
+        splits = [
+            s
+            for s in range(2, self.K // (2 * self._COPY_ELEMENTS) + 1)
+            if self.K % s == 0 and (self.K // s) % self._COPY_ELEMENTS == 0
+        ]
+        found |= {f"k_split_{s}": False for s in splits[: self.K_SPLITS]}
+        return found
 
     def equivalent(self, name, operands) -> None:
         if name not in self.equivalents():
             super().equivalent(name, operands)
-        GEMM.step(
-            operands["B"],
-            operands["A"].reshape(self.M, self.K),
-            operands["C"],
-            b_col_maj=True,
-            precision=Precision.HIGHEST,
-            output_dtype=self.output_dtype,
-        )
+        A, B, C = operands["A"], operands["B"], operands["C"]
+        if name == "gemm":
+            GEMM.step(
+                B,
+                A.reshape(self.M, self.K),
+                C,
+                b_col_maj=True,
+                precision=Precision.HIGHEST,
+                output_dtype=self.output_dtype,
+            )
+            return
+        splits = int(name.removeprefix("k_split_"))
+        share = self.K // splits
+        elements = C.elements
+        total = None
+        for j in range(splits):
+            window = slice(j * share, (j + 1) * share)
+            part = GEMV.step(
+                Copy.step(A[(slice(None),) * (len(A.shape) - 1) + (window,)]),
+                Copy.step(B[(slice(None),) * (len(B.shape) - 1) + (window,)]),
+                num_batches=self.num_batches,
+                repeat=self.repeat,
+                output_dtype=np.float32,
+            ).reshape(elements)
+            last = j == splits - 1 and np.dtype(C.dtype) == np.dtype(np.float32)
+            if total is None:
+                total = part
+            elif last:
+                ElementwiseAdd.step(total, part, C.reshape(elements), dtype=np.float32)
+            else:
+                total = ElementwiseAdd.step(total, part, dtype=np.float32)
+        if np.dtype(C.dtype) != np.dtype(np.float32):
+            Cast.step(total, C.reshape(elements))
 
     def fold(self, consumer, at: int):
         # Finish steps run on bf16 tiles.
