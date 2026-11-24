@@ -1635,6 +1635,26 @@ class Staging:
             pools.append(max(pool, rounds) if self.later else pool)
         return pools
 
+    def footprint(self, pools: Sequence[int]) -> tuple[int, int]:
+        """Return the bytes and the buffer descriptors of the memtile pool holding the most, each group's ``pools`` rounds deep (``pooled``).
+
+        A round's slot of each end joined in and each sent out takes a
+        descriptor: a join's ends and its output, a split's input and its
+        ends, or a ratio's, joined then split on one pool, both sides', each
+        side at most a memtile's channels.
+        """
+        return (
+            self.item
+            * max(
+                pool * sum(taken)
+                for pool, (_, taken, _, _) in zip(pools, self.groups, strict=True)
+            ),
+            max(
+                pool * (min(len(ins), self.fan_in) + min(len(outs), self.fan_out))
+                for pool, (ins, _, outs, _) in zip(pools, self.groups, strict=True)
+            ),
+        )
+
     def joined(
         self,
         ends: list,

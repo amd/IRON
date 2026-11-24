@@ -2914,35 +2914,14 @@ def fit(
                     except ValueError:
                         continue  # fit's Staging counts and the composer refuse it
                     pools = staging.pooled(edge.depth)
+                    holds, descriptors = staging.footprint(pools)
                     where = f"its memtile pools hold {max(pools)} rounds"
                     tile = "a memtile"
                     counts = [
-                        (
-                            "bytes",
-                            staging.item
-                            * max(
-                                pool * sum(slots)
-                                for pool, (_, slots, _, _) in zip(
-                                    pools, staging.groups, strict=True
-                                )
-                            ),
-                            held_in[EdgeKind.STAGED][1],
-                        ),
+                        ("bytes", holds, held_in[EdgeKind.STAGED][1]),
                         (
                             "buffer descriptors",
-                            max(
-                                pool
-                                * (
-                                    1
-                                    + max(
-                                        min(len(ins), staging.fan_in),
-                                        min(len(outs), staging.fan_out),
-                                    )
-                                )
-                                for pool, (ins, _, outs, _) in zip(
-                                    pools, staging.groups, strict=True
-                                )
-                            ),
+                            descriptors,
                             held_in[EdgeKind.STAGED][2],
                         ),
                         ("rounds", max(pools), locks),
@@ -3529,20 +3508,7 @@ def _held_past(
                         f"chosen depth {tile} pools {pool}"
                     )
             pooled = max(built)
-            held = staging.item * max(
-                pool * sum(slots)
-                for pool, (_, slots, _, _) in zip(built, staging.groups, strict=True)
-            )
-            descriptors = max(
-                pool
-                * (
-                    1
-                    + max(
-                        min(len(ins), staging.fan_in), min(len(outs), staging.fan_out)
-                    )
-                )
-                for pool, (ins, _, outs, _) in zip(built, staging.groups, strict=True)
-            )
+            held, descriptors = staging.footprint(built)
     held_as = f"{depth} objects" + (
         "" if pooled == depth else f" in {pooled} rounds of {tile}'s pool"
     )

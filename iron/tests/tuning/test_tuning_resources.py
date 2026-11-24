@@ -12,6 +12,7 @@ from iron.common.graph.record import Recording
 from iron.common.image.step import Edge, EdgeKind
 from iron.operators.elementwise_add import ElementwiseAdd
 from iron.operators.gemv import GEMV
+from iron.operators.relu import ReLU
 from iron.operators.silu import SiLU
 from iron.tests.support import sequences
 from iron.tests.support import toys_dataflow as toys
@@ -211,6 +212,34 @@ def test_more_buffer_descriptors_than_a_tile_holds_is_refused_before_any_build(d
     result = fit(profile, [Timed(recording)], device)
     assert not result.ok
     assert result.stage == "counts"
+
+
+@pytest.mark.parametrize("rounds", [8, 10])
+def test_a_ratio_restage_counts_both_sides_of_its_pool(rounds, device):
+    """Two SiLU lanes restaged into three ReLU lanes join then split on one memtile pool, a descriptor a round for each of the five ends.
+
+    Eight rounds deep take 40 descriptors and fit; ten take 50, past the
+    memtile's, and are refused before any build.
+    """
+    size = 6 * 64 * 16
+    silu = SiLU(size=size, tile_size=64, num_aie_columns=2)
+    relu = ReLU(size=size, tile_size=64, num_aie_columns=3)
+    recording = Recording.of_steps(
+        "ratio_pool", sequences.steps((silu, "x", "y"), (relu, "y", "z")), ["x"], ["z"]
+    )
+    # A round is each lane's whole call, 3072 elements, 48 of its objects.
+    region = Region(
+        (member(silu), member(relu)),
+        (Edge(0, "y", 1, "x", kind=EdgeKind.STAGED, depth=48 * rounds),),
+    )
+    profile = Profile()
+    profile.add_entry(Entry(root=region))
+    result = fit(profile, [Timed(recording)], device)
+    if rounds == 8:
+        assert result.ok, result.why
+        return
+    assert not result.ok and result.stage == "counts"
+    assert "50 buffer descriptors" in (result.why or "")
 
 
 def test_resource_limits_come_from_the_target_model_not_a_constant(device):
