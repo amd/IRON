@@ -259,13 +259,15 @@ class Sample(Operator):
             of_tok.release(1)
             of_rec.release(1)
 
-        workers, logits = [], []
+        logits = self.logits.fifos(
+            self.logits.depth,
+            obj_type=[
+                np.ndarray[(chunk,), np.dtype[self.logits.dtype]]
+                for _, chunk, _ in runs
+            ],
+        )
+        workers = []
         for c, (run, chunk, drawable) in enumerate(runs):
-            of_x = ObjectFifo(
-                np.ndarray[(chunk,), np.dtype[self.logits.dtype]],
-                depth=self.logits.depth,
-            )
-            logits.append(of_x.prod())
             state = Buffer(
                 np.ndarray[(sample.SELECT_STATE_WORDS,), np.dtype[np.int32]],
                 initial_value=np.zeros(sample.SELECT_STATE_WORDS, dtype=np.int32),
@@ -274,7 +276,7 @@ class Sample(Operator):
                 Worker(
                     select_body,
                     [
-                        of_x.cons(),
+                        logits[c],
                         draw_ends[c],
                         of_summary[c].prod(),
                         selects[run, chunk, drawable],
@@ -283,7 +285,6 @@ class Sample(Operator):
                     ],
                 )
             )
-        self.logits.bind(logits)
         workers.append(
             Worker(
                 combine_body,

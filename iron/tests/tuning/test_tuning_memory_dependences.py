@@ -546,3 +546,23 @@ def test_a_drain_no_one_walk_lands_through_a_dissolved_write_is_refused_by_the_a
     )
     with pytest.raises(NotImplementedError, match="no one walk takes"):
         Derivation(region, recording, device, {"position": 3})
+
+
+def test_chosen_phases_carry_a_dependence_through_memory_the_region_names_no_edge_for(
+    device,
+):
+    """A copy through host memory into a cache write, the cache read after it, the read held a phase before its consumer: four phases.
+
+    The read reads the cache the write wrote, through memory, no edge of the
+    region naming it, so it runs a phase after the write, and its consumer,
+    a phase later than it by its chosen gap, after that.
+    """
+    _, recording, region, _ = combination_toy(
+        device, HandOff.EQUAL, "through_memory", "ddr", "min", "same", "recorded"
+    )
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    _, (fusion,) = composed(recording, profile)
+    assert fusion.phases == (0, 1, 2, 3)
+    result = fit(profile, [Timed(recording)], device)
+    assert result.ok, result.why
