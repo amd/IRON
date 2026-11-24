@@ -2350,6 +2350,8 @@ def fit(
             }
             for s in range(len(recording.steps))
         ]
+        # The steps the composer builds regions over, entry by entry.
+        gathered: set[int] = set()
         for index, entry in enumerate(profile.entries()):
             region = entry.root
             turns: tuple[tuple[int, int], ...] = ()
@@ -2368,12 +2370,33 @@ def fit(
             else:
                 found = recording.occurrences(entry)
             if not found:
-                # Matched as recorded, its steps gathered into a region
-                # before it: it gives way, as an overlapping entry does.
-                if single.occurrences(entry):
+                # Named whole where another entry splits its steps by fission:
+                # it gives way.
+                split = {
+                    id(step.whole) for step in recording.steps if step.whole is not None
+                }
+                as_recorded = single.occurrences(entry)
+                if as_recorded and all(
+                    any(id(single.steps[s].op) in split for s in match)
+                    for match in as_recorded
+                ):
                     matched.add(index)
                 continue
             matched.add(index)
+            # A region is built at each match no entry before it took a step
+            # of: one each of whose matches another's region took gives way.
+            if isinstance(region, Region) or (
+                isinstance(region, Configuration)
+                and not all(isinstance(p, Member) for p in region.parts)
+            ):
+                free = []
+                for match in found:
+                    if not gathered & set(match):
+                        free.append(match)
+                        gathered.update(match if len(match) > 1 else ())
+                if not free:
+                    continue
+                found = tuple(free)
             inside = set(found[0])
             applied.append(region)
             xclbin = any(
@@ -2495,11 +2518,12 @@ def fit(
             # Nested regions run at once beside their siblings: placed as the
             # one region of their steps, in recorded order, as built.
             if not all(isinstance(part, Member) for part in region.parts):
+                places = recording.places(found[0])
                 try:
-                    region = region.flattened(found[0])
+                    region = region.flattened(places)
                 except ValueError as e:
                     return Fit(False, "analysis", str(e))
-                found = (tuple(sorted(found[0])), *found[1:])
+                found = (tuple(s for _, s in sorted(zip(places, found[0]))), *found[1:])
             if region.workers:
                 alone = Profile()
                 alone.add_entry(entry)
@@ -2864,6 +2888,11 @@ def fit(
                 (position[a], position[b])
                 for a, b in memory_waits(recording, found[0], region.edges)
             ] + list(turns)
+            # The placer takes its steps as they run: an order may have moved
+            # them from the recorded order the region's indices follow.
+            running = sorted(range(len(found[0])), key=found[0].__getitem__)
+            to = {k: n for n, k in enumerate(running)}
+            phases = region.step_phases()
             tried = [s for s in placements if s in BUILT_PLACERS]
             refusals: list[str] = []
             # As the composer builds it: an inflow restaged makes it staged.
@@ -2879,24 +2908,24 @@ def fit(
                 try:
                     for setting in tried:
                         refused = group_fit_verdict(
-                            derivation.ops,
+                            [derivation.ops[k] for k in running],
                             kind=placed_as,
                             # A carry across calls is filled and drained
                             # around the call, as the composer builds it.
                             edges=[
-                                (e.producer, e.output, e.consumer, e.input)
+                                (to[e.producer], e.output, to[e.consumer], e.input)
                                 for e in region.edges
                                 if e.kind in (EdgeKind.STREAM, EdgeKind.STAGED)
                                 and not e.across_calls
                             ],
                             cascades=[
-                                (e.producer, e.output, e.consumer, e.input)
+                                (to[e.producer], e.output, to[e.consumer], e.input)
                                 for e in region.edges
                                 if e.kind is EdgeKind.CASCADE and not e.across_calls
                             ],
-                            kept=kept,
+                            kept=[(to[p], output) for p, output in kept],
                             depths={
-                                (e.producer, e.output): e.depth
+                                (to[e.producer], e.output): e.depth
                                 for e in region.edges
                                 if e.depth is not None
                                 and e.kind is not EdgeKind.DDR
@@ -2904,19 +2933,25 @@ def fit(
                             },
                             waits=[
                                 *(
-                                    (e.producer, e.consumer)
+                                    (to[e.producer], to[e.consumer])
                                     for e in region.edges
                                     if e.kind is EdgeKind.DDR and not e.across_calls
                                 ),
-                                *ordered,
+                                *((to[a], to[b]) for a, b in ordered),
                             ],
                             # A step alone on a worker is a step on its own cores.
-                            workers=tuple(g for g in region.workers if len(g) > 1),
-                            phases=region.step_phases(),
+                            workers=tuple(
+                                tuple(to[s] for s in g)
+                                for g in region.workers
+                                if len(g) > 1
+                            ),
+                            phases=(
+                                None if phases is None else [phases[k] for k in running]
+                            ),
                             placer=BUILT_PLACERS[setting],
-                            slices=derivation.slices,
+                            slices=[(to[c], i, at) for c, i, at in derivation.slices],
                             inflows=[
-                                (first, into, i.consumer, i.input, i.depth)
+                                (to[first], into, to[i.consumer], i.input, i.depth)
                                 for first, into, i in region.shared_reads(ordered)
                             ],
                         )

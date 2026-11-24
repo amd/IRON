@@ -345,6 +345,67 @@ def test_a_nested_region_at_its_chosen_phases_is_bit_identical(device):
     assert result.ok, result.why
 
 
+def _reordered_windows(recording) -> Region:
+    """Return the two windows of ``independent_regions_recording`` as one region of their four steps, the first's SiLU a phase after the rest."""
+    gemv0, silu0, gemv1, silu1 = (member(step.op) for step in recording.steps)
+    return Region(
+        (gemv0, silu0, gemv1, silu1), (Edge(0, "C", 1, "x"), Edge(2, "C", 3, "x"))
+    ).held(0, Hold.LATER_PHASE)
+
+
+def test_a_region_its_phases_reorder_is_composed_and_fitted(device):
+    """The two windows as one region, the first's SiLU a phase later: run after the second window, and still matched there.
+
+    The composer builds it as one fusion over its four steps, in phase
+    order; fit analyses it, refusing its held edge below its least depth.
+    """
+    recording = toys.independent_regions_recording("reordered_by_phases")
+    region = _reordered_windows(recording)
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    ordered = recording.ordered(profile)
+    assert [s.op for s in ordered.steps] == [
+        recording.steps[s].op for s in (0, 2, 3, 1)
+    ]
+    assert ordered.occurrences(Entry(region)) == ((0, 3, 1, 2),)
+    _, fused = composed(ordered, profile)
+    assert [(f.steps, f.phases) for f in fused] == [((0, 1, 2, 3), (0, 0, 0, 1))]
+    assert fit(profile, [Timed(recording)], device).ok
+    below = Profile()
+    below.add_entry(Entry(region.deepened(0, 0)))
+    verdict = fit(below, [Timed(recording)], device)
+    assert not verdict.ok and verdict.stage == "analysis"
+    assert "below its least depth" in (verdict.why or "")
+
+
+def test_a_region_over_steps_another_gathered_gives_way(device):
+    """The second window, refused alone below its least depth, after the region of both windows: it gives way, and only that region is built."""
+    recording = toys.independent_regions_recording("gives_way")
+    region = _reordered_windows(recording)
+    gemv1, silu1 = (member(step.op) for step in recording.steps[2:])
+    window = Region((gemv1, silu1), (Edge(0, "C", 1, "x"),)).deepened(0, 0)
+    alone = Profile()
+    alone.add_entry(Entry(window))
+    verdict = fit(alone, [Timed(recording)], device)
+    assert not verdict.ok and "below its least depth" in (verdict.why or "")
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    profile.add_entry(Entry(window))
+    assert fit(profile, [Timed(recording)], device).ok
+    _, fused = composed(recording.ordered(profile), profile)
+    assert [f.steps for f in fused] == [(0, 1, 2, 3)]
+
+
+@pytest.mark.supported_devices("npu1", "npu2")
+def test_a_region_its_phases_reorder_is_bit_identical(device):
+    """The two windows as one region, the first's SiLU a phase later, run in phase order: bit-identical to the steps apart."""
+    recording = toys.independent_regions_recording("reordered_by_phases_check")
+    profile = Profile()
+    profile.add_entry(Entry(_reordered_windows(recording)))
+    result = check(profile, Profile(), [Timed(recording)], device, Refinement.EXACT)
+    assert result.ok, result.why
+
+
 def test_a_nested_region_s_runtime_plan_round_trips_and_is_proposed(tmp_path, device):
     """The region nesting both windows, its transfers awaited per channel, round-trips; ``candidates`` proposes the plan of the region nesting them."""
     recording = toys.independent_regions_recording("nested_plan")
