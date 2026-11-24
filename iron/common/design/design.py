@@ -455,6 +455,7 @@ def configuration(
     fuse: bool = False,
     phases: Sequence[Sequence[str]] = (),
     burst: int | None = None,
+    transfer_bytes: int | None = None,
     device: Device | None = None,
 ) -> DeviceConfiguration:
     """Build ``arrays`` as one device configuration ``name``.
@@ -470,7 +471,8 @@ def configuration(
     ``arrays`` outside ``steps`` takes its own sequence beside them, named for its key,
     identity-shared with another such key the same way as when no ``steps`` are given.
     ``burst`` is the shim DMA burst length, in bytes, the steps' host
-    transfers take, fused or merged; None leaves each operator's own.
+    transfers take, fused or merged, and ``transfer_bytes`` the bytes each of
+    their shim tasks moves; None leaves each operator's own.
 
     Raises:
         ValueError: The arrays are built for different devices, traced with
@@ -521,6 +523,7 @@ def configuration(
             MergedRuntime.fuse,
             await_fills=bool(phases),
             burst_length=0 if burst is None else burst,
+            transfer_bytes=0 if transfer_bytes is None else transfer_bytes,
         )
         if fuse
         else MergedRuntime.merge
@@ -528,10 +531,13 @@ def configuration(
     runtimes: list[OperatorRuntime | MergedRuntime] = []
     for p, phase in enumerate(phases or ((steps,) if steps else ())):
         members = [owners[of[k]].runtime(arrays[k], None) for k in phase]
-        if burst is not None and not fuse:
+        if not fuse:
             # A merge runs its members' own sequences back to back.
             for runtime in members:
-                runtime.burst_length = burst
+                if burst is not None:
+                    runtime.burst_length = burst
+                if transfer_bytes is not None:
+                    runtime.transfer_bytes = transfer_bytes
         runtimes.append(merge(members, "sequence" if p == 0 else f"sequence_{p}"))
     runtimes += [
         owners[of[key]].runtime(

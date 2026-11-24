@@ -108,6 +108,9 @@ class Operator(jit.Operator, library=True):
         burst_length: The shim DMA burst length, in bytes, its sequence's
             host transfers take; 0 for mlir-aie's own (the longest). Part of
             its design, not its array.
+        transfer_bytes: The bytes each shim DMA task of its sequence's host
+            transfers moves, a transfer cut into that many tasks; 0 for one
+            task a transfer. Part of its design, not its array.
     """
 
     _external: ClassVar[Any] = None
@@ -132,6 +135,7 @@ class Operator(jit.Operator, library=True):
     pinned: frozenset[str] = frozenset()
     given: frozenset[str] = frozenset()
     burst_length: int = 0
+    transfer_bytes: int = 0
     _image: OperatorImage | None = None
 
     def __init_subclass__(cls, image=None, **kwargs) -> None:
@@ -501,7 +505,7 @@ class Operator(jit.Operator, library=True):
         """Identity for sharing a build: equal keys generate byte-identical MLIR.
 
         A graph's bound per-call values add their names, and a chosen burst
-        length its number.
+        length or transfer size its number.
         """
         cls, own = super().design_key()
         if self.bound_values:
@@ -511,6 +515,8 @@ class Operator(jit.Operator, library=True):
             own += (("values", tuple(sorted(names.items()))),)
         if self.burst_length:
             own += (("burst_length", self.burst_length),)
+        if self.transfer_bytes:
+            own += (("transfer_bytes", self.transfer_bytes),)
         return cls, own
 
     def resolved(self, dev: Device | None = None) -> Self:
@@ -546,19 +552,20 @@ class Operator(jit.Operator, library=True):
         """Return a copy with ``changes``, checked against the device once complete.
 
         ``changes`` may name any parameter, the ``bound_values``, the
-        ``pinned`` tunables or the ``burst_length``.
+        ``pinned`` tunables, the ``burst_length`` or the ``transfer_bytes``.
         """
         bound_values = changes.pop("bound_values", self.bound_values)
         pinned = changes.pop("pinned", self.pinned)
         burst_length = changes.pop("burst_length", self.burst_length)
+        transfer_bytes = changes.pop("transfer_bytes", self.transfer_bytes)
         new = super().replace(**changes)
         reset = {n for n, v in changes.items() if v is None}
-        new.bound_values, new.pinned, new.given, new.burst_length = (
+        new.bound_values, new.pinned, new.given = (
             bound_values,
             pinned,
             self.given - reset,
-            burst_length,
         )
+        new.burst_length, new.transfer_bytes = burst_length, transfer_bytes
         new._check_complete()
         return new
 

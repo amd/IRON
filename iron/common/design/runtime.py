@@ -6,11 +6,12 @@
 from __future__ import annotations
 
 import functools
+import itertools
 from collections.abc import Callable, Iterable, Sequence
 from math import prod
 from typing import Any, cast
 
-from aie.dialects.aie import shim_dma_allocation
+from aie.dialects.aie import get_target_model, shim_dma_allocation
 from aie.dialects.aiex import shim_dims
 from aie.extras.dialects import arith
 from aie.helpers.taplib import TensorAccessPattern
@@ -34,13 +35,70 @@ from ..declare import Built, Operator, Value
 from ..declare.operand import Operand, active_runtime, concrete
 
 
+def chunked(
+    tap: TensorAccessPattern, buffer: Operand, operand: Operand, transfer_bytes: int
+) -> list[TensorAccessPattern]:
+    """Return ``tap`` over ``buffer`` cut into walks of ``transfer_bytes`` each, in its order: one walk where it moves no more.
+
+    A cut runs along one dimension, the walks over the dimensions above it
+    in turn, so each is one descriptor's pattern; each holds whole objects
+    of ``operand``'s stream.
+
+    Raises:
+        NotImplementedError: No dimension cuts it into walks of that many
+            bytes, or a walk would cut an object.
+    """
+    item = buffer.nbytes // buffer.elements
+    sizes = [n for n in tap.sizes if isinstance(n, int)]
+    strides = [n for n in tap.strides if isinstance(n, int)]
+    offset = tap.offset
+    if (
+        transfer_bytes % item
+        or len(sizes) != len(tap.sizes)
+        or len(strides) != len(tap.strides)
+        or not isinstance(offset, int)
+    ):
+        raise NotImplementedError(
+            f"{buffer.name}: {tap} in tasks of {transfer_bytes} bytes is not built yet"
+        )
+    each = transfer_bytes // item
+    if each >= prod(sizes):
+        return [tap]
+    objects = prod(operand.obj_shape)
+    for at in reversed(range(len(sizes))):
+        inner = prod(sizes[at + 1 :])
+        if each % inner or sizes[at] % (each // inner) or each % objects:
+            continue
+        step = each // inner
+        cuts = []
+        for outer in itertools.product(*(range(n) for n in sizes[:at])):
+            start = offset + sum(i * s for i, s in zip(outer, strides))
+            for k in range(sizes[at] // step):
+                cuts.append(
+                    TensorAccessPattern(
+                        tap.tensor_dims,
+                        start + k * step * strides[at],
+                        [step, *sizes[at + 1 :]],
+                        [strides[at], *strides[at + 1 :]],
+                    )
+                )
+        return cuts
+    raise NotImplementedError(
+        f"{buffer.name}: {tap} in tasks of {transfer_bytes} bytes, whole objects of "
+        f"{objects} elements each, is not built yet: no dimension cuts it so"
+    )
+
+
 class OperatorRuntime(Runtime):
     """The ``rt`` an operator's ``sequence(rt)`` receives.
 
     aie.iron's ``Runtime`` running the preamble, then that sequence or the
     one its declaration derives. A managed transfer on a pinned lane keeps
     at most the operand's ``depth`` in flight, all awaited at the
-    sequence's end.
+    sequence's end. A transfer cut into tasks of ``transfer_bytes`` puts on
+    its channel at most the task queue's depth (``chunked``); the rest of
+    one such transfer is issued once every other transfer of the sequence
+    is (``issue_held``), each task after its channel's oldest completes.
 
     Args:
         op: The resolved operator, its array built and its operands' lanes
@@ -68,6 +126,14 @@ class OperatorRuntime(Runtime):
         # The shim burst length its transfers take, in bytes (0: the longest):
         # its operator's, or a fused region's while it runs.
         self.burst_length = op.burst_length
+        # The bytes each shim task of its transfers moves (0: one task a
+        # transfer), likewise.
+        self.transfer_bytes = op.transfer_bytes
+        # Transfers' tasks past their channels' queues, issued last: the
+        # channel's symbol, the operand's name, then how to issue the rest.
+        self.held: list[tuple[str, str, Callable[..., Task], Any, list, dict]] = []
+        # The tasks put on each lane's channel and not yet awaited here.
+        self.on_channel: dict[str, int] = {}
         # Raises if any stream of a built array is unbound. A stream kept
         # on-chip has no host end.
         lanes = [
@@ -133,6 +199,7 @@ class OperatorRuntime(Runtime):
         """Hold ``body``'s arguments: the host tensors and per-call scalars."""
         buffers = self.host_buffers
         self._tensors = {b.name: a for b, a in zip(buffers, args)}
+        self.on_channel, self.held = {}, []
         for value, arg in zip(self.op.values, args[len(buffers) + 1 :]):
             if not value.in_scratchpad:
                 value.ssa = arg
@@ -144,7 +211,7 @@ class OperatorRuntime(Runtime):
                 task.await_()
         for task in self._deferred:
             task.await_()
-        self._deferred = []
+        self._queues, self._deferred = {}, []
 
     def await_tasks(self, tasks: Iterable[Task | None]) -> None:
         """Await a sequence's own ``tasks`` (a None emitted nothing), in a fused sequence once every operator in it has issued."""
@@ -187,10 +254,49 @@ class OperatorRuntime(Runtime):
     def run(self) -> None:
         if self.op.has_sequence_override():
             self.op.sequence(self)
+            if self.group is None:
+                self.issue_held([self])
             return
         tg = self.task_group()
         self.issue(tg)
+        if self.group is None:
+            self.issue_held([self])
         self.finish(tg)
+
+    @staticmethod
+    def issue_held(runtimes: Sequence[OperatorRuntime]) -> None:
+        """Issue the rest of the transfers of ``runtimes`` past their channels' queues, one operand's lanes in turn.
+
+        Each task once its channel's oldest completes.
+
+        Every other transfer of theirs is issued by then, and each lane as far
+        through its own as the others, so what a task waits on is in flight.
+
+        Raises:
+            NotImplementedError: Two operands' transfers are past their
+                channels' queues: awaiting one's task could wait on data the
+                other has not issued.
+        """
+        held = [(runtime, h) for runtime in runtimes for h in runtime.held]
+        names = sorted({name for _, (_, name, *_) in held})
+        if len(names) > 1:
+            raise NotImplementedError(
+                f"cutting {names[0]} and {names[1]} each into more tasks than a "
+                f"channel's queue holds is not built: awaiting one's task before "
+                f"the other's are issued can wait on data not yet issued"
+            )
+        for k in range(
+            max((len(rest) for _, (_, _, _, _, rest, _) in held), default=0)
+        ):
+            for runtime, (symbol, _, fn, data, rest, common) in held:
+                if k >= len(rest):
+                    continue
+                queue = runtime._queues[symbol]
+                # A slot frees as its channel's oldest task of ours completes.
+                queue.pop(0).await_()
+                queue.append(fn(data, tap=rest[k], **common))
+        for runtime in runtimes:
+            runtime.held = []
 
     def issue(self, tg: TaskGroup) -> None:
         """Fill every host input and drain every host output in ``tg``.
@@ -317,6 +423,56 @@ class OperatorRuntime(Runtime):
             common = dict(wait=wait, managed=False)
         if self.burst_length:
             common["burst_length"] = self.burst_length
+        chunks = (
+            chunked(tap, buffer, operand, self.transfer_bytes)
+            if self.transfer_bytes
+            and not pinned
+            and offset_parameter is None
+            and length_parameter is None
+            and repeat_parameter is None
+            else [tap]
+        )
+        on_channel = self.on_channel.get(symbol, 0)
+        if len(chunks) > 1:
+            # Each task this runtime's, awaited at the sequence's end
+            # (``await_queues``): none is the caller's to await.
+            device = self.op.array_device()
+            assert device is not None, "a built operator's device is bound"
+            depth = get_target_model(device.resolve()).get_dma_task_queue_depth()
+            queue = self._queues.setdefault(symbol, [])
+            free = depth - on_channel
+            if free < 1:
+                raise NotImplementedError(
+                    f"{type(self.op).__name__}.{buffer.name}: its channel holds "
+                    f"{on_channel} tasks, its queue's depth, before a transfer cut "
+                    f"into tasks; issuing that is not built yet"
+                )
+            tasks = dict(common, wait=True, managed=False)
+            tasks.pop("group", None)
+            issued = [fn(data, tap=t, **tasks) for t in chunks[:free]]
+            queue += issued
+            self.on_channel[symbol] = on_channel + len(issued)
+            if len(chunks) > free:
+                if self.group is None and self.op.has_sequence_override():
+                    # Its own sequence may await inline, before the rest issues.
+                    raise NotImplementedError(
+                        f"{type(self.op).__name__}.{buffer.name}: cutting a "
+                        f"transfer of an operator's own sequence, run alone, into "
+                        f"more tasks than a channel's queue ({depth}) holds is not "
+                        f"built yet"
+                    )
+                self.held.append(
+                    (
+                        symbol,
+                        f"{type(self.op).__name__}.{operand.name}",
+                        fn,
+                        data,
+                        chunks[free:],
+                        tasks,
+                    )
+                )
+            return None
+        self.on_channel[symbol] = on_channel + 1
         # A per-call size lands in one descriptor's length, a repeat count in
         # its push; an offset patches every split piece.
         per_call = length_parameter is not None or repeat_parameter is not None
@@ -490,6 +646,7 @@ class MergedRuntime(Runtime):
         name=None,
         await_fills: bool = False,
         burst_length: int = 0,
+        transfer_bytes: int = 0,
     ) -> MergedRuntime:
         """Operator runtimes whose streams meet on-chip, as one sequence.
 
@@ -498,8 +655,11 @@ class MergedRuntime(Runtime):
         later operator drains. With ``await_fills`` (a phase of a phased fusion) the
         group awaits the fills as well as the drains, so the next phase's sequence,
         which may take the same shim channels and descriptors, runs once they are done.
-        Every transfer takes ``burst_length`` bytes a burst; 0 leaves each
-        operator's own (``Operator.burst_length``).
+        Every transfer takes ``burst_length`` bytes a burst and is cut into
+        tasks of ``transfer_bytes``; 0 leaves each operator's own
+        (``Operator.burst_length``, ``Operator.transfer_bytes``). The one
+        transfer whose tasks pass its channel's queue finishes issuing once
+        every member has issued (``OperatorRuntime.issue_held``).
         An unmanaged fill (a sequence an operator writes itself, GEMV's) is never freed,
         so its descriptors are never reused; its channel's next tasks queue behind it,
         and ``compose.phases`` keeps every member a phase feeds able to finish without
@@ -521,13 +681,16 @@ class MergedRuntime(Runtime):
                 runtime.group = tg
                 runtime.await_fills = await_fills
                 runtime.burst_length = burst_length or runtime.op.burst_length
+                runtime.transfer_bytes = transfer_bytes or runtime.op.transfer_bytes
                 try:
                     runtime.run()
                 finally:
                     runtime.group = None
                     runtime.await_fills = False
                     runtime.burst_length = runtime.op.burst_length
+                    runtime.transfer_bytes = runtime.op.transfer_bytes
                     active_runtime.reset(token)
+            OperatorRuntime.issue_held([runtime for runtime, _ in calls])
             tg.finish()
             for runtime, _ in calls:
                 runtime.await_queues()

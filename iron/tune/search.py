@@ -393,7 +393,6 @@ NO_WORSE_QUANTILE = 0.999
 # What candidates does not propose yet, named where it stops.
 _NOT_GENERATED = (
     "inflows",
-    "a runtime plan's transfer sizes",
     "a configuration's residency and switch",
     "state layouts",
     "nested regions",
@@ -1139,6 +1138,32 @@ def candidates(
     )
 
 
+def _host_lanes(
+    region: Region, match: Sequence[int], recording: Recording, device: Device
+) -> list[tuple[str, int, int]]:
+    """Return each host transfer lane of ``region``'s steps at ``match``: its operand, its bytes a call and its objects' bytes.
+
+    An operand an edge or an inflow feeds, or an output an edge carries,
+    moves on chip, not to or from the host.
+    """
+    wired, fed_by = region.wiring()
+    fed = {(c, e.input) for e, _, c in wired} | {(c, i.input) for i, c in fed_by}
+    sent = {(p, e.output) for e, p, _ in wired}
+    lanes = []
+    with set_current_device(device):
+        for k, (s, given) in enumerate(zip(match, region.step_tunables())):
+            op = recording.steps[s].op
+            op = (op._with_tunables(**given) if given else op).resolved(device)
+            for operand in op.buffers:
+                if not operand.streamed or {(k, operand.name)} & (fed | sent):
+                    continue
+                each = operand.nbytes // operand.lanes
+                obj = operand.nbytes * math.prod(operand.obj_shape) // operand.elements
+                name = f"{type(op).__name__}.{operand.name}"
+                lanes += [(name, each, obj)] * operand.lanes
+    return lanes
+
+
 def _chosen(calls: Sequence[Timed], profile: Profile, device: Device) -> Iterator[Edit]:
     """Yield the edits of what ``profile`` holds beyond its regions' edges and plans, and of its choices beside its entries, as ``candidates`` orders them last.
 
@@ -1154,9 +1179,12 @@ def _chosen(calls: Sequence[Timed], profile: Profile, device: Device) -> Iterato
     holds, the others as they are, each stream edge of it staged where the
     lanes no longer meet as they are (``AddEntry`` in its place), but where
     the dataflow analysis prices both at a call, one it says runs no faster
-    there (a tie too: timed alone, it never gains). Its runtime
-    plan's each burst length the target model lists (its longest too, which
-    names what None leaves to mlir-aie) (``PlanRegion``).
+    there (a tie too: timed alone, it never gains). Its runtime plan's each
+    transfer size, a power of two from its largest object to below its
+    largest host lane, where the lanes of at most one operand fill a
+    channel's queue (none in one step's own sequence), and each burst length
+    the target model lists (its longest too, which names what None leaves to
+    mlir-aie) (``PlanRegion``).
 
     Beside the entries, each per-call value bound each other way it builds
     (``BindValue``): at run time; per range where the profile's variants
@@ -1165,6 +1193,7 @@ def _chosen(calls: Sequence[Timed], profile: Profile, device: Device) -> Iterato
     whose design a value changes, each at that value's capacity).
     """
     model = get_target_model(device.resolve())
+    queue = model.get_dma_task_queue_depth()
     part = attached_part()
     # Read once a region is priced: it asks the NPU for its power mode.
     ceiling: Ceiling | None = None
@@ -1375,6 +1404,27 @@ def _chosen(calls: Sequence[Timed], profile: Profile, device: Device) -> Iterato
                             offered.append(("width", revised))
                             yield AddEntry(revised, touches, replaces=entry)
             plan = root.runtime or RuntimePlan()
+            # Transfer sizes from its largest object to below its largest lane,
+            # where the lanes of at most one operand fill a channel's queue
+            # (none in an operator's own sequence alone), which builds.
+            lanes = _host_lanes(root, match, recording, device)
+            own = len(match) == 1 and steps[match[0]].op.has_sequence_override()
+            largest = max((b for _, b, _ in lanes), default=0)
+            for value in (
+                1 << j
+                for j in range(largest.bit_length())
+                if max((o for _, _, o in lanes), default=0) <= 1 << j < largest
+            ):
+                # A lane its queue's depth of tasks may share with another task.
+                over = len({n for n, b, _ in lanes if -(-b // value) >= queue})
+                if (
+                    over > (0 if own else 1)
+                    or value == plan.transfer_bytes
+                    or (entry, "transfer_bytes", value) in offered
+                ):
+                    continue
+                offered.append((entry, "transfer_bytes", value))
+                yield PlanRegion(entry, "transfer_bytes", value, touches)
             for value in model.get_shim_burst_lengths():
                 if value == plan.burst or (entry, "burst", value) in offered:
                     continue
@@ -1539,6 +1589,12 @@ def fit(
     version), at its range's values alone; a design not legal there
     (``NotLegalAtCapacity``) is refused by the counts, or as its own fit
     refuses it.
+
+    A region's transfer size (``RuntimePlan.transfer_bytes``) waits where it
+    cuts a host lane's objects, or where its tasks fill the channel queues
+    of two operands' lanes (or of one, in one operator's own sequence alone,
+    which may await before the rest issues): a lane that fills its queue
+    issues its rest last (``OperatorRuntime.issue_held``).
 
     An entry scoped to some runs of its shape that sets a shape's tunables
     (one step's region) is refused by the analysis: a shape's tunables apply
@@ -2178,6 +2234,46 @@ def fit(
                 except NotImplementedError as e:
                     waiting.append(str(e))
                     continue
+            plan = region.runtime if isinstance(region, Region) else None
+            if plan is not None and plan.transfer_bytes:
+                lanes = _host_lanes(region, found[0], recording, device)
+                cut = [
+                    name
+                    for name, b, o in lanes
+                    if b > plan.transfer_bytes and plan.transfer_bytes % o
+                ]
+                if cut:
+                    waiting.append(
+                        f"cutting {cut[0]}'s transfer into tasks of "
+                        f"{plan.transfer_bytes} bytes, which cut its objects, is "
+                        f"not built yet"
+                    )
+                # A lane its queue's depth of tasks may share with another task.
+                over = list(
+                    {
+                        name: -(-b // plan.transfer_bytes)
+                        for name, b, _ in lanes
+                        if -(-b // plan.transfer_bytes) >= queue
+                    }.items()
+                )
+                own = (
+                    len(found[0]) == 1
+                    and recording.steps[found[0][0]].op.has_sequence_override()
+                )
+                if len(over) > (0 if own else 1):
+                    waiting.append(
+                        f"cutting transfers into tasks of {plan.transfer_bytes} "
+                        f"bytes that put {over[0][1]} tasks on {over[0][0]}'s "
+                        f"channel"
+                        + (
+                            f" and {over[1][1]} on {over[1][0]}'s"
+                            if len(over) > 1
+                            else ", in its operator's own sequence,"
+                        )
+                        + f", past a channel's queue of {queue}, is not built "
+                        f"yet: awaiting one's task before the other's are issued "
+                        f"can wait on data not yet issued"
+                    )
             if entry.scope.occurrences is not None:
                 steps_of = region.steps()
                 given = region.step_tunables()[0] if len(steps_of) == 1 else {}

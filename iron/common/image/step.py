@@ -148,6 +148,8 @@ class Fusion:
     producer makes, from the producer's element ``at`` on (``Slicing``).
     ``burst`` is the shim DMA burst length, in bytes, every host transfer of
     its members takes; None leaves it to mlir-aie (the longest).
+    ``transfer_bytes`` cuts each host transfer of its members into shim DMA
+    tasks of that many bytes; None leaves each one task.
     """
 
     kind: FusionKind
@@ -162,6 +164,7 @@ class Fusion:
     drains: int | None = None
     slices: tuple[tuple[int, str, int], ...] = ()
     burst: int | None = None
+    transfer_bytes: int | None = None
 
     def __post_init__(self) -> None:
         if len(self.steps) < 2:
@@ -302,6 +305,8 @@ class Fusion:
             wiring += "%" + ",".join(map(str, self.phases))
         if self.burst is not None:
             wiring += f"^{self.burst}"
+        if self.transfer_bytes is not None:
+            wiring += f"/{self.transfer_bytes}"
         kind = f"{self.kind.value}/phased" if self.phased else self.kind.value
         digest = hashlib.sha256(
             f"{kind}[{'|'.join(designs)}]({wiring})".encode()

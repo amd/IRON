@@ -621,6 +621,7 @@ def fused_configuration(
         fuse=fusion.kind is not FusionKind.MERGE,
         phases=[grouped[p] for p in sorted(grouped)],
         burst=fusion.burst,
+        transfer_bytes=fusion.transfer_bytes,
         device=device,
     )
     return configured, [arrays[j] for j in fusion.steps]

@@ -29,7 +29,7 @@ from aie.utils import bfp
 from ml_dtypes import bfloat16
 from numpy.typing import DTypeLike
 
-from ..declare.composition import Configuration, Region
+from ..declare.composition import Configuration, Region, RuntimePlan
 from ..declare.operator import device_fit, graph_recorder
 from ..declare.profile import Profile, Version
 from ..declare.value import ExtentWord
@@ -818,8 +818,8 @@ def apply_profile(
     a tunable entry's, its fusions and their steps' tunables, and its
     packings and configurations (``configured``). A fusion entry's fusion
     overlapping a composed region gives way to it. A region of one step whose
-    runtime plan chooses a burst length gives it to its step's operator
-    (``Operator.burst_length``). An entry scoped to a device part applies only
+    runtime plan chooses a burst length or a transfer size gives them to its
+    step's operator (``Operator.burst_length``, ``Operator.transfer_bytes``). An entry scoped to a device part applies only
     on that part (``attached_part``); where no runtime reads the part, none
     applies, and the log says which.
     """
@@ -832,7 +832,7 @@ def apply_profile(
                 "entries scoped to parts %s do not apply",
                 recording.name,
                 len(scoped),
-                sorted({e.scope.device_part for e in scoped}),
+                sorted({str(e.scope.device_part) for e in scoped}),
             )
     profile = profile.for_part(part)
     folds = chosen_folds(recording, profile)
@@ -862,24 +862,31 @@ def apply_profile(
         },
         dev,
     )
-    # A region of one step whose runtime plan chooses a burst length: its
-    # operator's sequence takes it, the first entry naming the step winning.
-    bursts: dict[int, int] = {}
+    # A region of one step whose runtime plan chooses a burst length or a
+    # transfer size: its operator's sequence takes them, the first entry
+    # naming the step winning.
+    access: dict[int, dict[str, int]] = {}
     for entry in profile.entries():
         root = entry.root
-        if (
-            isinstance(root, Region)
-            and len(root.steps()) == 1
-            and root.runtime is not None
-            and root.runtime.burst is not None
-        ):
-            for (s,) in recording.occurrences(entry):
-                bursts.setdefault(s, root.runtime.burst)
-    if bursts:
+        if not isinstance(root, Region) or len(root.steps()) != 1:
+            continue
+        plan = root.runtime or RuntimePlan()
+        chosen = {
+            name: value
+            for name, value in (
+                ("burst_length", plan.burst),
+                ("transfer_bytes", plan.transfer_bytes),
+            )
+            if value is not None
+        }
+        for (s,) in recording.occurrences(entry) if chosen else ():
+            for name, value in chosen.items():
+                access.setdefault(s, {}).setdefault(name, value)
+    if access:
         steps = list(recording.steps)
         rebuilt: dict[int, list] = {}
-        for s, burst in bursts.items():
-            op = steps[s].op.replace(burst_length=burst).resolved(dev)
+        for s, given in access.items():
+            op = steps[s].op.replace(**given).resolved(dev)
             rebuilt.setdefault(id(recording.steps[s].op), []).append(op)
             steps[s] = dataclasses.replace(steps[s], op=op)
         recording = dataclasses.replace(recording, steps=steps)

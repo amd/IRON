@@ -9,6 +9,7 @@ import dataclasses
 
 import pytest
 from aie.dialects.aie import get_target_model
+from aie.helpers.taplib import TensorAccessPattern
 
 from iron.common.declare.composition import (
     Edge as CompositionEdge,
@@ -22,10 +23,18 @@ from iron.common.declare.composition import (
     Schedule,
 )
 from iron.common.declare.profile import Profile
+from iron.common.design.runtime import chunked
 from iron.common.graph.compiled import apply_profile
 from iron.common.image.step import EdgeKind
+from iron.operators.elementwise_add import ElementwiseAdd
+from iron.operators.gemv import GEMV
 from iron.tests.support import toys_schedule
-from iron.tests.support.fusable import gemv_silu_mul, gemv_silu_mul_recording
+from iron.tests.support.fusable import (
+    gemv_silu_mul,
+    gemv_silu_mul_recording,
+    silu_mul,
+    silu_mul_recording,
+)
 from iron.tests.support.toys_edges import member
 from iron.tests.support.tuning import planned_by_candidates, unbuilt
 from iron.tune.autotune import Timed
@@ -143,7 +152,6 @@ def test_chained_axis_round_trips_and_is_proposed(tmp_path, device):
         ]
 
 
-@unbuilt
 def test_burst_and_transfer_bytes_round_trip_and_are_proposed(tmp_path, device):
     """``RuntimePlan.burst`` and ``transfer_bytes`` (DDR access shape) round-trip and are candidates, each burst one the device's shim DMA has."""
     lengths = get_target_model(device.resolve()).get_shim_burst_lengths()
@@ -249,6 +257,105 @@ def test_a_burst_on_one_step_is_its_operators_own(device):
     assert [s.op.burst_length for s in built.steps[1:]] == [0, 0]
     plain, _, _ = apply_profile(recording, Profile(), device)
     assert built.steps[0].op.design_key() != plain.steps[0].op.design_key()
+
+
+def _one_column_window(transfer_bytes=None):
+    """Return GEMV, SiLU and the multiply on one column each, GEMV's A one lane of 128 KiB, and its recording."""
+    gemv = GEMV(
+        M=256, K=256, tile_size_input=4, tile_size_output=256, num_aie_columns=1
+    )
+    silu, mul = silu_mul(256, 256, num_aie_columns=1)
+    region = Region(
+        parts=(member(gemv), member(silu), member(mul)),
+        edges=(
+            CompositionEdge(0, "C", 1, "x", kind=EdgeKind.STREAM),
+            CompositionEdge(1, "y", 2, "a", kind=EdgeKind.STREAM),
+        ),
+        runtime=(
+            None
+            if transfer_bytes is None
+            else RuntimePlan(transfer_bytes=transfer_bytes)
+        ),
+    )
+    recording = gemv_silu_mul_recording("one_column_window", gemv, silu, mul)
+    return region, recording
+
+
+@pytest.mark.supported_devices("npu1", "npu2")
+def test_transfer_sizes_are_bit_identical_with_no_hang(device):
+    """The window's host transfers in tasks of 4, 8 and 16 KiB (``RuntimePlan.transfer_bytes``): bit-identical to one task a transfer, no hang.
+
+    GEMV's A moves 32 KiB on each of four lanes, beside the vector riding
+    its first: at 4 and 8 KiB each lane's tasks pass its channel's queue, the
+    lanes' rest issued in turn once every other transfer is.
+    """
+    base_region, recording = _window_region()
+    base = Profile()
+    base.add_entry(Entry(root=base_region))
+    for transfer_bytes in (4096, 8192, 16384):
+        profile = Profile()
+        profile.add_entry(
+            Entry(
+                root=dataclasses.replace(
+                    base_region, runtime=RuntimePlan(transfer_bytes=transfer_bytes)
+                )
+            )
+        )
+        result = check(profile, base, [Timed(recording)], device, Refinement.EXACT)
+        assert result.ok, f"{transfer_bytes} bytes: {result.why}"
+
+
+@pytest.mark.supported_devices("npu1", "npu2")
+def test_one_lane_past_its_channels_queue_issues_last_with_no_hang(device):
+    """GEMV's one lane of A in 16 tasks of 8 KiB, past a channel's queue, issues its rest last: bit-identical, no hang.
+
+    Its tasks past the queue are issued once the multiply's are, each after
+    its channel's oldest completes. Issued in order, A's fifth task would wait on a queue slot that frees only
+    as GEMV, SiLU and the multiply consume, which the multiply cannot without
+    its ``up``, behind A in the sequence.
+    """
+    region, recording = _one_column_window(8192)
+    assert get_target_model(device.resolve()).get_dma_task_queue_depth() < 16
+    plain, _ = _one_column_window()
+    base = Profile()
+    base.add_entry(Entry(root=plain))
+    profile = Profile()
+    profile.add_entry(Entry(root=region))
+    assert fit(profile, [Timed(recording)], device).ok
+    result = check(profile, base, [Timed(recording)], device, Refinement.EXACT)
+    assert result.ok, result.why
+
+
+def test_two_operands_past_their_channels_queues_wait(device):
+    """SiLU's ``x`` and the multiply's ``up``, 64 KiB each in tasks of 4 KiB, both past a channel's queue, wait.
+
+    Awaiting one's task before the other's are issued could wait on data not
+    yet issued: the multiply consumes SiLU's output only beside ``up``.
+    """
+    silu, mul = silu_mul(32768, 1024, num_aie_columns=1)
+    recording = silu_mul_recording("two_operands_cut", silu, mul)
+    region = Region(
+        parts=(member(silu), member(mul)),
+        edges=(CompositionEdge(0, "y", 1, "a", kind=EdgeKind.STREAM),),
+        runtime=RuntimePlan(transfer_bytes=4096),
+    )
+    profile = Profile()
+    profile.add_entry(Entry(root=region))
+    with pytest.raises(NotImplementedError, match="past a channel's queue"):
+        fit(profile, [Timed(recording)], device)
+
+
+def test_a_transfer_is_cut_along_one_dimension_into_whole_objects(device):
+    """``chunked`` cuts a 4096-element walk into 8 walks of 512 bf16 (1 KiB tasks), in order; a size cutting an object is not built."""
+    op = ElementwiseAdd(size=4096, tile_size=512, num_aie_columns=1).resolved(device)
+    a = op.buffers[0]
+    tap = TensorAccessPattern((4096,), 0, [4096], [1])
+    walks = chunked(tap, a, a, 1024)
+    assert [(w.offset, list(w.sizes)) for w in walks] == [
+        (512 * k, [512]) for k in range(8)
+    ]
+    with pytest.raises(NotImplementedError, match="whole objects"):
+        chunked(tap, a, a, 512)
 
 
 def test_a_burst_length_the_shim_dma_does_not_have_is_refused(device):

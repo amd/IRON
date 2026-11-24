@@ -629,7 +629,6 @@ def composed(
                 (f"{plan.chunks} chunks", plan.chunks != 1),
                 ("a chosen count of tasks in flight", plan.in_flight is not None),
                 ("chained buffer descriptors", plan.chained),
-                ("a chosen transfer size", plan.transfer_bytes is not None),
             )
             if kept
         ]
@@ -852,6 +851,7 @@ def composed(
                         phases=chosen,
                         slices=tuple(slices),
                         burst=plan.burst,
+                        transfer_bytes=plan.transfer_bytes,
                     )
                 )
                 taken.update(match)
