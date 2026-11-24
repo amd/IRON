@@ -1080,6 +1080,9 @@ class Derivation:
                 else:
                     spans.append(tuple(since))
                     since = []
+            # Calls after its last access are made with it, as a call's are.
+            if spans:
+                spans[-1] += tuple(since)
             self.called[id(core)] = spans
 
     def _called(
@@ -2262,21 +2265,24 @@ class Derivation:
             # Each access of its work is priced the calls since the one before;
             # a program not read, one call of the kernel its member calls (None
             # for several, in an order its accesses do not record).
-            spans: list[tuple[tuple[int, tuple], ...] | None] = []
-            last = -1
-            for i in work[-1]:
-                between = calls_at[actor][last + 1 : origin[i] + 1]
-                last = origin[i]
-                if any(span is None for span in between):
-                    ks = follows[i]
-                    spans.append(
-                        None
-                        if len(ks) > 1
-                        else tuple((k, given_of[actor][k]) for k in ks)
+            priced.append(
+                [
+                    (
+                        made
+                        if made is not None
+                        else (
+                            None
+                            if len(follows[i]) > 1
+                            else tuple((k, given_of[actor][k]) for k in follows[i])
+                        )
                     )
-                else:
-                    spans.append(tuple(call for span in between for call in span))
-            priced.append(spans)
+                    for i, made in zip(
+                        work[-1],
+                        _priced(calls_at[actor], [origin[i] for i in work[-1]]),
+                        strict=True,
+                    )
+                ]
+            )
         flow = Flow(
             channels,
             events,
@@ -2341,6 +2347,33 @@ class Derivation:
             rates=self.rates,
             device=self.device.name,
         )
+
+
+def _priced(
+    spans: Sequence[tuple[tuple[int, tuple], ...] | None], work: Sequence[int]
+) -> list[tuple[tuple[int, tuple], ...] | None]:
+    """Return, for each access of a program's work, the kernel calls priced before it: those since the one before, and the last's those after it too.
+
+    Args:
+        spans: Per access of the program, the calls since the access before,
+            each its kernel and scalars; None where the program is not read.
+        work: The accesses of its work, indices into ``spans``, in order.
+
+    Returns:
+        Per access of ``work``, its calls, or None where a span among them is
+        not read.
+    """
+    priced: list[tuple[tuple[int, tuple], ...] | None] = []
+    bounds = [-1, *work[:-1], len(spans) - 1] if work else []
+    for k, at in enumerate(work):
+        end = at if k < len(work) - 1 else bounds[-1]
+        between = spans[bounds[k] + 1 : end + 1]
+        priced.append(
+            None
+            if any(span is None for span in between)
+            else tuple(call for span in between for call in span)
+        )
+    return priced
 
 
 def analyze(
