@@ -624,9 +624,13 @@ def candidates(
                     yield PlanRegion(entry, name, value, touches)
             if not looked:
                 ceiling, looked = Ceiling.stored(device.name), True
+            # Analysed as built: one region of its steps, in recorded order at
+            # its first match, each step at its rank there.
+            places = recording.places(found[0])
+            rank = [sorted(places).index(place) for place in places]
             try:
                 analysis = Derivation(
-                    root.flattened(),
+                    root.flattened(places),
                     recording,
                     device,
                     timed.values,
@@ -635,18 +639,13 @@ def candidates(
             except (NotImplementedError, ValueError):
                 continue  # depths wait on the analysis modelling the region
             for index, (edge, p, c) in enumerate(wired):
-                least = analysis.min_depth.get(
-                    dataclasses.replace(edge, producer=p, consumer=c)
-                )
+                flat = dataclasses.replace(edge, producer=rank[p], consumer=rank[c])
+                least = analysis.min_depth.get(flat)
                 if least is None:
                     continue
                 depths = [least << k for k in range(1, DEPTH_DOUBLINGS + 1)]
                 try:
-                    depths.append(
-                        analysis.knee_depth[
-                            dataclasses.replace(edge, producer=p, consumer=c)
-                        ]
-                    )
+                    depths.append(analysis.knee_depth[flat])
                 except (NotImplementedError, KeyError):
                     pass  # no knee yet: the doublings alone
                 for depth in sorted(set(depths)):
@@ -656,14 +655,13 @@ def candidates(
                     yield DepthEdge(entry, index, depth, touches)
             # Each inflow but its buffer's first, its reader's end as deep.
             for index, (inflow, c) in enumerate(fed):
-                least = analysis.min_depth.get(dataclasses.replace(inflow, consumer=c))
+                flat = dataclasses.replace(inflow, consumer=rank[c])
+                least = analysis.min_depth.get(flat)
                 if least is None:
                     continue
                 depths = [least << k for k in range(DEPTH_DOUBLINGS + 1)]
                 try:
-                    depths.append(
-                        analysis.knee_depth[dataclasses.replace(inflow, consumer=c)]
-                    )
+                    depths.append(analysis.knee_depth[flat])
                 except (NotImplementedError, KeyError):
                     pass  # no knee yet: the doublings alone
                 for depth in sorted(set(depths)):

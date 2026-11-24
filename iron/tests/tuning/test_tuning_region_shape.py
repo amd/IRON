@@ -51,6 +51,7 @@ from iron.tune.autotune import Timed
 from iron.tune.fusions import drawn_inputs
 from iron.tune.search import (
     AddEntry,
+    DepthEdge,
     HoldEdge,
     PlanRegion,
     ScheduleVersion,
@@ -488,6 +489,27 @@ def test_interleaved_regions_run_at_once_are_bit_identical(device):
     profile.add_entry(Entry(root=Region((r1, r2))))
     result = check(profile, base, [Timed(recording)], device, Refinement.EXACT)
     assert result.ok, result.why
+
+
+def test_interleaved_nested_regions_edges_are_proposed_deeper(device):
+    """``R1 = {a, d}`` and ``R2 = {b, c}`` nested, their steps interleaved in recorded order: ``candidates`` proposes each edge deeper, analysed as built."""
+    a, b, c, d = toys.crossed_pairs()
+    recording = toys.crossed_pairs_recording("interleaved_depths", a, b, c, d)
+    entry = Entry(
+        Region(
+            (
+                Region((member(a), member(d)), (Edge(0, "y", 1, "x"),)),
+                Region((member(b), member(c)), (Edge(0, "y", 1, "x"),)),
+            )
+        )
+    )
+    start = Profile()
+    start.add_entry(entry)
+    for index in range(2):
+        assert any(
+            isinstance(edit, DepthEdge) and edit.entry == entry and edit.index == index
+            for edit in candidates([Timed(recording)], start, device)
+        )
 
 
 @pytest.mark.supported_devices("npu1", "npu2")
