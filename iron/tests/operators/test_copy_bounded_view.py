@@ -242,6 +242,16 @@ def test_a_walk_by_a_per_call_repeat_and_length_is_its_reference(band_stride):
         np.testing.assert_array_equal(got, want)
 
 
+def test_a_walk_by_a_per_call_repeat_says_its_source_repeats():
+    """A source walked a per-call count of times is ``repeated``, its destination not: a call moves more of it than ``transfers`` describes."""
+    table = np.arange(HK * WK * K2 * E, dtype=np.float32)
+    (step,) = Walk(table.astype(bfloat16).reshape(-1, E), 0).record().steps
+    op = step.op
+    assert op.repeated(op.x) and not op.repeated(op.y)
+    plain = Copy(input_buffer_size=64, tile_size=64)
+    assert not plain.repeated(plain.x)
+
+
 @pytest.mark.parametrize("band_stride", [0, 1])
 def test_walks_in_turn_are_their_reference(band_stride):
     table = np.arange(HK * WK * K2 * E, dtype=np.float32)

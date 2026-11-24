@@ -939,6 +939,24 @@ def split_into_rows(size=256, rows=2, keep=False):
     return recording, region
 
 
+def split_into_rows_read_elsewhere(size=256, rows=2):
+    """One SiLU lane split into RMSNorm's ``rows`` row lanes, its output read whole by a second SiLU too: ``HandOff.SPLIT`` of an output read elsewhere."""
+    silu = SiLU(size=rows * size, num_aie_columns=1, tile_size=rows * size)
+    norm = RMSNorm(rows=rows, tile_size=size, num_aie_columns=rows)
+    other = SiLU(size=rows * size, num_aie_columns=1, tile_size=rows * size)
+    steps = sequences.steps(
+        (silu, "x", "mid"), (norm, "mid", "out"), (other, "mid", "out2")
+    )
+    recording = Recording.of_steps(
+        "toy_split_rows_read_elsewhere", steps, ["x"], ["out", "out2"]
+    )
+    region = Region(
+        (member(silu), member(norm), member(other)),
+        (Edge(0, "y", 1, "x"), Edge(0, "y", 2, "x")),
+    )
+    return recording, region
+
+
 def kept_split_beside_a_deep_join(size=256, depth=40):
     """Two restages held in L1 in one region: a split the host drains too, then a join ``depth`` rounds deep.
 
@@ -1007,6 +1025,39 @@ def ratio_two_into_three_rows(size=96):
     steps = sequences.steps((first, "x", "mid"), (second, "mid", "out"))
     recording = Recording.of_steps("toy_ratio_rows", steps, ["x"], ["out"])
     region = Region((member(first), member(second)), (Edge(0, "y", 1, "x"),))
+    return recording, region
+
+
+def ratio_rows(producers=3, consumers=5, size=64):
+    """SiLU at ``producers`` columns into SiLU at ``consumers``: ``HandOff.RATIO`` with each step taking one input.
+
+    Three into five, the second producer lane leads no consumer lane, so
+    its core runs no consumer: it sends its three pieces alone, while the
+    first lane's core sends one beside its consumer's drain.
+    """
+    first = SiLU(
+        size=producers * consumers * size,
+        num_aie_columns=producers,
+        tile_size=consumers * size,
+    )
+    second = SiLU(
+        size=producers * consumers * size,
+        num_aie_columns=consumers,
+        tile_size=producers * size,
+    )
+    steps = sequences.steps((first, "x", "mid"), (second, "mid", "out"))
+    recording = Recording.of_steps("toy_ratio_rows", steps, ["x"], ["out"])
+    region = Region((member(first), member(second)), (Edge(0, "y", 1, "x"),))
+    return recording, region
+
+
+def ratio_three_into_two_from_a_multiply(size=96):
+    """Return a multiply at three columns into SiLU at two: ``HandOff.RATIO`` whose first SiLU lane joins on a core reading the multiply's two inputs too."""
+    mul = ElementwiseMul(size=6 * size, num_aie_columns=3, tile_size=2 * size)
+    silu = SiLU(size=6 * size, num_aie_columns=2, tile_size=3 * size)
+    steps = sequences.steps((mul, "x", "w", "mid"), (silu, "mid", "out"))
+    recording = Recording.of_steps("toy_ratio_mul", steps, ["x", "w"], ["out"])
+    region = Region((member(mul), member(silu)), (Edge(0, "y", 1, "x"),))
     return recording, region
 
 

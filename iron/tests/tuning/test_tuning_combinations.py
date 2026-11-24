@@ -5,11 +5,26 @@
 
 from __future__ import annotations
 
+import dataclasses
+import re
+
 import pytest
+from aie.dialects.aie import get_target_model
+from aie.iron import Port, Program
+from aie.iron.dataflow.objectfifo import ObjectFifoHandle
+from aie.passmanager import PassManager
 
 from iron.common.declare import Profile
 from iron.common.declare.composition import Entry, Refinement
-from iron.common.graph.sdf import analyze
+from iron.common.design import OperatorDesign
+from iron.common.graph.fusion import composed
+from iron.common.graph.sdf import Derivation, analyze
+from iron.common.image.compose import (
+    ANNEALED,
+    SEQUENTIAL,
+    fused_configuration,
+    placer_and_transport,
+)
 from iron.common.image.step import HandOff
 from iron.tests.support.tools import DEVICES
 from iron.tests.support.toys_edges import (
@@ -21,7 +36,7 @@ from iron.tests.support.toys_edges import (
 from iron.tests.support.tuning import reached_by_candidates, unbuilt
 from iron.tune.autotune import Timed
 from iron.tune.ddr import Ceiling
-from iron.tune.search import check, fit, search
+from iron.tune.search import _restaged_on_cores, check, fit, search
 
 COMBOS = all_combinations()
 AXES = ("shape", "role", "held", "depth", "rate", "size")
@@ -80,6 +95,8 @@ _BUILT_COMBOS = {
         (HandOff.LAYOUT, "feedback", "memtile", "min", "same", "recorded"),
         (HandOff.EQUAL, "chain", "l1", "min_minus_one", "same", "recorded"),
         (HandOff.EQUAL, "fan_in", "l1", "min_minus_one", "same", "recorded"),
+        # Its joining core's channels shared by packets, placed by annealing.
+        (HandOff.RATIO, "fan_in", "l1", "more", "same", "recorded"),
         *(
             (shape, "feedback", "l1", "min_minus_one", "same", "recorded")
             for shape in (HandOff.EQUAL, HandOff.JOIN, HandOff.SLICES, HandOff.SPLIT)
@@ -112,15 +129,20 @@ _PAST_A_CORE = {
 }
 
 # Each device's combos fit refuses at every depth before any build, however
-# placed: a restage held in L1 past a core tile's channels, even with its
-# pieces sharing one by packets, or a core's own ends past them.
+# placed, and the count it names: a core's own ends past its channels, or a
+# restage held in L1 on a core past a core tile's locks, its pools a pair a
+# segment and its barrier.
 _REFUSED_COMBOS = {
-    "npu1": _PAST_A_CORE,
+    "npu1": dict.fromkeys(_PAST_A_CORE, "input channels"),
     "npu2": {
-        *_PAST_A_CORE,
-        (HandOff.SPLIT, "skip", "l1", "min", "same", "recorded"),
-        (HandOff.BROADCAST, "skip", "l1", "knee", "same", "recorded"),
-        (HandOff.SPLIT, "chain", "later_phase", "more", "same", "recorded"),
+        **dict.fromkeys(_PAST_A_CORE, "input channels"),
+        (HandOff.SPLIT, "skip", "l1", "min", "same", "recorded"): "takes 19 locks",
+        (HandOff.BROADCAST, "skip", "l1", "knee", "same", "recorded"): (
+            "takes 19 locks"
+        ),
+        (HandOff.SPLIT, "chain", "later_phase", "more", "same", "recorded"): (
+            "takes 23 locks"
+        ),
     },
 }
 
@@ -242,14 +264,14 @@ def test_each_toy_round_trips_and_is_reached_by_candidate_edits(
         pytest.param(
             name,
             combo,
-            combo in _REFUSED_COMBOS[name],
+            _REFUSED_COMBOS[name].get(combo),
             _REFUSED_AT_ANALYSIS.get(combo),
             id=f"device_{name}-{_combo_id(combo)}",
             marks=(
                 ()
                 if combo
                 in _BUILT_COMBOS[name]
-                | _REFUSED_COMBOS[name]
+                | _REFUSED_COMBOS[name].keys()
                 | _REFUSED_AT_ANALYSIS.keys()
                 else unbuilt
             ),
@@ -265,8 +287,9 @@ def test_each_toy_is_bit_identical_or_refused_below_the_minimum_depth(
 ):
     """Each toy, at its depth resolved from the analysis, is bit-identical to the steps run apart; below the minimum it is refused.
 
-    A toy past a core's channels (``refused``) is refused at every depth, as
-    is one the analysis finds no depth for (an L1 hold across a phase, say).
+    A toy past a core's locks (``refused``, the count it names) is refused
+    at every depth, as is one the analysis finds no depth for (an L1 hold
+    across a phase, say).
     One fit refuses at the analysis whatever its depth (``refusal``, a phrase
     the refusal names) is refused so before any depth is read.
 
@@ -303,14 +326,6 @@ def test_each_toy_is_bit_identical_or_refused_below_the_minimum_depth(
         None if ceiling is None else ceiling.mixed,
     )
     edge = region.edges[index]
-    if refused:
-        profile = Profile()
-        profile.add_entry(Entry(region))
-        verdict = fit(profile, [call], device)
-        assert not verdict.ok
-        assert verdict.stage == "counts"
-        assert "input channels" in (verdict.why or "")
-        return
     if edge not in analysis.min_depth:
         # No depth the region runs at: refused at every one.
         profile = Profile()
@@ -329,6 +344,11 @@ def test_each_toy_is_bit_identical_or_refused_below_the_minimum_depth(
         assert not verdict.ok
         assert verdict.stage == "analysis"
         assert f"below its least depth, {least}" in (verdict.why or "")
+        return
+    if refused is not None:
+        assert not verdict.ok
+        assert verdict.stage == "counts"
+        assert refused in (verdict.why or "")
         return
     assert verdict.ok, verdict.why
     base = Profile()
@@ -353,3 +373,94 @@ def test_each_toy_is_searched_and_the_result_passes_check(combo, device):
     found = search([call], start, device, budget_s=10.0)
     result = check(found, start, [call], device, Refinement.EXACT)
     assert result.ok, result.why
+
+
+@pytest.mark.parametrize(
+    "device", [pytest.param("npu2", id="device_npu2")], indirect=True
+)
+@pytest.mark.parametrize("shape", [HandOff.BROADCAST, HandOff.SLICES])
+def test_a_diamond_held_in_l1_shares_its_joining_core_s_input_channel(shape, device):
+    """The diamond held in L1, built with packets, reads its joining core's inputs from another core and a memtile out of order on one channel.
+
+    The core joining the Q projection and the merge reads the norm's
+    broadcast, the K projection's output staged on a memtile and its own
+    weight: three inputs. The weight holds no call in a core's memory, so
+    the other two arrive through memtiles out of order on input channel 0.
+    """
+    combo = (shape, "diamond", "l1", "min", "same", "recorded")
+    _, recording, region, index = combination_toy(device, *combo)
+    values = {
+        v.name: limit.hi - 1 for v, limit in zip(recording.values, recording.limits)
+    }
+    analysis = analyze(region, recording, device, values, None)
+    least = analysis.min_depth[region.edges[index]]
+    profile = Profile()
+    profile.add_entry(Entry(with_resolved_depth(region, index, least)))
+    _, (fusion,) = composed(recording, profile)
+    designs = [OperatorDesign(recording.steps[s].op.resolved()) for s in fusion.steps]
+    _, arrays = fused_configuration(
+        "diamond", dataclasses.replace(fusion, packets=True), designs
+    )
+    shared = [
+        sum(
+            isinstance(h, ObjectFifoHandle)
+            and h.handle_type == "cons"
+            and h.port == Port.dma(0)
+            and h.object_fifo.transport is not None
+            and h.object_fifo.transport.out_of_order
+            for h in w.fifos
+        )
+        for array in arrays
+        for w in array.workers
+    ]
+    assert max(shared) == 2
+
+
+@pytest.mark.parametrize(
+    "device", [pytest.param("npu2", id="device_npu2")], indirect=True
+)
+def test_a_refused_combination_s_lock_count_is_its_placed_build_s(device):
+    """BROADCAST skip l1 knee: fit's count of its worst core's locks is the count its composed module holds there, placed by either placer and split.
+
+    A pair a pool segment and one a runtime-parameter barrier; the count
+    does not depend on the edge's depth, so a fixed one stands for the knee.
+    """
+    combo = (HandOff.BROADCAST, "skip", "l1", "knee", "same", "recorded")
+    _, recording, region, index = combination_toy(device, *combo)
+    region = with_resolved_depth(region, index, 2)
+    model = get_target_model(device.resolve())
+    derivation = Derivation(region, recording, device, Timed(recording).values)
+    held = region.edges[index]
+    ((p, c),) = [(p, c) for e, p, c in derivation.wired if e == held]
+    counted = _restaged_on_cores(derivation, held, (p, c), False, model)
+    assert counted is not None and counted[0] == "locks"
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    _, (fusion,) = composed(recording, profile)
+    designs = [OperatorDesign(recording.steps[s].op.resolved()) for s in fusion.steps]
+    _, chosen, _ = placer_and_transport(fusion, designs)
+    for placer in (SEQUENTIAL, ANNEALED):
+        configured, _ = fused_configuration("locks", chosen, designs)
+        module = Program.compose(
+            [configured], entry=configured.runtimes[0]
+        ).resolve_program()
+        PassManager.parse(
+            f"builtin.module(aie-place-tiles{{placer={placer}}}, aie.device(aie-objectfifo-split))",
+            module.context,
+        ).run(module.operation)
+        text = str(module)
+        locks: dict[str, int] = {}
+        for pool, tile, body in re.findall(
+            r"aie\.objectfifo\.pool @(\S+)\((%\w+)\)[^{]*\{[^}]*\}[^{]*\{(.*?)\n    \}",
+            text,
+            re.S,
+        ):
+            locks[tile] = locks.get(tile, 0) + 2 * body.count("objectfifo.segment")
+        for tile in re.findall(r"= aie\.lock\((%\w+)\)", text):
+            locks[tile] = locks.get(tile, 0) + 1
+        worst = max(
+            n
+            for tile, n in locks.items()
+            if model.is_core_tile(*map(int, re.findall(r"\d+", tile)[-2:]))
+        )
+        assert f"takes {worst} locks" in counted[1], (placer, worst, counted[1])

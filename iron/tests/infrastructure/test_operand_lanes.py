@@ -103,6 +103,20 @@ def test_fifos_refuses_readers_on_an_output():
         op.layout().y.fifos(readers=2)
 
 
+@pytest.mark.parametrize(
+    "form", [{"readers": 2}, {"tiles": [None]}], ids=["readers", "tiles"]
+)
+def test_fifos_waits_on_a_lane_sharing_its_core_s_channel_in_a_form_not_built(form):
+    """A lane chosen to share its core's channel a call deep is refused, not left on its own channel, where ``fifos()`` takes several readers or tiles."""
+    op = Clamp(
+        size=2048, num_aie_columns=1, tile_size=2048, low=0.0, high=1.0
+    ).resolved()
+    x = op.layout().x
+    x.shared_depths = [1]
+    with pytest.raises(NotImplementedError, match="sharing its core's channel"):
+        x.fifos(**form)
+
+
 def test_fifos_refuses_a_tiles_length_mismatch():
     op = DepthwiseConv1d(rows=32, channels=96, num_aie_columns=8).resolved()
     with pytest.raises(ValueError, match="lanes; tiles has"):

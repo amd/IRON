@@ -16,13 +16,15 @@ import dataclasses
 
 import pytest
 from aie.dialects.aie import WireBundle, get_target_model
+from aie.iron import Program
 
 from iron.common.declare import Profile
-from iron.common.declare.composition import Entry, Refinement, Region
+from iron.common.declare.composition import Entry, Hold, Refinement, Region
 from iron.common.design import OperatorDesign
 from iron.common.graph.fusion import composed
+from iron.common.graph.record import Recording
 from iron.common.graph.sdf import analyze
-from iron.common.image.compose import fits, fused_configuration, transported
+from iron.common.image.compose import fits, fused_configuration, placer_and_transport
 from iron.common.image.step import Edge, EdgeKind, Fusion, FusionKind, HandOff
 from iron.tests.support import toys_dataflow
 from iron.tests.support.tools import DEVICES
@@ -37,12 +39,15 @@ from iron.tests.support.toys_edges import (
     join_rows_into_one,
     kept_split_beside_a_deep_join,
     layout_transpose,
+    ratio_rows,
     ratio_three_into_two,
+    ratio_three_into_two_from_a_multiply,
     ratio_two_into_three,
     ratio_two_into_three_rows,
     slices_qkv,
     split_in_two,
     split_into_rows,
+    split_into_rows_read_elsewhere,
 )
 from iron.tests.support.tuning import unbuilt
 from iron.tune.autotune import Timed
@@ -253,7 +258,9 @@ def test_a_restage_over_a_memtiles_channels_is_refused_before_any_build(device):
     members = {str(j): d for j, d in enumerate(designs)}
     refused = fits(members, fusion=dataclasses.replace(fusion, drains=device.cols))
     assert refused is not None and "MemTile" in refused
-    assert 1 < transported(fusion, designs).drains <= _memtile_receives(device)
+    assert (
+        1 < placer_and_transport(fusion, designs)[1].drains <= _memtile_receives(device)
+    )
 
 
 @pytest.mark.parametrize("shape", sorted(REPRESENTABLE_GAPS))
@@ -289,6 +296,7 @@ HELD_IN_L1 = {
     "halves_in_one_object": halves_in_one_object,
     "join_rows_into_one": join_rows_into_one,
     "split_into_rows": split_into_rows,
+    "split_into_four_rows": lambda: split_into_rows(size=64, rows=4),
     "ratio_two_into_three_rows": ratio_two_into_three_rows,
     "layout_transpose": layout_transpose,
 }
@@ -301,6 +309,8 @@ _BUILT_IN_L1: dict[str, set[str]] = {
         "join_rows_into_one",
         "ratio_two_into_three_rows",
         "split_into_rows",
+        # Its three pieces leaving the SiLU's core share one output channel.
+        "split_into_four_rows",
     },
 }
 
@@ -360,11 +370,24 @@ def test_slices_held_in_l1_sharing_a_core_s_output_channel_are_refused_by_its_de
     assert "a buffer descriptor each" in (result.why or "")
 
 
-def test_a_restage_held_in_l1_past_a_cores_input_channels_is_refused_before_any_build(
+def test_a_restage_held_in_l1_on_a_core_taking_three_inputs_shares_them_a_call_deep(
     device,
 ):
-    """A ratio held in L1 whose core already takes three inputs (GEMV's two, the multiply's other) is refused before any build, however it is placed."""
-    _refused_in_l1(*held_in_l1(*ratio_two_into_three(device)), device, "input channels")
+    """A ratio held in L1 whose joining core takes three inputs besides its pieces is not refused for its input channels.
+
+    GEMV's ``A`` and the multiply's ``b``, a call deep, share one with the
+    pieces, as the build shares them; GEMV's ``B``, read on every core,
+    keeps its own.
+    """
+    recording, region = held_in_l1(*ratio_two_into_three(device))
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    try:
+        result = fit(profile, [Timed(recording)], device)
+    except NotImplementedError as e:
+        assert "input channels" not in str(e)
+        return
+    assert "input channels" not in (result.why or "")
 
 
 def test_a_restage_held_in_l1_past_a_cores_memory_is_refused_before_any_build(
@@ -390,15 +413,52 @@ def test_a_split_held_in_l1_past_a_cores_buffer_descriptors_is_refused_however_i
     )
 
 
-def test_a_split_held_in_l1_past_a_cores_output_channels_waits_for_packet_shared_channels(
+def test_a_split_held_in_l1_past_a_cores_output_channels_shares_one_by_packets(
     device,
 ):
-    """One lane split into four held in L1 sends three pieces, past a core's output channels on circuits, within one packet-shared channel not built yet."""
+    """One lane split into four held in L1 sends three pieces, past a core's output channels on circuits: fit counts them one packet-shared channel."""
     recording, region = held_in_l1(*split_into_rows(size=64, rows=4))
     profile = Profile()
     profile.add_entry(Entry(region))
-    with pytest.raises(NotImplementedError, match="packet-shared core channels"):
-        fit(profile, [Timed(recording)], device)
+    result = fit(profile, [Timed(recording)], device)
+    assert result.ok, result.why
+
+
+# Ratios held in L1 whose circuits run a core short of channels: three
+# pieces leaving a producer core that runs no consumer lane, and a join on
+# a core reading the multiply's two inputs too.
+SHARING_IN_L1 = {
+    "three_into_five_rows": ratio_rows,
+    "three_into_two_from_a_multiply": ratio_three_into_two_from_a_multiply,
+}
+
+
+@pytest.mark.parametrize("device", WIDE, indirect=True)
+@pytest.mark.parametrize("shape", sorted(SHARING_IN_L1))
+def test_a_ratio_held_in_l1_past_a_cores_channels_fits_as_the_build_shares_them(
+    shape, device
+):
+    """Fit counts a core's channels as the build shares them, on any core.
+
+    The lone core's pieces are pushed on one output channel; the joining
+    core's inputs a call deep arrive out of order with its pieces on one.
+    """
+    recording, region = held_in_l1(*SHARING_IN_L1[shape]())
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    result = fit(profile, [Timed(recording)], device)
+    assert result.ok, result.why
+
+
+@pytest.mark.supported_devices("npu2")
+@pytest.mark.parametrize("shape", sorted(SHARING_IN_L1))
+def test_a_ratio_held_in_l1_sharing_a_cores_channel_is_bit_identical(shape, device):
+    """Each ratio held in L1 sharing a core's channel is bit-identical to the steps run apart."""
+    recording, region = held_in_l1(*SHARING_IN_L1[shape]())
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    result = check(profile, Profile(), [Timed(recording)], device, Refinement.EXACT)
+    assert result.ok, result.why
 
 
 def test_a_join_held_in_l1_past_a_cores_buffer_descriptors_is_refused_before_any_build(
@@ -455,6 +515,86 @@ def test_a_restage_held_in_l1_counts_no_channel_for_edges_on_chip(device):
     except NotImplementedError as e:
         assert "restage held in L1" not in str(e)
         return
+    assert result.ok, result.why
+
+
+def test_a_split_held_in_l1_of_an_output_read_elsewhere_too_is_its_lanes_pool(
+    device,
+):
+    """A split held in L1 of an output a third step reads too keeps the SiLU's lane as the split's pool on its core, and places.
+
+    The other SiLU drains a whole-object segment of that pool, in place
+    beside it or by a broadcast, so nothing moves back into the core.
+    """
+    recording, region = split_into_rows_read_elsewhere()
+    profile = Profile()
+    profile.add_entry(Entry(region.held(0, Hold.L1).deepened(0, 2)))
+    _, (fusion,) = composed(recording, profile)
+    designs = [OperatorDesign(recording.steps[s].op.resolved()) for s in fusion.steps]
+    _, chosen, refused = placer_and_transport(fusion, designs)
+    assert refused is None, refused
+    _, arrays = fused_configuration("l1", chosen, designs)
+    (source,) = [b for b in arrays[0].op.buffers if b.name == "y"]
+    (lane,) = source.lane_fifos
+    (writer,) = [
+        w for w in arrays[0].workers if any(h.object_fifo is lane for h in w.fifos)
+    ]
+    assert lane.delegate_tile is writer.tile
+
+
+def _read_elsewhere_all_held() -> tuple[Recording, Region]:
+    """Return the split read elsewhere with both edges held in L1: the three steps on one worker."""
+    recording, region = split_into_rows_read_elsewhere()
+    return recording, region.held(0, Hold.L1).deepened(0, 2).held(1, Hold.L1).deepened(
+        1, 2
+    )
+
+
+def test_a_split_read_elsewhere_on_one_worker_with_its_reader_builds(device):
+    """Every edge of the read-elsewhere split held in L1 puts the reading SiLU on the split's core.
+
+    It reads the lane through its own end there, beside the split's.
+    """
+    recording, region = _read_elsewhere_all_held()
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    verdict = fit(profile, [Timed(recording)], device)
+    assert verdict.ok, verdict.why
+    _, (fusion,) = composed(recording, profile)
+    designs = [OperatorDesign(recording.steps[s].op.resolved()) for s in fusion.steps]
+    _, chosen, refused = placer_and_transport(fusion, designs)
+    assert refused is None, refused
+    configured, _ = fused_configuration("l1", chosen, designs)
+    Program.compose([configured], entry=configured.runtimes[0]).resolve_program()
+
+
+@pytest.mark.supported_devices("npu2")
+def test_a_split_read_elsewhere_on_one_worker_with_its_reader_is_bit_identical(
+    device,
+):
+    """The read-elsewhere split with every edge held in L1, three steps on one worker, is bit-identical to the steps run apart."""
+    recording, region = _read_elsewhere_all_held()
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    result = check(profile, Profile(), [Timed(recording)], device, Refinement.EXACT)
+    assert result.ok, result.why
+
+
+@pytest.mark.supported_devices("npu2")
+def test_a_restage_held_in_l1_of_an_output_read_elsewhere_too_is_bit_identical(
+    device,
+):
+    """A split held in L1 of an output a third step reads too is bit-identical to the steps run apart.
+
+    The SiLU's lane is the split's pool on its own core, the other SiLU
+    draining a whole-object segment of it, and its core's outputs, the
+    split's pieces and its row's drain, share one output channel by
+    packets.
+    """
+    recording, region = split_into_rows_read_elsewhere()
+    profile = Profile()
+    profile.add_entry(Entry(region.held(0, Hold.L1).deepened(0, 2)))
+    result = check(profile, Profile(), [Timed(recording)], device, Refinement.EXACT)
     assert result.ok, result.why
 
 

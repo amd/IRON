@@ -338,7 +338,10 @@ class OperatorRuntime(Runtime):
                 queue.pop(0).await_()
             common = dict(wait=True, managed=False)
         elif managed:
-            waited = wait or (verb == "fill" and self.await_fills)
+            # No drain's progress proves a packet flow's fill done (its route
+            # has several sources), so it is awaited before its descriptor
+            # is freed for reuse.
+            waited = wait or (verb == "fill" and (self.await_fills or operand.packeted))
             common = dict(wait=waited, group=group)
         else:
             if group is not None:
@@ -419,13 +422,19 @@ class OperatorRuntime(Runtime):
     def data(self, buffer: Operand):
         return self._tensors[buffer.name]
 
-    def preamble(self, **values) -> None:
+    def preamble(self, opened: bool = True, **values) -> None:
         """Write each core's runtime parameters, the parameter sync, then each core's barrier, before any DMA.
 
         A shipped image's parameter blocks (``buffers``) get the residents'
         words in declaration order, for its sequence to release. An
         ``own_preamble`` operator's sequence calls it, ``values`` overriding
         residents.
+
+        Args:
+            opened: Open the barriers too; else ``open_barriers`` does, so
+                steps sharing a core's barrier (``compose.share``) write all
+                their words before any opens.
+            values: Residents' words, by name, in place of their own.
 
         Raises:
             ValueError: ``values`` names no resident of the operator, or a
@@ -456,8 +465,14 @@ class OperatorRuntime(Runtime):
                 buffer[i] = word
         if any(value.in_scratchpad for value in op.values):
             sync_parameters()
+        if opened:
+            self.open_barriers()
+
+    def open_barriers(self) -> None:
+        """Open each core's barrier this step's words are read behind, once every word is written."""
         for rtp in self.built.rtps:
-            rtp.barrier.set(1)
+            if rtp.barrier is not None:
+                rtp.barrier.set(1)
 
 
 class SplicedRuntime(OperatorRuntime):
@@ -480,11 +495,17 @@ class SplicedRuntime(OperatorRuntime):
         super().__init__(op, built, name=name)
         self.stages = list(stages)
 
-    def preamble(self, **values) -> None:
+    def preamble(self, opened: bool = True, **values) -> None:
         """Write the step's own parameters, then each stage's."""
-        super().preamble(**values)
+        super().preamble(opened, **values)
         for stage in self.stages:
-            stage.preamble()
+            stage.preamble(opened)
+
+    def open_barriers(self) -> None:
+        """Open the step's own barriers, then each stage's."""
+        super().open_barriers()
+        for stage in self.stages:
+            stage.open_barriers()
 
 
 class MergedRuntime(Runtime):
@@ -524,8 +545,10 @@ class MergedRuntime(Runtime):
     ) -> MergedRuntime:
         """Operator runtimes whose streams meet on-chip, as one sequence.
 
-        Each runs its preamble, then all their transfers go in one task group that
-        finishes once (``task_group``), since an operator's input completes only once a
+        Each writes its words, then each opens its barriers (a barrier one core's
+        steps share opens once all of theirs are written), then all their
+        transfers go in one task group that finishes once (``task_group``), since an
+        operator's input completes only once a
         later operator drains. With ``await_fills`` (a phase of a phased fusion) the
         group awaits the fills as well as the drains, so the next phase's sequence,
         which may take the same shim channels and descriptors, runs once they are done.
@@ -542,9 +565,12 @@ class MergedRuntime(Runtime):
                 token = active_runtime.set(runtime)
                 try:
                     if not runtime.op.own_preamble:
-                        runtime.preamble()
+                        runtime.preamble(opened=False)
                 finally:
                     active_runtime.reset(token)
+            for runtime, _ in calls:
+                if not runtime.op.own_preamble:
+                    runtime.open_barriers()
             tg = TaskGroup()
             for runtime, _ in calls:
                 token = active_runtime.set(runtime)
