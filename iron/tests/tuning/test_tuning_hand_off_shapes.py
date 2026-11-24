@@ -465,6 +465,13 @@ def test_gemm_cores_restaged_on_their_reader_s_core_wait_on_a_walk_past_a_core_d
         _composed_in_l1(*held_in_l1(*layout_transpose()))
 
 
+def test_gemm_cores_held_on_their_reader_s_core_are_the_restage_s_lanes(device):
+    """The analysis takes GEMM's two cores, not its one joined lane, as what RMSNorm's lane restaged in L1 reads: two lanes joined into one."""
+    recording, region = held_in_l1(*layout_transpose())
+    (edge,) = region.edges
+    assert analyze(region, recording, device).hand_off[edge] is HandOff.JOIN
+
+
 def test_a_ratio_pool_takes_a_descriptor_for_each_end_in_and_out_a_round(device):
     """Two lanes restaged into three through one memtile pool: five descriptors a round.
 

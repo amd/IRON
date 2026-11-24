@@ -43,7 +43,7 @@ from ..declare.profile import Profile
 from ..design import BuiltArray, OperatorDesign, configuration
 from ..elementwise import Elementwise
 from ..image import compose
-from ..image.compose import Spliced, cascade_cores, splice
+from ..image.compose import Spliced, cascade_cores, splice, spliceable
 from ..image.step import BufferRef, Edge, EdgeKind, HandOff
 from .clock import kernel_cycles
 from .fusion import composed
@@ -640,10 +640,18 @@ class Derivation:
             and any({p, c} <= g for g in groups)
         ]
         # Built as the composer builds them: an output leaving on the cascade,
-        # or streaming to a step on its worker, is built to splice.
+        # or streaming to a step on its worker, is built to splice. One its
+        # reader there restages instead (``compose.spliceable``) is built
+        # joined, as alone, its join no actor: its cores are the restage's
+        # lanes (``Staging``'s cores).
         splices: dict[int, list[str]] = {}
+        restaged_cores: set[tuple[int, str]] = set()
         for e, p, c in self.wired:
-            if (e.kind is EdgeKind.CASCADE and not e.across_calls) or (
+            if (e, p, c) in one_core and not spliceable(
+                recording.steps[self.match[c]].op
+            ):
+                restaged_cores.add((p, e.output))
+            elif (e.kind is EdgeKind.CASCADE and not e.across_calls) or (
                 e,
                 p,
                 c,
@@ -683,6 +691,7 @@ class Derivation:
                 (e, p)
                 for e, p, c in one_core
                 if c == i
+                and spliceable(op)
                 and next(
                     b for b in self.recorded[p][0].op.buffers if b.name == e.output
                 ).join
@@ -732,7 +741,7 @@ class Derivation:
                             stage.op.outputs[0].lane_fifos[0] for _, stage in made.cores
                         ]
             for b in array.op.buffers:
-                if b.splices and b.join is not None:
+                if (b.splices or (i, b.name) in restaged_cores) and b.join is not None:
                     self.per_core[(i, b.name)] = [f for fs in b.core_fifos for f in fs]
             self.recorded.append((array, recorded))
         # The composer joins these steps' cores core to core, so each group
@@ -849,6 +858,22 @@ class Derivation:
                 step = fifo_step.get(transfer.fifo, steps[0])
                 self.recorded[step][1].transfers.append(transfer)
             self.recorded[steps[0]][1].links.extend(resolved.links)
+        # A restaged joined output's join and drain are not built: its cores'
+        # fifos are read on chip.
+        for i, name in restaged_cores:
+            array, recorded = self.recorded[i]
+            made = next(b for b in array.op.buffers if b.name == name)
+            if made.join is None:
+                continue
+            cores = set(self.per_core[(i, name)])
+            recorded.links[:] = [
+                link
+                for link in recorded.links
+                if not any(h.object_fifo in cores for h in link.srcs)
+            ]
+            recorded.transfers[:] = [
+                t for t in recorded.transfers if t.fifo not in made.lane_fifos
+            ]
         self.carried = set(recording.feedback) | {
             h.ref().root for _, h in recording.states.values()
         }
@@ -906,9 +931,9 @@ class Derivation:
             self._through_links(recorded.links)
         # A joined output's core fifos each move what the lane they join into
         # would drain (``Operand.moved_per_lane``), whatever reads them instead.
-        for array, _ in self.recorded:
+        for i, (array, _) in enumerate(self.recorded):
             for b in array.op.buffers:
-                if b.splices and b.join is not None:
+                if (i, b.name) in self.per_core and b.join is not None:
                     each = b.moved_per_lane()
                     for lane, fifos in enumerate(b.core_fifos):
                         for f in fifos:
@@ -1667,6 +1692,31 @@ class Derivation:
             )
         return streams
 
+    def _made(
+        self, step: int, name: str, whole: bool = False
+    ) -> tuple[list[ObjectFifo], list[np.ndarray]]:
+        """Return the fifos step ``step``'s output ``name`` moves on, and each one's elements this call in order (``_streams``).
+
+        An output its build joins from its cores' own fifos, its readers
+        restaging them on their cores, moves on those, each its slot of a
+        lane's objects (``Join.core_streams``).
+
+        Raises:
+            NotImplementedError: The output's cores are a spliced step's.
+        """
+        made = next(b for b in self.recorded[step][0].op.buffers if b.name == name)
+        streams = self._streams(made, whole)
+        if (step, name) not in self.per_core:
+            return self.lanes[step].get(name, []), streams
+        if made.join is None:
+            raise NotImplementedError(
+                f"{type(made.op).__name__}.{name}: a spliced step's output read "
+                f"on its lanes is not built yet"
+            )
+        return self.per_core[(step, name)], made.join.core_streams(
+            streams, math.prod(made.obj_shape)
+        )
+
     def _restaged(
         self,
         edge: Edge,
@@ -1941,7 +1991,7 @@ class Derivation:
                     or edge.across_calls
                 ):
                     continue
-                outs = self.lanes[p].get(edge.output, [])
+                outs, produced = self._made(p, edge.output)
                 ins = self.lanes[c].get(edge.input, [])
                 # A call neither step's cores run (bounded at 0) joins nothing.
                 cores = [a for a, s in enumerate(actor_step) if s in (p, c)]
@@ -1960,13 +2010,12 @@ class Derivation:
                     )
                 pairs = list(zip(outs, ins))
                 if len(outs) != len(ins):
-                    produced, consumed = (
-                        self._streams(
-                            next(
-                                b for b in self.recorded[q][0].op.buffers if b.name == n
-                            )
+                    consumed = self._streams(
+                        next(
+                            b
+                            for b in self.recorded[c][0].op.buffers
+                            if b.name == edge.input
                         )
-                        for q, n in ((p, edge.output), (c, edge.input))
                     )
                     starts = {int(stream[0]): k for k, stream in enumerate(produced)}
                     pairs = [
@@ -2105,7 +2154,11 @@ class Derivation:
                         edge_channels.setdefault(edge, []).append(e)
                 hand_off[edge] = HandOff.EQUAL
                 continue
-            if (p, edge.output) in self.per_core:
+            # Its cores' own fifos are read restaged on its readers' cores.
+            if (p, edge.output) in self.per_core and not (
+                edge.kind is EdgeKind.STREAM
+                and any({p, c} <= set(g) for g in self.region.workers)
+            ):
                 raise NotImplementedError(
                     f"{edge}: an output its build joins from its cores' own fifos, "
                     f"read on its lanes, is not built yet"
@@ -2185,13 +2238,16 @@ class Derivation:
                     f"{edge}: no core of {type(self.ops[c]).__name__} reads "
                     f"{sink.name}'s lanes; an edge into it is not modelled yet"
                 )
-            produced, consumed = self._streams(source), self._streams(sink)
+            outs, produced = self._made(p, edge.output)
+            consumed = self._streams(sink)
             # Ends moving other counts this call: their walks whole, the
             # mismatch the balance's to show.
             if sum(map(len, produced)) != sum(map(len, consumed)):
-                produced = self._streams(source, whole=True)
+                outs, produced = self._made(p, edge.output, whole=True)
                 consumed = self._streams(sink, whole=True)
             consumed = [lane + at for lane in consumed]
+            if (p, edge.output) in self.per_core:
+                sizes = (math.prod(outs[0].shape), sizes[1])
             if (
                 sliced
                 or len(outs) != len(ins)
