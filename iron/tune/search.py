@@ -3646,15 +3646,16 @@ def _bds_past(
     peer is a memtile link (not a time link's several), neither packet
     routed, repeated nor pinned to a channel or a core port, may take turns
     on one channel, as the placer credits where the core moves them in a
-    fixed order (``CoreTurns``). Past a core tile's channels on a side, the composer shares one
-    among the ends that move the fewest bytes a call, as many as bring it
-    within them: host fills that one core reads, or outputs only the host
-    drains, each a static count a call. A shared end holds a pool of a
-    call's objects (its depth at least) on the core, an object and a buffer
-    descriptor each, and a shared fill as many on a memtile, a descriptor
-    each way; of ends sharing one channel, all but one must hold their
-    calls however built. A lower bound: what the placer adds it counts
-    itself.
+    fixed order (``CoreTurns``). Past a core tile's channels on a side, the
+    composer shares one among the ends that move the fewest bytes a call,
+    as many as bring it within them: host fills that one core reads, or
+    outputs only the host drains, each a static count a call. A shared end
+    holds a pool of a call's objects (its depth at least) on the core, an
+    object and a buffer descriptor each, and a shared fill as many on a
+    memtile, a descriptor each way. Sharing as the composer does, a whole
+    call an end, all but one of the ends on one channel hold their calls:
+    a bound on that sharing, not on every way a channel could be shared.
+    A lower bound otherwise: what the placer adds it counts itself.
 
     Args:
         derivation: The region's derivation, each step built alone.
