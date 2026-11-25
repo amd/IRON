@@ -18,6 +18,7 @@ from pathlib import Path
 import aie.utils as aie_utils
 from aie import ir
 from aie.iron import CompileTime, DispatchTime, Program
+from aie.iron.device import Device
 from aie.utils.compile.jit.compilabledesign import CompilableDesign
 from aie.utils.npukernel import NPUKernel
 
@@ -166,14 +167,15 @@ class FusedDesign:
     as one xclbin, dispatched once with every member's per-call values as dispatch-time
     scalars, each member's its own (``symbols``) where two members of one design share a
     symbol. A phased fusion's sequences, a phase each, are the xclbin's entries, each
-    its own instruction stream, dispatched in turn (``phases``).
+    its own instruction stream, dispatched in turn (``phases``). ``device`` is
+    the one its members are built for, read where its phases are.
 
     Raises:
         ValueError: A member ships its xclbin or is exported by another tool.
         NotImplementedError: A phased fusion's member reads a per-call value.
     """
 
-    def __init__(self, fusion: Fusion, ops: Sequence[Operator]):
+    def __init__(self, fusion: Fusion, ops: Sequence[Operator], device: Device):
         # A member that runs another configuration's xclbin alone builds its
         # own array here, as a full ELF builds it.
         foreign = [
@@ -197,6 +199,7 @@ class FusedDesign:
                 f"builds without dispatch-time scalars"
             )
         self.fusion = fusion
+        self.device = device
         self.designs = [OperatorDesign(op, full_elf=False) for op in ops]
         # A dispatch parameter is bound by one runtime, so each member takes its
         # own, named by its place in the fusion, written from the shared symbol.
@@ -252,9 +255,10 @@ class FusedDesign:
         """
         if not self.fusion.phased:
             return (phase_sequence(0),)
-        per = phases(
-            self.fusion, {j: d.op for j, d in zip(self.fusion.steps, self.designs)}
-        )
+        with aie_utils.set_current_device(self.device):
+            per = phases(
+                self.fusion, {j: d.op for j, d in zip(self.fusion.steps, self.designs)}
+            )
         return tuple(phase_sequence(p) for p in sorted(set(per.values())))
 
     @functools.cached_property
@@ -358,13 +362,14 @@ class PerStep:
             plain_idx[idx] = len(chain_items)
             chain_items.append(designs[idx])
         # The key reads the current device: bound first, keys before and after agree.
-        aie_utils.ensure_current_device()
+        device = aie_utils.ensure_current_device()
+        assert device is not None, "an image links for a bound device"
         fused_designs: dict[int, FusedDesign] = {}
 
         def compilable(item: Operator | Fusion) -> CompilableDesign:
             if isinstance(item, Fusion):
                 design = fused_designs[id(item)] = FusedDesign(
-                    item, [seq.steps[j].op for j in item.steps]
+                    item, [seq.steps[j].op for j in item.steps], device
                 )
                 return design.compilable()
             return OperatorDesign(item, full_elf=False).compilable()
