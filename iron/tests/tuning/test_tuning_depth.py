@@ -15,7 +15,14 @@ from aie.utils import set_current_device
 import iron
 from iron import Scratchpad
 from iron.common.declare import Profile
-from iron.common.declare.composition import Edge, Entry, Hold, Refinement, Region
+from iron.common.declare.composition import (
+    Edge,
+    Entry,
+    Hold,
+    Refinement,
+    Region,
+    Schedule,
+)
 from iron.common.design import OperatorDesign
 from iron.common.graph.fusion import composed
 from iron.common.graph.record import Recording
@@ -505,6 +512,29 @@ def test_a_region_reading_a_value_bound_nowhere_is_refused_at_fit(device):
     result = fit(profile, [Timed(recording, values={"n": 512})], device)
     assert not result.ok
     assert result.stage == "analysis"
+    assert "no limit of the recording bounds it" in (result.why or "")
+
+
+def test_two_calls_a_command_are_fitted_as_the_call_a_command_compile_builds(device):
+    """Two calls a command of the add and multiply over a value bound nowhere: ``Graph.compile`` builds a call a command, so fit refuses that image at the analysis.
+
+    The batched image analyses each call's value under its own name, at the
+    call's own value; the image ``Graph.compile`` ships reads it once.
+    """
+    recording = _UnboundedValid().record(a=(1024,), b=(1024,), c=(1024,))
+    profile = Profile()
+    profile.add_entry(
+        Entry(
+            Region(
+                tuple(member(s.op) for s in recording.steps), (Edge(0, "y", 1, "a"),)
+            )
+        )
+    )
+    profile.add_schedule(Schedule(version=recording.version, calls_per_command=2))
+    result = fit(profile, [Timed(recording, values={"n": 512})], device)
+    assert not result.ok
+    assert result.stage == "analysis"
+    assert "as Graph.compile builds it" in (result.why or "")
     assert "no limit of the recording bounds it" in (result.why or "")
 
 

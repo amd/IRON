@@ -64,7 +64,13 @@ from ..common.graph.coded import CodedWeight, encode_all
 from ..common.graph.compiled import CompiledGraph, _words, image_recording
 from ..common.graph.fold import apply_folds, composed_folds, fold_candidates
 from ..common.graph.fusion import composed, in_turn, narrowed
-from ..common.graph.record import Limit, NotLegalAtCapacity, Recording, rows_apart
+from ..common.graph.record import (
+    CALL_SUFFIX,
+    Limit,
+    NotLegalAtCapacity,
+    Recording,
+    rows_apart,
+)
 from ..common.graph.sdf import BALANCED_POINTS, Derivation
 from ..common.image.compose import ANNEALED, SEQUENTIAL
 from ..common.image.packaging import SCRATCHPAD_WORDS, attached_part
@@ -2059,6 +2065,26 @@ def fit(
             (``BUILT_PLACERS``), a region the composer does not build, and
             what the analysis does not model (``Derivation``).
     """
+    # Graph.compile builds a call a command (``image_recording``): where a
+    # schedule batches calls, that image is fitted first.
+    batching = [
+        s for s in profile.schedules() if s.calls_per_command > 1 or s.size is not None
+    ]
+    if batching:
+        alone = profile.copy()
+        for s in batching:
+            alone.replace_schedule(
+                s,
+                dataclasses.replace(
+                    s, calls_per_command=1, calls_overlapped=0, size=None
+                ),
+            )
+        unbatched = fit(alone, calls, device, placements, max_images)
+        if not unbatched.ok:
+            return dataclasses.replace(
+                unbatched,
+                why=f"a call a command, as Graph.compile builds it: {unbatched.why}",
+            )
     waiting = [
         f"fitting {kind} is not built yet"
         for kind, kept in (
@@ -2554,6 +2580,16 @@ def fit(
                 _, recording, _ = image_recording(raw, profile, device, batched)
         except ValueError as e:
             return Fit(False, "counts", f"{single.name} as its image is built: {e}")
+        # Each call of a command reads the call's values under its own names.
+        values = (
+            {
+                name + CALL_SUFFIX.format(j): v
+                for j in range(recording.calls)
+                for name, v in timed.values.items()
+            }
+            if recording.calls > 1
+            else dict(timed.values)
+        )
         readers, writers = recording.users()
         applied: list[Configuration | Region | Member] = []
         together: dict[int, list[tuple[tuple[tuple[int, ...], ...], Entry]]] = {}
@@ -2726,7 +2762,7 @@ def fit(
                     region,
                     found[0],
                     recording,
-                    timed.values,
+                    values,
                     after,
                     device,
                     cores_on_array // model.columns(),
@@ -2821,7 +2857,7 @@ def fit(
                     region,
                     recording,
                     device,
-                    timed.values,
+                    values,
                     None if ceiling is None else ceiling.mixed,
                 )
             except NotImplementedError as e:
@@ -2934,7 +2970,7 @@ def fit(
                         )
                         continue
                     for at in points:
-                        if timed.values.get(name) == at:
+                        if values.get(name) == at:
                             continue
                         try:
                             why = (
@@ -2942,7 +2978,7 @@ def fit(
                                     region,
                                     recording,
                                     device,
-                                    {**timed.values, name: at},
+                                    {**values, name: at},
                                     derivation.rates,
                                 )
                                 .analysis()
