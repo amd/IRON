@@ -26,7 +26,7 @@ from iron.tests.support.declare import Coded, Ramp, Triangle
 from iron.tests.support.tools import DEVICES
 from iron.tests.support.tuning import unbuilt
 from iron.tune.autotune import Timed
-from iron.tune.search import _balanced_at, candidates, check, fit, search
+from iron.tune.search import candidates, check, fit, search
 
 pytestmark = pytest.mark.usefixtures("device")
 
@@ -398,9 +398,7 @@ def test_balance_is_held_at_three_of_every_residue_of_the_bounds_period(device):
         ),
         (Edge(0, "C", 1, "x"),),
     )
-    points = _balanced_at(
-        Derivation(region, recording, device), recording, "n", 0, 1024
-    )
+    points = Derivation(region, recording, device).balanced_at("n", 0, 1024)
     assert points == [*range(64), *range(512, 576), *range(961, 1025)]
     profile = Profile()
     profile.add_entry(Entry(root=region))
@@ -420,7 +418,7 @@ def test_counts_that_settle_past_a_bounds_first_value_are_held_at_four_values(de
         device, HandOff.EQUAL, "chain", "memtile", "min", "same", "smaller"
     )
     derivation = Derivation(region, recording, device)
-    assert _balanced_at(derivation, recording, "n", 0, 1536) == [0, 1, 769, 1536]
+    assert derivation.balanced_at("n", 0, 1536) == [0, 1, 769, 1536]
 
 
 @pytest.mark.parametrize(

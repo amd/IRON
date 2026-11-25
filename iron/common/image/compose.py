@@ -438,8 +438,18 @@ def fused_configuration(
     # a call's objects a lane, since the producer's body runs through before
     # its reader's (``share``), as it does before its cascade relay's.
     chosen = {e: e.depth for e in fusion.edges if e.depth is not None}
+    # Where none is chosen, each is read at least as deep as the analysis's
+    # least (``Fusion.least``).
+    least = {
+        e: d
+        for e, d in zip(fusion.edges, fusion.least)
+        if d is not None and e.depth is None
+    }
+    # Spliced into its cores, a stage holds the same call's objects in the
+    # cores' own (``Operand.pass_objects``).
+    passes: dict[tuple[int, str], int] = {}
     for e in fusion.edges:
-        if e in chosen or not (
+        if not (
             e.kind is EdgeKind.CASCADE
             or any({e.producer, e.consumer} <= set(group) for group in fusion.workers)
         ):
@@ -447,9 +457,11 @@ def fused_configuration(
         made = designs[fusion.steps.index(e.producer)].op
         (source,) = [b for b in made.buffers if b.name == e.output]
         per_object = math.prod(source.obj_shape)
-        chosen[e] = max(
+        objects = max(
             -(-n // per_object) for n in source.moved_per_lane(source.op.dev).values()
         )
+        passes[(e.producer, e.output)] = objects
+        chosen.setdefault(e, max(objects, least.get(e, 0)))
     # A lane's first reader of several objects run a phase after its producer
     # holds the producer's call: at its end, or restaged, in memtile pools (a
     # slice's memtile holds the whole output already).
@@ -680,6 +692,21 @@ def fused_configuration(
                     if reader == j and depth is not None
                 },
             },
+            leasts={
+                **{
+                    e.output: least[e]
+                    for (p, _), e in first_reader.items()
+                    if p == j
+                    and e in least
+                    and e not in chosen
+                    and (p, e.output) not in kept
+                },
+                **{
+                    e.input: least[e]
+                    for e in incoming.get(j, ())
+                    if e in least and e not in chosen
+                },
+            },
             packeted=(
                 [
                     b.name
@@ -720,6 +747,7 @@ def fused_configuration(
                 for e in through
                 if e.producer == j and e.depth is not None
             },
+            passes={o: n for (p, o), n in passes.items() if p == j},
         )
         # A slice read in place pairs its core with its producer's, and links
         # once share() makes them one (``Slicing.wire``).
@@ -1001,6 +1029,13 @@ def splice(
                 tiles[b.name] = [ObjectFifo(t, depth=objects) for t in types]
                 arriving[b.name] += tiles[b.name]
                 continue
+            if join.from_streams is not None:
+                raise NotImplementedError(
+                    f"splicing {type(op).__name__} into {type(producer.op).__name__}'s "
+                    f"cores is not built yet where another of its inputs is split "
+                    f"to them: each core's objects are in a layout its join "
+                    f"restores, which the split would have to make"
+                )
             mirror = ObjectFifo(
                 np.ndarray[tuple(source.obj_shape), np.dtype[b.dtype]],
                 depth=source.lane_fifos[lane].depth,
@@ -1012,12 +1047,24 @@ def splice(
                 join.offsets, tile=join.tiles[lane], obj_types=types, depths=join.depths
             )
         made = []
+        # Each core's share of a lane's object, from its offset to the next:
+        # several of its own objects where its object is smaller.
+        ends = sorted([*join.offsets, per_object])
         for k, core in enumerate(cores):
             line = math.prod(core.shape)
+            share = min(e for e in ends if e > join.offsets[k]) - join.offsets[k]
             stage = BuiltArray(
-                OperatorDesign(step.consumer_at(line, op.dev, objects * line)),
+                OperatorDesign(
+                    step.consumer_at(line, op.dev, objects * share // line * line)
+                ),
                 words,
                 fed={edge.input: core} | {n: fifos[k] for n, fifos in tiles.items()},
+                # Joined as the producer's core would be, in its layout.
+                walked=(
+                    {out.name: join.from_streams[k]}
+                    if join.from_streams is not None
+                    else None
+                ),
             )
             made.append(stage.op.outputs[0])
             (writer,) = [

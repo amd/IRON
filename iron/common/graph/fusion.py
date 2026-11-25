@@ -12,6 +12,7 @@ from collections.abc import Sequence
 from typing import Any
 
 import numpy as np
+from aie.iron.device import Device
 from aie.utils import bfp
 
 from ..declare import Operator, Unresolvable
@@ -649,7 +650,7 @@ def in_turn(
 
 
 def composed(
-    recording: Recording, profile: Profile
+    recording: Recording, profile: Profile, device: Device | None = None
 ) -> tuple[dict[int, dict[str, Any]], tuple[Fusion, ...]]:
     """Return what ``profile``'s composition entries build in ``recording``: each step's tunables, by index, and each region of two or more steps as a fusion.
 
@@ -680,6 +681,11 @@ def composed(
     at once as one pack where they are consecutive and no region holds them;
     where one does, they give way to it, logged.
 
+    Given ``device``, a region's fusion carries each edge's least depth on it
+    (``Fusion.least``), the most the dataflow analysis asks at any value the
+    image serves (``least_depths``), which ``fit`` places and the composer
+    builds alike; the analysis itself composes without one.
+
     Raises:
         NotImplementedError: What the composer does not build yet: a
             profile's schedules beyond their order and recomputed steps
@@ -699,13 +705,15 @@ def composed(
             phases or a runtime plan (``Region.flattened``), an edge
             across calls held on chip (the carry resident between calls),
             cascades beside staged or DDR edges, matching steps that are not
-            consecutive, or
-            an edge the composer does not build as its kind (``admits``). An edge out of a buffer steps past
-            the region, a DDR edge or the host also read keeps its drain to
-            host (a tee, ``Fusion.kept``).
+            consecutive, an edge the composer does not build as its kind
+            (``admits``), or, given ``device``, a region with an edge of no
+            chosen depth the analysis does not model (``least_depths``). An edge
+            out of a buffer steps past the region, a DDR edge or the host
+            also read keeps its drain to host (a tee, ``Fusion.kept``).
         ValueError: An edge across calls names a buffer the recording does
             not carry, or one other than its consumer reads, or an inflow is
-            held other than on chip.
+            held other than on chip; given ``device``, a per-call value it
+            reads is bounded nowhere (``least_depths``).
     """
     for kind, kept in (
         (
@@ -737,6 +745,8 @@ def composed(
     tunables: dict[int, dict[str, Any]] = {}
     fused: list[Fusion] = []
     taken: set[int] = set()
+    leasts: dict[str, tuple[int | None, ...]] = {}
+    readers, _ = recording.users()
     # The steps of the configurations concurrent under each id, run as one pack.
     at_once: dict[int, set[int]] = {}
     for entry in profile.entries():
@@ -1003,6 +1013,16 @@ def composed(
             for s, named in zip(match, given):
                 for name, value in named.items():
                     tunables.setdefault(s, {}).setdefault(name, value)
+            # Each match's alike: the analysis reads the region's first.
+            key = repr(region)
+            if key not in leasts:
+                leasts[key] = ()
+                if device is not None and any(e.depth is None for e in on_chip):
+                    # sdf imports this module's composed: a cycle.
+                    from .sdf import least_depths
+
+                    least = least_depths(region, recording, device)
+                    leasts[key] = tuple(least.get(e) for e in on_chip)
             if len(match) > 1:
                 fused.append(
                     Fusion(
@@ -1069,6 +1089,7 @@ def composed(
                         ),
                         inflows=inflows,
                         burst=plan.burst,
+                        least=leasts[key],
                         transfer_bytes=plan.transfer_bytes,
                     )
                 )

@@ -123,6 +123,10 @@ def draws(
 ) -> dict[str, np.ndarray]:
     """Random inputs for ``op``'s declared buffers, by name: what ``op.test.draw`` asks for, its preconditions met.
 
+    An input that names a device address (``op.addressed_inputs``) is drawn
+    as it reads with every buffer at address 0, the form ``op.reference``
+    reads; ``run_test`` writes it at the buffers' own addresses.
+
     Args:
         op: The operator whose declared buffers are drawn for.
         seed: Seeds the draw, for reproducible vectors.
@@ -144,11 +148,15 @@ def draws(
     if unknown:
         raise ValueError(f"{type(op).__name__} has no input {sorted(unknown)}")
     rng = np.random.default_rng(seed)
+    addressed = op.addressed_inputs({b.name: 0 for b in op.buffers}, rng, {})
     inputs = {}
     for b in op.inputs:
         value = given_names.get(b.name)
         if isinstance(value, np.ndarray):
             inputs[b.name] = value
+            continue
+        if b.name in addressed:
+            inputs[b.name] = np.asarray(addressed[b.name], b.host_dtype)
             continue
         # A coded operand is drawn as the logical tensor its reference reads.
         drawn = b.logical_shape if b.coded else b.host_shape
@@ -255,7 +263,11 @@ def run_test(
     """Compile ``operator``, run it on the device, check its outputs, time it.
 
     The first run is the one checked, before a timed run rewrites an
-    ``inout`` buffer.
+    ``inout`` buffer. An input that names a device address
+    (``operator.addressed_inputs``) is drawn here, once the buffers have
+    theirs: the device reads it at them, and the outputs are judged against
+    ``operator.reference`` on it as drawn at address 0, in place of its
+    given value.
 
     Args:
         operator: The declared operator compiled and run.
@@ -272,10 +284,13 @@ def run_test(
 
     Raises:
         ValueError: ``inputs`` or ``outputs`` do not name the operator's
-            buffers, or an expected result is None.
+            buffers, an expected result is None, ``outputs`` is given for
+            an operator with an input it draws, or a buffer it addresses
+            has no device binding.
     """
     from .declare import Operator  # which imports this module
 
+    given_outputs = outputs
     if isinstance(inputs, Vectors):
         inputs, outputs = inputs.inputs, inputs.outputs
     if not isinstance(operator, Operator):
@@ -299,6 +314,29 @@ def run_test(
             produced[b.name] = buf
         args.append(buf)
         total_bytes += _nbytes(buf)
+    # One seed for both: the same draw at address 0 and at the buffers' own.
+    seed = 0
+    drawn = operator.addressed_inputs(
+        {b.name: 0 for b in operator.buffers}, np.random.default_rng(seed), {}
+    )
+    if drawn:
+        if given_outputs is not None:
+            raise ValueError(
+                f"{type(operator).__name__}: run_test draws {sorted(drawn)} at "
+                f"its buffers' device addresses, so judges by its reference "
+                f"and takes no outputs"
+            )
+        addresses = {}
+        for b, buf in zip(operator.buffers, args, strict=True):
+            root = buf.storage.binding_handle(0, buf.storage.nbytes)
+            if root is None:
+                raise ValueError(f"{b.name} has no device binding to address")
+            addresses[b.name] = root.address() + buf.storage_offset
+        placed = operator.addressed_inputs(addresses, np.random.default_rng(seed), {})
+        for b, buf in zip(operator.buffers, args, strict=True):
+            if b.name in placed:
+                buf.numpy_view()[...] = np.asarray(placed[b.name], b.host_dtype)
+        inputs, outputs = {**inputs, **drawn}, None
 
     operator(*args)
     written = {name: buf.numpy() for name, buf in produced.items()}
