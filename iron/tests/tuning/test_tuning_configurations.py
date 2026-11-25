@@ -1478,6 +1478,87 @@ def test_lanes_sharing_a_memtile_fill_over_one_route():
     assert len(re.findall(r"_fill = aie\.buffer", fill)) == 2
 
 
+def _kept_gemvs(sharing: str) -> tuple[Recording, Profile, Profile]:
+    """Return GEMVs keeping their ``A`` on npu2's memtiles, more lanes than memtiles, with the profile keeping them and one reading them from host memory.
+
+    ``"runtimes"``: two 8-column GEMVs, a lane of each on every memtile,
+    their two fills over each memtile's route. ``"lanes"``: one GEMV on 7
+    columns x 2 channels, two of its 14 lanes on each of six memtiles, one
+    fill over each route.
+    """
+    if sharing == "runtimes":
+        ops = [
+            GEMV(
+                M=512,
+                K=k,
+                tile_size_input=4,
+                tile_size_output=64,
+                num_aie_columns=8,
+                feed_b=True,
+            )
+            for k in (512, 256)
+        ]
+        steps = sequences.steps((ops[0], "A", "B", "C"), (ops[1], "D", "E", "F"))
+        recording = Recording.of_steps(
+            "config_kept_runtimes", steps, ["A", "B", "D", "E"], ["C", "F"]
+        )
+        kept = ("A", "D")
+    else:
+        ops = [
+            GEMV(
+                M=896,
+                K=256,
+                tile_size_input=4,
+                tile_size_output=64,
+                num_aie_columns=7,
+                num_channels=2,
+                feed_b=True,
+            )
+        ]
+        steps = sequences.steps((ops[0], "A", "B", "C"))
+        recording = Recording.of_steps("config_kept_lanes", steps, ["A", "B"], ["C"])
+        kept = ("A",)
+    profile, base = Profile(), Profile()
+    for op, buffer in zip(ops, kept, strict=True):
+        profile.add_entry(Entry(Configuration(parts=(member(op),), resident=(buffer,))))
+        base.add_entry(Entry(Configuration(parts=(member(op),))))
+    return recording, profile, base
+
+
+@_FULL_ELF
+@pytest.mark.parametrize(
+    ("sharing", "stashes", "runtimes"), [("runtimes", 16, 2), ("lanes", 14, 1)]
+)
+def test_lanes_past_the_memtiles_share_each_memtiles_one_route(
+    sharing, stashes, runtimes, device
+):
+    """More lanes kept than memtiles: each memtile's lanes fill over its one route, from one fill per buffer."""
+    recording, profile, _ = _kept_gemvs(sharing)
+    assert fit(profile, [Timed(recording)], device).ok
+    with aie_utils.set_current_device(device):
+        applied, fused, packing = apply_profile(recording, profile, device)
+        text = Composition(
+            Image(applied, FullELF(packing=packing), fusions=fused).prepare()
+        ).text()
+    (fill,) = re.findall(
+        rf"(?ms)^  aie\.device\(\w+\) @{Composition.kept_device} \{{(.*?)^  \}}",
+        text,
+    )
+    assert len(re.findall(r"aie\.route from", fill)) == device.cols
+    assert len(re.findall(r"_fill = aie\.buffer", fill)) == stashes
+    assert len(re.findall(r"aie\.runtime_sequence", fill)) == runtimes
+
+
+@_FULL_ELF
+@pytest.mark.parametrize("sharing", ["runtimes", "lanes"])
+@pytest.mark.supported_devices("npu2")
+def test_lanes_sharing_a_route_are_bit_identical(sharing, device):
+    """GEMVs keeping more lanes of ``A`` than npu2 has memtiles are bit-identical to reading ``A`` from host memory."""
+    recording, profile, base = _kept_gemvs(sharing)
+    result = check(profile, base, [Timed(recording)], device, Refinement.EXACT)
+    assert result.ok, result.why
+
+
 def test_lanes_no_memtile_assignment_holds_are_refused_by_fit_and_the_build():
     """Two GEMVs each keep their own 384 KiB ``A`` on npu2's one memtile: fit refuses at the counts, and the build raises, alike."""
     npu2 = from_name("npu2", n_cols=1)
