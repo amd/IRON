@@ -35,6 +35,7 @@ from iron.operators.log import Log
 from iron.operators.magnitude import Magnitude
 from iron.operators.resample.op import SIDE, PatchPositions, Resample, ResampleTaps
 from iron.operators.rms_norm import RMSNorm
+from iron.operators.rope import RoPE
 from iron.operators.sample import Sample
 from iron.operators.selective_scan import SelectiveScan
 from iron.operators.silu import SiLU
@@ -787,18 +788,19 @@ def ratio_three_into_two(dev: Device, size=288):
     return recording, region
 
 
-def layout_transpose(rows=64, cols=128, tile=32):
+def layout_transpose(rows=64, cols=128, tile=32, columns=1):
     """GEMM's ``tile`` x ``tile`` output tiles read by RMSNorm as whole rows: realizes ``HandOff.LAYOUT``.
 
     A tile narrower than a row is not a run of whole rows, so the rows a
-    norm reads need the tiles' elements reordered on the way.
+    norm reads need the tiles' elements reordered on the way. GEMM runs on
+    ``columns`` columns, a lane each.
     """
     gemm = GEMM(
         M=rows,
         K=rows,
         N=cols,
         precision=Precision.MEDIUM,
-        num_aie_columns=1,
+        num_aie_columns=columns,
         tile_m=tile,
         tile_n=tile,
     )
@@ -808,6 +810,30 @@ def layout_transpose(rows=64, cols=128, tile=32):
     region = Region(
         tuple(member(s.op) for s in recording.steps),
         (Edge(0, "C", 1, "x", kind=EdgeKind.STAGED),),
+    )
+    return recording, region
+
+
+def gemm_tiles_into_norm_rows(tile=32):
+    """Return GEMM's two cores' ``tile`` x ``tile`` output tiles read by RMSNorm's two lanes, each tile one row: lanes meeting core for core, in order.
+
+    The two row-block cores' tiles are the output's two halves, each a
+    lane's row of ``tile * tile``, so the cores hand off ``HandOff.EQUAL``.
+    """
+    gemm = GEMM(
+        M=2 * tile,
+        K=2 * tile,
+        N=tile,
+        precision=Precision.MEDIUM,
+        num_aie_columns=1,
+        tile_m=tile,
+        tile_n=tile,
+    )
+    norm = RMSNorm(rows=2, tile_size=tile * tile, num_aie_columns=2)
+    steps = sequences.steps((gemm, "A", "B", "mid"), (norm, "mid", "out"))
+    recording = Recording.of_steps("toy_tiles_into_rows", steps, ["A", "B"], ["out"])
+    region = Region(
+        tuple(member(s.op) for s in recording.steps), (Edge(0, "C", 1, "x"),)
     )
     return recording, region
 
@@ -887,6 +913,38 @@ def join_rows_after_rows(size=256):
         (member(first), member(norm), member(last)),
         (Edge(0, "y", 1, "x"), Edge(1, "y", 2, "x")),
     )
+    return recording, region
+
+
+def rows_into_rope(cols=256, streamed=False):
+    """Return a SiLU's line read by RoPE as one row of ``cols``: one lane each, in order, in RoPE's rank-2 objects.
+
+    ``streamed`` makes the SiLU read a first SiLU's output on chip rather
+    than from the host. Held in L1 the line is still restaged, its pool read
+    by DMA as RoPE's own type.
+    """
+    silu = SiLU(size=cols, num_aie_columns=1, tile_size=cols)
+    rope = RoPE(rows=1, cols=cols, num_aie_columns=1)
+    named = [(silu, "x", "mid"), (rope, "mid", "angles", "out")]
+    if streamed:
+        first = SiLU(size=cols, num_aie_columns=1, tile_size=cols)
+        named = [(first, "x", "h"), (silu, "h", "mid"), (rope, "mid", "angles", "out")]
+    steps = sequences.steps(*named)
+    recording = Recording.of_steps(
+        "toy_rows_into_rope", steps, ["x", "angles"], ["out"]
+    )
+    ops = [n[0] for n in named]
+    edges = tuple(Edge(k, "y", k + 1, "x") for k in range(len(ops) - 1))
+    return recording, Region(tuple(member(op) for op in ops), edges)
+
+
+def join_of_sums_into_one(size=256):
+    """Return an add's two lanes joined into one SiLU lane: the add's own two host inputs take both of the joining core's input channels."""
+    add = ElementwiseAdd(size=2 * size, num_aie_columns=2, tile_size=size)
+    silu = SiLU(size=2 * size, num_aie_columns=1, tile_size=2 * size)
+    steps = sequences.steps((add, "a", "b", "mid"), (silu, "mid", "out"))
+    recording = Recording.of_steps("toy_join_of_sums", steps, ["a", "b"], ["out"])
+    region = Region((member(add), member(silu)), (Edge(0, "y", 1, "x"),))
     return recording, region
 
 

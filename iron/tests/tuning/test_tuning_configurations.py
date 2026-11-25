@@ -631,8 +631,8 @@ def test_overlapping_columns_at_once_is_refused(device):
     assert "column" in (result.why or "") or "disjoint" in (result.why or "")
 
 
-def test_phased_or_teardown_on_an_xclbin_is_refused(device):
-    """A phased region, or a configuration's teardown, named on an xclbin-per-step packaging is refused before any build."""
+def _phased_on_an_xclbin(name: str) -> tuple[Profile, Recording]:
+    """Return a profile running a GEMV into a SiLU a phase later on an xclbin per step, and its recording."""
     gemv, silu, mul = gemv_silu_mul(M=256, cols=4, tile=64)
     region = Region(
         parts=(
@@ -642,11 +642,23 @@ def test_phased_or_teardown_on_an_xclbin_is_refused(device):
         edges=(CompositionEdge(0, "C", 1, "x", kind=EdgeKind.STAGED),),
         phases=(1,),
     )
-    recording = gemv_silu_mul_recording("config_phased_xclbin", gemv, silu, mul)
+    recording = gemv_silu_mul_recording(name, gemv, silu, mul)
     profile = Profile()
     profile.add_entry(Entry(root=region))
     profile.add_schedule(Schedule(version=recording.version, packaging="xclbin"))
+    return profile, recording
+
+
+def test_a_phased_region_on_an_xclbin_fits(device):
+    """A phased region named on an xclbin-per-step packaging fits: its phases are the xclbin's entries, dispatched in turn."""
+    profile, recording = _phased_on_an_xclbin("config_phased_xclbin")
     result = fit(profile, [Timed(recording)], device)
-    assert not result.ok
-    assert result.stage == "analysis"
-    assert "xclbin" in (result.why or "")
+    assert result.ok, result.why
+
+
+@pytest.mark.supported_devices("npu2")
+def test_a_phased_region_on_an_xclbin_is_bit_identical(device):
+    """A phased region on an xclbin per step, a dispatch a phase, is bit-identical to the steps apart."""
+    profile, recording = _phased_on_an_xclbin("config_phased_xclbin_check")
+    result = check(profile, Profile(), [Timed(recording)], device, Refinement.EXACT)
+    assert result.ok, result.why

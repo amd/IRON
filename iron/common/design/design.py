@@ -33,7 +33,7 @@ from aie.utils.compile.jit.compilabledesign import CompilableDesign
 
 from ..declare import Built, Operator
 from ..declare.operand import Operand
-from .runtime import MergedRuntime, OperatorRuntime, SplicedRuntime
+from .runtime import MergedRuntime, OperatorRuntime, OtherPhase, SplicedRuntime
 
 
 class OperatorDesign:
@@ -174,6 +174,8 @@ class BuiltArray:
             pieces, ride packet flows (``Operand.packeted``).
         splices: Output names a composition splices a stage into, where
             their build joins their cores' fifos (``Operand.splices``).
+        restaged_by: Output name -> the input whose restage held in L1
+            reads its cores' fifos instead of a stage (``Operand.restaged_by``).
         joined_drains: Output name -> the lanes each host lane joins in a
             memtile (``Operand.drain_join``).
         delivers: Output name -> the object type its first on-chip reader
@@ -201,6 +203,7 @@ class BuiltArray:
         depths: Mapping[str, int] | None = None,
         packeted: Collection[str] = (),
         splices: Collection[str] = (),
+        restaged_by: Mapping[str, Operand] | None = None,
         joined_drains: Mapping[str, int] | None = None,
         delivers: Mapping[str, Any] | None = None,
     ):
@@ -244,6 +247,8 @@ class BuiltArray:
             built.chosen_depth = (depths or {}).get(mine.name)
             built.packeted = mine.name in packeted
             built.splices = mine.name in splices
+            built.restaged_by = (restaged_by or {}).get(mine.name)
+            built.as_host = mine
             mine.drain_join = built.drain_join = (joined_drains or {}).get(mine.name, 1)
             mine.delivers = built.delivers = (delivers or {}).get(mine.name)
         self.built = view.build()
@@ -454,6 +459,11 @@ def identities(arrays: Mapping[str, BuiltArray]) -> dict[str, Hashable]:
     }
 
 
+def phase_sequence(phase: int) -> str:
+    """Return the sequence a phased fusion runs its ``phase``-th phase in (``configuration``)."""
+    return "sequence" if phase == 0 else f"sequence_{phase}"
+
+
 def configuration(
     name: str,
     arrays: Mapping[str, BuiltArray],
@@ -472,7 +482,8 @@ def configuration(
     ``fuse``, in one task group (``MergedRuntime.fuse``), each step on an array of its
     own; with ``phases`` (``steps`` split, in order), one fused sequence per phase,
     ``sequence`` then ``sequence_<k>``, which a caller runs in turn: no shim end is in
-    flight in two of them, so the phases take the shim's channels in turn. A key of
+    flight in two of them, so the phases take the shim's channels in turn. Each
+    takes every step's host buffers, running its own steps (``OtherPhase``). A key of
     ``arrays`` outside ``steps`` takes its own sequence beside them, named for its key,
     identity-shared with another such key the same way as when no ``steps`` are given.
     ``burst`` is the shim DMA burst length, in bytes, the fused steps' host
@@ -533,11 +544,20 @@ def configuration(
         if fuse
         else MergedRuntime.merge
     )
+    # A phase's sequence takes the other phases' steps' buffers too: the phases
+    # take one argument list, as an xclbin's entries do.
     runtimes = (
         [
             merge(
-                [owners[of[k]].runtime(arrays[k], None) for k in phase],
-                "sequence" if p == 0 else f"sequence_{p}",
+                [
+                    (
+                        owners[of[k]].runtime(arrays[k], None)
+                        if k in phase
+                        else OtherPhase(arrays[k].op)
+                    )
+                    for k in steps
+                ],
+                phase_sequence(p),
             )
             for p, phase in enumerate(phases or (steps,))
         ]
