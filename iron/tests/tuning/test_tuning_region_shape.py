@@ -262,9 +262,7 @@ def test_the_regions_proposed_on_a_decode_are_its_convex_joined_sets(device):
     ]
     assert all(convex(e.touches) for e in regions)
     assert all(
-        connected(e.touches, handed)
-        or connected(e.touches, joined)
-        or max(e.touches) - min(e.touches) < len(e.touches)
+        connected(e.touches, joined) or max(e.touches) - min(e.touches) < len(e.touches)
         for e in regions
         if e.entry.root.edges
     )
