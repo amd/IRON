@@ -5,8 +5,13 @@
 
 import re
 
+import aie.utils as aie_utils
+import numpy as np
 import pytest
+from aie import ir
 from aie.dialects.aie import get_target_model
+from aie.iron import ObjectFifo, Program, Runtime, Worker
+from aie.iron.device import NPU2Col1, NPU2Col2
 
 from iron.common.declare import Profile
 from iron.common.declare.composition import Entry, Member, Refinement, Region
@@ -27,6 +32,7 @@ from iron.tests.support.tools import DEVICES
 from iron.tests.support.toys_edges import member
 from iron.tests.support.tuning import unbuilt
 from iron.tune.autotune import Timed
+from iron.tune.fusions import MEMTILE_PAST, memtile_shortfall
 from iron.tune.search import check, fit
 
 pytestmark = pytest.mark.usefixtures("device")
@@ -317,3 +323,135 @@ def test_resource_limits_come_from_the_target_model_not_a_constant(device):
     result = fit(profile, [Timed(recording)], device)
     assert target is not None
     assert result.ok
+
+
+_TURN = np.ndarray[(64,), np.dtype[np.int32]]
+
+
+def _touch(of):
+    of.acquire(1)
+    of.release(1)
+
+
+def _one_column(shape: str) -> ir.Module:
+    """Return a program on one npu2 column whose memtile takes seven fifo ends one way: a merge's, a dispatch's, or seven forwards'."""
+    workers, fills, drains = [], [], []
+    if shape == "merge":
+        out = ObjectFifo(_TURN, name="out")
+        for f in out.prod().merge(7, names=[f"in{k}" for k in range(7)]):
+            workers.append(Worker(_touch, [f.prod()]))
+        drains.append(out.cons())
+    elif shape == "dispatch":
+        x = ObjectFifo(_TURN, name="x")
+        for f in x.cons().dispatch(7, names=[f"out{k}" for k in range(7)]):
+            workers.append(Worker(_touch, [f.cons()]))
+        fills.append(x.prod())
+    else:
+        for k in range(7):
+            into = ObjectFifo(_TURN, name=f"into{k}")
+            workers.append(Worker(_touch, [into.prod()]))
+            drains.append(into.cons().forward(name=f"back{k}").cons())
+    ends = fills + drains
+
+    def sequence(*args):
+        for buffer, handle in zip(args[: len(ends)], args[len(ends) :]):
+            if handle in fills:
+                handle.fill(buffer)
+            else:
+                handle.drain(buffer, wait=True)
+
+    runtime = Runtime(sequence, [*[_TURN] * len(ends), *ends])
+    return Program(NPU2Col1(), runtime, workers=workers).resolve_program()
+
+
+@pytest.mark.parametrize("shape", ["merge", "dispatch"])
+def test_a_time_link_s_turns_take_one_memtile_channel(shape):
+    """A merge's seven inputs fill its link point's one channel, a dispatch's seven outputs drain one: within one memtile's six."""
+    device = NPU2Col1()
+    with aie_utils.set_current_device(device):
+        assert memtile_shortfall(_one_column(shape), device) is None
+
+
+def test_seven_forwards_out_of_one_memtile_are_past_its_channels():
+    """Seven forwards each drain their own channel out of the one memtile: past its six, refused before any placement."""
+    device = NPU2Col1()
+    with aie_utils.set_current_device(device):
+        why = memtile_shortfall(_one_column("forwards"), device)
+    assert MEMTILE_PAST in (why or "")
+
+
+def test_fifos_over_packets_into_a_memtile_share_its_channel():
+    """Seven fifos over packets joined in one memtile may share its one channel: within its six."""
+    cores = "\n".join(f"    %c{k} = aie.logical_tile<CoreTile>(?, ?)" for k in range(7))
+    ins = "\n".join(
+        f"    aie.objectfifo @in{k}(%c{k}, {{%mem}}, 2 : i32) "
+        f"{{transport = #aie.transport<dma, packet = #aie.packet_info<>>}} : "
+        f"!aie.objectfifo<memref<64xi32>>"
+        for k in range(7)
+    )
+    names = ", ".join(f"@in{k}" for k in range(7))
+    offsets = ", ".join(str(64 * k) for k in range(7))
+    text = f"""module {{
+  aie.device(npu2_1col) {{
+{cores}
+    %mem = aie.logical_tile<MemTile>(?, ?)
+    %shim = aie.logical_tile<ShimNOCTile>(?, ?)
+    aie.objectfifo @out(%mem, {{%shim}}, 2 : i32) : !aie.objectfifo<memref<448xi32>>
+{ins}
+    aie.objectfifo.link [{names}] -> [@out]([{offsets}] [])
+  }}
+}}"""
+    device = NPU2Col1()
+    with ir.Context(), ir.Location.unknown():
+        assert memtile_shortfall(ir.Module.parse(text), device) is None
+
+
+def test_a_fifo_in_two_time_links_takes_one_channel_at_each():
+    """Seven fifos a dispatch writes on one memtile and a merge reads on another take one output channel there and one input channel here: within one memtile's six."""
+    names = ", ".join(f"@m{k}" for k in range(7))
+    mids = "\n".join(
+        f"    aie.objectfifo @m{k}(%a, {{%b}}, 2 : i32) : "
+        f"!aie.objectfifo<memref<64xi32>>"
+        for k in range(7)
+    )
+    text = f"""module {{
+  aie.device(npu2_1col) {{
+    %shim = aie.logical_tile<ShimNOCTile>(?, ?)
+    %a = aie.logical_tile<MemTile>(?, ?)
+    %b = aie.logical_tile<MemTile>(?, ?)
+    aie.objectfifo @x(%shim, {{%a}}, 2 : i32) : !aie.objectfifo<memref<64xi32>>
+{mids}
+    aie.objectfifo @y(%b, {{%shim}}, 2 : i32) : !aie.objectfifo<memref<64xi32>>
+    aie.objectfifo.link [@x] -> [{names}]([] []) {{mode = #aie.link_mode<time>}}
+    aie.objectfifo.link [{names}] -> [@y]([] []) {{mode = #aie.link_mode<time>}}
+  }}
+}}"""
+    device = NPU2Col1()
+    with ir.Context(), ir.Location.unknown():
+        assert memtile_shortfall(ir.Module.parse(text), device) is None
+
+
+@pytest.mark.parametrize("pinned", [True, False])
+def test_packets_into_two_memtiles_share_a_channel_only_on_one(pinned):
+    """Fifos over packets into two memtiles take a channel on each where pinned to both, past two memtiles' twelve beside eleven plain reading ends; unplaced, they may share one, within it."""
+    at = [f"({c}, 1)" if pinned else "(?, ?)" for c in range(2)]
+    tiles = "\n".join(
+        [f"    %c{k} = aie.logical_tile<CoreTile>(?, ?)" for k in range(13)]
+        + [f"    %mem{c} = aie.logical_tile<MemTile>{at[c]}" for c in range(2)]
+    )
+    packet = "{transport = #aie.transport<dma, packet = #aie.packet_info<>>} "
+    fifos = "\n".join(
+        f"    aie.objectfifo @f{k}(%c{k}, {{%mem{k % 2}}}, 2 : i32) "
+        f"{packet if k < 2 else ''}: !aie.objectfifo<memref<64xi32>>"
+        for k in range(13)
+    )
+    text = f"""module {{
+  aie.device(npu2_2col) {{
+{tiles}
+{fifos}
+  }}
+}}"""
+    device = NPU2Col2()
+    with ir.Context(), ir.Location.unknown():
+        why = memtile_shortfall(ir.Module.parse(text), device)
+    assert (MEMTILE_PAST in (why or "")) is pinned

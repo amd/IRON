@@ -15,6 +15,8 @@ from pathlib import Path
 import aie.utils as aie_utils
 import numpy as np
 import pytest
+from aie.helpers.taplib import TensorAccessPattern
+from aie.iron.device import from_name
 from aie.utils.verify import Tolerance, compare
 from ml_dtypes import bfloat16
 
@@ -24,11 +26,12 @@ from iron.common.design import OperatorDesign
 from iron.common.graph.compiled import CompiledGraph, _step_words, apply_profile
 from iron.common.graph.fusion import candidates
 from iron.common.graph.record import Recording
-from iron.common.image.compose import PLACERS, SHIM_SHORT
+from iron.common.image.compose import PLACERS, SHIM_SHORT, fits
 from iron.common.image.packaging import plan
 from iron.common.image.step import Edge, Fusion, FusionKind
 from iron.lm.generation import Sampler
 from iron.lm.tune import calls
+from iron.operators.copy import Copy
 from iron.operators.elementwise_add import ElementwiseAdd
 from iron.operators.elementwise_mul import ElementwiseMul
 from iron.operators.gemv import GEMV
@@ -363,13 +366,15 @@ def test_fed_widths_only_tries_feed_b_true():
 
 
 def test_fed_widths_offers_only_widths_that_resolve_fed(npu1):
-    """On npu1 a fed B is one more shim stream: Q's own four columns at two channels no longer fit, so narrowing never builds them."""
+    """On npu1 a fed B is one more shim stream: Q's own four columns at two channels no longer fit, so its four columns are offered at one channel."""
     gemv = LLAMA_NPU1_PROFILE.make(GEMV, M=2048, K=2048).resolved(npu1)
     found = _fed_widths(gemv, npu1)
     assert found
     for s in found:
         gemv._with_tunables(**s).resolved(npu1)
-    assert vars(gemv)["num_aie_columns"] not in [s["num_aie_columns"] for s in found]
+    own = (vars(gemv)["num_aie_columns"], vars(gemv)["num_channels"])
+    assert own == (4, 2)
+    assert (4, 1) in [(s["num_aie_columns"], s["num_channels"]) for s in found]
 
 
 def test_fed_widths_is_plain_widths_without_feed_b():
@@ -1244,3 +1249,89 @@ def test_a_spent_budget_prices_one_fusion_and_takes_none_unpriced(tmp_path):
     assert profile is not None
     assert f"{len(found) - 1} group(s) left unpriced: the budget ended" in logged
     assert len(profile.fusions()) <= 1
+
+
+class _UnnamedLane(ElementwiseAdd):
+    """ElementwiseAdd whose sequence fills its two-lane ``a`` naming no lane: a bug in an operator's own sequence."""
+
+    def sequence(self, rt):
+        self.a.fill()
+
+
+def test_a_sequence_bug_composing_a_group_raises_rather_than_refuses(tmp_path):
+    """Composing a group, an operator's ValueError escapes ``group_fit_verdict``; only the placer's MLIRError and the typed refusals are its verdicts."""
+    op = _UnnamedLane(size=2048, tile_size=256, num_aie_columns=2)
+    with pytest.raises(ValueError, match="name a lane"):
+        group_fit_verdict([op], fit_cache=tmp_path)
+
+
+def test_a_drain_join_no_descriptor_takes_is_refused(tmp_path):
+    """Two 2-lane ReLUs packed on a one-column npu2 run the shim short; their drains joined two to a host lane walk no one descriptor: refused.
+
+    A verdict, not a raise: ``group_fit_verdict`` retries a group short of
+    shim channels with its drains joined.
+    """
+    npu2 = from_name("npu2", n_cols=1)
+    with aie_utils.set_current_device(npu2):
+        ops = [
+            ReLU(
+                size=(1 << 22) + 4096 * k,
+                tile_size=256,
+                num_aie_columns=1,
+                num_channels=2,
+            ).resolved(npu2)
+            for k in range(2)
+        ]
+        refused = group_fit_verdict(ops, kind=FusionKind.PACK, fit_cache=tmp_path)
+    assert refused is not None and "no one-descriptor host pattern" in refused
+
+
+def test_a_group_loaded_as_control_packets_counts_the_overlays_shim_channel(tmp_path):
+    """An add and a 2-lane ReLU packed on a one-column npu2 need three of its shim's two sending channels; control packets take one more.
+
+    fit's verdict (``group_fit_verdict``) and the build's (``compose.fits``)
+    count it alike, as aiecc's placer does.
+    """
+    npu2 = from_name("npu2", n_cols=1)
+    with aie_utils.set_current_device(npu2):
+        ops = [
+            ElementwiseAdd(size=4096, tile_size=256, num_aie_columns=1).resolved(npu2),
+            ReLU(size=4096, tile_size=256, num_aie_columns=1, num_channels=2).resolved(
+                npu2
+            ),
+        ]
+        verdicts = [
+            group_fit_verdict(
+                ops,
+                kind=FusionKind.PACK,
+                fit_cache=tmp_path,
+                packet_fills=False,
+                streams=streams,
+            )
+            for streams in (False, True)
+        ]
+        designs = {str(k): OperatorDesign(op) for k, op in enumerate(ops)}
+        built = [
+            fits(designs, fusion=Fusion(FusionKind.PACK, (0, 1)), streams=streams)
+            for streams in (False, True)
+        ]
+    for plain, streamed in (verdicts, built):
+        assert plain is not None and "2/2 output channels used" in plain
+        assert streamed is not None and "3/2 output channels used" in streamed
+
+
+def test_a_bounded_copy_no_descriptor_takes_is_refused(tmp_path):
+    """A Copy bounded on its first axis, each bounded row 1032 strided rows of 1032, fits no one descriptor: a verdict, not a raise.
+
+    A descriptor dimension other than the bounded one wraps at 1023.
+    """
+    npu2 = from_name("npu2", n_cols=8)
+    with aie_utils.set_current_device(npu2):
+        src = TensorAccessPattern(
+            (2, 1032, 2064), 0, [2, 1032, 1032], [1032 * 2064, 2064, 1]
+        )
+        op = Copy(
+            input_buffer_size=2 * 1032 * 2064, src=src, src_bound=0, num_channels=1
+        ).resolved(npu2)
+        refused = group_fit_verdict([op], fit_cache=tmp_path)
+    assert refused is not None and "does not fit one descriptor per channel" in refused

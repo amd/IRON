@@ -37,26 +37,31 @@ import numpy as np
 from aie import ir
 from aie.dialects import aie as aie_d
 from aie.dialects import memref, vector
-from aie.dialects.aie import WireBundle, get_target_model
+from aie.dialects.aie import AIETileType, WireBundle, get_target_model
 from aie.extras.dialects.arith import constant
 from aie.helpers.npdtypes import np_ndarray_type_get_dtype, np_ndarray_type_get_shape
+from aie.helpers.taplib import TensorAccessPattern
 from aie.helpers.util import np_dtype_to_mlir_type, np_ndarray_type_to_memref_type
 from aie.iron import (
+    Buffer,
     CascadeFlow,
     DeviceConfiguration,
+    Flow,
     ObjectFifo,
     Program,
+    Resident,
     Runtime,
     Worker,
 )
 from aie.iron.controlflow import range_
 from aie.iron.dataflow.objectfifo import ObjectFifoHandle, ObjectFifoLink
-from aie.iron.device import Device
+from aie.iron.device import Device, Tile
 from aie.utils import bfp
 from aie.utils.compile.jit.compilabledesign import compile_context
 
 from ..declare import Operator
-from ..declare.operand import Operand, Slicing, in_place
+from ..declare.composition import Switch
+from ..declare.operand import Operand, Slicing, in_place, lane_streams
 from ..declare.rtp import Rtp
 from ..design import (
     BuiltArray,
@@ -79,7 +84,12 @@ SHIM_ADDRESS_ALIGNMENT = 4
 CASCADE_BYTES = 64
 
 # aiecc's own placement, lowering, buffer address and routing stages.
-_FIT_PIPELINE = "builtin.module(aie-resource-stages{{placer={placer}}})"
+# Loaded as control packets, the placer also reserves each shim's overlay
+# channel and the router routes the overlay, as aiecc's stages do.
+_FIT_PIPELINE = (
+    "builtin.module(aie-resource-stages{{placer={placer} "
+    "load-pdi-to-ctrl-pkt={streams}}})"
+)
 
 
 SEQUENTIAL, ANNEALED = "sequential_placer", "sa_placer"
@@ -116,6 +126,47 @@ _placed: dict[Hashable, tuple[str, str | None]] = {}
 
 class CoResidenceError(ValueError):
     """The designs cannot share one device configuration."""
+
+
+@dataclasses.dataclass(frozen=True)
+class KeptLane:
+    """One lane of a buffer kept on chip (``Operator.resident``), as every configuration of its image holds it.
+
+    Attributes:
+        buffer: The symbol the buffer's data is kept by.
+        lane: The lane's index: its global is ``{buffer}_{lane}``.
+        count: Its elements.
+        dtype: Their scalar type.
+        column: The column of the memtile it is pinned to.
+    """
+
+    buffer: str
+    lane: int
+    count: int
+    dtype: Any
+    column: int
+
+
+def hold(configured: DeviceConfiguration, lanes: Sequence[KeptLane], device) -> None:
+    """Give ``configured`` a placeholder of each of ``lanes`` on its pinned memtile.
+
+    The placer and the allocator then keep the configuration's own buffers
+    off the lane's bytes (mlir-aie settles every holder of a global at one
+    address), its pools spilling to a neighbour memtile or refused where
+    they do not fit beside it.
+    """
+    model = get_target_model(device.resolve())
+    row = next(r for r in range(device.rows) if model.is_mem_tile(0, r))
+    for lane in lanes:
+        kept = np.ndarray[(lane.count,), np.dtype[lane.dtype]]
+        configured.add_buffer(
+            Buffer(
+                kept,
+                tile=Tile(lane.column, row),
+                resident=Resident(kept, f"{lane.buffer}_{lane.lane}"),
+                name=f"{lane.buffer}_{lane.lane}_held",
+            )
+        )
 
 
 @dataclasses.dataclass(frozen=True)
@@ -255,11 +306,20 @@ def run_placement(
 
 
 def places(
-    module: ir.Module, placer: str = SEQUENTIAL, seconds: float = PLACE_SECONDS
+    module: ir.Module,
+    placer: str = SEQUENTIAL,
+    streams: bool = False,
+    seconds: float = PLACE_SECONDS,
 ) -> str | None:
-    """Return ``None`` if ``module``'s devices place, allocate and route under ``placer`` within ``seconds``, else why not (``run_placement``)."""
+    """Return ``None`` if ``module``'s devices place, allocate and route under ``placer`` within ``seconds``, else why not (``run_placement``).
+
+    Where ``streams``, each configuration is loaded as control packets
+    beside them (``Composition.streams``).
+    """
     outcome, found = run_placement(
-        str(module), _FIT_PIPELINE.format(placer=placer), seconds
+        str(module),
+        _FIT_PIPELINE.format(placer=placer, streams=str(streams).lower()),
+        seconds,
     )
     if outcome == "fits":
         return None
@@ -372,13 +432,14 @@ def placer_and_transport(
     words: Mapping[str, str] | None = None,
     beside: Mapping[str, OperatorDesign] | None = None,
     placers: Sequence[str] = PLACERS,
+    streams: bool = False,
 ) -> tuple[str, Fusion, str | None]:
     """Return the placer the build places ``fusion`` with, ``fusion`` under the transport it takes, and why none places it, or None.
 
     Chosen as fit chooses (``placement``), over ``fusion``'s ``transports``
-    and with ``beside``'s designs packed in the same configuration. Where
-    none places, ``fusion`` as given and the sequential placer, for the
-    build to report.
+    and with ``beside``'s designs packed in the same configuration, and the
+    control overlay beside them where ``streams``. Where none places,
+    ``fusion`` as given and the sequential placer, for the build to report.
     """
     members = dict(zip((str(j) for j in fusion.steps), designs, strict=True))
     members.update(beside or {})
@@ -391,6 +452,7 @@ def placer_and_transport(
             words,
             fusion=dataclasses.replace(fusion, packets=packets, drains=drains),
             placer=placer,
+            streams=streams,
         ),
         dev,
         placers,
@@ -455,6 +517,9 @@ def fused_configuration(
     fusion = dataclasses.replace(
         fusion,
         edges=tuple(e for e in fusion.edges if e not in through),
+        least=tuple(
+            depth for e, depth in zip(fusion.edges, fusion.least) if e not in through
+        ),
         workers=tuple(
             rest
             for group in fusion.workers
@@ -475,8 +540,18 @@ def fused_configuration(
     # a call's objects a lane, since the producer's body runs through before
     # its reader's (``share``), as it does before its cascade relay's.
     chosen = {e: e.depth for e in fusion.edges if e.depth is not None}
+    # Where none is chosen, each is read at least as deep as the analysis's
+    # least (``Fusion.least``).
+    least = {
+        e: d
+        for e, d in zip(fusion.edges, fusion.least)
+        if d is not None and e.depth is None
+    }
+    # Spliced into its cores, a stage holds the same call's objects in the
+    # cores' own (``Operand.pass_objects``).
+    passes: dict[tuple[int, str], int] = {}
     for e in fusion.edges:
-        if e in chosen or not (
+        if not (
             e.kind is EdgeKind.CASCADE
             or any({e.producer, e.consumer} <= set(group) for group in fusion.workers)
         ):
@@ -484,7 +559,11 @@ def fused_configuration(
         made = designs[fusion.steps.index(e.producer)].op
         (source,) = [b for b in made.buffers if b.name == e.output]
         per_object = math.prod(source.obj_shape)
-        chosen[e] = max(-(-n // per_object) for n in source.moved_per_lane().values())
+        objects = max(
+            -(-n // per_object) for n in source.moved_per_lane(source.op.dev).values()
+        )
+        passes[(e.producer, e.output)] = objects
+        chosen.setdefault(e, max(objects, least.get(e, 0)))
     # A lane's first reader of several objects run a phase after its producer
     # holds the producer's call: at its end, or restaged, in memtile pools (a
     # slice's memtile holds the whole output already).
@@ -509,16 +588,21 @@ def fused_configuration(
         ]
         per_object = math.prod(sink.obj_shape)
         if e.kind is EdgeKind.CASCADE or all(
-            n <= per_object for n in sink.moved_per_lane().values()
+            n <= per_object for n in sink.moved_per_lane(sink.op.dev).values()
         ):
             continue
         # Whatever depth is chosen: a restage's pools hold the call, as the
         # lanes' end does where they meet.
-        if fusion.kind is FusionKind.STAGED and sink.mismatch(source) is not None:
+        if (
+            fusion.kind is FusionKind.STAGED
+            and sink.mismatch(source, sink.op.dev) is not None
+        ):
             later.add(e)
             continue
         per_object = math.prod(source.obj_shape)
-        call = max(-(-n // per_object) for n in source.moved_per_lane().values())
+        call = max(
+            -(-n // per_object) for n in source.moved_per_lane(source.op.dev).values()
+        )
         chosen[e] = max(chosen.get(e, 0), call)
     # A stream whose ends' objects are each a whole number of the other's:
     # one fifo, each end at its own object size.
@@ -650,7 +734,10 @@ def fused_configuration(
             if (
                 e in joined_in
                 and (j, e.input) not in slice_at
-                and (sink.mismatch(source) is not None or source.join is not None)
+                and (
+                    sink.mismatch(source, sink.op.dev) is not None
+                    or source.join is not None
+                )
             ):
                 if (e.producer, e.output) in kept or not source.lane_fifos:
                     raise NotImplementedError(
@@ -701,6 +788,21 @@ def fused_configuration(
                     if reader == j and depth is not None
                 },
             },
+            leasts={
+                **{
+                    e.output: least[e]
+                    for (p, _), e in first_reader.items()
+                    if p == j
+                    and e in least
+                    and e not in chosen
+                    and (p, e.output) not in kept
+                },
+                **{
+                    e.input: least[e]
+                    for e in incoming.get(j, ())
+                    if e in least and e not in chosen
+                },
+            },
             # A fill sharing its core's channel reaches its memtile on a
             # circuit: on the shim's shared channel too, the router finds a
             # wait cycle through both.
@@ -747,6 +849,7 @@ def fused_configuration(
                 for e in through
                 if e.producer == j and e.depth is not None
             },
+            passes={o: n for (p, o), n in passes.items() if p == j},
         )
         # A slice read in place pairs its core with its producer's, and links
         # once share() makes them one (``Slicing.wire``).
@@ -771,7 +874,7 @@ def fused_configuration(
             )
             continue
         per_object = math.prod(source.obj_shape)
-        moved = source.moved_per_lane()
+        moved = source.moved_per_lane(source.op.dev)
         for lane, (reading, writing) in enumerate(source.cascade_to(sink)):
             objects = -(-moved.get(lane, 0) // per_object)
             pair = (
@@ -931,6 +1034,7 @@ def fused_configuration(
         fuse=fusion.kind is not FusionKind.MERGE,
         phases=[grouped[p] for p in sorted(grouped)],
         burst=fusion.burst,
+        transfer_bytes=fusion.transfer_bytes,
         device=device,
     )
     return configured, [arrays[j] for j in fusion.steps]
@@ -1033,7 +1137,7 @@ def splice(
     names = [b.name for b in op.inputs]
     step = FinishStep.of(op, names.index(edge.input))
     (out,) = op.outputs
-    moved = source.moved_per_lane()
+    moved = source.moved_per_lane(source.op.dev)
     per_object = math.prod(source.obj_shape)
     hosts: dict[str, list] = {
         b.name: []
@@ -1058,6 +1162,13 @@ def splice(
                 tiles[b.name] = [ObjectFifo(t, depth=objects) for t in types]
                 arriving[b.name] += tiles[b.name]
                 continue
+            if join.from_streams is not None:
+                raise NotImplementedError(
+                    f"splicing {type(op).__name__} into {type(producer.op).__name__}'s "
+                    f"cores is not built yet where another of its inputs is split "
+                    f"to them: each core's objects are in a layout its join "
+                    f"restores, which the split would have to make"
+                )
             mirror = ObjectFifo(
                 np.ndarray[tuple(source.obj_shape), np.dtype[b.dtype]],
                 depth=source.lane_fifos[lane].depth,
@@ -1069,12 +1180,24 @@ def splice(
                 join.offsets, tile=join.tiles[lane], obj_types=types, depths=join.depths
             )
         made = []
+        # Each core's share of a lane's object, from its offset to the next:
+        # several of its own objects where its object is smaller.
+        ends = sorted([*join.offsets, per_object])
         for k, core in enumerate(cores):
             line = math.prod(core.shape)
+            share = min(e for e in ends if e > join.offsets[k]) - join.offsets[k]
             stage = BuiltArray(
-                OperatorDesign(step.consumer_at(line, op.dev, objects * line)),
+                OperatorDesign(
+                    step.consumer_at(line, op.dev, objects * share // line * line)
+                ),
                 words,
                 fed={edge.input: core} | {n: fifos[k] for n, fifos in tiles.items()},
+                # Joined as the producer's core would be, in its layout.
+                walked=(
+                    {out.name: join.from_streams[k]}
+                    if join.from_streams is not None
+                    else None
+                ),
             )
             made.append(stage.op.outputs[0])
             (writer,) = [
@@ -1175,7 +1298,7 @@ def cascade_cores(
                 f"{writing.obj_type} is not built yet"
             )
         (fed,) = [b for b in stage.op.inputs if b.name == edge.input]
-        objects = -(-fed.moved_per_lane()[0] // math.prod(fed.obj_shape))
+        objects = -(-fed.moved_per_lane(fed.op.dev)[0] // math.prod(fed.obj_shape))
         pair = (
             cascade_relay(reading, objects, True),
             cascade_relay(writing, objects, False),
@@ -1329,7 +1452,10 @@ def share(
 
 
 def call_ends(
-    array: BuiltArray, on_cores: Mapping[int, int], beside: Collection[int]
+    array: BuiltArray,
+    on_cores: Mapping[int, int],
+    beside: Collection[int],
+    dev: Device,
 ) -> Iterator[tuple[Operand, ObjectFifo, str, int]]:
     """Yield each of ``array``'s lane fifo ends a core's DMA channel may share a call deep: its operand, fifo, side and bytes a call.
 
@@ -1349,6 +1475,7 @@ def call_ends(
         beside: The fifos, by id, ``array``'s step reads on their writer's
             core: in a step built alone, the lanes of an input an edge feeds
             from a step on its core.
+        dev: The device whose descriptors take its lanes' transfers.
     """
     for b in array.op.buffers:
         if b.drains:
@@ -1373,7 +1500,7 @@ def call_ends(
         if not fifos or b.cascade is not None or b.formed or array.op.repeated(b):
             continue
         try:
-            moved = b.moved_per_lane()
+            moved = b.moved_per_lane(dev)
         except ValueError:  # a count only the sequence knows sizes no pool
             continue
         per_object = math.prod(b.obj_shape)
@@ -1460,7 +1587,9 @@ def short_channels(
     # operand and bytes a call.
     hosted: dict[tuple[int, str], list[tuple[int, str, int]]] = {}
     for j, array in arrays.items():
-        for b, fifo, side, size in call_ends(array, on_cores, beside.get(j, ())):
+        for b, fifo, side, size in call_ends(
+            array, on_cores, beside.get(j, ()), array.op.dev
+        ):
             hosted.setdefault((id(fifo), side), []).append((j, b.name, size))
     # Each piece a restage held in L1 sends off its source lane's core: the
     # step and input whose restage it is. Its pool holds a call already.
@@ -1661,7 +1790,9 @@ def phases(fusion: Fusion, ops: Mapping[int, Operator]) -> dict[int, int]:
                 continue
             (sink,) = [b for b in ops[j].buffers if b.name == e.input]
             per_object = math.prod(sink.obj_shape)
-            whole = all(n <= per_object for n in sink.moved_per_lane().values())
+            whole = all(
+                n <= per_object for n in sink.moved_per_lane(sink.op.dev).values()
+            )
             later = (e.producer, e.output) in seen
             seen.add((e.producer, e.output))
             (starts if whole else holds if later else joins).append(e)
@@ -1748,13 +1879,15 @@ def fits(
     words: Mapping[str, str] | None = None,
     fusion: Fusion | None = None,
     placer: str = SEQUENTIAL,
+    streams: bool = False,
 ) -> str | None:
     """Return ``None`` if ``designs``, by device name, place, allocate and route under ``placer``, else the diagnostic.
 
     ``words`` maps a design symbol to the scratchpad word it shares. Given ``fusion``,
     its members are ``designs`` keyed by their step index (``str``), built fused
     (``fused_configuration``); any other key of ``designs`` packs beside it, its own
-    sequence in the same configuration.
+    sequence in the same configuration. Where ``streams``, the control
+    overlay is placed and routed beside them (``places``).
     """
     exported = [n for n, d in designs.items() if d.op.exported_design() is not None]
     try:
@@ -1790,7 +1923,7 @@ def fits(
         ir.MLIRError,
     ) as e:
         return str(e)
-    return places(module, placer)
+    return places(module, placer, streams)
 
 
 class Composition:
@@ -1833,18 +1966,23 @@ class Composition:
         self.steps = steps
         used = {name for name, _ in steps}
         self.designs = {name: design for name, design in named.items() if name in used}
-        # A full ELF expands its loads, configuring the array at every call,
-        # where it runs more than one design: one design is configured by the
-        # first dispatch alone, as the firmware skips an unexpanded load of
-        # the PDI it has loaded, unless the build is traced or asks to
-        # reconfigure.
-        self.expands = (
+        # A full ELF configures the array at every call where it runs more
+        # than one design: one design is configured by the first dispatch
+        # alone, as the firmware skips an unexpanded load of the PDI it has
+        # loaded, unless the build is traced or asks to reconfigure. Its loads
+        # expand into writes, or stream as control packets (OVERLAPPED).
+        reconfigures = (
             len(self.designs) + len(self.fusions) > 1
             or seq.traced
             or full_elf.reconfigure
         )
-        # aiecc tears a configuration down only where its loads are expanded.
-        self.teardown = full_elf.teardown and self.expands
+        self.streams = reconfigures and full_elf.switch is Switch.OVERLAPPED
+        self.expands = reconfigures and full_elf.switch not in (
+            Switch.RELOAD,
+            Switch.OVERLAPPED,
+        )
+        # aiecc tears a configuration down only where its loads expand or stream.
+        self.teardown = full_elf.teardown and (self.expands or self.streams)
         self.layout = seq.layout
         self.buffer_sizes = seq.buffer_sizes
         inside = set(range(len(seq.steps))) - set(place)
@@ -1889,14 +2027,18 @@ class Composition:
                 designs = plain | dict(
                     zip((str(j) for j in fusion.steps), member_designs)
                 )
-                key = (*(d.identity for d in plain.values()), window)
+                key = (*(d.identity for d in plain.values()), window, self.streams)
             else:
                 fusion = None
                 designs = plain
-                key = tuple(d.identity for d in plain.values())
+                key = (*(d.identity for d in plain.values()), self.streams)
             if key not in _placed and fusion is not None:
                 placer, _, refused = placer_and_transport(
-                    fusion, member_designs, self.shared_words, beside=plain
+                    fusion,
+                    member_designs,
+                    self.shared_words,
+                    beside=plain,
+                    streams=self.streams,
                 )
                 _placed[key] = (placer, refused)
             elif key not in _placed:
@@ -1904,7 +2046,9 @@ class Composition:
                 assert dev is not None, "a packing is placed with a device bound"
                 chosen = placement(
                     [(False, 1)],
-                    lambda placer, *_: fits(designs, self.shared_words, placer=placer),
+                    lambda placer, *_: fits(
+                        designs, self.shared_words, placer=placer, streams=self.streams
+                    ),
                     dev,
                 )
                 _placed[key] = (
@@ -1932,10 +2076,15 @@ class Composition:
             if window in packed:
                 continue
             # A fusion's symbol does not spell its edges' kinds or transport.
-            key = (window, tuple(e.kind for e in fusion.edges), fusion.packets)
+            key = (
+                window,
+                tuple(e.kind for e in fusion.edges),
+                fusion.packets,
+                self.streams,
+            )
             if key not in _placed:
                 placer, _, refused = placer_and_transport(
-                    fusion, member_designs, self.shared_words
+                    fusion, member_designs, self.shared_words, streams=self.streams
                 )
                 _placed[key] = (placer, refused)
             if _placed[key][0] == ANNEALED:
@@ -1964,6 +2113,7 @@ class Composition:
             *([self.commands] if self.commands else []),
             *([self.packing.annealed] if self.packing.annealed else []),
             *(["expands"] if self.expands else []),
+            *(["streams"] if self.streams else []),
             *(["teardown"] if self.teardown else []),
         )
         h.update(repr(state).encode())
@@ -2044,6 +2194,7 @@ class Composition:
                         member_designs,
                         words,
                         beside={m: self.designs[m] for m in plain},
+                        streams=self.streams,
                     )[1],
                     member_designs,
                     words,
@@ -2082,7 +2233,7 @@ class Composition:
                 continue
             configured, members = fused_configuration(
                 symbol,
-                placer_and_transport(fusion, designs, words)[1],
+                placer_and_transport(fusion, designs, words, streams=self.streams)[1],
                 designs,
                 words,
                 device=device,
@@ -2096,6 +2247,137 @@ class Composition:
                 for b in array.op.buffers
                 if not b.on_chip
             ]
+
+        # Each input kept on chip (``Operator.resident``): one configuration
+        # writes each lane's memtile, as the reader's own sequence would send
+        # it, before a command's first step reading it.
+        kept: dict[
+            str,
+            tuple[
+                Any,
+                list[list[TensorAccessPattern]],
+                Any,
+                tuple[int, ...],
+                tuple[int, ...],
+            ],
+        ] = {}
+        reads: dict[str, list[tuple[str, int]]] = {}
+        for symbol, (members, _) in self.fusions.items():
+            if any(d.op.resident for d in members):
+                raise NotImplementedError(
+                    f"{symbol}: a fusion's step reading a buffer kept on chip is "
+                    f"not built yet"
+                )
+        for name, design in self.designs.items():
+            op = design.op
+            if not op.resident:
+                continue
+            if name not in arrays:
+                raise NotImplementedError(
+                    f"{name}: an exported design reading a buffer kept on chip is "
+                    f"not built yet"
+                )
+            streams: dict[str, list] = {operand: [] for operand, _, _, _ in op.resident}
+            token = lane_streams.set(streams)
+            try:
+                BuiltArray(design, words).program().resolve_program()
+            finally:
+                lane_streams.reset(token)
+            hosted = [b for b in op.buffers if not b.on_chip]
+            for operand, symbol, counts, columns in op.resident:
+                at = [b.name for b in hosted].index(operand)
+                walks = [
+                    [tap for lane, _, tap, _ in streams[operand] if lane == k]
+                    for k in range(len(counts))
+                ]
+                found = kept.setdefault(
+                    symbol,
+                    (types[name][at], walks, hosted[at].obj_type, counts, columns),
+                )
+                if [[(t.offset, t.sizes, t.strides) for t in w] for w in found[1]] != [
+                    [(t.offset, t.sizes, t.strides) for t in w] for w in walks
+                ]:
+                    raise NotImplementedError(
+                        f"{symbol}: designs reading a buffer kept on chip in other "
+                        f"walks is not built yet"
+                    )
+                reads.setdefault(name, []).append((symbol, at))
+        fills: dict[str, Runtime] = {}
+        model = get_target_model(device.resolve())
+        row = next(r for r in range(device.rows) if model.is_mem_tile(0, r))
+        for symbol, (view_type, walks, obj_type, counts, columns) in kept.items():
+            dtype = np_ndarray_type_get_dtype(obj_type)
+            lanes = []
+            for k, (lane_walks, count) in enumerate(zip(walks, counts, strict=True)):
+                lane_type = np.ndarray[(count,), np.dtype[dtype]]
+                # The memtile each reader's lane is pinned to, so the fill
+                # writes where the reader sends from.
+                memtile = (
+                    Tile(columns[k], row, tile_type=AIETileType.MemTile)
+                    if columns
+                    else Tile(tile_type=AIETileType.MemTile)
+                )
+                lanes.append(
+                    (
+                        Flow(Tile(tile_type=AIETileType.ShimNOCTile), memtile),
+                        memtile,
+                        Buffer(
+                            lane_type,
+                            name=f"{symbol}_{k}_fill",
+                            resident=Resident(lane_type, f"{symbol}_{k}"),
+                        ),
+                        lane_walks,
+                    )
+                )
+
+            def fill(source, lanes=lanes):
+                for into, memtile, stash, lane_walks in lanes:
+                    # Awaited at the memtile: the data is there before a switch.
+                    landed = into.endpoint(memtile).task(stash, wait=True)
+                    landed.start()
+                    sent = [
+                        into.fill(source, tap=tap, wait=True, managed=False)
+                        for tap in lane_walks
+                    ]
+                    landed.await_()
+                    for task in sent:
+                        task.await_()
+
+            fills[symbol] = Runtime(fill, [view_type], name=f"fill_{symbol}")
+            for into, _, _, _ in lanes:
+                fills[symbol].add_flow(into)
+        if fills:
+            configurations[self.kept_device] = DeviceConfiguration(
+                self.kept_device, device, runtimes=list(fills.values())
+            )
+            # The other configurations keep their buffers off each lane they do not read.
+            lanes = [
+                KeptLane(
+                    symbol,
+                    k,
+                    count,
+                    np_ndarray_type_get_dtype(obj_type),
+                    columns[k],
+                )
+                for symbol, (_, _, obj_type, counts, columns) in kept.items()
+                for k, count in enumerate(counts)
+            ]
+            held: dict[str, set[str]] = {}
+            for name, read in reads.items():
+                held.setdefault(packing.device_of(name), set()).update(
+                    symbol for symbol, _ in read
+                )
+            for symbol, configured in configurations.items():
+                if symbol != self.kept_device:
+                    hold(
+                        configured,
+                        [
+                            lane
+                            for lane in lanes
+                            if lane.buffer not in held.get(symbol, set())
+                        ],
+                        device,
+                    )
 
         calls = [
             (
@@ -2112,8 +2394,28 @@ class Composition:
         arguments = self.buffer_sizes.arguments()
 
         def sequence_of(command):
+            filled: dict[str, tuple[str, int, Any]] = {}
+            for _, _, views, name in command:
+                for symbol, at in reads.get(name, ()):
+                    if filled.setdefault(symbol, views[at]) != views[at]:
+                        raise NotImplementedError(
+                            f"{symbol}: a buffer kept on chip that the calls of "
+                            f"one command read at other places is not built yet"
+                        )
+
             def sequence(*tensors):
                 held = dict(zip(arguments, tensors))
+                if filled:
+                    with configurations[self.kept_device].configure():
+                        for symbol, (kind, offset, view_type) in filled.items():
+                            fills[symbol].call(
+                                memref.view(
+                                    np_ndarray_type_to_memref_type(view_type),
+                                    held[kind].op,
+                                    constant(offset, index=True),
+                                    [],
+                                )
+                            )
                 # Consecutive steps in one device share its configure point.
                 for configured, steps in itertools.groupby(command, key=lambda c: c[0]):
                     with configured.configure():
@@ -2149,7 +2451,9 @@ class Composition:
             [*configurations.values(), main],
             entry=entries[0],
             expand_load_pdis=self.expands or None,
-            reconfig_teardown=self.teardown or None,
+            # aiecc tears down control-packet loads unless told not to.
+            reconfig_teardown=self.teardown if self.streams else self.teardown or None,
+            load_pdi_to_ctrl_pkt=self.streams or None,
         ).resolve_program()
         # aiecc places the rest with its default placer; these route only so.
         # The placer takes a whole module, so they are placed apart, in one of
@@ -2183,6 +2487,8 @@ class Composition:
 
     # The device configuration every full ELF's commands run on.
     device = "main"
+    # The one writing each buffer kept on chip, before a command's first reader.
+    kept_device = "kept_fill"
 
     @staticmethod
     def sequence_name(command: int) -> str:

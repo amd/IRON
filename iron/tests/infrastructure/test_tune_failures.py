@@ -29,7 +29,7 @@ def _module(*ops):
     return str(_composed_module(designs))
 
 
-_PLACE = _FIT_PIPELINE.format(placer=SEQUENTIAL)
+_PLACE = _FIT_PIPELINE.format(placer=SEQUENTIAL, streams="false")
 
 
 def test_place_tells_a_fit_from_a_refusal(npu2):

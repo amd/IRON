@@ -41,10 +41,14 @@ from typing import Any, Protocol, TypeVar
 
 import numpy as np
 from aie import ir
+from aie.dialects.aie import WireBundle, get_target_model
 from aie.iron import Program
 from aie.iron.device import Device
+from aie.utils.compile.jit.operator import Unresolvable
 
 from iron.common.declare import Operator, Profile
+from iron.common.declare.composition import Switch
+from iron.common.declare.operand import DescriptorRefused, PastMemtile
 from iron.common.declare.profile import Version
 from iron.common.design import BuiltArray, OperatorDesign, configuration
 from iron.common.graph.compiled import (
@@ -59,8 +63,11 @@ from iron.common.image.compose import (
     _FIT_PIPELINE,
     PLACERS,
     SEQUENTIAL,
+    CoResidenceError,
+    KeptLane,
     Packing,
     fused_configuration,
+    hold,
     placement,
     run_placement,
     transports,
@@ -338,7 +345,7 @@ def _composed_module(
     kind: FusionKind | None = None,
     edges: Sequence[tuple[int, str, int, str]] = (),
     kept: Sequence[tuple[int, str]] = (),
-    depths: Mapping[tuple[int, str], int] | None = None,
+    depths: Mapping[tuple[int, str, int, str], int] | None = None,
     waits: Sequence[tuple[int, int]] = (),
     workers: Sequence[tuple[int, ...]] = (),
     cascades: Sequence[tuple[int, str, int, str]] = (),
@@ -348,6 +355,8 @@ def _composed_module(
     slices: Sequence[tuple[int, str, int]] = (),
     filled: Sequence[tuple[int, str, int]] = (),
     inflows: Sequence[tuple[int, str, int, str]] = (),
+    least: Mapping[tuple[int, str, int, str], int] | None = None,
+    held: Sequence[KeptLane] = (),
 ) -> ir.Module:
     """Return the one module ``fits`` places ``designs`` as, built the same way it does.
 
@@ -357,10 +366,13 @@ def _composed_module(
     chosen ``phases``, each of ``slices`` read off a memtile (``Fusion.slices``),
     each of ``filled`` filled from host memory that deep (``Fusion.filled``),
     each of ``inflows`` reading another member's host fill (``Fusion.inflows``),
+    each edge ``least`` names read at least that deep (``Fusion.least``),
     its host fills packet flows given ``packets`` and its
     drains joined in runs of ``drains`` (``fused_configuration``,
     which also tells a pack's or a stream's own array per member, fuse=True, from a
-    merge's shared one). Composing is cheap next to
+    merge's shared one), and a placeholder of each lane of ``held`` its
+    designs do not read, as every configuration of its image holds them
+    (``compose.hold``). Composing is cheap next to
     running the placement pipeline on the result, so a group-fit verdict's cache key is
     this module's own text: it reflects every code path composing takes
     (``configuration``, ``BuiltArray``, ...), not only ``compose.py``'s.
@@ -374,7 +386,7 @@ def _composed_module(
             kind,
             tuple(range(len(designs))),
             tuple(
-                Edge(p, out, c, inp, depth=(depths or {}).get((p, out)))
+                Edge(p, out, c, inp, depth=(depths or {}).get((p, out, c, inp)))
                 for p, out, c, inp in edges
             )
             + tuple(
@@ -391,9 +403,125 @@ def _composed_module(
             slices=tuple(slices),
             filled=tuple(filled),
             inflows=tuple(inflows),
+            least=(
+                tuple((least or {}).get(e) for e in (*edges, *cascades))
+                if least
+                else ()
+            ),
         )
         configured, _ = fused_configuration("fused", fusion, list(designs.values()))
+    read = {symbol for d in designs.values() for _, symbol, _, _ in d.op.resident}
+    hold(
+        configured,
+        [lane for lane in held if lane.buffer not in read],
+        next(iter(designs.values())).op.dev,
+    )
     return Program.compose([configured], entry=configured.runtimes[0]).resolve_program()
+
+
+# A composition's refusal where its memtile fifo ends outnumber the device's
+# memtile DMA channels: no placement takes it.
+MEMTILE_PAST = "memtile DMA channels, past the"
+
+
+def memtile_shortfall(module: ir.Module, dev: Device) -> str | None:
+    """Return why ``module``'s fifos need more memtile DMA channels than ``dev`` has, a bound no placement passes; None where they fit.
+
+    A fifo's reading end on a memtile takes one of its input channels, and
+    its writing end on one an output channel; but a fifo between memtiles
+    that no link names, whose ends may share memory (a linked fifo shares
+    none, as the objectfifo lowering holds). A time link's merge fills its
+    link point's one channel from all its inputs, and its dispatch drains
+    one to all its outputs (``#aie.link_mode<time>``). Reading ends over
+    packets on one memtile may share one channel: they count one per memtile
+    they are pinned to, or one where none is pinned (an unplaced one may
+    join any).
+    """
+    model = get_target_model(dev.resolve())
+    memtiles = [
+        (c, r)
+        for c in range(model.columns())
+        for r in range(model.rows())
+        if model.is_mem_tile(c, r)
+    ]
+    channels = [
+        sum(count(c, r, WireBundle.DMA) for c, r in memtiles)
+        for count in (
+            model.get_num_dest_switchbox_connections,
+            model.get_num_source_switchbox_connections,
+        )
+    ]
+    fifos, linked = [], set()
+    # Per fifo and side a time link's merge reads or dispatch writes, the
+    # channel it shares: its link's.
+    turns: dict[tuple[str, int], tuple[int, int]] = {}
+    stack = [module.operation]
+    while stack:
+        operation = stack.pop()
+        if operation.name == "aie.objectfifo":
+            fifos.append(operation)
+        elif operation.name == "aie.objectfifo.link":
+            sides = [
+                [
+                    ir.FlatSymbolRefAttr(n).value
+                    for n in ir.ArrayAttr(operation.attributes[side])
+                ]
+                for side in ("fifoIns", "fifoOuts")
+            ]
+            linked |= {name for names in sides for name in names}
+            timed = "mode" in operation.attributes and (
+                str(operation.attributes["mode"]) == "#aie.link_mode<time>"
+            )
+            for side, names in enumerate(sides):
+                if timed and len(names) > 1:
+                    turns |= {(name, side): (id(operation), side) for name in names}
+        stack += [
+            inner.operation
+            for region in operation.regions
+            for block in region.blocks
+            for inner in block.operations
+        ]
+    ends = [0, 0]
+    shared: set[tuple[int, int]] = set()
+    packets: set[tuple[str, str] | None] = set()
+    for fifo in fifos:
+        name = ir.StringAttr(fifo.attributes["sym_name"]).value
+        tiles = [v.owner for v in fifo.operands]
+        on = [tile.opview.is_mem_tile() for tile in tiles]
+        if all(on) and name not in linked:
+            continue
+        packet = "transport" in fifo.attributes and "packet" in str(
+            fifo.attributes["transport"]
+        )
+        for side, at in (
+            (0, [t for t, m in zip(tiles[1:], on[1:]) if m]),
+            (1, tiles[:1] if on[0] else []),
+        ):
+            for tile in at:
+                key = turns.get((name, side))
+                if key is None and side == 0 and packet:
+                    packets.add(
+                        (str(tile.attributes["col"]), str(tile.attributes["row"]))
+                        if "col" in tile.attributes
+                        else None
+                    )
+                elif key is None:
+                    ends[side] += 1
+                elif key not in shared:
+                    shared.add(key)
+                    ends[side] += 1
+    ends[0] += len(packets - {None}) or len(packets)
+    for (side, end), (n, have) in zip(
+        (("input", "reading"), ("output", "writing")),
+        zip(ends, channels, strict=True),
+        strict=True,
+    ):
+        if n > have:
+            return (
+                f"its fifos' {n} {end} ends on memtiles take {n} {side} "
+                f"{MEMTILE_PAST} device's {have} on its {len(memtiles)} memtiles"
+            )
+    return None
 
 
 def design_cores(op: Operator) -> int:
@@ -408,7 +536,7 @@ def group_fit_verdict(
     edges: Sequence[tuple[int, str, int, str]] = (),
     ledger: Ledger | None = None,
     kept: Sequence[tuple[int, str]] = (),
-    depths: Mapping[tuple[int, str], int] | None = None,
+    depths: Mapping[tuple[int, str, int, str], int] | None = None,
     waits: Sequence[tuple[int, int]] = (),
     workers: Sequence[tuple[int, ...]] = (),
     cascades: Sequence[tuple[int, str, int, str]] = (),
@@ -418,11 +546,14 @@ def group_fit_verdict(
     slices: Sequence[tuple[int, str, int]] = (),
     filled: Sequence[tuple[int, str, int]] = (),
     inflows: Sequence[tuple[int, str, int, str]] = (),
+    least: Mapping[tuple[int, str, int, str], int] | None = None,
+    held: Sequence[KeptLane] = (),
+    streams: bool = False,
 ) -> str | None:
     """Why ``placers`` refuse ``ops``' resolved designs sharing one device configuration (plain, or as ``kind``'s fusion wires ``edges``).
 
     Each output ``kept`` drains to the host too (``Fusion.kept``), each
-    output ``depths`` names is built at that depth, and each of ``waits``
+    edge ``depths`` names is built at that depth, and each of ``waits``
     runs its consumer a phase after its producer (``Fusion.waits``); each of
     ``workers`` shares its members' cores (``Fusion.workers``); each of
     ``cascades`` carries an output to an input over the cascade. A fusion whose
@@ -434,8 +565,15 @@ def group_fit_verdict(
     fills sharing a channel. ``phases`` are its members' chosen
     phases (``Fusion.phases``), each of ``slices`` reads part of an output
     off a memtile (``Fusion.slices``), each of ``filled`` fills its input
-    from host memory that deep (``Fusion.filled``), and each of ``inflows``
-    reads another member's host fill (``Fusion.inflows``).
+    from host memory that deep (``Fusion.filled``), each of ``inflows``
+    reads another member's host fill (``Fusion.inflows``), and each edge
+    ``least`` names is read at least that deep (``Fusion.least``). The
+    configuration holds a placeholder of each lane of ``held`` its steps do
+    not read, on its pinned memtile, as every configuration of its image
+    does (``compose.hold``). Where ``streams``, its image loads each
+    configuration as control packets: the placer reserves each shim's
+    overlay channel and the router routes the overlay beside it
+    (``compose.places``).
 
     Or None if they co-reside; kept under ``fit_cache``, keyed on the composed module's
     own text (``_composed_module``) and each design's build (``artifact_hash``, as
@@ -465,19 +603,24 @@ def group_fit_verdict(
             slices,
             filled,
             inflows,
+            least,
+            held,
         )
         if isinstance(found, str):
             return found  # composing itself refused; no placement pass to cache
         text, record, refused = found
         if placer != SEQUENTIAL:
             record = record.with_name(f"{record.name}-{placer}")
+        if streams:
+            record = record.with_name(f"{record.name}-streams")
         if refused.exists():
             verdict = refused.read_text()
         elif record.exists():
             verdict = record.read_text()
         else:
             outcome, diagnostic = run_placement(
-                text, _FIT_PIPELINE.format(placer=placer)
+                text,
+                _FIT_PIPELINE.format(placer=placer, streams=str(streams).lower()),
             )
             if outcome in ("crash", "hang"):
                 if ledger is not None:
@@ -553,7 +696,7 @@ def _fit_record(
     kind: FusionKind | None,
     edges: Sequence[tuple[int, str, int, str]],
     kept: Sequence[tuple[int, str]] = (),
-    depths: Mapping[tuple[int, str], int] | None = None,
+    depths: Mapping[tuple[int, str, int, str], int] | None = None,
     waits: Sequence[tuple[int, int]] = (),
     workers: Sequence[tuple[int, ...]] = (),
     cascades: Sequence[tuple[int, str, int, str]] = (),
@@ -563,6 +706,8 @@ def _fit_record(
     slices: Sequence[tuple[int, str, int]] = (),
     filled: Sequence[tuple[int, str, int]] = (),
     inflows: Sequence[tuple[int, str, int, str]] = (),
+    least: Mapping[tuple[int, str, int, str], int] | None = None,
+    held: Sequence[KeptLane] = (),
 ) -> tuple[str, Path, Path] | str:
     """``ops`` composed into one module, its text and its verdicts' files under ``fit_cache``; or why composing them refused.
 
@@ -572,6 +717,11 @@ def _fit_record(
     (``aie_opt_identity``), the fit pipeline and ``FIT_RULES``; a refusal
     past placement on the designs' builds, the ``aie-opt``, ``kind`` and
     ``edges`` alone.
+
+    A refusal is the module's own (``MLIRError``) or a typed one: a walk no
+    descriptor takes, designs that cannot share a configuration, a restage
+    past a memtile, a design that does not resolve here. Any other error is
+    a bug, and raises.
 
     Raises:
         NotImplementedError: Composing them is not built yet.
@@ -593,11 +743,20 @@ def _fit_record(
             slices,
             filled,
             inflows,
+            least,
+            held,
         )
-    except NotImplementedError:
-        raise
-    except (ValueError, RuntimeError, ir.MLIRError) as e:
+    except (
+        ir.MLIRError,
+        DescriptorRefused,
+        CoResidenceError,
+        PastMemtile,
+        Unresolvable,
+    ) as e:
         return str(e)
+    short = memtile_shortfall(module, ops[0].dev)
+    if short is not None:
+        return short
     text = str(module)
     builds = sorted(d.compilable().artifact_hash for d in designs.values())
     opt = aie_opt_identity()
@@ -1035,6 +1194,7 @@ class Applied:
         full_elf: One full ELF, else an xclbin per step; None for the
             device's default (``packaged``).
         teardown: Whether a full ELF undoes each configuration once done.
+        switch: How a full ELF enters each configuration (``Plan.switch``).
         commands_in_flight: The commands its version's schedule keeps in
             flight from the host (``CarriedLoop``).
     """
@@ -1044,6 +1204,7 @@ class Applied:
     packing: Packing
     full_elf: bool | None = None
     teardown: bool = False
+    switch: Switch | None = None
     commands_in_flight: int = 1
 
     @classmethod
@@ -1054,8 +1215,10 @@ class Applied:
 
         The design its values select where ``profile`` has variants
         (``Recording.selected``), refused where a point it is timed at lies
-        in another range, the version its schedule builds
-        (``Recording.scheduled``), and the commands it keeps in flight.
+        in another range, its steps run as the graphs ``profile``
+        substitutes (``Recording.substituted``), the version its schedule
+        builds (``Recording.scheduled``), and the commands it keeps in
+        flight.
 
         Its weights coded as ``Graph.compile`` codes them (``Recording.code_weights``),
         in ``call``'s recording itself: how a weight is read is its recording's, the
@@ -1071,9 +1234,7 @@ class Applied:
         selected, profile = call.recording.selected(
             profile, call.values, [values for _, values in call.timed_points()]
         )
-        recording, fused, packing = apply_profile(
-            selected.scheduled(profile), profile, dev
-        )
+        recording, fused, packing = apply_profile(selected, profile, dev, batched=True)
         out = cls(
             recording,
             fused,
@@ -1100,6 +1261,7 @@ class Applied:
             self.packing,
             self.full_elf,
             self.teardown,
+            self.switch,
             self.commands_in_flight,
         )
 
@@ -1114,6 +1276,7 @@ class Applied:
             step_words=_step_words(self.recording),
             fusions=self.fused,
             teardown=self.teardown,
+            switch=self.switch,
         )
         out = CompiledGraph(
             self.recording, chosen, fusions=self.fused, packing=self.packing

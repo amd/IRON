@@ -13,6 +13,7 @@ identity) is mlir-aie's and tested there. The design-generating half is
 
 import numpy as np
 import pytest
+from aie.helpers.taplib import TensorAccessPattern
 from aie.iron import In, ObjectFifo, Out, ScratchpadParameter
 from aie.iron.device import from_name
 from aie.utils import bfp
@@ -22,7 +23,8 @@ from ml_dtypes import bfloat16
 import iron
 from iron import Profile, Scratchpad
 from iron.common import Built, Operator, Rtp, Unresolvable, Value, Xclbin
-from iron.common.declare.operand import active_runtime, axis_of
+from iron.common.declare.composition import StateLayout
+from iron.common.declare.operand import active_runtime, axis_of, viewed
 from iron.common.design import OperatorDesign, OperatorRuntime
 from iron.operators.mha import MHA
 from iron.tests.support.declare import Rows
@@ -341,6 +343,19 @@ def test_a_field_resolve_computes_is_kept_by_copies_and_checked_once_known():
         Derived(M=1024, K=128).resolved(NPU2)
 
 
+def test_a_copy_of_a_resolved_operator_keeps_its_access_layout_and_residency_resolved_again():
+    layout = StateLayout(buffer="A", order=("row", "element"), tile=(32,))
+    access = dict(
+        burst_length=256,
+        transfer_bytes=4096,
+        relaid=(("A", layout, (1024, 128)),),
+        resident=(("B", "kept_B", (128,), (0,)),),
+    )
+    again = MV(M=1024, K=128).resolved(NPU2).replace(**access).resolved(NPU2)
+    assert {n: vars(again)[n] for n in access} == access
+    assert again.replace(transfer_bytes=0).resolved(NPU2).transfer_bytes == 0
+
+
 def test_a_profile_fills_the_tunables_a_call_leaves_open():
     p = Profile()
     p.add(MV, columns=4, tile_out=32)  # any MV: a declared default (64) counts as open
@@ -618,3 +633,16 @@ def test_an_equal_operator_resolves_from_the_first_unless_a_binding_differs(npu2
     assert copied.kv_depth == 2 and copied is not first
     again.use_value("s_q")
     assert not copied.value("s_q").per_call and first.bound_values == {}
+
+
+def test_a_walk_of_a_window_is_a_walk_of_its_wider_rows():
+    """A block of a window's rows walks the same rows of the buffer, each its window's run; a walk across the window's rows has no walk there."""
+    window = TensorAccessPattern((8, 32), 8, [8, 16], [32, 1])
+    rows = TensorAccessPattern((8, 16), 32, [4, 16], [16, 1])
+    walked = viewed(window, rows)
+    buffer = np.arange(8 * 32)
+    want = buffer.reshape(8, 32)[2:6, 8:24].reshape(-1)
+    assert np.array_equal(buffer[walked.gather(np.arange(buffer.size))], want)
+    across = TensorAccessPattern((8, 16), 0, [1, 32], [0, 1])
+    with pytest.raises(ValueError, match="across the axes"):
+        viewed(window, across)

@@ -22,6 +22,7 @@ from aie.utils.compile.jit.compilabledesign import CompilableDesign
 from aie.utils.npukernel import NPUKernel
 
 from ..declare import Operator
+from ..declare.composition import Switch
 from ..design import OperatorDesign, phase_sequence
 from .artifacts import Design
 from .callable import FullELFCallable, PerStepCallable
@@ -50,7 +51,9 @@ class FullELF:
             reconfiguring between them.
         teardown: Undo each configuration once its steps are done, in place
             of resetting the array before the next (aiecc's
-            ``--reconfig-teardown``); only where loads are expanded.
+            ``--reconfig-teardown``); only where loads are expanded or
+            streamed as control packets.
+        switch: How each configuration is entered (``Plan.switch``).
     """
 
     # --get-scratchpad-parameters emits the parameter table the host writes
@@ -67,8 +70,10 @@ class FullELF:
         shared_words: Mapping[str, str] | None = None,
         packing: Packing = Packing(),
         teardown: bool = False,
+        switch: Switch | None = None,
     ):
         self.reconfigure = reconfigure
+        self.switch = switch
         self.commands = tuple(commands)
         self.shared_words = dict(shared_words or {})
         self.packing = packing

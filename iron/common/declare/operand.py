@@ -14,15 +14,27 @@ import math
 from collections import Counter
 from collections.abc import Sequence
 from contextvars import ContextVar
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, get_args
 
 import numpy as np
 from aie.dialects.aie import DMAChannelDir, WireBundle, get_target_model
-from aie.helpers.npdtypes import np_ndarray_type_get_shape
+from aie.helpers.npdtypes import (
+    np_ndarray_type_get_dtype,
+    np_ndarray_type_get_shape,
+)
 from aie.helpers.taplib import TensorAccessPattern
-from aie.iron import DmaEndpoint, ObjectFifo, Packet, Port, TaskGroup, Transport
+from aie.iron import (
+    DmaEndpoint,
+    ObjectFifo,
+    Packet,
+    Port,
+    Resident,
+    TaskGroup,
+    Transport,
+)
+from aie.iron.dataflow.endpoint import ObjectFifoEndpoint
 from aie.iron.dataflow.objectfifo import ObjectFifoLink
-from aie.iron.device import AnyMemTile
+from aie.iron.device import AnyMemTile, Device, Tile
 from aie.utils import bfp, coded
 from aie.utils.compile.jit.operator import Unresolvable
 from aie.utils.compile.jit.params import OperatorParam, PerCallMember, Select, resolve
@@ -44,6 +56,13 @@ active_runtime: ContextVar[OperatorRuntime | None] = ContextVar(
 sized_transfers: ContextVar[list[tuple[Any, Value, int]] | None] = ContextVar(
     "sized_transfers", default=None
 )
+# Where a build keeps what a sequence sends on each named operand's lanes, in
+# issue order: the lane, the buffer it reads, its walk, and whether a per-call
+# value places, sizes or repeats it (``OperatorRuntime.transfer``); None
+# where none listens.
+lane_streams: ContextVar[
+    dict[str, list[tuple[int, str, TensorAccessPattern, bool]]] | None
+] = ContextVar("lane_streams", default=None)
 
 
 @dataclasses.dataclass
@@ -57,6 +76,8 @@ class Join:
         tiles: Each lane's memtile.
         walk: How the lane's fifo walks each core's slot (its ``to_stream``),
             which ``Operand.fifos`` fills in.
+        from_streams: Each core's walk of its stream into its place in the
+            lane's object (a layout the memtile restores); None for none.
     """
 
     offsets: list[int]
@@ -64,6 +85,7 @@ class Join:
     depths: list[int]
     tiles: list[Any]
     walk: TensorAccessPattern | None = None
+    from_streams: list[Any] | None = None
 
     @property
     def core_walk(self) -> TensorAccessPattern | None:
@@ -89,9 +111,17 @@ class Join:
         ``core_fifos``.
 
         Raises:
-            NotImplementedError: The slots do not cover an object once, or the
-                walk reads neither one slot nor a whole object.
+            NotImplementedError: The slots do not cover an object once, the
+                walk reads neither one slot nor a whole object, or the join
+                restores a layout its cores write (``from_streams``).
         """
+        if self.from_streams is not None:
+            raise NotImplementedError(
+                "a restage held in L1 of cores whose join restores the layout "
+                "their objects are written in (from_streams) is not built yet: "
+                "each core's elements are in that layout, which no core's walk "
+                "reads"
+            )
         sizes = [math.prod(np_ndarray_type_get_shape(t)) for t in self.obj_types]
         index = np.arange(obj)
         slots = [at + np.arange(size) for at, size in zip(self.offsets, sizes)]
@@ -146,7 +176,10 @@ class Operand:
     end, ``chosen_depth`` holds it: on a fed input, the depth of the end it
     reads through; on an output, that of the end its lanes bind for their
     first on-chip reader (spliced, each core's fifo); on an input the
-    cascade fills, its fifos' own.
+    cascade fills, its fifos' own. Where none is chosen, ``least_depth``
+    holds the dataflow analysis's least for the same end: it is read no
+    shallower, nor, as a later reader, deeper than the lane's own depth
+    asks (``reader``).
     An output and the input it carries to over the cascade each hold the
     other as ``cascade`` (``cascade_to``). An output whose lanes are each
     joined in a memtile from its cores' fifos holds the ``join``, and each
@@ -185,6 +218,15 @@ class Operand:
     took and the per-call value offsetting it (``Operator.moved_through``);
     an output the host drains at a dissolved edge's chosen depth builds its
     lanes' fifos ``drain_depth`` deep.
+    An output whose on-chip readers walk its stream into their objects (a
+    stage joined at a ``Join``'s ``from_streams``) is ``walked`` that way. A
+    spliced output's ``pass_objects`` are the objects a lane moves in a
+    call, which each core fifo holds its share of. An input ``resident`` on
+    chip (``Operator.resident``) holds the symbol its lanes' data is kept
+    by, each lane's elements a call and the column of the memtile each lane
+    is pinned to (none: the placer's choice): each lane is a memtile sending
+    what an earlier configuration left there, again each call, rather than
+    a host fill.
     """
 
     def __init__(self, member: Any, op: Operator) -> None:
@@ -209,6 +251,7 @@ class Operand:
         self.dissolved = False
         self.through: tuple[TensorAccessPattern, Value | None] | None = None
         self.drain_depth: int | None = None
+        self.least_depth: int | None = None
         self.cascade: Operand | None = None
         self.join: Join | None = None
         self.core_fifos: list[list[ObjectFifo]] = []
@@ -220,6 +263,9 @@ class Operand:
         self.read_lanes: set[int] = set()
         self.drain_join = 1
         self.delivers: type[np.ndarray] | None = None
+        self.walked: Any = None
+        self.pass_objects: int | None = None
+        self.resident: tuple[str, tuple[int, ...], tuple[int, ...]] | None = None
         self._decl = member.of(op)
 
     def __getattr__(self, name: str) -> Any:
@@ -241,6 +287,36 @@ class Operand:
     @property
     def tap(self) -> TensorAccessPattern:
         return TensorAccessPattern.full((self.elements,))
+
+    @property
+    def view(self) -> TensorAccessPattern | None:
+        """The walk of a wider host buffer this operand reads, where its step reads a view of one (``Operator.accept_views``).
+
+        None for the operand as declared, and for an operator that copies
+        views, whose operands are their buffers.
+        """
+        cls = type(self.op)
+        if cls.copies_views:
+            return None
+        names = [m.name for m in cls.declaration.operands]
+        at = names.index(self.name)
+        if at >= len(cls.accept_views):
+            return None
+        return vars(self.op)[cls.accept_views[at][0]]
+
+    @property
+    def shape(self) -> tuple[int, ...]:
+        """What moves: the declared shape, or a view's host buffer's."""
+        view = self.view
+        return (
+            tuple(self._decl.shape)
+            if view is None
+            else concrete(view.tensor_dims, view)
+        )
+
+    @property
+    def elements(self) -> int:
+        return self._decl.elements if self.view is None else math.prod(self.shape)
 
     @property
     def nbytes(self) -> int:
@@ -271,8 +347,13 @@ class Operand:
     def logical_form(self, data: np.ndarray) -> np.ndarray:
         """Return ``data``, this operand's host buffer, as the logical tensor a reference reads.
 
-        A coded operand's rows decoded, any other as it is.
+        A coded operand's rows decoded, a view's walk of its buffer, any other
+        as it is.
         """
+        view = self.view
+        if view is not None:
+            flat = np.asarray(data).reshape(-1)
+            return flat[view.gather(np.arange(flat.size))].reshape(self.logical_shape)
         if not self.coded:
             return data
         rows = np.asarray(data).reshape(self.shape)
@@ -395,12 +476,19 @@ class Operand:
             ends = [
                 (
                     [
-                        source.reader(lane, reading, exact=exact)
+                        source.reader(
+                            lane, reading, exact=exact, least=self.least_depth
+                        )
                         for _ in range(readers or 1)
                     ]
                     if staged is None
                     else [
-                        staged[lane].cons(self.l1_depth if depth is None else depth)
+                        staged[lane].cons(
+                            max(
+                                self.l1_depth if depth is None else depth,
+                                self.least_depth or 0,
+                            )
+                        )
                         for _ in range(readers or 1)
                     ]
                 )
@@ -427,6 +515,40 @@ class Operand:
         depth = self.l1_depth if depth is None else depth
         obj_type = self.obj_type if obj_type is None else obj_type
         types = obj_type if isinstance(obj_type, list) else [obj_type] * self.lanes
+        if self.resident is not None:
+            symbol, counts, columns = self.resident
+            made = []
+            for lane, (count, lane_type) in enumerate(zip(counts, types, strict=True)):
+                kept = np.ndarray[
+                    (count,), np.dtype[np_ndarray_type_get_dtype(lane_type)]
+                ]
+                made.append(
+                    ObjectFifo(
+                        kept,
+                        depth=1,
+                        consumer_obj_type=lane_type,
+                        resident=Resident(kept, f"{symbol}_{lane}"),
+                        **objectfifo_kwargs,
+                    )
+                )
+            ends = [f.prod() for f in made]
+            dev = self.op.dev
+            row = next(
+                r
+                for r in range(dev.rows)
+                if get_target_model(dev.resolve()).is_mem_tile(0, r)
+            )
+            for lane, end in enumerate(ends):
+                end.endpoint = ObjectFifoEndpoint(
+                    Tile(columns[lane], row, tile_type=AnyMemTile.tile_type)
+                    if columns
+                    else Tile(tile_type=AnyMemTile.tile_type)
+                )
+            self.lane_fifos = made
+            self.bind(ends)
+            if readers is None:
+                return [f.cons(depth) for f in made]
+            return [[f.cons(depth) for _ in range(readers)] for f in made]
         lane_tiles = [None] * self.lanes if tiles is None else tiles
         if len(lane_tiles) != self.lanes:
             raise ValueError(
@@ -493,6 +615,8 @@ class Operand:
         delivered = self.drains and self.delivers is not None
         if delivered:
             objectfifo_kwargs.setdefault("consumer_obj_type", self.delivers)
+        if self.drains and self.walked is not None:
+            objectfifo_kwargs.setdefault("from_stream_per_cons", self.walked)
         made = [
             ObjectFifo(
                 lane_type,
@@ -510,12 +634,26 @@ class Operand:
             spliced = self.splices and join is not None
             # Spliced, the first on-chip reader is each core's stage.
             reading = None if spliced else depth if delivered else self.chosen_depth
+            if reading is None and not spliced and self.least_depth is not None:
+                reading = max(self.least_depth, depth)
             self.bind([f.cons(reading, tile=t) for f, t in zip(made, lane_tiles)])
             if join is not None:
                 join = dataclasses.replace(
                     join, walk=objectfifo_kwargs.get("to_stream")
                 )
                 self.join = join
+                # Spliced, a stage runs after its core's whole pass on one core
+                # (Worker.join): each core fifo holds the core's share of the
+                # objects its lane moves in a call, from its offset to the next.
+                passes = [0] * len(join.offsets)
+                if spliced and self.pass_objects is not None:
+                    per_object = math.prod(self.obj_shape)
+                    ends = sorted([*join.offsets, per_object])
+                    for k, (t, at) in enumerate(zip(join.obj_types, join.offsets)):
+                        share = min(e for e in ends if e > at) - at
+                        passes[k] = (
+                            self.pass_objects * share // math.prod(get_args(t)[0])
+                        )
                 cores = len(join.obj_types)
                 walked = spliced and self.restaged_by is not None
                 # Read by a restage held in L1, a core's reader takes its
@@ -533,7 +671,7 @@ class Operand:
                         [
                             ObjectFifo(
                                 t,
-                                depth=max(d, self.chosen_depth or 0),
+                                depth=max(d, self.chosen_depth or 0, passes[c]),
                                 to_stream=join.core_walk if walked else None,
                                 consumer_obj_type=reads[lane * cores + c],
                             )
@@ -547,6 +685,7 @@ class Operand:
                             tile=join.tiles[lane],
                             depths=join.depths,
                             obj_types=join.obj_types,
+                            from_stream=join.from_streams,
                         )
                     )
                     for lane, f in enumerate(made)
@@ -678,7 +817,7 @@ class Operand:
                 f"{source.name} is pinned to shim channels, not a fifo: it "
                 f"cannot feed {self.name} on-chip"
             )
-        mismatch = self.mismatch(source)
+        mismatch = self.mismatch(source, self.op.dev)
         if mismatch is not None and not (staged or held):
             raise ValueError(mismatch)
         if source.keeps_host:
@@ -693,11 +832,12 @@ class Operand:
         self.fed_from = source
         source.feeds.append(self)
 
-    def mismatch(self, source: Operand) -> str | None:
+    def mismatch(self, source: Operand, dev: Device) -> str | None:
         """Return how ``source``'s lanes fail to meet this input's as they are, or None where each lane carries the same elements in order.
 
         In this input's objects: the source's own, or those it ``delivers``.
-        Read off both declarations, so either may be unbuilt.
+        Read off both declarations, so either may be unbuilt, their lanes'
+        transfers as ``dev``'s descriptors take them.
         """
         delivered = source.obj_type if source.delivers is None else source.delivers
         if source.lanes != self.lanes or delivered != self.obj_type:
@@ -706,8 +846,8 @@ class Operand:
                 f"{delivered}, but {self.name} reads {self.lanes} lanes of "
                 f"{self.obj_type}"
             )
-        mine = {lane: tap for lane, tap, _, _ in self.transfers()}
-        theirs = {lane: tap for lane, tap, _, _ in source.transfers()}
+        mine = {lane: tap for lane, tap, _, _ in self.transfers(dev)}
+        theirs = {lane: tap for lane, tap, _, _ in source.transfers(dev)}
         lane = next(
             (k for k in sorted(mine) if not theirs[k].compare_access_orders(mine[k])),
             None,
@@ -749,7 +889,7 @@ class Operand:
                 f"a streamed input of its own, each on fifos rather than pinned "
                 f"to shim channels"
             )
-        mismatch = sink.mismatch(self)
+        mismatch = sink.mismatch(self, sink.op.dev)
         if mismatch is not None:
             raise ValueError(mismatch)
         if self.keeps_host:
@@ -778,14 +918,14 @@ class Operand:
             )
         return [list(range(k, k + g)) for k in range(0, self.lanes, g)]
 
-    def moved_per_lane(self) -> dict[int, int]:
-        """Return the elements each lane moves in a call, by lane.
+    def moved_per_lane(self, dev: Device) -> dict[int, int]:
+        """Return the elements each lane moves in a call, by lane, as ``dev``'s descriptors take its transfers.
 
         Raises:
             ValueError: A transfer's count is staged, known only to the sequence.
         """
         moved: dict[int, int] = {}
-        for lane, tap, _, _ in self.transfers():
+        for lane, tap, _, _ in self.transfers(dev):
             n = tap.numel
             if not isinstance(n, int | np.integer):
                 raise ValueError(
@@ -794,7 +934,13 @@ class Operand:
             moved[lane] = moved.get(lane, 0) + int(n)
         return moved
 
-    def reader(self, lane: int, depth: int | None = None, exact: bool = False) -> Any:
+    def reader(
+        self,
+        lane: int,
+        depth: int | None = None,
+        exact: bool = False,
+        least: int | None = None,
+    ) -> Any:
         """Return a consumer end of output lane ``lane`` for an on-chip reader.
 
         The first call returns the end bound for the lane's drain; later calls return
@@ -805,7 +951,9 @@ class Operand:
         its slowest reader: with fewer buffers the writer stalls before the earlier
         reader has its input, and the array deadlocks. ``exact`` takes ``depth`` as
         it is: a composition's chosen depth, which the dataflow analysis has held
-        free of that deadlock.
+        free of that deadlock. ``least``, the analysis's least for this end where
+        none is chosen, stands for the call's objects: the end is as deep as the
+        deeper of it and ``depth``.
 
         An input's lane is read by its own cores already: another reader
         (an inflow's) is a later reader of the host's stream.
@@ -823,7 +971,7 @@ class Operand:
                 f"no fifo to add another reader to"
             )
         fifo = self.lane_fifos[lane]
-        moved = self.moved_per_lane().get(lane, 0)
+        moved = self.moved_per_lane(self.op.dev).get(lane, 0)
         whole = -(-moved // math.prod(self.obj_shape))
         if exact:
             # A lane its core pushes onto a shared channel lands a call deep.
@@ -831,6 +979,8 @@ class Operand:
                 depth if self.shared_depths is None else max(depth or 1, whole)
             )
         own = fifo.depth if depth is None else depth
+        if least is not None:
+            return fifo.cons(max(least, own or 1))
         return fifo.cons(max(whole, own or 1))
 
     @property
@@ -1001,28 +1151,20 @@ class Operand:
             return None
         return axis_of(self.dims, extent.bounds.name, self.op)
 
-    def fits(self, tap: TensorAccessPattern) -> bool:
-        """Whether one buffer descriptor of a lane's shim tile holds ``tap``.
+    def fits(self, tap: TensorAccessPattern, dev: Device) -> bool:
+        """Whether one buffer descriptor of a lane's shim tile on ``dev`` holds ``tap``.
 
         ``tap`` is a pattern over this operand.
         """
-        dev = self.op.dev
-        assert (
-            dev is not None
-        ), "fits() is read during sequence derivation, with a device bound"
         # Every shim tile's descriptor is alike; column 0's stands for a lane's.
         return dev.dma_bd_fits(0, 0, tap, self.dtype, iteration=True)
 
-    def split(self, elements: int) -> tuple[int, int] | None:
+    def split(self, elements: int, dev: Device) -> tuple[int, int] | None:
         """Return a contiguous run of ``elements`` of this operand as ``(d1, d0)``.
 
-        ``d0`` is the largest a lane's shim descriptor holds as its
+        ``d0`` is the largest a lane's shim descriptor on ``dev`` holds as its
         innermost dimension with ``d1`` beside it, or None where no ``d0`` does.
         """
-        dev = self.op.dev
-        assert (
-            dev is not None
-        ), "split() is read during sequence derivation, with a device bound"
         for d0 in range(elements, 0, -1):
             if elements % d0:
                 continue
@@ -1073,9 +1215,9 @@ class Operand:
         return None
 
     def transfers(
-        self,
+        self, dev: Device
     ) -> list[tuple[int, TensorAccessPattern, Value | None, int | None]]:
-        """Return the ``(lane, tap, length_parameter, length_unit)`` transfers, over this operand's own buffer.
+        """Return the ``(lane, tap, length_parameter, length_unit)`` transfers over this operand's own buffer, as ``dev``'s descriptors take them.
 
         Moving ``along`` another output's lanes, that output's. Else what an operator
         writing its own sequence describes (``lane_transfers``), else derived: the
@@ -1085,8 +1227,11 @@ class Operand:
         there (``land``).
 
         Raises:
-            ValueError: ``along`` moves another count of elements, no ``obj_shape=``, or the split does not divide, cannot
-                bound that axis, or does not fit a descriptor.
+            ValueError: ``along`` moves another count of elements, no
+                ``obj_shape=``, or the split does not divide or cannot bound
+                that axis.
+            DescriptorRefused: The split, or a drain join's run, fits no
+                one descriptor.
         """
         name = f"{type(self.op).__name__}.{self.name}"
         along = self.along
@@ -1105,7 +1250,7 @@ class Operand:
                     word,
                     unit,
                 )
-                for lane, tap, word, unit in along.transfers()
+                for lane, tap, word, unit in along.transfers(dev)
             ]
         if not self.streamed:
             raise ValueError(
@@ -1113,8 +1258,8 @@ class Operand:
                 f"obj_shape= or override sequence(rt)"
             )
         if self.drains and self.drain_join > 1:
-            return self._joined_transfers(self._lane_transfers())
-        return self._lane_transfers()
+            return self._joined_transfers(self._lane_transfers(dev), dev)
+        return self._lane_transfers(dev)
 
     def land(
         self,
@@ -1174,7 +1319,7 @@ class Operand:
         far, _ = through
         whole = far == TensorAccessPattern.full(far.tensor_dims)
         landed = []
-        for lane, tap, word, _ in self.transfers():
+        for lane, tap, word, _ in self.transfers(self.op.dev):
             if word is not None and not whole:
                 raise NotImplementedError(
                     f"{type(self.op).__name__}.{self.name}'s lane {lane} through "
@@ -1187,6 +1332,7 @@ class Operand:
     def _joined_transfers(
         self,
         lanes: list[tuple[int, TensorAccessPattern, Value | None, int | None]],
+        dev: Device,
     ) -> list[tuple[int, TensorAccessPattern, Value | None, int | None]]:
         """Return ``lanes``' transfers as its joined drains take them: a host lane a run, each round an object of each lane.
 
@@ -1195,8 +1341,9 @@ class Operand:
 
         Raises:
             ValueError: A lane moves a per-call count or more than one
-                transfer, the run's walk is no one-descriptor pattern, or it
-                is not the lanes' elements in that order.
+                transfer.
+            DescriptorRefused: No one-descriptor pattern walks the lanes'
+                elements in that order.
         """
         taps = dict.fromkeys(range(self.lanes))
         for lane, tap, word, _ in lanes:
@@ -1221,9 +1368,9 @@ class Operand:
             if (
                 joined is None
                 or not np.array_equal(joined.gather(index), want)
-                or not self.fits(joined)
+                or not self.fits(joined, dev)
             ):
-                raise ValueError(
+                raise DescriptorRefused(
                     f"{self.name}'s lanes {run}, joined an object of each a round, "
                     f"have no one-descriptor host pattern"
                 )
@@ -1231,13 +1378,52 @@ class Operand:
         return out
 
     def _lane_transfers(
-        self,
+        self, dev: Device
     ) -> list[tuple[int, TensorAccessPattern, Value | None, int | None]]:
-        """Return each lane's transfers as its cores move them (``transfers``, before any drain join)."""
+        """Return each lane's transfers as its cores move them (``transfers``, before any drain join).
+
+        Raises:
+            ValueError: Its lanes do not divide its shape, or a bound is not
+                derived here.
+            DescriptorRefused: A bounded tile, a lane's round-robin walk, or
+                the dimensions bounding its axis needs, fits no one descriptor.
+        """
         name = f"{type(self.op).__name__}.{self.name}"
-        described = self.op.lane_transfers(self)
+        described = self.op.lane_transfers(self, dev)
         if described is not None:
             return described
+        view = self.view
+        if view is not None:
+            # Derived over the tensor the view is, each walk then its buffer's.
+            if self.bounded is not None:
+                raise NotImplementedError(
+                    f"{name}, a view of a wider buffer bounded per call, is not "
+                    f"built yet"
+                )
+            logical = TensorAccessPattern.full(tuple(self.logical_shape))
+            parts = (
+                [logical] * self.lanes
+                if self.lanes == 1 or self.replicate
+                else logical.partition(self.lanes, self.batch_axes)
+            )
+            out = []
+            for i, part in enumerate(parts):
+                walk = viewed(view, part)
+                # A run past a descriptor's innermost wrap, split as a
+                # bounded lane's is.
+                if not self.fits(walk, dev):
+                    run = concrete(walk.sizes, walk)[-1]
+                    halves = self.split(run, dev)
+                    if halves is not None:
+                        walk = walk.split(len(walk.sizes) - 1, halves[1])
+                if not self.fits(walk, dev):
+                    raise NotImplementedError(
+                        f"{name}: lane {i}'s walk of its view, {walk}, fits no "
+                        f"one descriptor; splitting it over several is not "
+                        f"built yet"
+                    )
+                out.append((i, walk, None, None))
+            return out
         count, shape = self.lanes, self.shape
         bounded = self.bounded
         if bounded is None:
@@ -1274,21 +1460,17 @@ class Operand:
                 f"{tile_rows}-row tiles over {lanes} lanes"
             )
         if axis > 1:
-            raise ValueError(
+            raise DescriptorRefused(
                 f"{self.name} {shape}: bounding axis {axis} needs {axis + 3} "
                 f"descriptor dimensions; a descriptor has four"
             )
         tiles = shape[axis] // (lanes * tile_rows)
         run = tile_rows * inner
-        halves = self.split(run)
+        halves = self.split(run, dev)
         if halves is None:
-            raise ValueError(
+            raise DescriptorRefused(
                 f"{self.name}: a {run}-element tile does not fit one descriptor"
             )
-        dev = self.op.dev
-        assert (
-            dev is not None
-        ), "transfers() is read during sequence derivation, with a device bound"
         # A unit D1 is stripped, which would drop the tile count into D1's
         # wrap; past it, a tile split in two keeps the count on D2, which has
         # none (and a half of no whole granules fits no descriptor below).
@@ -1300,8 +1482,8 @@ class Operand:
         out = []
         for lane in range(lanes):
             tap = tiled[:, :, lane].split(2, halves[1])
-            if not self.fits(tap):
-                raise ValueError(
+            if not self.fits(tap, dev):
+                raise DescriptorRefused(
                     f"{self.name} {shape}: the round-robin split over {lanes} "
                     f"lanes does not fit one descriptor per lane"
                 )
@@ -1322,6 +1504,10 @@ class Operand:
 
 class PastMemtile(ValueError):
     """A round ``Staging`` plans is past a memtile's memory."""
+
+
+class DescriptorRefused(Unresolvable):
+    """A transfer's walk no shim buffer descriptor takes as the transfer needs it."""
 
 
 class Staging:
@@ -1415,7 +1601,7 @@ class Staging:
         # elements per tile, and length unit.
         bounds: list[tuple[Any, int, int, int | None] | None] = []
         for side in (source, sink):
-            transfers = side.transfers()
+            transfers = side.transfers(side.op.dev)
             bounded = side.bounded
             if bounded is None and any(w is not None for _, _, w, _ in transfers):
                 # A per-call length with no declared bound: no round count to compare.
@@ -1756,7 +1942,7 @@ class Staging:
         for (ins, taken, outs, given), walk, pool in zip(
             self.groups, self.walks, self.pooled(sink.chosen_depth), strict=True
         ):
-            ends = [source.reader(k) for k in ins]
+            ends = [source.reader(k, least=sink.least_depth) for k in ins]
             if len(outs) == 1:
                 fifos[outs[0]] = self.joined(ends, taken, pool, sink.obj_type, walk)
                 continue
@@ -2308,7 +2494,7 @@ class Slicing(Staging):
         self.sink = self.sinks[0][0]
         streams = []
         for side in (source, *(s for s, _ in self.sinks)):
-            transfers = side.transfers()
+            transfers = side.transfers(side.op.dev)
             if any(w is not None for _, _, w, _ in transfers):
                 raise ValueError(
                     f"{edge}: {side.name}'s lanes move a per-call length; a slice "
@@ -2407,8 +2593,9 @@ class Slicing(Staging):
         if source.keeps_host:
             # The host's drain keeps each lane's bound end.
             source.read_lanes.update(range(source.lanes))
+        least = max((s.least_depth or 0 for s, _ in self.sinks), default=0) or None
         whole = self.joined(
-            [source.reader(k) for k in self.lanes],
+            [source.reader(k, least=least) for k in self.lanes],
             self.slots,
             self.least(sum(self.slots)),
             None,
@@ -2500,6 +2687,48 @@ def concrete(values, where) -> tuple[int, ...]:
     if len(out) != len(values):
         raise TypeError(f"{where}: a symbolic size, stride or offset, read as static")
     return out
+
+
+def viewed(view: TensorAccessPattern, tap: TensorAccessPattern) -> TensorAccessPattern:
+    """Return ``tap``, a walk of the contiguous tensor ``view.sizes`` shapes, as a walk of the buffer ``view`` walks.
+
+    Each of ``tap``'s dimensions steps along one axis of that tensor: its
+    stride a whole number of the axis's elements, its walk within it.
+
+    Raises:
+        ValueError: A dimension of ``tap`` steps across the tensor's axes or
+            past one, or ``tap`` walks another tensor's elements.
+    """
+    shape = concrete(view.sizes, view)
+    units = [math.prod(shape[i + 1 :]) for i in range(len(shape))]
+    if math.prod(concrete(tap.tensor_dims, tap)) != math.prod(shape):
+        raise ValueError(f"{tap} walks {tap.tensor_dims}, not the {shape} {view} views")
+    (start,) = concrete((tap.offset,), tap)
+    index = []
+    for unit in units:
+        at, start = divmod(start, unit)
+        index.append(at)
+    reach = list(index)
+    sizes, strides = [], []
+    for size, stride in zip(concrete(tap.sizes, tap), concrete(tap.strides, tap)):
+        if size == 1 or stride == 0:
+            sizes.append(size)
+            strides.append(0)
+            continue
+        axis = next((i for i, u in enumerate(units) if stride % u == 0), None)
+        if axis is None or (stride // units[axis]) * (size - 1) >= shape[axis]:
+            raise ValueError(
+                f"{tap} steps {stride} elements {size} times, across the axes of "
+                f"the {shape} {view} views"
+            )
+        reach[axis] += (stride // units[axis]) * (size - 1)
+        sizes.append(size)
+        strides.append(stride // units[axis] * concrete(view.strides, view)[axis])
+    if any(r >= n for r, n in zip(reach, shape)):
+        raise ValueError(f"{tap} walks past the {shape} {view} views")
+    (base,) = concrete((view.offset,), view)
+    offset = base + sum(i * s for i, s in zip(index, concrete(view.strides, view)))
+    return TensorAccessPattern(view.tensor_dims, offset, sizes, strides)
 
 
 def axis_of(dims: tuple, name: str, op) -> int | None:

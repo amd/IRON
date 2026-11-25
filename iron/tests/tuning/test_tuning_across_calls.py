@@ -8,8 +8,11 @@ from __future__ import annotations
 import math
 
 import aie.utils as aie_utils
+import numpy as np
 import pytest
+from ml_dtypes import bfloat16
 
+import iron
 from iron.common.declare.composition import (
     Configuration,
     Edge,
@@ -19,7 +22,10 @@ from iron.common.declare.composition import (
     Schedule,
 )
 from iron.common.declare.profile import Profile
-from iron.common.image.step import EdgeKind
+from iron.common.graph.packing import merges
+from iron.common.image.compose import Packing
+from iron.common.image.step import EdgeKind, FusionKind
+from iron.operators import GEMV
 from iron.tests.support import hang, toys_schedule
 from iron.tests.support.tools import DEVICES
 from iron.tests.support.toys_edges import kv_write_then_read, member
@@ -172,7 +178,23 @@ def test_a_merge_under_a_region_over_its_steps_waits(device):
         fit(profile, [Timed(recording)], device)
 
 
-@unbuilt
+class _SharedVector(iron.Graph):
+    """A GEMV over each call's matrix and one vector every call reads (a weight)."""
+
+    def __init__(self, vector):
+        self.vector = iron.weight(vector)
+
+    def body(self, a):
+        return GEMV.step(a, self.vector, tile_size_input=4, tile_size_output=32)
+
+
+def test_calls_reading_one_gemv_vector_are_not_merged_yet(device):
+    """Calls of a GEMV whose vector is a weight wait to merge: only a matrix every call reads stays one."""
+    recording = _SharedVector(np.ones(256, dtype=bfloat16)).record(a=(256, 256))
+    with pytest.raises(NotImplementedError, match="each reading the one B"):
+        recording.merged(2)
+
+
 @pytest.mark.supported_devices("npu1", "npu2")
 def test_a_merge_into_a_larger_shape_is_no_worse_where_it_reorders_a_reduction(device):
     """Two decode steps merged into one larger GEMV call (GEMV becoming GEMM-shaped) is no-worse against the reference.
@@ -185,6 +207,16 @@ def test_a_merge_into_a_larger_shape_is_no_worse_where_it_reorders_a_reduction(d
     profile = Profile()
     profile.add_schedule(Schedule(version=recording.version, size="merged_2x"))
     result = check(profile, base, [Timed(recording)], device, Refinement.NO_WORSE)
+    assert result.ok, result.why
+
+
+@pytest.mark.supported_devices("npu1", "npu2")
+def test_calls_one_at_a_time_are_bit_identical_to_a_base_batching_them(device):
+    """Calls one at a time held exact to a base batching two a command: the base's batches are checked against them apart."""
+    recording = _decode_recording()
+    base = Profile()
+    base.add_schedule(Schedule(version=recording.version, calls_per_command=2))
+    result = check(Profile(), base, [Timed(recording)], device, Refinement.EXACT)
     assert result.ok, result.why
 
 
@@ -264,6 +296,23 @@ def test_several_calls_a_command_are_priced_a_call_at_a_time(device):
     assert measured.ratio < 2, measured
 
 
+@pytest.mark.parametrize(
+    "device", [pytest.param("npu1", id="device_npu1")], indirect=True
+)
+def test_calls_a_command_on_an_xclbin_per_step_are_one_merged_dispatch(device):
+    """On npu1's xclbin per step, the projection toy's four calls a command fit, and its image runs the four as one merged run: one dispatch a command."""
+    recording = toys_schedule.projection_step_recording(
+        "across_calls_xclbin", toys_schedule.projection_step()
+    )
+    profile = Profile()
+    profile.add_schedule(Schedule(version=recording.version, calls_per_command=4))
+    assert fit(profile, [Timed(recording)], device).ok
+    with aie_utils.set_current_device(device):
+        four = recording.scheduled(profile)
+        merged = merges(four, (), Packing(), device)
+    assert [(f.kind, f.steps) for f in merged] == [(FusionKind.MERGE, (0, 1, 2, 3))]
+
+
 @pytest.mark.extensive
 @pytest.mark.supported_devices("npu1", "npu2")
 def test_tuner_keeps_the_call_schedule_that_pays(device):
@@ -310,8 +359,15 @@ def test_a_merge_breaking_a_dependence_is_refused(device):
     assert "depend" in (result.why or "") or "merge" in (result.why or "")
 
 
+@pytest.mark.parametrize(
+    "device", [pytest.param("npu1", id="device_npu1")], indirect=True
+)
 def test_state_resident_across_a_teardown_is_refused(device):
-    """State kept resident into a command that tears its configuration down is refused before any build."""
+    """State kept resident into a command that tears its configuration down is refused before any build, where the device's reset clears data memory (npu1).
+
+    npu2's keeps it (``reset_keeps_data_memory``): there residency across
+    a teardown builds.
+    """
     recording = _kv_recording()
     profile = Profile()
     profile.add_schedule(Schedule(version=recording.version, calls_per_command=2))

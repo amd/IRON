@@ -5,11 +5,22 @@
 
 from __future__ import annotations
 
+import dataclasses
 import logging
+import re
+import struct
+from collections import Counter
+from pathlib import Path
 
+import aie.utils as aie_utils
+import numpy as np
 import pytest
 from aie.dialects.aie import get_target_model
+from aie.iron.device import from_name
+from aie.utils import txn_trace
 
+import iron
+from iron.common.declare import Operator
 from iron.common.declare.composition import (
     Configuration,
     Entry,
@@ -23,10 +34,23 @@ from iron.common.declare.composition import (
     Edge as CompositionEdge,
 )
 from iron.common.declare.profile import Profile
-from iron.common.graph.fusion import composed
-from iron.common.graph.record import Recording
+from iron.common.graph.compiled import apply_profile, packaged, unbuilt_image
+from iron.common.graph.fusion import composed, in_turn
+from iron.common.graph.record import (
+    NoMemtileHolds,
+    Recording,
+    kept_on_chip,
+    pinned,
+)
+from iron.common.image.compose import Composition
+from iron.common.image.link import FullELF
+from iron.common.image.packaging import Plan
+from iron.common.image.sequence import Image
 from iron.common.image.step import EdgeKind, HandOff
 from iron.operators import GEMV, SiLU
+from iron.operators.copy import Copy
+from iron.operators.elementwise_add import ElementwiseAdd
+from iron.operators.gelu import GELU
 from iron.operators.relu import ReLU
 from iron.operators.sigmoid import Sigmoid
 from iron.operators.tanh import Tanh
@@ -35,9 +59,25 @@ from iron.tests.support.fusable import gemv_silu_mul, gemv_silu_mul_recording
 from iron.tests.support.tools import DEVICES
 from iron.tests.support.toys_composition import independent_regions_recording
 from iron.tests.support.toys_edges import combination_toy, member
+from iron.tests.support.toys_settings import small_integer_weight
 from iron.tests.support.tuning import reached_by_candidates, unbuilt
 from iron.tune.autotune import Timed
-from iron.tune.search import AddEntry, candidates, check, fit, search
+from iron.tune.fusions import Applied, compare_graphs
+from iron.tune.measure import Timing
+from iron.tune.search import (
+    AddEntry,
+    ConfigureEntries,
+    candidates,
+    check,
+    fit,
+    search,
+)
+
+# A full ELF's configurations (kept on chip, entered by a reload), which npu1
+# does not dispatch.
+_FULL_ELF = pytest.mark.parametrize(
+    "device", [pytest.param("npu2", id="device_npu2")], indirect=True
+)
 
 
 def _alternating_configuration(device) -> tuple[Configuration, object]:
@@ -362,6 +402,512 @@ def test_width_partial_columns_is_bit_identical(device):
     assert result.ok, result.why
 
 
+@pytest.mark.supported_devices("npu2")
+@_FULL_ELF
+def test_a_reload_switch_is_bit_identical(device):
+    """Configurations entered by a firmware reload (``Switch.RELOAD``) are bit-identical to the expanded loads the build otherwise issues."""
+    configuration, recording = _alternating_configuration(device)
+    base = Profile()
+    base.add_entry(Entry(root=configuration))
+    profile = Profile()
+    profile.add_entry(
+        Entry(root=Configuration(parts=configuration.parts, switch=Switch.RELOAD))
+    )
+    result = check(profile, base, [Timed(recording)], device, Refinement.EXACT)
+    assert result.ok, result.why
+
+
+@_FULL_ELF
+def test_a_reload_switch_loads_each_configuration_by_the_firmware(device):
+    """A configuration entered by a reload packages its image unexpanded, each PDI the firmware's to load.
+
+    Two designs otherwise expand their loads.
+    """
+    configuration, recording = _alternating_configuration(device)
+    texts = []
+    for switch in (None, Switch.RELOAD):
+        profile = Profile()
+        profile.add_entry(
+            Entry(root=Configuration(parts=configuration.parts, switch=switch))
+        )
+        with aie_utils.set_current_device(device):
+            applied, fused, packing = apply_profile(recording, profile, device)
+            _, _, entered = packaged(applied, profile)
+            image = unbuilt_image(
+                applied,
+                Plan(full_elf=True, reasons=[], values=[], switch=entered),
+                fusions=fused,
+                packing=packing,
+            )
+            texts.append(Composition(image))
+    expanded, reloaded = texts
+    assert expanded.expands and not reloaded.expands
+    assert "iron.expand_load_pdis = true" in expanded.text()
+    assert "iron.expand_load_pdis" not in reloaded.text()
+
+
+def test_changed_cores_untorn_down_is_refused(device):
+    """A configuration entered by its changed cores, not torn down, is refused before any build.
+
+    A reset between configurations leaves no core's program to keep.
+    """
+    configuration, recording = _alternating_configuration(device)
+    profile = Profile()
+    profile.add_entry(
+        Entry(
+            root=Configuration(parts=configuration.parts, switch=Switch.CHANGED_CORES)
+        )
+    )
+    result = fit(profile, [Timed(recording)], device)
+    assert not result.ok and result.stage == "analysis"
+    assert "only a teardown" in (result.why or "")
+
+
+@_FULL_ELF
+def test_a_reload_is_offered_where_not_torn_down_and_control_packets_either_way(
+    device,
+):
+    """``candidates`` offers a configuration not torn down a firmware reload, and any configuration control packets; never its changed cores.
+
+    Changed cores build as the teardown alone until the cores two
+    configurations share are pinned to one tile, so they would add nothing
+    a teardown does not.
+    """
+    configuration, recording = _alternating_configuration(device)
+    calls = [Timed(recording)]
+    for teardown, offered in (
+        (True, [Switch.OVERLAPPED]),
+        (False, [Switch.RELOAD, Switch.OVERLAPPED]),
+    ):
+        profile = Profile()
+        profile.add_entry(
+            Entry(root=Configuration(parts=configuration.parts, teardown=teardown))
+        )
+        switches = []
+        try:
+            for edit in candidates(calls, profile, device):
+                if isinstance(edit, ConfigureEntries) and edit.field == "switch":
+                    switches.append(edit.value)
+        except NotImplementedError:
+            pass  # raised after every edit: the kinds it does not generate yet
+        assert switches == offered
+        for switch in switches:
+            edited = ConfigureEntries(
+                tuple(profile.entries()), "switch", switch, frozenset()
+            ).apply(profile)
+            if switch is Switch.OVERLAPPED:
+                with pytest.raises(NotImplementedError, match="53f7a87c"):
+                    fit(edited, calls, device)
+            else:
+                assert fit(edited, calls, device).ok
+
+
+def _two_adds(
+    switch: Switch | None, teardown: bool | None
+) -> tuple[Recording, Profile]:
+    """Return two adds whose arrays differ (one and two columns), and a profile entering each configuration by ``switch``."""
+    small = ElementwiseAdd(size=2048, tile_size=256, num_aie_columns=1)
+    large = ElementwiseAdd(size=4096, tile_size=256, num_aie_columns=2)
+    recording = Recording.of_steps(
+        "config_two_adds",
+        sequences.steps((small, "a", "b", "c"), (large, "d", "e", "f")),
+        ["a", "b", "d", "e"],
+        ["c", "f"],
+    )
+    profile = Profile()
+    for op in (small, large):
+        profile.add_entry(
+            Entry(
+                root=Configuration(
+                    parts=(member(op),), switch=switch, teardown=teardown
+                )
+            )
+        )
+    return recording, profile
+
+
+@_FULL_ELF
+def test_changed_cores_compose_their_image_torn_down(device):
+    """Two configurations entered by their changed cores compose one image whose loads expand and tear down.
+
+    mlir-aie writes each configuration a teardown precedes ``after`` the one
+    before, keeping a core's program memory where its ELF matches.
+    """
+    recording, profile = _two_adds(Switch.CHANGED_CORES, True)
+    assert fit(profile, [Timed(recording)], device).ok
+    with aie_utils.set_current_device(device):
+        applied, fused, packing = apply_profile(recording, profile, device)
+        full_elf, teardown, entered = packaged(applied, profile)
+        image = unbuilt_image(
+            applied,
+            Plan(
+                full_elf=True,
+                reasons=[],
+                values=[],
+                teardown=teardown,
+                switch=entered,
+            ),
+            fusions=fused,
+            packing=packing,
+        )
+        text = Composition(image).text()
+    assert (full_elf, teardown, entered) == (None, True, Switch.CHANGED_CORES)
+    assert "iron.reconfig_teardown = true" in text
+    assert "iron.expand_load_pdis = true" in text
+    assert len(re.findall(r"aiex\.configure @", text)) == 2
+
+
+@_FULL_ELF
+@pytest.mark.supported_devices("npu2")
+def test_changed_cores_are_bit_identical_to_a_reload(device):
+    """Two configurations entered by their changed cores, torn down, are bit-identical to each reloaded whole."""
+    recording, profile = _two_adds(Switch.CHANGED_CORES, True)
+    _, base = _two_adds(Switch.RELOAD, None)
+    result = check(profile, base, [Timed(recording)], device, Refinement.EXACT)
+    assert result.ok, result.why
+
+
+def _alternating(
+    first: Operator, second: Operator, switch: Switch | None, teardown: bool | None
+) -> tuple[Recording, Profile]:
+    """Return ``first`` and ``second`` alternating twice, and a profile entering each one's configuration by ``switch``."""
+    recording = Recording.of_steps(
+        "config_alternating",
+        sequences.steps(
+            (first, "x0", "x1"),
+            (second, "x1", "x2"),
+            (first, "x2", "x3"),
+            (second, "x3", "x4"),
+        ),
+        ["x0"],
+        ["x4"],
+    )
+    profile = Profile()
+    for op in (first, second):
+        profile.add_entry(
+            Entry(
+                root=Configuration(
+                    parts=(member(op),), switch=switch, teardown=teardown
+                )
+            )
+        )
+    return recording, profile
+
+
+# Both widths of GELU place their first core on one tile running one program
+# (1392 bytes of .text); only the wider has a second core.
+_NARROW = GELU(size=4096, tile_size=256, num_aie_columns=1)
+_WIDE = GELU(size=4096, tile_size=256, num_aie_columns=2)
+
+
+def _program_loads(elf: Path, device) -> Counter[tuple[int, int]]:
+    """Return how many times the entry command of a full ELF (``main``'s ``sequence``) loads each core's program memory.
+
+    The ELF names each kernel (``_Z4mainPcPcPc``), then its instances; each
+    instance signs the section group holding its ``.ctrltext``.
+    """
+    model = get_target_model(device.resolve())
+    rows = (1 << (model.get_column_shift() - model.get_row_shift())) - 1
+    data = elf.read_bytes()
+    (table,) = struct.unpack_from("<I", data, 0x20)
+    size, count = struct.unpack_from("<HH", data, 0x2E)
+    sections = [
+        struct.unpack_from("<IIIIIIIIII", data, table + k * size) for k in range(count)
+    ]
+    # (name, type, flags, address, offset, size, link, info, align, entry size)
+    (symbols,) = [h for h in sections if h[1] == 2]  # SHT_SYMTAB
+    strings = sections[symbols[6]][4]
+    entry, kernel = None, None
+    for k in range(symbols[5] // 16):
+        name_at, _, _, info = struct.unpack_from("<IIIB", data, symbols[4] + 16 * k)
+        name = data[strings + name_at : data.index(b"\0", strings + name_at)]
+        if info & 0xF == 2:  # STT_FUNC: a kernel
+            kernel = name
+        elif kernel == b"_Z4mainPcPcPc" and name == b"sequence":
+            entry = k
+    (group,) = [h for h in sections if h[1] == 17 and h[7] == entry]  # SHT_GROUP
+    (member,) = struct.unpack_from("<I", data, group[4] + 4)
+    _, _, _, _, offset, length, *_ = sections[member]
+    words = np.frombuffer(data[offset : offset + length], dtype=np.uint32)
+    loads: Counter[tuple[int, int]] = Counter()
+    for op in txn_trace.decode(words):
+        col = op.addr >> model.get_column_shift()
+        row = (op.addr >> model.get_row_shift()) & rows
+        # A core's program memory starts 0x20000 into its tile (aie-codegen's
+        # ProgMemHostOffset); the target model does not say so.
+        if (
+            op.kind in ("blockwrite", "write32")
+            and model.is_core_tile(col, row)
+            and op.addr & ((1 << model.get_row_shift()) - 1) == 0x20000
+        ):
+            loads[(col, row)] += 1
+    return loads
+
+
+def _built_loads(
+    recording: Recording, profile: Profile, device
+) -> tuple[Counter[tuple[int, int]], list[set[tuple[int, int]]]]:
+    """Return how many times the built image's entry command loads each core's program (``_program_loads``), and each configuration's cores, fewest first."""
+    with aie_utils.set_current_device(device):
+        applied, fused, packing = apply_profile(recording, profile, device)
+        _, torn, entered = packaged(applied, profile)
+        image = unbuilt_image(
+            applied,
+            Plan(
+                full_elf=True,
+                reasons=[],
+                values=[],
+                teardown=torn,
+                switch=entered,
+            ),
+            fusions=fused,
+            packing=packing,
+        )
+        image.compile()
+    built = Path(image.packaging.design.get_cache_entry().directory)
+    lowered = (built / "input_with_addresses.mlir").read_text()
+    tiles = [
+        {
+            (int(c), int(r))
+            for c, r in re.findall(r"= aie\.core\(%tile_(\d+)_(\d+)\)", block)
+        }
+        for block in re.split(r"\n  aie\.device\(", lowered)[1:]
+    ]
+    return _program_loads(built / "design.elf", device), sorted(
+        (t for t in tiles if t), key=len
+    )
+
+
+# mlir-aie keeps a core's program across a teardown only where the two ELF
+# files are byte-identical, and an ELF's symbol table lists the buffers of the
+# neighbours it can address, which another width moves.
+_PROGRAMS_BY_THEIR_BYTES = pytest.mark.xfail(
+    strict=True,
+    raises=AssertionError,
+    reason="mlir-aie keeps a core's program only where whole ELF files match, "
+    "not its program memory's bytes",
+)
+
+
+@_FULL_ELF
+@_PROGRAMS_BY_THEIR_BYTES
+def test_changed_cores_load_the_program_a_core_shares_once_a_command(device):
+    """GELU at one column and two, alternating twice: the program both widths' first core runs loads once a command.
+
+    The wider's second core, which the narrower lacks, loads each time the
+    wider is entered.
+    """
+    recording, profile = _alternating(_NARROW, _WIDE, Switch.CHANGED_CORES, True)
+    loads, (narrow, wide) = _built_loads(recording, profile, device)
+    assert {tile: loads[tile] for tile in wide} == {
+        tile: 1 if tile in narrow else 2 for tile in wide
+    }
+
+
+@_FULL_ELF
+def test_changed_cores_load_two_programs_on_one_tile_each_entry(device):
+    """GELU and SiLU at one column, alternating twice, torn down: their programs differ, so their one tile loads one at every entry."""
+    silu = SiLU(size=4096, tile_size=256, num_aie_columns=1)
+    recording, profile = _alternating(_NARROW, silu, Switch.CHANGED_CORES, True)
+    loads, (first, second) = _built_loads(recording, profile, device)
+    assert first == second
+    assert {tile: loads[tile] for tile in first} == {tile: 4 for tile in first}
+
+
+@_FULL_ELF
+@pytest.mark.supported_devices("npu2")
+def test_changed_cores_sharing_a_program_are_bit_identical(device, record_property):
+    """GELU at one column and two, alternating, entered by their changed cores: bit-identical to each loaded whole after a reset.
+
+    The time either way is recorded. The program kept saves three loads of 1392 bytes a command, likely
+    within the timing's noise: the load count holds what is kept
+    (``test_changed_cores_load_the_program_a_core_shares_once_a_command``).
+    """
+    recording, changed = _alternating(_NARROW, _WIDE, Switch.CHANGED_CORES, True)
+    _, whole = _alternating(_NARROW, _WIDE, None, None)
+    call = Timed(recording)
+    delta, error = compare_graphs(
+        call,
+        Applied.of(call, whole, device).built(device),
+        Applied.of(call, changed, device).built(device),
+        timing=Timing(rounds=5, calls=20),
+    )
+    record_property("changed_cores_delta_s", delta)
+    record_property("changed_cores_delta_error_s", error)
+
+
+@_FULL_ELF
+@pytest.mark.parametrize("teardown", [None, True], ids=["kept", "torn_down"])
+def test_an_overlapped_switch_streams_each_configuration_as_control_packets(
+    teardown, device
+):
+    """Two configurations entered as control packets compose one image whose loads stream, not expand, torn down only where asked.
+
+    aiecc tears control-packet loads down unless told not to, so an image not
+    torn down says so.
+    """
+    recording, profile = _two_adds(Switch.OVERLAPPED, teardown)
+    with aie_utils.set_current_device(device):
+        applied, fused, packing = apply_profile(recording, profile, device)
+        _, torn, entered = packaged(applied, profile)
+        image = unbuilt_image(
+            applied,
+            Plan(
+                full_elf=True,
+                reasons=[],
+                values=[],
+                teardown=torn,
+                switch=entered,
+            ),
+            fusions=fused,
+            packing=packing,
+        )
+        composition = Composition(image)
+        text = composition.text()
+    assert composition.streams and not composition.expands
+    assert "iron.load_pdi_to_ctrl_pkt = true" in text
+    assert "iron.expand_load_pdis" not in text
+    assert f"iron.reconfig_teardown = {'true' if teardown else 'false'}" in text
+
+
+@_FULL_ELF
+def test_a_switch_one_entry_names_enters_every_configuration(device):
+    """One add's configuration entered as control packets, the other's naming no switch: the image streams both, as aiecc loads every one alike."""
+    recording, profile = _two_adds(None, None)
+    first, second = profile.entries()
+    mixed = Profile()
+    mixed.add_entry(
+        dataclasses.replace(
+            first, root=dataclasses.replace(first.root, switch=Switch.OVERLAPPED)
+        )
+    )
+    mixed.add_entry(second)
+    with aie_utils.set_current_device(device):
+        applied, fused, packing = apply_profile(recording, mixed, device)
+        _, torn, entered = packaged(applied, mixed)
+        composition = Composition(
+            unbuilt_image(
+                applied,
+                Plan(
+                    full_elf=True,
+                    reasons=[],
+                    values=[],
+                    teardown=torn,
+                    switch=entered,
+                ),
+                fusions=fused,
+                packing=packing,
+            )
+        )
+    assert entered is Switch.OVERLAPPED and composition.streams
+    assert len(re.findall(r"aiex\.configure @", composition.text())) == 2
+
+
+@pytest.mark.parametrize("packaging", [None, "xclbin"])
+def test_an_overlapped_switch_without_a_full_elf_is_refused(packaging, device):
+    """Control packets load a full ELF's configurations: refused before any build where none is built (npu1, or an xclbin per step).
+
+    Where one is, fit waits until the install carries mlir-aie's 53f7a87c.
+    """
+    recording, profile = _two_adds(Switch.OVERLAPPED, None)
+    profile.add_schedule(Schedule(version=recording.version, packaging=packaging))
+    if device.can_dispatch_full_elf and packaging is None:
+        with pytest.raises(NotImplementedError, match="53f7a87c"):
+            fit(profile, [Timed(recording)], device)
+        return
+    result = fit(profile, [Timed(recording)], device)
+    assert not result.ok and result.stage == "analysis"
+    assert "which loads none" in (result.why or "")
+
+
+_LOCK_AHEAD_OF_ITS_TILE = pytest.mark.xfail(
+    strict=True,
+    raises=RuntimeError,
+    reason="mlir-aie: aie-materialize-runtime-sequences clones a run's lock ahead "
+    "of the tile the control overlay's import declares in the caller (operand #0 "
+    "does not dominate this use)",
+)
+
+_WAITS_ON_CONTROL_PACKETS = pytest.mark.xfail(
+    strict=True,
+    raises=NotImplementedError,
+    reason="fit waits on control-packet loads until the install carries mlir-aie "
+    "53f7a87c",
+)
+
+
+@_FULL_ELF
+@_LOCK_AHEAD_OF_ITS_TILE
+def test_an_overlapped_switch_compiles(device):
+    """Two configurations entered as control packets compile into one full ELF, without a device."""
+    recording, profile = _two_adds(Switch.OVERLAPPED, None)
+    with aie_utils.set_current_device(device):
+        applied, fused, packing = apply_profile(recording, profile, device)
+        _, torn, entered = packaged(applied, profile)
+        image = unbuilt_image(
+            applied,
+            Plan(
+                full_elf=True,
+                reasons=[],
+                values=[],
+                teardown=torn,
+                switch=entered,
+            ),
+            fusions=fused,
+            packing=packing,
+        )
+        try:
+            image.compile()
+        except RuntimeError as e:
+            if "does not dominate this use" not in str(e):
+                pytest.fail(str(e))
+            raise
+
+
+@_FULL_ELF
+@_WAITS_ON_CONTROL_PACKETS
+@pytest.mark.supported_devices("npu2")
+def test_an_overlapped_switch_is_bit_identical_to_a_reload(device):
+    """Two configurations entered as control packets are bit-identical to each reloaded whole."""
+    recording, profile = _two_adds(Switch.OVERLAPPED, None)
+    _, base = _two_adds(Switch.RELOAD, None)
+    try:
+        result = check(profile, base, [Timed(recording)], device, Refinement.EXACT)
+    except NotImplementedError as e:
+        if "53f7a87c" not in str(e):
+            pytest.fail(str(e))
+        raise
+    assert result.ok, result.why
+
+
+def test_a_reload_beside_a_teardown_is_refused(device):
+    """A configuration entered by a firmware reload beside one torn down after use is refused before any build.
+
+    The reload resets the array the teardown would undo.
+    """
+    gemv, silu, mul = gemv_silu_mul(M=256, cols=4, tile=64)
+    profile = Profile()
+    profile.add_entry(
+        Entry(
+            root=Configuration(
+                parts=(Member(type(gemv), {"M": gemv.M, "K": gemv.K}),),
+                switch=Switch.RELOAD,
+            )
+        )
+    )
+    profile.add_entry(
+        Entry(
+            root=Configuration(
+                parts=(Member(type(mul), {"size": mul.size}),), teardown=True
+            )
+        )
+    )
+    recording = gemv_silu_mul_recording("config_reload_teardown", gemv, silu, mul)
+    result = fit(profile, [Timed(recording)], device)
+    assert not result.ok and result.stage == "analysis"
+    assert "the reload resets the array" in (result.why or "")
+
+
 @pytest.mark.extensive
 @unbuilt
 @pytest.mark.supported_devices("npu1", "npu2")
@@ -374,8 +920,15 @@ def test_switch_kinds_are_bit_identical_and_priced_per_core(device):
     )
     for switch in (Switch.CHANGED_CORES, Switch.OVERLAPPED):
         profile = Profile()
+        # Changed cores keep what the configuration before leaves: torn down.
         profile.add_entry(
-            Entry(root=Configuration(parts=configuration.parts, switch=switch))
+            Entry(
+                root=Configuration(
+                    parts=configuration.parts,
+                    switch=switch,
+                    teardown=switch is Switch.CHANGED_CORES or None,
+                )
+            )
         )
         result = check(profile, base, [Timed(recording)], device, Refinement.EXACT)
         assert result.ok, result.why
@@ -401,10 +954,34 @@ def test_teardown_true_and_false_are_bit_identical(device):
         assert result.ok, result.why
 
 
-@unbuilt
+@pytest.mark.parametrize(
+    ("device", "switch"),
+    [
+        *(
+            pytest.param(
+                name,
+                None,
+                id=f"device_{name}",
+                marks=() if name == "npu2" else unbuilt,
+            )
+            for name in sorted(DEVICES)
+        ),
+        # Control packets load only a full ELF's configurations.
+        pytest.param(
+            "npu2",
+            Switch.OVERLAPPED,
+            id="device_npu2-overlapped",
+            marks=_WAITS_ON_CONTROL_PACKETS,
+        ),
+    ],
+    indirect=["device"],
+)
 @pytest.mark.supported_devices("npu1", "npu2")
-def test_residency_keeps_a_buffer_on_chip_and_is_bit_identical(device):
-    """``Configuration.resident`` (weights kept on chip into the next configuration) is bit-identical to reloading them."""
+def test_residency_keeps_a_buffer_on_chip_and_is_bit_identical(device, switch):
+    """``Configuration.resident`` (weights kept on chip into the next configuration) is bit-identical to reloading them.
+
+    Each configuration is loaded as ``switch`` enters it.
+    """
     gemv, silu, mul = gemv_silu_mul(M=256, cols=4, tile=64)
     base = Profile()
     base.add_entry(
@@ -419,15 +996,26 @@ def test_residency_keeps_a_buffer_on_chip_and_is_bit_identical(device):
     profile.add_entry(
         Entry(
             root=Configuration(
-                parts=(Member(type(gemv), {"M": gemv.M, "K": gemv.K}),), resident=("A",)
+                parts=(Member(type(gemv), {"M": gemv.M, "K": gemv.K}),),
+                resident=("A",),
+                switch=switch,
             )
         )
     )
     profile.add_entry(
-        Entry(root=Configuration(parts=(Member(type(mul), {"size": mul.size}),)))
+        Entry(
+            root=Configuration(
+                parts=(Member(type(mul), {"size": mul.size}),), switch=switch
+            )
+        )
     )
     recording = gemv_silu_mul_recording("config_resident", gemv, silu, mul)
-    result = check(profile, base, [Timed(recording)], device, Refinement.EXACT)
+    try:
+        result = check(profile, base, [Timed(recording)], device, Refinement.EXACT)
+    except NotImplementedError as e:
+        if switch is Switch.OVERLAPPED and "53f7a87c" not in str(e):
+            pytest.fail(str(e))
+        raise
     assert result.ok, result.why
 
 
@@ -600,9 +1188,8 @@ def test_a_member_given_more_columns_than_its_configuration_is_refused(device):
     assert "columns" in (result.why or "")
 
 
-def test_residency_across_a_teardown_is_refused(device):
-    """A buffer named resident into a configuration torn down before it is refused before any build."""
-    gemv, silu, mul = gemv_silu_mul(M=256, cols=4, tile=64)
+def _kept_through_a_teardown(gemv, mul) -> Profile:
+    """Return GEMV's configuration keeping ``A`` on chip and torn down after use, then the multiply's."""
     profile = Profile()
     profile.add_entry(
         Entry(
@@ -616,11 +1203,396 @@ def test_residency_across_a_teardown_is_refused(device):
     profile.add_entry(
         Entry(root=Configuration(parts=(Member(type(mul), {"size": mul.size}),)))
     )
+    return profile
+
+
+@pytest.mark.parametrize(
+    "device", [pytest.param("npu1", id="device_npu1")], indirect=True
+)
+def test_residency_across_a_teardown_is_refused(device):
+    """A buffer named resident into a configuration torn down before it is refused before any build, where the device's reset clears data memory (npu1)."""
+    gemv, silu, mul = gemv_silu_mul(M=256, cols=4, tile=64)
     recording = gemv_silu_mul_recording("config_resident_teardown", gemv, silu, mul)
-    result = fit(profile, [Timed(recording)], device)
+    result = fit(_kept_through_a_teardown(gemv, mul), [Timed(recording)], device)
     assert not result.ok
     assert result.stage == "analysis"
     assert "teardown" in (result.why or "")
+
+
+@_FULL_ELF
+def test_residency_across_a_teardown_fits_where_the_reset_keeps_data(device):
+    """npu2's reset keeps data memory (its target model's ``reset_keeps_data_memory``): a buffer kept on chip through a teardown fits."""
+    gemv, silu, mul = gemv_silu_mul(M=256, cols=4, tile=64)
+    recording = gemv_silu_mul_recording("config_resident_teardown", gemv, silu, mul)
+    result = fit(_kept_through_a_teardown(gemv, mul), [Timed(recording)], device)
+    assert result.ok, result.why
+
+
+@_FULL_ELF
+@pytest.mark.supported_devices("npu2")
+def test_residency_through_a_teardown_is_bit_identical(device):
+    """GEMV's ``A`` kept on chip through its configuration's teardown is bit-identical to reloading it."""
+    gemv, silu, mul = gemv_silu_mul(M=256, cols=4, tile=64)
+    base = Profile()
+    base.add_entry(
+        Entry(
+            root=Configuration(
+                parts=(Member(type(gemv), {"M": gemv.M, "K": gemv.K}),),
+                teardown=True,
+            )
+        )
+    )
+    base.add_entry(
+        Entry(root=Configuration(parts=(Member(type(mul), {"size": mul.size}),)))
+    )
+    recording = gemv_silu_mul_recording("config_resident_teardown", gemv, silu, mul)
+    result = check(
+        _kept_through_a_teardown(gemv, mul),
+        base,
+        [Timed(recording)],
+        device,
+        Refinement.EXACT,
+    )
+    assert result.ok, result.why
+
+
+def _kept_on_chip(gemv, mul, buffer="A", tunables=None) -> Profile:
+    """Return GEMV's configuration keeping ``buffer`` on chip, then the multiply's."""
+    profile = Profile()
+    profile.add_entry(
+        Entry(
+            root=Configuration(
+                parts=(Member(type(gemv), {"M": gemv.M, "K": gemv.K}, tunables),),
+                resident=(buffer,),
+            )
+        )
+    )
+    profile.add_entry(
+        Entry(root=Configuration(parts=(Member(type(mul), {"size": mul.size}),)))
+    )
+    return profile
+
+
+@_FULL_ELF
+def test_a_buffer_kept_on_chip_is_filled_before_its_reader_each_command(device):
+    """GEMV's ``A`` kept on chip: memtiles send its lanes, which a configuration of its own fills first in each command, and GEMV's sequence fills no ``A``.
+
+    GEMV reads ``A`` alone on its lanes once B is a stream of its own
+    (``feed_b``, ``GEMV.resident_settings``).
+    """
+    gemv, silu, mul = gemv_silu_mul(M=256, cols=4, tile=64)
+    recording = gemv_silu_mul_recording("config_kept", gemv, silu, mul)
+    with aie_utils.set_current_device(device):
+        applied, fused, packing = apply_profile(
+            recording, _kept_on_chip(gemv, mul), device
+        )
+        composition = Composition(
+            Image(applied, FullELF(packing=packing), fusions=fused).prepare()
+        )
+        text = composition.text()
+    reader = applied.steps[0].op
+    assert reader.feed_b
+    ((name, symbol, counts, columns),) = reader.resident
+    assert (name, counts) == ("A", (16384,) * 4) and symbol.startswith("kept_A_")
+    # The four 32 KiB lanes share a memtile, leaving the others whole.
+    assert columns == (0, 0, 0, 0)
+    configured = re.findall(r"aiex\.configure @(\w+)", text)
+    assert configured[:2] == [Composition.kept_device, composition.steps[0][0]]
+    assert f"@{symbol}_3" in text and "@A_0" not in text
+    # The fill writes each lane on the memtile its reader sends from.
+    memtiles = {
+        device: re.findall(r"logical_tile<MemTile>\((\d+), (\d+)\)", block)
+        for device, block in re.findall(
+            r"(?ms)^  aie\.device\(\w+\) @(\w+) \{(.*?)^  \}", text
+        )
+    }
+    pinned_at = [(str(c), "1") for c in columns]
+    assert memtiles[Composition.kept_device] == pinned_at
+    assert memtiles[composition.steps[0][0]] == pinned_at
+
+
+@pytest.mark.parametrize("entered", [False, True], ids=["alone", "configured"])
+def test_a_configuration_needing_a_kept_lanes_memtile_is_refused_beside_it(entered):
+    """GEMV keeps A's 384 KiB lane on npu2's one memtile; a Copy keeping nothing needs 256 KiB there: fit refuses it, as the build's allocator would.
+
+    Every configuration holds each kept lane it does not read (``compose.hold``),
+    so the Copy's pool meets the lane's bytes in fit too, whether it is a
+    configuration of its own or one an entry names.
+    """
+    npu2 = from_name("npu2", n_cols=1)
+    gemv = GEMV(
+        M=768,
+        K=256,
+        tile_size_input=4,
+        tile_size_output=64,
+        num_aie_columns=1,
+        feed_b=True,
+    )
+    copy = Copy(input_buffer_size=1 << 18, tile_size=1 << 17)
+    recording = Recording.of_steps(
+        "config_kept_beside",
+        sequences.steps((gemv, "A", "B", "C"), (copy, "D", "E")),
+        ["A", "B", "D"],
+        ["C", "E"],
+    )
+    profile = Profile()
+    profile.add_entry(Entry(Configuration(parts=(member(gemv),), resident=("A",))))
+    if entered:
+        profile.add_entry(Entry(Configuration(parts=(member(copy),))))
+    # The sequential placer's verdict alone: the others are not built.
+    result = fit(profile, [Timed(recording)], npu2, placements=("sequential",))
+    assert not result.ok and result.stage == "placer"
+    assert "could not place buffers" in (result.why or "")
+    roomy = Copy(input_buffer_size=1 << 18, tile_size=1 << 16)
+    recording = Recording.of_steps(
+        "config_kept_beside_roomy",
+        sequences.steps((gemv, "A", "B", "C"), (roomy, "D", "E")),
+        ["A", "B", "D"],
+        ["C", "E"],
+    )
+    assert fit(profile, [Timed(recording)], npu2, placements=("sequential",)).ok
+
+
+def test_a_staged_edge_is_held_in_what_a_kept_lane_leaves_of_its_memtile():
+    """GEMV keeps A's 384 KiB lane on npu2's one memtile; a staged edge 17 objects of 8 KiB deep is past the 128 KiB left beside it.
+
+    SiLU's 8 KiB objects restaged into Tanh's 4 KiB ones are held on the
+    memtile; without the lane the same edge fits, placer and all.
+    """
+    npu2 = from_name("npu2", n_cols=1)
+    gemv = GEMV(
+        M=768,
+        K=256,
+        tile_size_input=4,
+        tile_size_output=64,
+        num_aie_columns=1,
+        feed_b=True,
+    )
+    first = SiLU(size=1 << 16, tile_size=1 << 12, num_aie_columns=1)
+    second = Tanh(size=1 << 16, tile_size=1 << 11, num_aie_columns=1)
+    recording = Recording.of_steps(
+        "staged_beside_kept",
+        sequences.steps((gemv, "A", "B", "C"), (first, "D", "H"), (second, "H", "E")),
+        ["A", "B", "D"],
+        ["C", "E"],
+    )
+    staged = Entry(
+        Region(
+            parts=(member(first), member(second)),
+            edges=(CompositionEdge(0, "y", 1, "x", kind=EdgeKind.STAGED, depth=17),),
+        )
+    )
+    alone = Profile()
+    alone.add_entry(staged)
+    result = fit(alone, [Timed(recording)], npu2, placements=("sequential",))
+    assert result.ok, result.why
+    beside = Profile()
+    beside.add_entry(Entry(Configuration(parts=(member(gemv),), resident=("A",))))
+    beside.add_entry(staged)
+    result = fit(beside, [Timed(recording)], npu2, placements=("sequential",))
+    assert not result.ok and result.stage == "counts"
+    assert "a memtile beside the lanes kept on chip holds 131072" in (result.why or "")
+
+
+def test_kept_lanes_share_memtiles_wherever_an_assignment_holds_them():
+    """``pinned`` finds an assignment wherever one exists, filling memtiles so others stay whole.
+
+    Eight 256 KiB lanes and four of 300 KiB on npu2's eight memtiles: two
+    of 256 on four, one of 300 on each other. Five of 300 leave room for
+    only six of 256; seven lanes on one memtile need more channels than it
+    has each way.
+    """
+    npu2 = from_name("npu2", n_cols=8)
+    model = get_target_model(npu2.resolve())
+    lanes = {"a": [256 << 10] * 8, "b": [300 << 10] * 4}
+    pins = pinned(lanes, npu2)
+    held = Counter()
+    for root, columns in pins.items():
+        for k, column in enumerate(columns):
+            held[column] += lanes[root][k]
+    assert len(held) == 8 and max(held.values()) <= model.get_mem_tile_size()
+    pins = pinned(
+        {"v": [256 << 10, 256 << 10, 64 << 10], "w": [384 << 10]},
+        from_name("npu2", n_cols=4),
+    )
+    assert {c for columns in pins.values() for c in columns} == {0, 1}
+    for refused in ({"a": [256 << 10] * 8, "b": [300 << 10] * 5}, {"c": [1024] * 7}):
+        with pytest.raises(NoMemtileHolds, match="no memtile assignment holds"):
+            pinned(refused, from_name("npu2", n_cols=8 if "a" in refused else 1))
+
+
+def test_lanes_no_memtile_assignment_holds_are_refused_by_fit_and_the_build():
+    """Two GEMVs each keep their own 384 KiB ``A`` on npu2's one memtile: fit refuses at the counts, and the build raises, alike."""
+    npu2 = from_name("npu2", n_cols=1)
+    tall = GEMV(M=768, K=256, tile_size_input=4, tile_size_output=64, num_aie_columns=1)
+    wide = GEMV(M=256, K=768, tile_size_input=4, tile_size_output=64, num_aie_columns=1)
+    recording = Recording.of_steps(
+        "config_kept_unpinned",
+        sequences.steps((tall, "A", "B", "C"), (wide, "D", "E", "F")),
+        ["A", "B", "D", "E"],
+        ["C", "F"],
+    )
+    profile = Profile()
+    for op, kept in ((tall, "A"), (wide, "D")):
+        profile.add_entry(Entry(Configuration(parts=(member(op),), resident=(kept,))))
+    result = fit(profile, [Timed(recording)], npu2)
+    assert not result.ok and result.stage == "counts"
+    assert "no memtile assignment holds" in (result.why or "")
+    with aie_utils.set_current_device(npu2):
+        with pytest.raises(NoMemtileHolds, match="no memtile assignment holds"):
+            apply_profile(recording, profile, npu2)
+
+
+@_FULL_ELF
+def test_a_kept_lane_past_a_memtile_counts_its_stream_and_is_refused(device):
+    """A batched GEMV kept on chip holds its lane's four batches' stream, 1 MiB, past a 512 KiB memtile: refused by the counts.
+
+    It re-sends its matrix every batch, though its share of ``A`` is 256 KiB.
+    """
+    gemv = GEMV(
+        M=1024,
+        K=1024,
+        tile_size_input=4,
+        tile_size_output=128,
+        num_aie_columns=8,
+        num_batches=4,
+        repeat=4,
+    )
+    recording = Recording.of_steps(
+        "config_kept_batched", sequences.steps((gemv, "A", "B", "C")), ["A", "B"], ["C"]
+    )
+    profile = Profile()
+    profile.add_entry(Entry(Configuration(parts=(member(gemv),), resident=("A",))))
+    result = fit(profile, [Timed(recording)], device)
+    assert not result.ok and result.stage == "counts"
+    assert "no memtile assignment holds" in (result.why or "")
+    assert "the largest 1048576" in (result.why or "")
+
+
+@_FULL_ELF
+def test_buffers_whose_names_spell_one_symbol_are_kept_apart(device):
+    """``a.b`` and ``a_b``, spelled alike as symbols, keep each its own resident data."""
+    gemv = GEMV(M=256, K=256, tile_size_input=4, tile_size_output=64, feed_b=True)
+    with aie_utils.set_current_device(device):
+        op = gemv.resolved(device)
+        dotted, underscored = (
+            kept_on_chip(op, {"A": root}).resident[0][1] for root in ("a.b", "a_b")
+        )
+    assert dotted != underscored
+
+
+@_FULL_ELF
+def test_a_buffer_kept_on_chip_whose_readers_lanes_carry_another_waits(device):
+    """GEMV given ``feed_b=False`` sends B's head on A's lanes, which keeping ``A`` on chip would freeze: fit waits."""
+    gemv, silu, mul = gemv_silu_mul(M=256, cols=4, tile=64)
+    recording = gemv_silu_mul_recording("config_kept_mixed", gemv, silu, mul)
+    profile = _kept_on_chip(gemv, mul, tunables={"feed_b": False})
+    with pytest.raises(NotImplementedError, match="its lanes also carry B"):
+        fit(profile, [Timed(recording)], device)
+
+
+@_FULL_ELF
+def test_a_buffer_kept_on_chip_that_a_step_writes_waits(device):
+    """GEMV's output kept on chip, a buffer a step writes (a state's or a carry's kind), is not built: fit waits."""
+    gemv, silu, mul = gemv_silu_mul(M=256, cols=4, tile=64)
+    recording = gemv_silu_mul_recording("config_kept_written", gemv, silu, mul)
+    with pytest.raises(NotImplementedError, match="mid1, which step 0 writes"):
+        fit(_kept_on_chip(gemv, mul, buffer="mid1"), [Timed(recording)], device)
+
+
+def _kept_edits(calls, profile, device) -> list[ConfigureEntries]:
+    """Return the edits ``candidates`` yields keeping a buffer on chip."""
+    kept = []
+    try:
+        for edit in candidates(calls, profile, device):
+            if isinstance(edit, ConfigureEntries) and edit.field == "resident":
+                kept.append(edit)
+    except NotImplementedError:
+        pass  # raised after every edit: the kinds it does not generate yet
+    return kept
+
+
+class _Projection(iron.Graph):
+    """One held weight's GEMV: what a decode step's projection reads each call."""
+
+    def __init__(self, M: int, K: int):
+        self.w = iron.param(small_integer_weight((M, K), 0))
+
+    def body(self, x):
+        return GEMV.step(self.w, x, tile_size_input=4, tile_size_output=64)
+
+
+@_FULL_ELF
+@pytest.mark.supported_devices("npu2")
+def test_a_weight_kept_on_chip_over_a_commands_calls_is_bit_identical(device):
+    """A weight kept on chip, filled once a command of two calls, is bit-identical to each call reading it from DDR."""
+    recording = _Projection(256, 256).record(x=(256,))
+    (weight,) = (h.name for _, h in recording.weights.values())
+    profiles = []
+    for resident in ((), (weight,)):
+        profile = Profile()
+        profile.add_entry(
+            Entry(
+                Configuration(parts=(member(recording.steps[0].op),), resident=resident)
+            )
+        )
+        profile.add_schedule(Schedule(version=recording.version, calls_per_command=2))
+        profiles.append(profile)
+    base, kept = profiles
+    result = check(kept, base, [Timed(recording)], device, Refinement.EXACT)
+    assert result.ok, result.why
+
+
+@pytest.mark.parametrize(
+    "device", [pytest.param("npu1", id="device_npu1")], indirect=True
+)
+def test_a_buffer_kept_on_chip_where_the_reset_clears_data_memory_waits(device):
+    """npu1's reset clears data memory (its target model's ``reset_keeps_data_memory``): keeping ``A`` on chip waits."""
+    gemv, silu, mul = gemv_silu_mul(M=256, cols=4, tile=64)
+    recording = gemv_silu_mul_recording("config_kept_npu1", gemv, silu, mul)
+    with pytest.raises(NotImplementedError, match="whose reset clears data memory"):
+        fit(_kept_on_chip(gemv, mul), [Timed(recording)], device)
+
+
+@_FULL_ELF
+def test_a_weight_read_by_each_call_of_a_command_is_proposed_kept_on_chip(device):
+    """A weight is proposed kept on chip where a command reads it twice (two calls), and not where once."""
+    recording = _Projection(256, 256).record(x=(256,))
+    (weight,) = (h.name for _, h in recording.weights.values())
+    profile = Profile()
+    profile.add_entry(Entry(Configuration(parts=(member(recording.steps[0].op),))))
+    calls = [Timed(recording)]
+    assert _kept_edits(calls, profile, device) == []
+    profile.add_schedule(Schedule(version=recording.version, calls_per_command=2))
+    kept = _kept_edits(calls, profile, device)
+    assert [edit.value for edit in kept] == [(weight,)]
+    assert fit(kept[0].apply(profile), calls, device).ok
+
+
+@_FULL_ELF
+def test_a_buffer_kept_on_chip_on_an_xclbin_per_step_is_refused(device):
+    """A configuration keeping a buffer on chip, its version packaged an xclbin per step, is refused before any build: each step loads its own."""
+    gemv, silu, mul = gemv_silu_mul(M=256, cols=4, tile=64)
+    recording = gemv_silu_mul_recording("config_kept_xclbin", gemv, silu, mul)
+    profile = _kept_on_chip(gemv, mul)
+    profile.add_schedule(Schedule(version=recording.version, packaging="xclbin"))
+    result = fit(profile, [Timed(recording)], device)
+    assert not result.ok
+    assert result.stage == "analysis"
+    assert "each load their own" in (result.why or "")
+
+
+def test_a_part_runs_after_the_last_step_recorded_of_the_part_before():
+    """Crossed pairs nested in one part (``{a, d}`` and ``{b, c}``): the next part waits on ``d``, recorded last, not ``c``, last depth-first."""
+    a, d, b, c, e = (
+        Member(cls, {"size": 2048}) for cls in (ReLU, Tanh, Sigmoid, ReLU, Tanh)
+    )
+    crossed = Region(parts=(Region(parts=(a, d)), Region(parts=(b, c))))
+    configuration = Configuration(parts=(crossed, e))
+    _, turns = in_turn(configuration, (0, 3, 1, 2, 4))
+    assert turns == ((1, 4),)
+    _, depth_first = in_turn(configuration)
+    assert depth_first == ((3, 4),)
 
 
 def test_overlapping_columns_at_once_is_refused(device):

@@ -42,6 +42,7 @@ from .composition import (
     Member,
     Schedule,
     StateLayout,
+    Substitution,
     Variants,
     Version,
 )
@@ -138,6 +139,7 @@ _COMPOSITION_KEYS = (
     "variants",
     "bindings",
     "state_layouts",
+    "substitutions",
 )
 
 
@@ -322,6 +324,7 @@ class Profile:
         self._variants: list[Variants] = []
         self._bindings: list[Binding] = []
         self._state_layouts: list[StateLayout] = []
+        self._substitutions: list[Substitution] = []
 
     def copy(self) -> Profile:
         """Return a profile holding the same entries, which adding to leaves this one as it is."""
@@ -429,6 +432,38 @@ class Profile:
     def state_layouts(self) -> list[StateLayout]:
         """Return the persistent buffers' layouts."""
         return list(self._state_layouts)
+
+    def add_substitution(self, substitution: Substitution) -> None:
+        """Add steps of one shape run as an equivalent graph.
+
+        Raises:
+            ValueError: Its member names tunables (a substitution is by shape
+                alone), or the profile already runs that shape as a graph.
+        """
+        if substitution.member.tunables:
+            raise ValueError(
+                f"{substitution} names tunables; a substitution replaces steps "
+                f"by shape alone"
+            )
+        held = [s for s in self._substitutions if s.member == substitution.member]
+        if held:
+            raise ValueError(
+                f"{substitution.member.cls.__name__} {substitution.member.dims} "
+                f"already runs as {held[0].by!r}; a shape runs as one graph"
+            )
+        self._substitutions.append(substitution)
+
+    def substitutions(self) -> list[Substitution]:
+        """Return the steps run as equivalent graphs."""
+        return list(self._substitutions)
+
+    def remove_state_layout(self, layout: StateLayout) -> None:
+        """Remove the state layout ``layout``.
+
+        Raises:
+            ValueError: ``layout`` is not one of its state layouts.
+        """
+        self._state_layouts.remove(layout)
 
     def make(self, cls: type[_Op], **kwargs: Any) -> _Op:
         """Build ``cls(**kwargs)`` with its open tunables filled from this profile.
@@ -812,6 +847,10 @@ class Profile:
                 profile.add_state_layout(
                     _composition_from_json(layout, StateLayout, CATALOG)
                 )
+            for substitution in data.get("substitutions", ()):
+                profile.add_substitution(
+                    _composition_from_json(substitution, Substitution, CATALOG)
+                )
             _one_layout_a_buffer(profile._state_layouts)
         except ValueError as e:
             raise ValueError(f"{path}: {e}") from e
@@ -885,6 +924,7 @@ class Profile:
             ("variants", Variants, self._variants),
             ("bindings", Binding, self._bindings),
             ("state_layouts", StateLayout, self._state_layouts),
+            ("substitutions", Substitution, self._substitutions),
         )
         for key, hint, values in held:
             if values:

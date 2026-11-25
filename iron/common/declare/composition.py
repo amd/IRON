@@ -7,8 +7,9 @@ loaded together, run in schedule order) or a ``Region`` (parts run at once,
 linked on chip by ``Edge``s). A ``Member`` is one step, named by its
 operator class, dims and tunables as a profile entry names it. Beside the
 entries, a profile carries per-version ``Schedule``s, per-call
-``Variants`` and ``Binding``s, and one ``StateLayout`` per persistent
-buffer. A composition names choices only; what the operators and the
+``Variants`` and ``Binding``s, one ``StateLayout`` per persistent buffer,
+and ``Substitution``s, steps run as an equivalent graph of other
+operators. A composition names choices only; what the operators and the
 recording already fix (an edge's tokens, lanes, type and initial values, a
 dependence through memory) the dataflow analysis derives. Placement and
 transport are the compiler's: a composition names counts and constraints,
@@ -23,6 +24,7 @@ from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Any, Literal
 
+import numpy as np
 from aie.iron import In
 from aie.utils.compile.jit.params import Select
 
@@ -578,7 +580,9 @@ class Configuration:
         resident: Buffers kept on chip into the next configuration.
         columns: A partial width as a column count; the placer chooses which.
         concurrent: Configurations sharing this id run at once, on disjoint columns.
-        switch: How a call enters it; None for a full reload.
+        switch: How a call enters it; None expands each load into writes.
+            An image enters every configuration alike, so one entry's
+            switch enters those naming none too (``packaged``).
     """
 
     parts: tuple[Region | Member, ...]
@@ -761,15 +765,51 @@ class StateLayout:
         Raises:
             ValueError: As ``walk``.
         """
+        return self.run(shape) == math.prod(shape)
+
+    def run(self, shape: tuple[int, ...]) -> int:
+        """Return the elements of each run it keeps in order: consecutive as recorded, and in memory.
+
+        Raises:
+            ValueError: As ``walk``.
+        """
         sizes, strides = self.walk(shape)
         run = 1
         for size, stride in reversed(list(zip(sizes, strides))):
             if size == 1:
                 continue
             if stride != run:
-                return False
+                break
             run *= size
-        return True
+        return run
+
+    def arrangement(self, shape: tuple[int, ...]) -> np.ndarray:
+        """Return, for each element of a buffer of ``shape`` in memory, its index as recorded (flat).
+
+        Raises:
+            ValueError: As ``walk``.
+        """
+        sizes, strides = self.walk(shape)
+        index = np.zeros((), dtype=np.int64)
+        for size, stride in zip(sizes, strides):
+            index = index[..., None] + stride * np.arange(size, dtype=np.int64)
+        return index.reshape(-1)
+
+
+@dataclass(frozen=True)
+class Substitution:
+    """Steps of one shape run as a graph of other operators their operator declares equivalent (``Operator.equivalents``).
+
+    Applied before the entries, which name the steps the graph records.
+
+    Attributes:
+        member: The steps replaced: each of its class whose dims it names, by
+            shape alone (no tunables).
+        by: The graph, by the name its operator declares it under.
+    """
+
+    member: Member
+    by: str
 
 
 def streamed_flags(cls: type) -> dict[str, tuple[str, bool]]:

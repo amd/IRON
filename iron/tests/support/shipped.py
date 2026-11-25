@@ -106,7 +106,7 @@ class Shipped(
     tile_ma: int = tunable(default=M_TILE, repr=False, init=False)
     m_chunk: int = tunable(default=1, repr=False, init=False)
     rows: int = tunable(default=ROWS, repr=False, init=False)
-    cols: int = tunable(default=COLS, repr=False, init=False)
+    num_aie_columns: int = tunable(default=COLS, repr=False, init=False)
     joins: int = tunable(default=1, repr=False, init=False)
     precision: Precision = param(
         default=Precision.MEDIUM, array=True, repr=False, init=False
@@ -135,7 +135,7 @@ class Shipped(
         ),
         dtype=b_dtype,
         obj_shape=(K_TILE, N_TILE),
-        per=(ProjectionGEMM.cols,),
+        per=(ProjectionGEMM.num_aie_columns,),
         depth=QUEUE_DEPTH,
     )
     # The joined (ROWS*M_TILE x N_TILE) block.
@@ -143,7 +143,7 @@ class Shipped(
         ProjectionGEMM.M,
         ProjectionGEMM.N,
         obj_shape=(ROWS * M_TILE * N_TILE,),
-        per=(ProjectionGEMM.cols,),
+        per=(ProjectionGEMM.num_aie_columns,),
         depth=QUEUE_DEPTH,
     )
     # The port's named values are not this image's: it reads one block of

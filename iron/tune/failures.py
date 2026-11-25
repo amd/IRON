@@ -198,7 +198,7 @@ class Ledger:
                 path = self.directory / entry.repro
                 verdict, _ = run_placement(
                     gzip.decompress(path.read_bytes()).decode(),
-                    _FIT_PIPELINE.format(placer=SEQUENTIAL),
+                    _FIT_PIPELINE.format(placer=SEQUENTIAL, streams="false"),
                 )
                 transient = verdict in ("crash", "hang", "killed")
                 if not transient and entry.kind == Kind.CRASH.value:

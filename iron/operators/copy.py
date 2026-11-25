@@ -11,7 +11,7 @@ from typing import Any, ClassVar
 
 import numpy as np
 from aie.dialects.aie import DMAChannelDir, WireBundle
-from aie.dialects.aiex import shim_dims
+from aie.dialects.aiex import reserve_bd_ids, shim_dims
 from aie.helpers.taplib import Affine, TensorAccessPattern
 from aie.iron import (
     DmaEndpoint,
@@ -23,14 +23,14 @@ from aie.iron import (
     PacketFlow,
     Worker,
 )
-from aie.iron.device import Tile
+from aie.iron.device import Device, Tile
 from aie.iron.kernels import datamovement
 from aie.utils.compile.jit.params import divisors, param, per_call, tunable, widths
 from aie.utils.verify import Tolerance
 from ml_dtypes import bfloat16
 
 from iron.common import Built, Operand, Operator, Rtp, Unresolvable
-from iron.common.declare.operand import concrete
+from iron.common.declare.operand import DescriptorRefused, concrete
 from iron.common.declare.value import Value
 from iron.common.testing import Case, Testing
 
@@ -75,7 +75,26 @@ class Gather(Operator):
     ``pad_bytes`` instead, a descriptor's minimum 16-byte unit.
     """
 
+    test = Testing(
+        [
+            Case(dict(rows=64, table_rows=1024, row=256), id="four_pairs"),
+            Case(dict(rows=15, table_rows=1024, row=256), id="short_last_batch"),
+            Case(
+                dict(rows=16, table_rows=64, row=64, dtype=np.float32),
+                id="float32",
+                lower=True,
+            ),
+            # A table no larger than the rows, so its bytes are the ones moved.
+            Case(
+                dict(rows=2048, table_rows=2048, row=2048),
+                id="bench_prompt_chunk",
+                bench=True,
+            ),
+        ]
+    )
+
     chain: ClassVar[int] = 8
+    programs_shims: ClassVar[bool] = True
     # Measured: a fifth pair of shims would gain little over four.
     max_feeds: ClassVar[int] = 4
     control_id: ClassVar[int] = 29
@@ -215,6 +234,10 @@ class Gather(Operator):
         words = rt.data(self.control)
         controls, pushes = rt.built.controls, rt.built.pushes
         chain, batches, runs = self.chain, self.batches, self.runs
+        # The descriptors the packets write, two sets of a chain on each feed
+        # shim, kept from every other task a configuration it shares issues.
+        for push in pushes:
+            reserve_bd_ids(push.tile.op, list(range(2 * chain)))
         bounded = "valid_rows" in self.bound_extents
         unit = 16 // np.dtype(self.dtype).itemsize
         drained, pending = [], []
@@ -277,7 +300,7 @@ class Gather(Operator):
                 task.free()
         rt.await_tasks(drained)
 
-    def lane_transfers(self, operand):
+    def lane_transfers(self, operand, dev):
         """Return ``y``'s lanes, a feed's own run of batches, as ``sequence`` moves them.
 
         The bound shortens the drain's length (``drainedN``, in 16-byte units), not
@@ -398,6 +421,28 @@ class Gather(Operator):
                 ids, addresses["table"], values.get("valid_rows")
             )
         }
+
+    def reference(self, table, control):
+        """Return the rows of ``table`` that ``control`` names, read with the table at address 0.
+
+        As ``addressed_inputs`` writes them at address 0.
+
+        Raises:
+            ValueError: An address is not a row of the table at address 0.
+        """
+        _, slots = self.template
+        words = np.asarray(control).astype(np.uint64)
+        at = (words[slots] | (words[slots + 2] << np.uint64(32))) - np.uint64(APERTURE)
+        rows, apart = np.divmod(at, np.uint64(self.row * np.dtype(self.dtype).itemsize))
+        if apart.any() or (rows >= self.table_rows).any():
+            raise ValueError(
+                f"Gather: control names addresses off the rows of a table at "
+                f"address 0, as addressed_inputs writes them there: "
+                f"{at[(apart != 0) | (rows >= self.table_rows)][:4]}"
+            )
+        return np.asarray(table).reshape(self.table_rows, self.row)[
+            rows.astype(np.int64)
+        ]
 
     def tolerance(self) -> Tolerance:
         return Tolerance.exact()
@@ -576,6 +621,7 @@ class Copy(Operator):
     """
 
     accept_views = (("src", "in_offset"), ("dst", "out_offset"))
+    copies_views = True
 
     test = Testing(
         [
@@ -856,12 +902,20 @@ class Copy(Operator):
         return [tap[..., c * share : (c + 1) * share] for c in range(self.num_channels)]
 
     def _taps(
-        self, tap: TensorAccessPattern, bound: int | None, operand: Operand
+        self,
+        tap: TensorAccessPattern,
+        bound: int | None,
+        operand: Operand,
+        dev: Device,
     ) -> list[tuple[TensorAccessPattern, int | None]]:
-        """Return per channel, its share of ``tap`` and the elements of one unit.
+        """Return per channel, its share of ``tap`` and the elements of one unit, as ``dev``'s descriptors take them.
 
         Of the dimension a bound patches. A bounded share is one descriptor,
         its bounded axis on D2 where it fits: D2 has no wrap.
+
+        Raises:
+            ValueError: The bound is on a channel-split innermost axis.
+            DescriptorRefused: A bounded share fits no one descriptor.
         """
         shares = self._shares(tap)
         if bound is None:
@@ -915,10 +969,10 @@ class Copy(Operator):
                     [*placed.sizes[:2], 2, half],
                     [*placed.strides[:2], half, 1],
                 )
-                if not operand.fits(placed) and operand.fits(halves):
+                if not operand.fits(placed, dev) and operand.fits(halves, dev):
                     placed = halves
-            if not operand.fits(placed):
-                raise ValueError(
+            if not operand.fits(placed, dev):
+                raise DescriptorRefused(
                     f"Copy: {tap} does not fit one descriptor per channel, which a "
                     f"bounded axis needs (its size is patched in place)"
                 )
@@ -1012,7 +1066,7 @@ class Copy(Operator):
 
     @staticmethod
     def _stacked(
-        pieces: list[TensorAccessPattern], operand: Operand
+        pieces: list[TensorAccessPattern], operand: Operand, dev: Device
     ) -> list[TensorAccessPattern]:
         """Return ``pieces`` with each evenly stepped run made one pattern.
 
@@ -1035,7 +1089,8 @@ class Copy(Operator):
                                 first.offset,
                                 [n + 1, *first.sizes],
                                 [step, *first.strides],
-                            )
+                            ),
+                            dev,
                         )
                     ):
                         runs[-1] = (first, n + 1, step)
@@ -1064,7 +1119,7 @@ class Copy(Operator):
             tg = rt.task_group()
             # validate() refuses src_repeat with a tuple dst.
             assert not isinstance(self.dst, tuple)
-            ((tap, unit),) = self._taps(self.dst, self.dst_bound, self.y)
+            ((tap, unit),) = self._taps(self.dst, self.dst_bound, self.y, self.dev)
             self.y.drain(
                 tap,
                 group=tg,
@@ -1074,7 +1129,7 @@ class Copy(Operator):
                 length_unit=unit,
             )
             for k, walk in enumerate(self.walks()[0]):
-                ((tap, unit),) = self._taps(walk, self.src_bound, self.x)
+                ((tap, unit),) = self._taps(walk, self.src_bound, self.x, self.dev)
                 self.x.fill(
                     tap,
                     group=tg,
@@ -1093,7 +1148,7 @@ class Copy(Operator):
                 for c in range(self.num_channels):
                     at = 0
                     shares = [self._shares(p)[c] for p in walk]
-                    for tap in self._stacked(shares, operand):
+                    for tap in self._stacked(shares, operand, self.dev):
                         issued.append((at, c, side == 0, tap))
                         at += prod(concrete(tap.sizes, tap))
             issued.sort(key=lambda t: t[:3])
@@ -1116,8 +1171,8 @@ class Copy(Operator):
             rt.await_tasks(tokens)
             return
 
-        ins = self._taps(self.src, self.src_bound, self.x)
-        outs = self._taps(self.dst, self.dst_bound, self.y)
+        ins = self._taps(self.src, self.src_bound, self.x, self.dev)
+        outs = self._taps(self.dst, self.dst_bound, self.y, self.dev)
         tg = rt.task_group()
         for c in range(self.num_channels):
             tap, unit = ins[c]
@@ -1145,7 +1200,7 @@ class Copy(Operator):
         """Return whether ``operand`` is the source, walked a per-call count of times (``src_repeat``)."""
         return operand is self.x and self.src_repeat
 
-    def lane_transfers(self, operand):
+    def lane_transfers(self, operand, dev):
         """Return each channel's share of ``src``/``dst``, as ``sequence`` moves it.
 
         None where a per-call view offset (``accept_views``) or a repeated or
@@ -1163,12 +1218,12 @@ class Copy(Operator):
             return None
         if operand is self.x:
             taps, length_parameter = (
-                self._taps(self.src, self.src_bound, self.x),
+                self._taps(self.src, self.src_bound, self.x, dev),
                 self.src_valid,
             )
         else:
             taps, length_parameter = (
-                self._taps(self.dst, self.dst_bound, self.y),
+                self._taps(self.dst, self.dst_bound, self.y, dev),
                 self.dst_valid,
             )
         return [

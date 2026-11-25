@@ -8,10 +8,12 @@ from __future__ import annotations
 import bisect
 import copy
 import dataclasses
+import hashlib
 import heapq
 import itertools
 import logging
 import math
+import re
 from collections.abc import (
     Callable,
     Collection,
@@ -24,18 +26,29 @@ from collections.abc import (
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
+from aie.dialects.aie import WireBundle, get_target_model
 from aie.helpers.taplib import Affine, PerCall, TensorAccessPattern
 from aie.iron import In, InOut, Out
+from aie.iron.device import Device
 from aie.utils import bfp
 from aie.utils.compile.jit.params import OperatorParam
 from aie.utils.verify import Tolerance, compare
 from ml_dtypes import bfloat16
 
 from ..declare import Operator, Value
-from ..declare.composition import Configuration, Entry, Member, Region, Scope
-from ..declare.operand import axis_of, concrete
+from ..declare.composition import (
+    Configuration,
+    Entry,
+    Member,
+    Region,
+    Scope,
+    StateLayout,
+)
+from ..declare.operand import axis_of, concrete, lane_streams
 from ..declare.operator import graph_recorder
 from ..declare.profile import Profile, Version
+from ..design import OperatorDesign
+from ..design.design import BuiltArray
 from ..image.packaging import Kind, Plan
 from ..image.step import BufferRef, Edge, SequenceStep
 from ..testing import draws
@@ -165,12 +178,18 @@ class Limit:
 def _take_views(cls, operands, kwargs, values):
     """Hand each view operand's pattern to the operator (``cls.accept_views``).
 
-    Stand its parent in; a bound on one view bounds the others alike, and
-    a source with a per-call repeat or length (``Handle.at``) takes them
-    itself.
+    Stand its parent in. Where the operator copies views
+    (``cls.copies_views``), every leading operand is a pattern, a bound on
+    one view bounds the others alike, and a source with a per-call repeat
+    or length (``Handle.at``) takes them itself; else an operand that is no
+    view stays as given.
+
+    Raises:
+        NotImplementedError: A view the operator does not copy is bounded,
+            repeated or moved per call.
     """
     given = operands[: len(cls.accept_views)]
-    held = next((h for h in given if h.valid), None)
+    held = next((h for h in given if h.valid), None) if cls.copies_views else None
     if held is not None and len(held.valid) == 1:
         ((axis, count),) = held.valid.items()
         for i, (param, _) in enumerate(cls.accept_views):
@@ -197,6 +216,25 @@ def _take_views(cls, operands, kwargs, values):
             out.append(h)
             continue
         param, offset_member = cls.accept_views[i]
+        if not cls.copies_views:
+            # The view stays the operand, its pattern the operator's to walk
+            # its buffer by (``Operand.view``).
+            if view is not None:
+                if (
+                    h.valid
+                    or not isinstance(view.tap, TensorAccessPattern)
+                    or view.repeat is not None
+                    or view.length is not None
+                    or view.offset is not None
+                ):
+                    raise NotImplementedError(
+                        f"{cls.__name__} reading {h!r}, a view bounded, repeated, "
+                        f"of several walks or moved per call, is not built yet: "
+                        f"only a copy takes one"
+                    )
+                kwargs.setdefault(param, view.tap)
+            out.append(h)
+            continue
         tap = TensorAccessPattern.full(h.shape or (1,)) if view is None else view.tap
         offset = None if view is None else view.offset
         if (
@@ -595,9 +633,12 @@ class _Matcher:
         and each inflow's consumer reading its buffer. Steps are placed
         joined to one already placed where one is (each then looked up by
         the buffer the edge names), else the one with the fewest fits, so
-        an edge prunes as soon as its first end is placed.
+        an edge prunes as soon as its first end is placed. An entry of no
+        steps matches nothing.
         """
         count = len(self.fits)
+        if not count:
+            return []
         joined = [set() for _ in range(count)]
         for p, _, c, _ in self.edges:
             joined[p].add(c)
@@ -694,6 +735,125 @@ def version_key(inputs: Mapping[str, tuple[tuple[int, ...], Any]]) -> Version:
     )
 
 
+def kept_on_chip(
+    op: Operator,
+    names: Mapping[str, str],
+    pins: Mapping[str, tuple[int, ...]] | None = None,
+) -> Operator:
+    """Return ``op`` with each input ``names`` maps to the buffer it reads sent from a memtile, as that buffer's fill left it there.
+
+    Kept so (``Operator.resident``), each lane's elements a call as ``op``'s own sequence sends them
+    (``lane_streams``), kept by a symbol the buffer names, each lane on the
+    memtile of the column ``pins`` gives the buffer (``pinned``), else on
+    one the placer chooses. Run under the device ``op`` resolves for.
+
+    Raises:
+        NotImplementedError: ``op``'s sequence sends another buffer on such
+            an input's lanes, or places, sizes or repeats it per call.
+    """
+    streams: dict[str, list[tuple[int, str, TensorAccessPattern, bool]]]
+    streams = {name: [] for name in names}
+    token = lane_streams.set(streams)
+    try:
+        BuiltArray(OperatorDesign(op.resolved())).program().resolve_program()
+    finally:
+        lane_streams.reset(token)
+    resident = []
+    for name, root in names.items():
+        counts: dict[int, int] = {}
+        for lane, source, tap, per_call in streams[name]:
+            if source != name or per_call:
+                raise NotImplementedError(
+                    f"keeping {root} resident on chip, which "
+                    f"{type(op).__name__}.{name} reads, is not built yet: "
+                    + (
+                        f"its lanes also carry {source}"
+                        if source != name
+                        else "a per-call value places, sizes or repeats it"
+                    )
+                )
+            counts[lane] = counts.get(lane, 0) + math.prod(concrete(tap.sizes, tap))
+        # Its name spelled as a symbol may meet another's (a.b, a_b): the
+        # digest of the name itself keeps each buffer's apart.
+        spelled = re.sub(r"\W", "_", root)
+        digest = hashlib.sha256(root.encode()).hexdigest()[:8]
+        resident.append(
+            (
+                name,
+                f"kept_{spelled}_{digest}",
+                tuple(counts[k] for k in sorted(counts)),
+                (pins or {}).get(root, ()),
+            )
+        )
+    return op.replace(resident=tuple(resident)).resolved()
+
+
+class NoMemtileHolds(ValueError):
+    """No assignment of the lanes kept on chip to memtiles holds them all."""
+
+
+def pinned(
+    lanes: Mapping[str, Sequence[int]], device: Device
+) -> dict[str, tuple[int, ...]]:
+    """Return the memtile column each lane of each kept buffer is pinned to, by buffer.
+
+    ``lanes`` gives each buffer's lanes' bytes. Every memtile holds its
+    bytes, and as many lanes as it has DMA channels each way: the fill
+    streams every lane into its memtile at once. An exact search: the
+    lanes largest first, each on the fullest memtile that still holds it
+    (the lowest column of a tie), backtracking where the rest do not fit,
+    so the lanes share memtiles and leave the others whole.
+
+    Raises:
+        NoMemtileHolds: No assignment holds every lane.
+    """
+    model = get_target_model(device.resolve())
+    row = next(r for r in range(model.rows()) if model.is_mem_tile(0, r))
+    capacity = model.get_mem_tile_size()
+    channels = min(
+        model.get_num_dest_switchbox_connections(0, row, WireBundle.DMA),
+        model.get_num_source_switchbox_connections(0, row, WireBundle.DMA),
+    )
+    order = sorted(
+        ((n, root, k) for root in lanes for k, n in enumerate(lanes[root])),
+        key=lambda lane: (-lane[0], lane[1], lane[2]),
+    )
+    free = [capacity] * device.cols
+    held = [0] * device.cols
+    column: dict[tuple[str, int], int] = {}
+
+    def place(i: int) -> bool:
+        if i == len(order):
+            return True
+        if sum(n for n, _, _ in order[i:]) > sum(free):
+            return False
+        n, root, k = order[i]
+        tried = set()
+        for c in sorted(range(len(free)), key=lambda c: (free[c], c)):
+            if free[c] < n or held[c] == channels or (free[c], held[c]) in tried:
+                continue
+            tried.add((free[c], held[c]))
+            free[c] -= n
+            held[c] += 1
+            column[root, k] = c
+            if place(i + 1):
+                return True
+            free[c] += n
+            held[c] -= 1
+        return False
+
+    if not place(0):
+        raise NoMemtileHolds(
+            f"keeping {', '.join(sorted(lanes))} on chip: no memtile assignment "
+            f"holds their {len(order)} lanes ({sum(n for n, _, _ in order)} bytes, "
+            f"the largest {order[0][0] if order else 0}) on {device.cols} memtiles "
+            f"of {capacity} bytes and {channels} channels each way"
+        )
+    return {
+        root: tuple(column[root, k] for k in range(len(lanes[root]))) for root in lanes
+    }
+
+
 @dataclasses.dataclass
 class Recording:
     """What recording a graph for given shapes produced.
@@ -732,6 +892,11 @@ class Recording:
     limits: list[Limit] = dataclasses.field(default_factory=list)
     # Run between the steps, each ending a full ELF's command (``on_host``).
     host: list[HostStep] = dataclasses.field(default_factory=list)
+    # Each state laid out other than as recorded, by root: its layout and
+    # shape, which the host's reads and writes of it go through.
+    laid_out: dict[str, tuple[StateLayout, tuple[int, ...]]] = dataclasses.field(
+        default_factory=dict
+    )
     # Each weight a coded read was given but which is read plain, and why.
     read_plain: dict[str, str] = dataclasses.field(default_factory=dict)
     # A derived version running this many calls of another in one command, back
@@ -1368,7 +1533,8 @@ class Recording:
         set of variants over values this version takes: this version at
         those ranges' capacity (``at_capacity``, each value at its range's
         top), and ``profile`` with its variants replaced by those ranges'
-        entries; an entry rooted at a step gives that step's tunables as a
+        entries, each value it binds at compile time fixed at its range's one
+        number (``fixed``; at 0, its steps idle, read per call); an entry rooted at a step gives that step's tunables as a
         tunable entry does (``Profile.add``). A composition entry of
         ``profile`` that matches this recording's steps and not those at the
         capacity names the same steps there (each member's dims taken from
@@ -1407,7 +1573,32 @@ class Recording:
             for variants, (box, _) in zip(sets, held, strict=True)
             for n, (_, hi) in zip(variants.values, box, strict=True)
         }
+        # A value bound at compile time takes one number a design (fit holds
+        # its ranges to one). At 0 a call runs none of the steps it bounds
+        # (``Plan.idle``): that design is this version, the value read per call.
+        compiled = [
+            b for b in profile.bindings() if b.how == "compile" and b.value in names
+        ]
+        fixed: dict[str, int] = {}
+        for binding in compiled:
+            chosen.remove_binding(binding)
+            if binding.value in bounds:
+                at = bounds[binding.value]
+            else:
+                span = self.value_range(binding.value)
+                if span is None or span[0] != span[1]:
+                    raise NotImplementedError(
+                        f"{self.name}: {binding.value} is bound at compile time but "
+                        f"takes more than one value, which one design does not fix"
+                    )
+                at = span[1]
+            if at == 0:
+                bounds.pop(binding.value, None)
+            else:
+                fixed[binding.value] = at
         recording = self.at_capacity(bounds) if bounds else self
+        if fixed:
+            recording = recording.fixed(fixed)
         if recording is not self:
             for entry in profile.entries():
                 found = self.occurrences(entry)
@@ -1445,6 +1636,250 @@ class Recording:
             if root.tunables:
                 chosen.add(root.cls, **root.dims, **root.tunables)
         return recording, chosen
+
+    def laid(self, layouts: Sequence[StateLayout]) -> Recording:
+        """Return this recording with each of its states ``layouts`` reorders laid out so.
+
+        Every step walking it walks it so laid out (``Operator.relaid``), the
+        host's reads and writes going through it (``laid_out``).
+
+        A step may walk the state at a place a per-call value moves
+        (``accept_views``' offsets: a row written at a call's position): the
+        layout must move each position as a whole, by one stride, and the
+        place by whole positions, which the word the host writes per call is
+        then rescaled to. Run under the device the steps resolve for.
+
+        Raises:
+            NotImplementedError: A step walks part of a state so laid out
+                fixed at a place other than its start, or at a per-call place
+                the layout does not move by whole positions.
+        """
+        shapes = {h.name: h.shape for _, h in self.states.values()}
+        laid = {
+            layout.buffer: layout
+            for layout in layouts
+            if layout.buffer in shapes and not layout.kept(shapes[layout.buffer])
+        }
+        if not laid:
+            return self
+        steps = list(self.steps)
+        replaced: dict[int, Operator] = {}
+        moved: dict[int, dict[str, Affine]] = {}
+        for i, step in enumerate(self.steps):
+            op = step.op
+            touching = [
+                (ref, b) for ref, b in zip(step.refs(), op.buffers) if ref.root in laid
+            ]
+            if not touching:
+                continue
+            part = [
+                b.name for ref, b in touching if ref.start or ref.nbytes is not None
+            ]
+            if part:
+                raise NotImplementedError(
+                    f"{self.name}: {type(op).__name__}.{part[0]} walks a fixed part "
+                    f"of a state laid out otherwise, which is not built yet"
+                )
+            if id(op) not in replaced:
+                offsets = {
+                    b.name: member
+                    for b, (_, member) in zip(op.buffers, type(op).accept_views)
+                }
+                rescaled = dict(op.bound_values)
+                for ref, b in touching:
+                    member = offsets.get(b.name)
+                    e = rescaled.get(member or "")
+                    if member is None or e is None:
+                        continue
+                    shape = shapes[ref.root]
+                    positions = shape[0] if len(shape) > 1 else 1
+                    elements = math.prod(shape) // positions
+                    place = np.empty(math.prod(shape), dtype=np.int64)
+                    place[laid[ref.root].arrangement(shape)] = np.arange(place.size)
+                    grid = place.reshape(positions, elements)
+                    stride = int(grid[1, 0] - grid[0, 0]) if positions > 1 else 0
+                    scale, bias = e.scale * e.mul, e.bias * e.mul + e.add + e.post
+                    if (
+                        not e.linear
+                        or scale % elements
+                        or bias % elements
+                        or not (
+                            grid == grid[:1] + stride * np.arange(positions)[:, None]
+                        ).all()
+                    ):
+                        raise NotImplementedError(
+                            f"{self.name}: {type(op).__name__}.{b.name} walks "
+                            f"{laid[ref.root]} at a place {e.value.name} moves other "
+                            f"than by whole positions one stride apart, which is not "
+                            f"built yet"
+                        )
+                    rescaled[member] = Affine(
+                        e.value,
+                        scale // elements * stride,
+                        bias // elements * stride,
+                    )
+                moved[id(op)] = {
+                    n: a
+                    for n, a in rescaled.items()
+                    if a is not None and a is not op.bound_values[n]
+                }
+                replaced[id(op)] = op.replace(
+                    bound_values=rescaled,
+                    relaid=tuple(
+                        (b.name, laid[ref.root], shapes[ref.root])
+                        for ref, b in touching
+                    ),
+                ).resolved()
+            steps[i] = dataclasses.replace(step, op=replaced[id(op)])
+        bindings = []
+        for b in self.bindings:
+            new = replaced.get(id(b.op))
+            if new is None:
+                bindings.append(b)
+                continue
+            expression = moved[id(b.op)].get(b.member.name, b.expression)
+            bindings.append(
+                dataclasses.replace(
+                    b, op=new, member=new.value(b.member.name), expression=expression
+                )
+            )
+        return dataclasses.replace(
+            self,
+            steps=steps,
+            bindings=bindings,
+            laid_out={root: (layout, shapes[root]) for root, layout in laid.items()},
+        )
+
+    def resided(self, profile: Profile) -> Recording:
+        """Return this recording with each buffer a configuration keeps on chip read from there by that configuration's steps.
+
+        Each such step's inputs reading it (``Configuration.resident``) are
+        sent from memtiles (``kept_on_chip``). Run under the device the steps resolve for.
+
+        Raises:
+            NotImplementedError: A step writes a buffer kept on chip, two
+                designs reading it take other lanes, or ``kept_on_chip``
+                refuses a step reading it.
+            NoMemtileHolds: No assignment of the lanes to memtiles holds
+                them all (``pinned``).
+        """
+        kept: dict[int, set[str]] = {}
+        for entry in profile.entries():
+            root = entry.root
+            if isinstance(root, Configuration) and root.resident:
+                for match in self.occurrences(entry):
+                    for s in match:
+                        kept.setdefault(s, set()).update(root.resident)
+        if not kept:
+            return self
+        _, writers = self.users()
+        written = sorted(set(writers).intersection(*kept.values()))
+        if written:
+            raise NotImplementedError(
+                f"{self.name}: keeping {written[0]}, which step "
+                f"{writers[written[0]][0]} writes, resident on chip across "
+                f"configurations is not built yet"
+            )
+        steps = list(self.steps)
+        reading: dict[int, tuple[dict[str, str], Operator]] = {}
+        lanes: dict[str, tuple[int, ...]] = {}
+        nbytes: dict[str, list[int]] = {}
+        for s, roots in sorted(kept.items()):
+            op = steps[s].op
+            names = {
+                b.name: ref.root
+                for ref, b in zip(steps[s].refs(), op.buffers)
+                if ref.root in roots
+            }
+            if not names:
+                continue
+            unpinned = kept_on_chip(op, names)
+            reading[s] = names, unpinned
+            items = {b.name: bfp.itemsize(b.dtype) for b in op.buffers}
+            for (name, _, each, _), root in zip(
+                unpinned.resident, names.values(), strict=True
+            ):
+                if lanes.setdefault(root, each) != each:
+                    raise NotImplementedError(
+                        f"{self.name}: keeping {root} resident on chip for designs "
+                        f"that read it in other lanes ({lanes[root]} and {each} "
+                        f"elements) is not built yet"
+                    )
+                nbytes[root] = [n * items[name] for n in each]
+        # One memtile for each lane, for every design reading it and the fill alike.
+        pins = pinned(nbytes, steps[min(reading)].op.dev) if reading else {}
+        rebuilt: dict[int, list[Operator]] = {}
+        for s, (names, unpinned) in reading.items():
+            new = unpinned.replace(
+                resident=tuple(
+                    (name, symbol, each, pins[root])
+                    for (name, symbol, each, _), root in zip(
+                        unpinned.resident, names.values(), strict=True
+                    )
+                )
+            ).resolved()
+            rebuilt.setdefault(id(steps[s].op), []).append(new)
+            steps[s] = dataclasses.replace(steps[s], op=new)
+        recording = dataclasses.replace(self, steps=steps)
+        recording.rebind(rebuilt)
+        return recording
+
+    def fixed(self, values: Mapping[str, int]) -> Recording:
+        """Return this recording with each per-call value in ``values`` fixed at its number: each extent it bounds taken whole, reading no word for it.
+
+        This version at its capacity there (``at_capacity``), so each
+        operator an extent of which a value bounds is built for that extent
+        alone: a design per value, the value a compile-time constant.
+
+        Raises:
+            NotImplementedError: An operator reads a value other than as an
+                extent its capacity holds whole (a word its cores or an
+                offset read), which a design per value does not fix yet.
+        """
+        steps = list(self.steps)
+        replaced: dict[int, Operator] = {}
+        for i, step in enumerate(self.steps):
+            op = step.op
+            reading = {
+                name: e
+                for name, e in op.bound_values.items()
+                if e is not None and e.value.name in values
+            }
+            if not reading:
+                continue
+            if id(op) not in replaced:
+                extents = {
+                    m.name: m.bounds.name
+                    for m in op.declaration.per_calls
+                    if m.bounds is not None
+                }
+                for name, e in reading.items():
+                    whole = vars(op).get(extents.get(name, ""))
+                    if name not in extents or whole != e.evaluate(values):
+                        raise NotImplementedError(
+                            f"{self.name}: {type(op).__name__}.{name} reads "
+                            f"{e.value.name} other than as an extent its capacity "
+                            f"holds whole; fixing it at {values[e.value.name]} is "
+                            f"not built yet"
+                        )
+                replaced[id(op)] = op.replace(
+                    bound_values={
+                        n: e for n, e in op.bound_values.items() if n not in reading
+                    }
+                ).resolved()
+            steps[i] = dataclasses.replace(step, op=replaced[id(op)])
+        if not replaced:
+            return self
+        bindings = []
+        for b in self.bindings:
+            new = replaced.get(id(b.op))
+            if new is None:
+                bindings.append(b)
+            elif b.member.name in new.bound_values:
+                bindings.append(
+                    dataclasses.replace(b, op=new, member=new.value(b.member.name))
+                )
+        return dataclasses.replace(self, steps=steps, bindings=bindings)
 
     def recomputed(self, again: Sequence[int]) -> Recording:
         """Return this recording with each step of ``again`` run again right before each step reading what it writes, instead of its output held until then.
@@ -2240,14 +2675,31 @@ class Recording:
         steps = []
         for step in self.steps:
             if id(step.op) not in ops:
-                ops[id(step.op)] = step.op.merged(calls)
+                kept = frozenset(
+                    b.name
+                    for b, h in zip(step.op.buffers, step.slots)
+                    if h.buffer.name in weights
+                )
+                ops[id(step.op)] = step.op.merged(calls, kept)
+            op = ops[id(step.op)]
+            # Each stacked buffer in the merged operator's own shape.
+            shaped = {
+                id(h): (
+                    stacking.handle(h).reshape(tuple(b.shape))
+                    if h.buffer.name in buffers and tuple(b.shape) != h.shape
+                    else stacking.handle(h)
+                )
+                for b, h in zip(op.buffers, step.slots)
+            }
             steps.append(
                 dataclasses.replace(
                     step,
-                    op=ops[id(step.op)],
-                    slots=[stacking.handle(h) for h in step.slots],
-                    inputs=[stacking.handle(h) for h in step.inputs],
-                    outputs=[stacking.handle(h) for h in step.outputs],
+                    op=op,
+                    slots=[shaped[id(h)] for h in step.slots],
+                    inputs=[shaped.get(id(h), stacking.handle(h)) for h in step.inputs],
+                    outputs=[
+                        shaped.get(id(h), stacking.handle(h)) for h in step.outputs
+                    ],
                 )
             )
         return dataclasses.replace(
@@ -2264,6 +2716,132 @@ class Recording:
             calls=calls,
             derived_from=self.version,
             stacked=True,
+        )
+
+    def substituted(
+        self, profile: Profile, among: Collection[int] | None = None
+    ) -> Recording:
+        """Return this recording with each step ``profile`` substitutes run as its graph, in its place (``Operator.equivalent``).
+
+        A step is substituted where its class is a ``Substitution``'s
+        member's and its dims are named there, by the first such. The graph
+        is recorded on the step's own handles and writes its results into the
+        step's outputs, so every buffer but the graph's own intermediates is
+        as recorded; its weights join the recording's, its operators take
+        the per-call bounds its handles carry, and its steps the step's place
+        in recorded order (``places``), in their own order there. Where no
+        step is substituted, this recording.
+
+        Args:
+            profile: The profile whose substitutions run.
+            among: The steps, by index, that may be substituted: those a
+                recording a profile substituted already kept as recorded;
+                None for every one.
+
+        Raises:
+            ValueError: A step's operator declares no such graph, or refuses
+                to record it on the step's handles.
+            NotImplementedError: A substituted step reads a per-call value
+                its graph does not take, or the graph records it other than
+                through its operators' bounds.
+        """
+        chosen = profile.substitutions()
+        if not chosen:
+            return self
+        taken = {h.ref().root for step in self.steps for h in step.slots}
+        taken |= {h.name for h in (*self.inputs, *self.outputs, *self.returned)}
+        taken |= set(self.residents)
+        recorder = Recorder(self.name, inputs=taken)
+        steps: list[Step] = []
+        at: list[int] = []
+        # Each step's place in recorded order: a graph's steps the place of
+        # the step they replace, in their own order there.
+        places: list[tuple[int, int]] = []
+        running: dict[int, list[Operator]] = {}
+        pinned = dict(self.pinned)
+        with recorder:
+            for k, (place, step) in enumerate(
+                zip(self.places(range(len(self.steps))), self.steps)
+            ):
+                at.append(len(steps))
+                op = step.op
+                dims = Profile.dims(type(op), vars(op))
+                by = next(
+                    (
+                        s.by
+                        for s in chosen
+                        if isinstance(op, s.member.cls)
+                        and Profile.matches(s.member.dims, dims)
+                    ),
+                    None,
+                )
+                if among is not None and k not in among:
+                    by = None
+                if by is None:
+                    steps.append(step)
+                    places.append((place, 0))
+                    continue
+                first = len(recorder.steps)
+                try:
+                    op.equivalent(
+                        by, {b.name: h for b, h in zip(op.buffers, step.slots)}
+                    )
+                except TypeError as e:
+                    raise NotImplementedError(
+                        f"{self.name}: {type(op).__name__} as {by!r} on its "
+                        f"handles is not built yet: {e}"
+                    ) from e
+                made = recorder.steps[first:]
+                steps += made
+                places += [(place, k) for k in range(len(made))]
+                running.setdefault(id(op), []).extend(s.op for s in made)
+                # A buffer the step named whole that its graph names only in
+                # part (a window of it) takes its size from here.
+                whole = {
+                    h.ref().root
+                    for s in made
+                    for h in s.slots
+                    if h.ref().nbytes is None
+                }
+                for h in step.slots:
+                    if h.buffer.name not in whole:
+                        pinned.setdefault(h.buffer.name, h.buffer.nbytes)
+        kept = [b for b in self.bindings if id(b.op) not in running]
+        for b in self.bindings:
+            taking = [
+                c
+                for c in recorder.bindings
+                if any(c.op is new for new in running.get(id(b.op), ()))
+            ]
+            if id(b.op) in running and not any(
+                c.expression == b.expression for c in taking
+            ):
+                raise NotImplementedError(
+                    f"{self.name}: {type(b.op).__name__} reads {b.member.name} = "
+                    f"{b.expression}, which the graph it runs as does not take: "
+                    f"substituting it is not built yet"
+                )
+        if recorder.states or recorder.encoders or recorder.addresses or recorder.host:
+            raise NotImplementedError(
+                f"{self.name}: a graph substituted for a step holding state, "
+                f"gathering by ids or running on the host is not built yet"
+            )
+        rank = {p: k for k, p in enumerate(sorted(places))}
+        return dataclasses.replace(
+            self,
+            steps=steps,
+            weights={**self.weights, **recorder.weights},
+            bindings=kept + recorder.bindings,
+            limits=self.limits + recorder.limits,
+            pinned=pinned,
+            host=[
+                dataclasses.replace(h, at=at[h.at] if h.at < len(at) else len(steps))
+                for h in self.host
+            ],
+            recorded_order=(
+                tuple(rank[p] for p in places) if self.recorded_order else ()
+            ),
+            graph=None,
         )
 
     def occurrences(self, entry: Entry) -> tuple[tuple[int, ...], ...]:
@@ -2669,6 +3247,11 @@ class Recording:
             ref = h.ref()
             if ref.root not in buffers:
                 buffers[ref.root] = np.zeros(h.buffer.nbytes, np.uint8)
+            if isinstance(h.layout, Strided):
+                # A view a step reads (``Operand.view``): its walk of the buffer.
+                whole = buffers[ref.root].view(h.dtype)
+                walked = h.layout.tap.gather(np.arange(whole.size))
+                return whole[walked].reshape(h.shape)
             raw = buffers[ref.root][ref.start : ref.start + h.nbytes]
             return raw if bfp.is_bfp(h.dtype) else raw.view(h.dtype).reshape(h.shape)
 
@@ -2722,6 +3305,11 @@ class Recording:
                 # Each extent reads as this call's in the reference.
                 op = op._at_extents(**extents)
             declared = list(zip(op.buffers, step.slots))
+            if any(isinstance(h.layout, Strided) for b, h in declared if b.drains):
+                raise NotImplementedError(
+                    f"{self.name}: step {type(op).__name__} writes a view, which "
+                    f"only a copy's walk does"
+                )
             inputs = {
                 b.name: logical[h.name] if h.name in logical else view(h)
                 for b, h in declared
@@ -3325,7 +3913,7 @@ class Recorder:
                     like = called[[i.name for i in ins].index(b.like.name)]
                     shape, bounds = like.shape, dict(like.valid)
                 # A copy of a view has the view's; like= gives the buffer's dims.
-                elif type(op).accept_views and called[0].elements == b.elements:
+                elif type(op).copies_views and called[0].elements == b.elements:
                     shape, bounds = called[0].shape, dict(called[0].valid)
                 if not bounds:
                     bounds = self._output_bounds(op, b, len(shape))

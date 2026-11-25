@@ -5,25 +5,38 @@
 
 import itertools
 import multiprocessing
+import re
 
 import numpy as np
 import pytest
 from aie.dialects.aie import get_target_model
 from aie.utils import set_current_device
 
+import iron
+from iron import Scratchpad
 from iron.common.declare import Profile
-from iron.common.declare.composition import Entry, Hold, Refinement
+from iron.common.declare.composition import (
+    Edge,
+    Entry,
+    Hold,
+    Refinement,
+    Region,
+    Schedule,
+)
 from iron.common.design import OperatorDesign
 from iron.common.graph.fusion import composed
-from iron.common.graph.sdf import analyze
+from iron.common.graph.record import Recording
+from iron.common.graph.sdf import BALANCED_POINTS, _class_least, analyze, least_depths
 from iron.common.image.compose import fused_configuration
-from iron.common.image.step import HandOff
+from iron.common.image.step import EdgeKind, FusionKind, HandOff
+from iron.operators import ElementwiseAdd, ElementwiseMul, RMSNorm
+from iron.tests.support import sequences, toys_edges
 from iron.tests.support import toys_dataflow as toys
-from iron.tests.support import toys_edges
 from iron.tests.support.tools import DEVICES
+from iron.tests.support.toys_edges import member
 from iron.tests.support.tuning import unbuilt
 from iron.tune.autotune import Timed
-from iron.tune.fusions import Applied
+from iron.tune.fusions import Applied, _composed_module
 from iron.tune.search import GAINS, check, fit, measure, search
 
 pytestmark = pytest.mark.usefixtures("device")
@@ -211,8 +224,8 @@ def test_depth_below_minimum_is_refused_before_any_build(role, shape, rate, devi
     assert "deadlock" in (result.why or "")
 
 
-# A device's measured DDR rates (``Ceiling.mixed``), any: given them, the
-# analysis runs each host stream as an actor.
+# A device's measured DDR rates (``Ceiling.mixed``), any: they time the host
+# streams the analysis runs as actors.
 _MEASURED = {2: 4.0, 4: 4.0, 8: 4.0, 16: 3.0}
 
 
@@ -222,6 +235,9 @@ _RATES_EVERY_CHANGE = {
     (HandOff.EQUAL, role, held, rate, "recorded")
     for role in ("fan_in", "skip", "diamond")
     for held in ("memtile", "ddr", "later_phase")
+    for rate in toys_edges.RATES
+} | {
+    (HandOff.LAYOUT, "through_memory", "ddr", rate, "smaller")
     for rate in toys_edges.RATES
 }
 
@@ -248,7 +264,8 @@ def test_least_depths_do_not_depend_on_measured_ddr_rates(
 ):
     """Every combination toy: one verdict and least depths, or one wait or refusal, with DDR rates or none.
 
-    With them each host stream is an actor in its step's phase. A memtile's
+    Either way each host stream is an actor in its step's phase, its phase
+    ending once its transfers do; the rates only time it. A memtile's
     links run from the start, no phase's sequence issuing them, so it takes
     what its producer writes in the producer's phase. Held a phase later, a
     core runs steps of two phases, and each step's own streams keep their
@@ -404,6 +421,216 @@ def test_rate_skip_runs_bit_identical_at_its_minimum(device):
     minimum = analyze(region, recording, device).min_depth[region.edges[1]]
     assert minimum == 4
     region, recording = toys.rate_skip(depth=minimum)
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    result = check(profile, Profile(), [Timed(recording)], device, Refinement.EXACT)
+    assert result.ok, result.why
+
+
+def test_a_rate_skip_with_no_chosen_depth_is_built_at_its_least(device):
+    """The skip with no chosen depth fits and is read at the analysis's least, four, not a call's objects, which the placer refuses."""
+    region, recording = toys.rate_skip()
+    least = analyze(region, recording, device).min_depth[region.edges[1]]
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    calls = [Timed(recording)]
+    fitted = fit(profile, calls, device)
+    assert fitted.ok, fitted.why
+    (fusion,) = Applied.of(calls[0], profile, device).fused
+    assert dict(zip(fusion.edges, fusion.least))[fusion.edges[1]] == least == 4
+
+
+def _entry_tiled_skip() -> tuple[Region, Recording]:
+    """Return the rate skip with its adds' tiles left to a tunable entry."""
+    first = ElementwiseAdd(size=2048, num_aie_columns=1)
+    norm = RMSNorm(rows=8, tile_size=256, num_aie_columns=1)
+    second = ElementwiseAdd(size=2048, num_aie_columns=1)
+    recording = Recording.of_steps(
+        "entry_skip",
+        sequences.steps(
+            (first, "a", "r", "h"), (norm, "h", "n"), (second, "n", "h", "out")
+        ),
+        ["a", "r"],
+        ["out"],
+    )
+    region = Region(
+        tuple(member(s.op) for s in recording.steps),
+        (
+            Edge(0, "y", 1, "x", kind=EdgeKind.STAGED),
+            Edge(0, "y", 2, "b"),
+            Edge(1, "y", 2, "a", kind=EdgeKind.STAGED),
+        ),
+    )
+    return region, recording
+
+
+def test_a_least_depth_reads_the_steps_as_tunable_entries_set_them(device):
+    """The skip's least as the build carries it is the analysis's of the adds at a tunable entry's tile: four, where their untuned tile gives one."""
+    region, recording = _entry_tiled_skip()
+    profile = Profile()
+    profile.add(ElementwiseAdd, size=2048, tile_size=64)
+    profile.add_entry(Entry(region))
+    (fusion,) = Applied.of(Timed(recording), profile, device).fused
+    assert dict(zip(fusion.edges, fusion.least))[fusion.edges[1]] == 4
+    assert analyze(region, recording, device).min_depth[region.edges[1]] == 1
+
+
+def test_fit_the_tuner_s_build_and_compile_carry_one_least_per_edge(device):
+    """Fit, the tuner's build (``Applied.of``) and ``Graph.compile`` compose a bounded ``add -> mul`` from one recording: each places its edge at one least."""
+    recording = toys.BoundedChain().record(a=(1024,), b=(1024,), c=(1024,))
+    profile = Profile()
+    profile.add_entry(Entry(toys.bounded_chain_region(recording)))
+    result = fit(profile, [Timed(recording, {"n": 512})], device)
+    assert result.ok, result.why
+    (fitted,) = result.fused
+    (applied,) = Applied.of(Timed(recording, {"n": 512}), profile, device).fused
+    graph = toys.BoundedChain()
+    graph.profile = profile
+    with set_current_device(device):
+        compiled = graph.compile(a=(1024,), b=(1024,), c=(1024,))
+    (built,) = compiled.sequence.fusions
+    assert fitted.least == applied.least == built.least != (None,)
+
+
+class _UnboundedValid(iron.Graph):
+    """An add whose per-call valid length is given it whole, no slice bounding it, into a multiply."""
+
+    def body(self, a, b, c, *, n: Scratchpad[np.int32]):
+        h = ElementwiseAdd.step(
+            a, b, size=1024, tile_size=128, num_aie_columns=1, valid=n
+        )
+        return ElementwiseMul.step(h, c, size=1024, tile_size=128, num_aie_columns=1)
+
+
+def test_a_region_reading_a_value_bound_nowhere_is_refused_at_fit(device):
+    """One image serves every call, its depths held at every value it is built for: a value bound nowhere is refused at fit."""
+    recording = _UnboundedValid().record(a=(1024,), b=(1024,), c=(1024,))
+    profile = Profile()
+    profile.add_entry(
+        Entry(
+            Region(
+                tuple(member(s.op) for s in recording.steps), (Edge(0, "y", 1, "a"),)
+            )
+        )
+    )
+    result = fit(profile, [Timed(recording, values={"n": 512})], device)
+    assert not result.ok
+    assert result.stage == "analysis"
+    assert "no limit of the recording bounds it" in (result.why or "")
+
+
+def test_two_calls_a_command_are_fitted_as_the_call_a_command_compile_builds(device):
+    """Two calls a command of the add and multiply over a value bound nowhere: ``Graph.compile`` builds a call a command, so fit refuses that image at the analysis.
+
+    The batched image analyses each call's value under its own name, at the
+    call's own value; the image ``Graph.compile`` ships reads it once.
+    """
+    recording = _UnboundedValid().record(a=(1024,), b=(1024,), c=(1024,))
+    profile = Profile()
+    profile.add_entry(
+        Entry(
+            Region(
+                tuple(member(s.op) for s in recording.steps), (Edge(0, "y", 1, "a"),)
+            )
+        )
+    )
+    profile.add_schedule(Schedule(version=recording.version, calls_per_command=2))
+    result = fit(profile, [Timed(recording, values={"n": 512})], device)
+    assert not result.ok
+    assert result.stage == "analysis"
+    assert "as Graph.compile builds it" in (result.why or "")
+    assert "no limit of the recording bounds it" in (result.why or "")
+
+
+class _TwoChains(iron.Graph):
+    """Two ``add -> mul`` chains, each over the first of its own per-call value's elements."""
+
+    def body(self, a, b, c, d, *, n: Scratchpad[np.int32], m: Scratchpad[np.int32]):
+        h = ElementwiseAdd.step(
+            a[:n], b[:n], size=1024, tile_size=128, num_aie_columns=1
+        )
+        x = ElementwiseMul.step(h, c[:n], size=1024, tile_size=128, num_aie_columns=1)
+        g = ElementwiseAdd.step(
+            c[:m], d[:m], size=1024, tile_size=128, num_aie_columns=1
+        )
+        y = ElementwiseMul.step(g, d[:m], size=1024, tile_size=128, num_aie_columns=1)
+        return x, y
+
+
+def test_values_of_dataflows_apart_are_held_apart_and_of_one_on_their_grid(device):
+    """Two chains each reading its own value are held at each value's balance points alone; sharing a core, on the grid of theirs.
+
+    Each value settles at period 128 over ``[0, 1024]``, 384 balance points:
+    apart they take 384 analyses each, their grid more than
+    ``BALANCED_POINTS``, so the chains on one core wait.
+    """
+    recording = _TwoChains().record(a=(1024,), b=(1024,), c=(1024,), d=(1024,))
+    parts = tuple(member(s.op) for s in recording.steps)
+    edges = (Edge(0, "y", 1, "a"), Edge(2, "y", 3, "a"))
+    apart = least_depths(Region(parts, edges), recording, device)
+    assert apart == dict.fromkeys(edges, 1)
+    with pytest.raises(NotImplementedError, match="over the grid of") as raised:
+        least_depths(Region(parts, edges, workers=((1, 2),)), recording, device)
+    assert f"more than {BALANCED_POINTS} analyses" in str(raised.value)
+
+
+@pytest.mark.parametrize(
+    ("middle", "last", "depths", "held"),
+    [
+        (4, 8, (1, 2, 5, 9), 9),
+        (4, 8, (0, 1, 16, 64), 64),
+        (4, 8, (4, 11, 20, 4), 20),
+        (1, 2, (1, 2, 2, 1), 2),
+        (4, 8, (1, 1, 1, 2), None),
+        (3, 8, (4, 11, 19, 4), None),
+    ],
+    ids=[
+        "linear",
+        "convex",
+        "peak-sampled",
+        "peak-at-the-second",
+        "step",
+        "peak-between",
+    ],
+)
+def test_a_class_s_least_is_its_samples_most_or_read_whole(middle, last, depths, held):
+    """A class's least read at its first two, middle and last values: where a quadratic through them peaks at most at one, the most of them, the second's too; otherwise every value is read.
+
+    Hand-built reads: no operator pair's least varies along a class of its
+    balance points.
+    """
+    edge = Edge(0, "y", 1, "a")
+    samples = [{edge: d} for d in depths]
+    expected = None if held is None else {edge: held}
+    assert _class_least(middle, last, samples) == expected
+
+
+def test_a_chosen_depth_names_its_own_edge_in_what_fit_places(device):
+    """Fit places the rate skip with its staged edge chosen two deep and the skip at its least, four, though both read one output."""
+    _, recording = toys.rate_skip()
+    designs = {
+        str(i): OperatorDesign(step.op.resolved(device))
+        for i, step in enumerate(recording.steps)
+    }
+    with set_current_device(device):
+        module = _composed_module(
+            designs,
+            FusionKind.STAGED,
+            edges=[(0, "y", 1, "x"), (0, "y", 2, "b"), (1, "y", 2, "a")],
+            depths={(0, "y", 1, "x"): 2},
+            least={(0, "y", 2, "b"): 4},
+        )
+    # The memtile's end, chosen, then the skip's, at its least.
+    assert re.search(
+        r"\{%logical_mem\w*, %logical_core\w*\}, \[\d+ : i32, 2 : i32, 4 : i32\]",
+        str(module),
+    )
+
+
+@pytest.mark.supported_devices("npu1", "npu2")
+def test_a_rate_skip_with_no_chosen_depth_runs_bit_identical(device):
+    """The skip read at its least where none is chosen runs, bit-identical; at two it hangs."""
+    region, recording = toys.rate_skip()
     profile = Profile()
     profile.add_entry(Entry(region))
     result = check(profile, Profile(), [Timed(recording)], device, Refinement.EXACT)

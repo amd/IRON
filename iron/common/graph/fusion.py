@@ -12,6 +12,7 @@ from collections.abc import Sequence
 from typing import Any
 
 import numpy as np
+from aie.iron.device import Device
 from aie.utils import bfp
 
 from ..declare import Operator, Unresolvable
@@ -21,7 +22,6 @@ from ..declare.composition import (
     Region,
     RuntimePlan,
     Schedule,
-    Switch,
     Unschedulable,
 )
 from ..declare.operand import Slicing
@@ -411,31 +411,43 @@ def narrowed(
 ) -> Configuration:
     """Return ``configuration`` with each step at ``match`` wider than its ``columns`` narrowed to fit, as a packing member's tunables narrow it to co-reside.
 
-    A step's width is its ``num_aie_columns``, resolved on the bound device
+    Each step reading a buffer it keeps on chip is at the settings that
+    keep it (``Operator.resident_settings``). A step's width is its ``num_aie_columns``, resolved on the bound device
     with its member's tunables, which win: a member given a wider width is
     left for the counts to refuse, as is one taking no narrower width. A
     narrowed step takes the widest it resolves at, no wider than
-    ``columns``. Which columns is the placer's.
+    ``columns``. Which columns is the placer's. A setting the member gives
+    wins over a resident one, for ``Recording.resided`` to refuse.
 
     Raises:
         NotImplementedError: ``columns`` is given and a step's operator
             declares no ``num_aie_columns`` to narrow.
     """
-    if configuration.columns is None:
+    if configuration.columns is None and not configuration.resident:
         return configuration
     steps = iter(match)
     parts: list[Region | Member] = []
     for part in configuration.parts:
         members = []
         for m in part.steps():
-            op = recording.steps[next(steps)].op
+            step = recording.steps[next(steps)]
+            op = step.op
+            given = dict(m.tunables or {})
+            for ref, b in zip(step.refs(), op.buffers):
+                if ref.root in configuration.resident:
+                    for name, value in op.resident_settings(b.name).items():
+                        given.setdefault(name, value)
+            if given != (m.tunables or {}):
+                m = dataclasses.replace(m, tunables=given)
+            if configuration.columns is None:
+                members.append(m)
+                continue
             if "num_aie_columns" not in op.declaration.tunables:
                 raise NotImplementedError(
                     f"narrowing {type(op).__name__}, which declares no column count, "
                     f"to a configuration's {configuration.columns} columns is not "
                     f"built yet"
                 )
-            given = m.tunables or {}
             own = (op._with_tunables(**given) if given else op).resolved()
             if (
                 own.num_aie_columns <= configuration.columns
@@ -462,15 +474,22 @@ def narrowed(
 
 
 def in_turn(
-    configuration: Configuration,
+    configuration: Configuration, at: Sequence[int] | None = None
 ) -> tuple[Region, tuple[tuple[int, int], ...]]:
     """Return ``configuration``, regions among its parts, as the one region its steps run in, and the waits running its parts in turn.
 
     Each region part keeps its edges and workers among its own steps; a
     step part is a step alone. Each part runs a phase after the one before:
-    every step of it waits on the last step before it, as a step waits on
-    one it reads in host memory (``Fusion.waits``), so one device
+    every step of it waits on the last of the part before to run, as a step
+    waits on one it reads in host memory (``Fusion.waits``), so one device
     configuration runs the parts one after another.
+
+    Args:
+        configuration: The configuration.
+        at: Each of its steps' place in recorded order, depth-first
+            (``Recording.places`` of a match): a part's last to run is the
+            one recorded last, which nested regions interleaving their
+            steps need not put last depth-first. None takes depth-first.
 
     Raises:
         NotImplementedError: Its parts run at once, it takes a partial
@@ -490,19 +509,23 @@ def in_turn(
             f"building {configuration} is not built yet: regions among its parts "
             f"run at once, at a partial width, with inflows or chosen phases"
         )
-    edges, workers, turns, at = [], [], [], 0
+    edges, workers, turns, previous, first = [], [], [], 0, 0
     for part, members in zip(flat, parts):
         if isinstance(part, Region):
             edges += [
                 dataclasses.replace(
-                    e, producer=e.producer + at, consumer=e.consumer + at
+                    e, producer=e.producer + first, consumer=e.consumer + first
                 )
                 for e in part.edges
             ]
-            workers += [tuple(s + at for s in group) for group in part.workers]
-        if at:
-            turns += [(at - 1, at + k) for k in range(len(members))]
-        at += len(members)
+            workers += [tuple(s + first for s in group) for group in part.workers]
+        if first:
+            last = max(
+                range(previous, first),
+                key=lambda i: (i if at is None else at[i], i),
+            )
+            turns += [(last, first + k) for k in range(len(members))]
+        previous, first = first, first + len(members)
     region = Region(
         tuple(m for members in parts for m in members),
         tuple(edges),
@@ -512,7 +535,7 @@ def in_turn(
 
 
 def composed(
-    recording: Recording, profile: Profile
+    recording: Recording, profile: Profile, device: Device | None = None
 ) -> tuple[dict[int, dict[str, Any]], tuple[Fusion, ...]]:
     """Return what ``profile``'s composition entries build in ``recording``: each step's tunables, by index, and each region of two or more steps as a fusion.
 
@@ -543,33 +566,39 @@ def composed(
     at once as one pack where they are consecutive and no region holds them;
     where one does, they give way to it, logged.
 
+    Given ``device``, a region's fusion carries each edge's least depth on it
+    (``Fusion.least``), the most the dataflow analysis asks at any value the
+    image serves (``least_depths``), which ``fit`` places and the composer
+    builds alike; the analysis itself composes without one.
+
     Raises:
         NotImplementedError: What the composer does not build yet: a
             profile's schedules beyond their order and recomputed steps
             (``Recording.ordered``), packaging, calls a command
             (``Recording.repeated``), merged calls (``Recording.merged``) and
             commands in flight (the host's, ``CarriedLoop``), variants,
-            values bound at compile time (one bound at run time or per range
-            builds as recorded, the variants choosing the design per range),
-            a state laid out other than as recorded (``StateLayout.kept``;
-            one so laid out builds as recorded), steps run at once that are
-            not consecutive, a
-            configuration keeping buffers resident, switched other than by a
-            reload, holding regions or at a partial width over a step that
-            declares no column count (``narrowed``), a runtime plan other than one task
+            values bound at compile time (``Recording.selected`` fixes them,
+            a design per value; one bound at run time or per range builds as
+            recorded, the variants choosing the design per range),
+            steps run at once that are not consecutive, a
+            configuration switched overlapped with compute, holding regions
+            or at a partial width over a step that declares no column count
+            (``narrowed``), a runtime plan other than one task
             group, chosen phases a fusion's demands do not meet
             (``compose.phases``, at build), or an entry rooted at a step,
             with shared workers, nested regions choosing
             phases or a runtime plan (``Region.flattened``), an edge
             across calls held on chip (the carry resident between calls),
             cascades beside staged or DDR edges, matching steps that are not
-            consecutive, or
-            an edge the composer does not build as its kind (``admits``). An edge out of a buffer steps past
-            the region, a DDR edge or the host also read keeps its drain to
-            host (a tee, ``Fusion.kept``).
+            consecutive, an edge the composer does not build as its kind
+            (``admits``), or, given ``device``, a region with an edge of no
+            chosen depth the analysis does not model (``least_depths``). An edge
+            out of a buffer steps past the region, a DDR edge or the host
+            also read keeps its drain to host (a tee, ``Fusion.kept``).
         ValueError: An edge across calls names a buffer the recording does
             not carry, or one other than its consumer reads, or an inflow is
-            held other than on chip.
+            held other than on chip; given ``device``, a per-call value it
+            reads is bounded nowhere (``least_depths``).
     """
     for kind, kept in (
         (
@@ -598,39 +627,16 @@ def composed(
     ):
         if kept:
             raise NotImplementedError(f"building a profile's {kind} is not built yet")
-    shapes = {h.name: h.shape for _, h in recording.states.values()}
-    for layout in profile.state_layouts():
-        if layout.buffer in shapes and not layout.kept(shapes[layout.buffer]):
-            raise NotImplementedError(
-                f"building {layout} is not built yet: a state laid out other than "
-                f"as recorded is read and written through strided views, which "
-                f"only a copy takes"
-            )
     tunables: dict[int, dict[str, Any]] = {}
     fused: list[Fusion] = []
     taken: set[int] = set()
+    leasts: dict[str, tuple[int | None, ...]] = {}
     readers, _ = recording.users()
     # The steps of the configurations concurrent under each id, run as one pack.
     at_once: dict[int, set[int]] = {}
     for entry in profile.entries():
         root = entry.root
         if isinstance(root, Configuration):
-            unbuilt = [
-                what
-                for what, kept in (
-                    ("buffers resident into the next", root.resident),
-                    (
-                        "a switch other than a reload",
-                        root.switch not in (None, Switch.RELOAD),
-                    ),
-                )
-                if kept
-            ]
-            if unbuilt:
-                raise NotImplementedError(
-                    f"building {entry} is not built yet: a configuration with "
-                    f"{unbuilt[0]}"
-                )
             for match in recording.occurrences(entry):
                 for s, m in zip(match, narrowed(root, match, recording).steps()):
                     for name, value in (m.tunables or {}).items():
@@ -640,7 +646,8 @@ def composed(
             if all(isinstance(p, Member) for p in root.parts):
                 continue
             # Regions among its parts: the one region they run in, in turn.
-            root, turns = in_turn(root)
+            found = recording.occurrences(entry)
+            root, turns = in_turn(root, recording.places(found[0]) if found else None)
         else:
             turns = ()
         if not isinstance(root, Region):
@@ -682,11 +689,6 @@ def composed(
                 (f"{plan.chunks} chunks", plan.chunks != 1),
                 ("a chosen count of tasks in flight", plan.in_flight is not None),
                 ("chained buffer descriptors", plan.chained),
-                (
-                    "a chosen burst length on one step",
-                    plan.burst is not None and len(root.steps()) == 1,
-                ),
-                ("a chosen transfer size", plan.transfer_bytes is not None),
             )
             if kept
         ]
@@ -900,6 +902,16 @@ def composed(
             for s, named in zip(match, given):
                 for name, value in named.items():
                     tunables.setdefault(s, {}).setdefault(name, value)
+            # Each match's alike: the analysis reads the region's first.
+            key = repr(region)
+            if key not in leasts:
+                leasts[key] = ()
+                if device is not None and any(e.depth is None for e in on_chip):
+                    # sdf imports this module's composed: a cycle.
+                    from .sdf import least_depths
+
+                    least = least_depths(region, recording, device)
+                    leasts[key] = tuple(least.get(e) for e in on_chip)
             if len(match) > 1:
                 fused.append(
                     Fusion(
@@ -956,6 +968,8 @@ def composed(
                         ),
                         inflows=inflows,
                         burst=plan.burst,
+                        least=leasts[key],
+                        transfer_bytes=plan.transfer_bytes,
                     )
                 )
                 taken.update(match)

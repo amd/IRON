@@ -6,24 +6,41 @@
 import dataclasses
 import itertools
 
+import aie.utils as aie_utils
+import numpy as np
 import pytest
 from aie.utils.compile.jit.operator import Unresolvable
+from aie.utils.verify import compare
+from ml_dtypes import bfloat16
 
 from iron.common.declare import Profile
-from iron.common.declare.composition import Entry, Refinement, Region, refinement
+from iron.common.declare.composition import (
+    Edge,
+    Entry,
+    Refinement,
+    Region,
+    Substitution,
+    refinement,
+)
+from iron.common.declare.operand import DescriptorRefused
 from iron.common.design import OperatorDesign
 from iron.common.graph.record import Recording
-from iron.common.image.step import BufferRef, SequenceStep
+from iron.common.image.step import BufferRef, EdgeKind, SequenceStep
+from iron.operators.elementwise_add import ElementwiseAdd
 from iron.operators.gemm import GEMM, Precision
 from iron.operators.gemv import GEMV
 from iron.operators.sample import Sample
+from iron.tests.support import sequences
 from iron.tests.support.declared import declared
 from iron.tests.support.tools import DEVICES
+from iron.tests.support.toys_base_operators import alone
+from iron.tests.support.toys_composition import decode_attention_ops
 from iron.tests.support.toys_edges import member
 from iron.tests.support.tuning import unbuilt
 from iron.tune.autotune import Timed
+from iron.tune.fusions import Applied
 from iron.tune.packings import width_tunables
-from iron.tune.search import candidates, check, fit, measure, search
+from iron.tune.search import Substitute, candidates, check, fit, measure, search
 
 pytestmark = pytest.mark.usefixtures("device")
 
@@ -64,9 +81,11 @@ def test_declared_domains_are_resolvable_candidates(cls, case, tmp_path, device)
     """
     try:
         op = cls(**_dims_only(cls, case.kwargs)).resolved(device)
+    except DescriptorRefused:
+        raise
     except Unresolvable as e:  # a kernel this device's ISA has not
         pytest.skip(str(e))
-    recording = Recording.of_step(op)
+    recording = alone(op)
     domains = op._domains(device)
     profile = Profile()
     if cls.declaration.tunables:
@@ -83,7 +102,7 @@ def test_declared_domains_are_resolvable_candidates(cls, case, tmp_path, device)
             moved = op._with_tunables(**dict(zip(domains, combo))).resolved(device)
             if not moved.has_sequence_override():
                 for buf in moved.buffers:
-                    buf.transfers()
+                    buf.transfers(device)
         except ValueError:
             continue
         designs.add(OperatorDesign(moved).identity)
@@ -98,17 +117,217 @@ def test_declared_domains_are_resolvable_candidates(cls, case, tmp_path, device)
     assert not remaining, f"{len(remaining)} of {len(designs)} designs not proposed"
 
 
-@unbuilt
 def test_a_small_m_may_resolve_to_gemv_or_gemm(device):
-    """A step's implementation domain, at a small ``M``, holds both ``GEMV`` and ``GEMM``."""
-    gemv = GEMV(M=128, K=128).resolved(device)
+    """A step's implementation domain, at a small ``M``, holds both ``GEMV`` and ``GEMM``.
+
+    ``M`` rows of activations against one matrix are a ``GEMV``'s batches; a
+    substitution runs them as one ``GEMM`` instead. A single row has no GEMM
+    form: GEMM's rows fill its mac block.
+    """
+    gemv = GEMV(M=128, K=128, num_batches=16, repeat=16).resolved(device)
     recording = Recording.of_step(gemv)
     profile = Profile()
-    found = list(candidates([Timed(recording)], profile, device))
-    implementations = {
-        part.cls for e in found for part in e.apply(profile).entries()[-1].root.parts
-    }
+    implementations = {type(step.op) for step in recording.steps}
+    for edit in candidates([Timed(recording)], profile, device):
+        if isinstance(edit, Substitute):
+            substituted = recording.substituted(edit.apply(profile))
+            implementations |= {type(step.op) for step in substituted.steps}
+        if {GEMV, GEMM} <= implementations:
+            break
     assert {GEMV, GEMM} <= implementations
+
+
+@pytest.mark.supported_devices("npu1", "npu2")
+def test_a_gemv_run_as_gemm_is_held_to_its_reference(device):
+    """Decode attention's P.V, a GEMV over one matrix, run as GEMM fits and is refused as worse against the GEMV's reference.
+
+    The GEMV's float32 sums round to its bf16 output as its reference's do,
+    so its error is its rounding alone; GEMM sums in float32 in another
+    order, and where that rounds an output the other way it is worse.
+    """
+    _, _, gemv = decode_attention_ops()
+    recording = Recording.of_step(gemv)
+    profile = Profile()
+    profile.add_substitution(Substitution(member(gemv), "gemm"))
+    calls = [Timed(recording)]
+    assert fit(profile, calls, device).ok
+    result = check(profile, Profile(), calls, device, refinement=Refinement.NO_WORSE)
+    assert not result.ok
+    assert "worse" in (result.why or "")
+
+
+def test_a_gemv_past_a_core_is_proposed_as_its_k_split_alone():
+    """A GEMV whose K a core cannot hold has no design of its own: its K splits are proposed as they are, beside composed; one that runs declares none."""
+    held = GEMV(M=256, K=32768)
+    recording = Recording.of_steps(
+        "past_a_core", sequences.steps((held, "A", "B", "C")), ["A", "B"], ["C"]
+    )
+    bare = {
+        edit.substitution.by
+        for edit in _substitutes_until_configurations(recording)
+        if not edit.entries
+    }
+    assert {"k_split_2", "k_split_4", "k_split_8"} <= bare
+    assert not GEMV(M=256, K=2048).equivalents()
+
+
+def test_a_k_split_reads_its_windows_as_views_within_the_gemv_s_tolerance():
+    """Each window's GEMV reads its K out of A's wider rows itself, no copy between, and the split's own reference is within the GEMV's tolerance of its."""
+    held = GEMV(M=256, K=32768, num_batches=2, repeat=2)
+    recording = Recording.of_steps(
+        "windows", sequences.steps((held, "A", "B", "C")), ["A", "B"], ["C"]
+    )
+    profile = Profile()
+    profile.add_substitution(Substitution(member(held), "k_split_4"))
+    with aie_utils.set_current_device(DEVICES["npu2"]()):
+        split = recording.substituted(profile)
+    windows = [step.op for step in split.steps if isinstance(step.op, GEMV)]
+    assert [(w.K, w.A.shape, w.B.shape) for w in windows] == [
+        (8192, (1, 256, 32768), (2, 32768))
+    ] * 4
+    assert not [s for s in split.steps if type(s.op).__name__ == "Copy"]
+    rng = np.random.default_rng(0)
+    A = rng.standard_normal(held.A.shape).astype(bfloat16)
+    B = rng.standard_normal(held.B.shape).astype(bfloat16)
+    (got,), _ = split.reference({"A": A, "B": B}, {})
+    verdict = compare(np.asarray(got), held.reference(A, B), held.tolerance())
+    assert verdict, verdict.detail
+
+
+def test_a_deep_cache_s_p_v_past_a_core_fits_as_its_k_split_on_npu1():
+    """Decode's P.V over a 32704-key cache, a GEMV whose rows no npu1 core holds, is refused alone and declares its K splits: seven windows fit, two do not."""
+    _, _, pv = decode_attention_ops(32704, 64, 32)
+    recording = Recording.of_steps(
+        "deep_pv", sequences.steps((pv, "P", "V", "O")), ["P", "V"], ["O"]
+    )
+    device = DEVICES["npu1"]()
+    with aie_utils.set_current_device(device):
+        with pytest.raises(ValueError, match="past its 65536"):
+            pv.resolved(device)
+        assert {"k_split_2", "k_split_7"} <= set(pv.equivalents())
+        fitted = {}
+        for name in ("k_split_2", "k_split_7"):
+            profile = Profile()
+            profile.add_substitution(Substitution(member(pv), name))
+            fitted[name] = fit(profile, [Timed(recording)], device)
+    assert fitted["k_split_7"].ok, fitted["k_split_7"].why
+    assert not fitted["k_split_2"].ok
+    assert "past its 65536" in (fitted["k_split_2"].why or "")
+
+
+def test_each_lane_walk_of_an_8192_wide_window_fits_a_descriptor():
+    """A K split's 8192-wide window of 32768-wide rows: each lane's walk fits one shim descriptor, its run split as a bounded lane's is."""
+    held = GEMV(M=256, K=32768)
+    recording = Recording.of_steps(
+        "wide_window", sequences.steps((held, "A", "B", "C")), ["A", "B"], ["C"]
+    )
+    profile = Profile()
+    profile.add_substitution(Substitution(member(held), "k_split_4"))
+    device = DEVICES["npu2"]()
+    with aie_utils.set_current_device(device):
+        window = next(
+            s.op for s in recording.substituted(profile).steps if isinstance(s.op, GEMV)
+        ).resolved(device)
+        walks = [tap for _, tap, _, _ in window.A.transfers(device)]
+        assert all(window.A.fits(tap, device) for tap in walks)
+    assert max(tap.sizes[-1] for tap in walks) < 8192
+
+
+@pytest.mark.parametrize("bound", [None, "npu1"], ids=["none_bound", "npu1_bound"])
+def test_a_k_split_composed_fits_on_the_device_given_whatever_is_bound(bound):
+    """Each K split composed over its windows, fitted on npu2, walks its views by npu2's descriptors, whatever device is bound."""
+    held = GEMV(M=256, K=32768)
+    recording = Recording.of_steps(
+        "split_composed", sequences.steps((held, "A", "B", "C")), ["A", "B"], ["C"]
+    )
+    npu2 = DEVICES["npu2"]()
+    with aie_utils.set_current_device(npu2):
+        composed = [
+            edit
+            for edit in _substitutes_until_configurations(recording)
+            if edit.entries and edit.substitution.by == "k_split_4"
+        ]
+        want = [fit(e.apply(Profile()), [Timed(recording)], npu2) for e in composed]
+    assert any(verdict.ok for verdict in want)
+    other = None if bound is None else DEVICES[bound]()
+    with aie_utils.set_current_device(other):
+        got = [fit(e.apply(Profile()), [Timed(recording)], npu2) for e in composed]
+    assert [(v.ok, v.stage, v.why) for v in got] == [
+        (v.ok, v.stage, v.why) for v in want
+    ]
+
+
+def test_a_step_substituted_in_an_ordered_recording_keeps_its_place():
+    """Ordered around a region over the adds, a GEMV run as its K split: its graph's steps take its place in recorded order, in turn."""
+    add = ElementwiseAdd(size=2048, num_aie_columns=1, tile_size=256)
+    held = GEMV(M=256, K=32768)
+    again = ElementwiseAdd(size=2048, num_aie_columns=1, tile_size=256)
+    recording = Recording.of_steps(
+        "ordered_split",
+        sequences.steps(
+            (add, "x", "r", "h"), (held, "A", "B", "C"), (again, "h", "z", "out")
+        ),
+        ["x", "r", "A", "B", "z"],
+        ["C", "out"],
+    )
+    profile = Profile()
+    profile.add_entry(
+        Entry(
+            Region(
+                (member(add), member(again)),
+                (Edge(0, "y", 1, "a", kind=EdgeKind.STREAM),),
+            )
+        )
+    )
+    profile.add_substitution(Substitution(member(held), "k_split_4"))
+    with aie_utils.set_current_device(DEVICES["npu2"]()):
+        ordered = recording.ordered(profile)
+        split = ordered.substituted(profile)
+    assert ordered.recorded_order == (0, 2, 1)
+    assert split.recorded_order == (0, 9, *range(1, 9))
+
+
+def _substitutes_until_configurations(recording: Recording) -> list[Substitute]:
+    """Return the ``Substitute`` edits ``candidates`` yields on ``recording`` (npu2), up to its configurations."""
+    device = DEVICES["npu2"]()
+    found = []
+    with aie_utils.set_current_device(device):
+        for edit in candidates([Timed(recording)], Profile(), device):
+            if isinstance(edit, Substitute):
+                found.append(edit)
+            elif found:
+                break
+    return found
+
+
+@pytest.mark.supported_devices("npu2")
+def test_a_gemv_past_a_core_runs_as_its_k_split_within_its_tolerance(device):
+    """A GEMV whose K (32768) a core cannot hold runs as its K split, within the GEMV's own tolerance of its reference.
+
+    Four windows, each a GEMV reading its K out of A's and B's wider rows,
+    their float32 partials summed in float32 and rounded once, as the GEMV
+    would round its float32 sums.
+    """
+    held = GEMV(M=256, K=32768)
+    recording = Recording.of_steps(
+        "past_a_core", sequences.steps((held, "A", "B", "C")), ["A", "B"], ["C"]
+    )
+    profile = Profile()
+    profile.add_substitution(Substitution(member(held), "k_split_4"))
+    call = Timed(recording)
+    assert fit(profile, [call], device).ok
+    rng = np.random.default_rng(0)
+    A = rng.standard_normal((256, 32768)).astype(bfloat16)
+    B = rng.standard_normal(32768).astype(bfloat16)
+    graph = Applied.of(call, profile, device).built(device)
+    try:
+        graph(A, B)
+        (C,) = recording.returned
+        got = np.array(graph.read(C))
+    finally:
+        graph.release()
+    verdict = compare(got, held.reference(A, B), held.tolerance())
+    assert verdict, verdict.detail
 
 
 def test_a_tunable_is_exact_unless_declared_otherwise():
@@ -145,9 +364,11 @@ def test_each_tunable_moved_alone_is_held_to_its_own_refinement(cls, case, devic
     """
     try:
         recorded = cls(**case.kwargs).resolved(device)
+    except DescriptorRefused:
+        raise
     except Unresolvable as e:  # a kernel this device's ISA has not
         pytest.skip(str(e))
-    recording = Recording.of_step(recorded)
+    recording = alone(recorded)
     given = {n: vars(recorded)[n] for n in cls.declaration.tunables}
     base = Profile()
     base.add(cls, **given)
