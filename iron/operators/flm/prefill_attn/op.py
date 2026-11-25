@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import functools
-from typing import ClassVar
+from typing import Any, Callable, ClassVar
 
 import numpy as np
 from aie.dialects._aie_enum_gen import AIEArch
@@ -100,7 +100,7 @@ class _PrefillAttentionBase(Operator):
             )
         return self.replace()
 
-    def exported_design(self):
+    def exported_design(self) -> Callable[..., Any] | None:
         return functools.partial(
             prefill_attn,
             self.dev,

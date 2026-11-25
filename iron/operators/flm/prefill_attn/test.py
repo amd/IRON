@@ -1,16 +1,25 @@
 # SPDX-FileCopyrightText: Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import functools
+
 import aie.utils as aie_utils
 import numpy as np
 import pytest
+from aie.utils.benchmark import run_iters
 from aie.utils.hostruntime.hostruntime import HostRuntimeError
 from ml_dtypes import bfloat16
 
+import iron
+from iron import Scratchpad
 from iron.common.testing import time_call
 from iron.operators.flm.prefill_attn.op import (
     PrefillAttention,
     PrefillSlidingAttention,
+)
+from iron.operators.flm.prefill_attn.per_call import (
+    PrefillAttentionPerCall,
+    PrefillSlidingAttentionPerCall,
 )
 
 pytestmark = pytest.mark.supported_devices("npu2")
@@ -228,3 +237,110 @@ def test_gemma4_cache_bound(kind, num_kv_heads):
         [(0, 2048, 4096), (2048, 2304, 4096), (0, 1024, 32768)]
     ):
         _check(op, L_begin, L_end, max_l, seed)
+
+
+# The per-call operators, run as one-step full-ELF graphs.
+PER_CALL = {
+    PrefillAttention: PrefillAttentionPerCall,
+    PrefillSlidingAttention: PrefillSlidingAttentionPerCall,
+}
+
+
+@functools.cache
+def _version(kind, **overrides):
+    """Compile ``kind``'s per-call operator as a graph, its range scratchpad words."""
+    cls, kwargs, _ = OPERATORS[kind]
+    cls = PER_CALL[cls]
+    params = dict(num_heads=NUM_HEADS, **{**kwargs, **overrides})
+    op = cls(**params)
+
+    class Attend(iron.Graph):
+        def body(
+            self,
+            q,
+            kv,
+            *,
+            L_begin: Scratchpad[np.int32],
+            L_end: Scratchpad[np.int32],
+            max_l: Scratchpad[np.int32],
+        ):
+            values = dict(L_begin=L_begin, L_end=L_end, max_l=max_l)
+            return cls.step(q, kv, **values, **params)
+
+    shapes = dict(q=((op.q_len,), bfloat16), kv=((op.kv_len,), bfloat16))
+    return op, Attend().compile(full_elf=True, **shapes)
+
+
+def _check_per_call(kind, L_begin, L_end, max_l, seed, before=None, **overrides):
+    """Run one call and check it; return its o.
+
+    With ``before``, the o of the previous call on the same version: the
+    rows past this call's range must keep it.
+    """
+    op, version = _version(kind, **overrides)
+    q, kv = _inputs(op, max_l, seed)
+    o = np.asarray(version(q, kv, L_begin=L_begin, L_end=L_end, max_l=max_l))
+    o = o.reshape(-1).astype(np.float32)
+    n = (L_end - L_begin) * NUM_HEADS * op.head_dim
+    expected = op.reference(q, kv, L_begin, L_end, max_l)
+    error = np.abs(o[:n] - expected)
+    label = f"L=[{L_begin},{L_end}) max_l={max_l}"
+    assert not np.isnan(error).any(), f"{label}: NaN in the output"
+    assert error.max() <= MAX_ERROR, f"{label}: max |error| {error.max():.3f}"
+    assert error.mean() <= MEAN_ERROR, f"{label}: mean |error| {error.mean():.4f}"
+    if before is not None:
+        assert np.array_equal(
+            o[n:], before[n:], equal_nan=True
+        ), f"{label}: wrote past its rows"
+    return o
+
+
+@pytest.mark.parametrize("kind, L_begin, L_end, max_l, num_kv_heads", CASES)
+def test_per_call_matches_reference(
+    kind, L_begin, L_end, max_l, num_kv_heads, record_property
+):
+    _check_per_call(kind, L_begin, L_end, max_l, seed=L_end, num_kv_heads=num_kv_heads)
+    # The call just checked, again: submit to completion, as a graph's
+    # loaded callable reports it.
+    op, version = _version(kind, num_kv_heads=num_kv_heads)
+    timing = run_iters(version.callable, warmup=3, iters=20).dispatch
+    assert timing is not None
+    keys = np.arange(L_begin, L_end) + 1
+    if op.window is not None:
+        keys = np.minimum(keys, op.window)
+    flops = 4 * NUM_HEADS * op.head_dim * int(keys.sum())
+    record_property("Latency", timing.median_us)
+    record_property("Latency MAD", timing.mad_us)
+    record_property("Throughput", flops / (timing.median_us * 1e-6) / 1e9)
+
+
+@pytest.mark.parametrize("kind", OPERATORS)
+def test_per_call_one_full_elf_serves_every_range(kind):
+    """Check that each call of one loaded full ELF runs its own token range.
+
+    And leaves the rows past it as the previous call wrote them.
+    """
+    ranges = OPERATORS[kind][2]
+    o = None
+    for seed, i in enumerate((0, 1, 1, 2, 4, 3, 0)):
+        L_begin, L_end, max_l = ranges[i]
+        o = _check_per_call(kind, L_begin, L_end, max_l, seed, o, num_kv_heads=1)
+
+
+@pytest.mark.parametrize(
+    "L_begin, L_end, max_l, match",
+    [
+        (0, 200, 1024, "L_end must be a multiple of 128"),
+        (64, 256, 1024, "L_begin must be a multiple of 128"),
+        (-128, 256, 1024, "L_begin must be >= 0"),
+        (256, 256, 1024, "L_end must exceed L_begin"),
+        (0, 256, 2048, "max_l exceeds max_context"),
+        (0, 512, 256, "L_end exceeds max_l"),
+    ],
+)
+def test_per_call_refuses_unservable_ranges(L_begin, L_end, max_l, match):
+    """The host checks the token range before the array runs."""
+    op, version = _version("attn", num_kv_heads=1)
+    args = [np.zeros(n, dtype=bfloat16) for n in (op.q_len, op.kv_len)]
+    with pytest.raises(ValueError, match=match):
+        version(*args, L_begin=L_begin, L_end=L_end, max_l=max_l)
