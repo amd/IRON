@@ -3188,6 +3188,32 @@ def fit(
                 except ValueError:
                     # Staging's other refusals are the composer's, at the placer.
                     continue
+            # The tree as one region, as the composer builds it, its steps
+            # depth-first as the match takes them (``Region.flattened``).
+            flat = region.flattened()
+            position = {s: i for i, s in enumerate(found[0])}
+            phase = flat.step_phases(
+                (position[a], position[b])
+                for a, b in recording.memory_waits(found[0], flat.edges)
+            )
+            # A staged reader of several objects a phase after its producer
+            # holds the producer's call, whatever depth is chosen
+            # (compose.fused_configuration): counted below as built, not at
+            # the analysis's least depth.
+            later = [
+                (edge, p, c)
+                for edge, p, c in derivation.wired
+                if phase is not None
+                and phase[c] > phase[p]
+                and edge.kind is EdgeKind.STAGED
+                and not edge.across_calls
+                for taken in derivation.recorded[c][0].op.buffers
+                if taken.name == edge.input
+                and not all(
+                    n <= math.prod(taken.obj_shape)
+                    for n in taken.moved_per_lane(device).values()
+                )
+            ]
             # Restages held in L1, on the cores their two steps share.
             on_cores: list[tuple[Edge, int, int]] = []
             # A region with no edge or inflow hands nothing on-chip: nothing to
@@ -3316,7 +3342,7 @@ def fit(
                 # analysis's least: what it is built at must hold that.
                 for edge, p, c in derivation.wired:
                     least = analysis.min_depth.get(edge)
-                    if edge.depth is not None or least is None:
+                    if edge.depth is not None or least is None or (edge, p, c) in later:
                         continue
                     why = _held_past(derivation, edge, (p, c), least, held_in, locks)
                     if why is not None:
@@ -3347,22 +3373,10 @@ def fit(
             # memtile pools (Staging's later), each round a descriptor for
             # each end joined in and each sent out. Past either, the call
             # could still wait elsewhere, which the composer does not build.
-            position = {s: i for i, s in enumerate(found[0])}
-            phase = region.step_phases(
-                (position[a], position[b])
-                for a, b in recording.memory_waits(found[0], region.edges)
-            )
             firsts: dict[tuple[int, str], Edge] = {}
             for edge, p, c in sorted(derivation.wired, key=lambda w: w[2]):
                 firsts.setdefault((p, edge.output), edge)
-            for edge, p, c in derivation.wired:
-                if (
-                    phase is None
-                    or phase[c] <= phase[p]
-                    or edge.kind is not EdgeKind.STAGED
-                    or edge.across_calls
-                ):
-                    continue
+            for edge, p, c in later:
                 (source,) = [
                     b
                     for b in derivation.recorded[p][0].op.buffers
@@ -3373,9 +3387,6 @@ def fit(
                     for b in derivation.recorded[c][0].op.buffers
                     if b.name == edge.input
                 ]
-                read = math.prod(sink.obj_shape)
-                if all(n <= read for n in sink.moved_per_lane(device).values()):
-                    continue
                 written = math.prod(source.obj_shape)
                 call = max(
                     -(-n // written) for n in source.moved_per_lane(device).values()
@@ -3489,9 +3500,6 @@ def fit(
                         f"{edge}: a {edge.kind.value} whose ends' objects differ "
                         f"({made} elements and {taken}) is not built yet: {why}"
                     )
-            # The tree as one region, as the composer builds it, its steps
-            # depth-first as the match takes them (``Region.flattened``).
-            flat = region.flattened()
             kinds = {e.kind for e in flat.edges if not e.across_calls}
             if "sequential" not in placements:
                 unplaceable.append(
