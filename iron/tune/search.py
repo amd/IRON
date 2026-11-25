@@ -1722,14 +1722,15 @@ def _chosen(calls: Sequence[Timed], profile: Profile, device: Device) -> Iterato
             if isinstance(root, Configuration):
                 for name, values in (
                     ("teardown", (None, True, False)),
-                    # A teardown keeps what the configuration before leaves:
-                    # changed cores; else a firmware reload. Control packets
-                    # load only a full ELF's configurations.
+                    # Changed cores build as the teardown alone until shared
+                    # cores are pinned to one tile, so they are not offered; a
+                    # reload resets what a teardown undoes, and control
+                    # packets load only a full ELF's configurations.
                     (
                         "switch",
                         (
                             None,
-                            Switch.CHANGED_CORES if root.teardown else Switch.RELOAD,
+                            *(() if root.teardown else (Switch.RELOAD,)),
                             *(
                                 (Switch.OVERLAPPED,)
                                 if device.can_dispatch_full_elf

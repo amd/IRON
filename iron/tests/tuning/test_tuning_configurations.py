@@ -446,14 +446,21 @@ def test_changed_cores_untorn_down_is_refused(device):
 
 
 @_FULL_ELF
-def test_changed_cores_are_offered_where_torn_down_and_a_reload_where_not(device):
-    """``candidates`` offers a torn-down configuration its changed cores, and one not torn down a firmware reload; either, control packets.
+def test_a_reload_is_offered_where_not_torn_down_and_control_packets_either_way(
+    device,
+):
+    """``candidates`` offers a configuration not torn down a firmware reload, and any configuration control packets; never its changed cores.
 
-    Each the switch its teardown builds; control packets load torn down or not.
+    Changed cores build as the teardown alone until the cores two
+    configurations share are pinned to one tile, so they would add nothing
+    a teardown does not.
     """
     configuration, recording = _alternating_configuration(device)
     calls = [Timed(recording)]
-    for teardown, offered in ((True, Switch.CHANGED_CORES), (False, Switch.RELOAD)):
+    for teardown, offered in (
+        (True, [Switch.OVERLAPPED]),
+        (False, [Switch.RELOAD, Switch.OVERLAPPED]),
+    ):
         profile = Profile()
         profile.add_entry(
             Entry(root=Configuration(parts=configuration.parts, teardown=teardown))
@@ -465,7 +472,7 @@ def test_changed_cores_are_offered_where_torn_down_and_a_reload_where_not(device
                     switches.append(edit.value)
         except NotImplementedError:
             pass  # raised after every edit: the kinds it does not generate yet
-        assert switches == [offered, Switch.OVERLAPPED]
+        assert switches == offered
         for switch in switches:
             assert fit(
                 ConfigureEntries(
