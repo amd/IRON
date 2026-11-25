@@ -3510,12 +3510,14 @@ def _restaged_on_cores(
     pair's leading piece (``Staging.pairs``) is a slot of its pool, in
     place; any other piece takes a buffer descriptor a round at each end
     and a channel. A source lane of rank 1 is kept in its link's pool, read
-    elsewhere too only in a distribute's, its other readers a lock pair
+    elsewhere too only in a distribute's, its other readers a segment
     there; any other reaches the link by DMA, back into its own core, a
-    pool of its own. A pool holds a lock pair a slot. Each core
-    also holds its steps' other fifos, once where both ends are on it, a
-    lock pair each, and a channel and descriptors for each with an end off
-    the array or in a memtile; one an on-chip stream or cascade carries,
+    pool of its own. A pool holds a lock pair a slot on its core where a
+    DMA there fills or drains that slot; one only cores touch may hold its
+    pair on any tile they reach, as the lock allocator places it. Each core
+    also holds its steps' other fifos, once where both ends are on it, and
+    a lock pair, a channel and descriptors for each with an end off the
+    array or in a memtile, and a runtime-parameter barrier a phase; one an on-chip stream or cascade carries,
     or between two cores of a step, may be free in the fused build (in one
     core, or a neighbour's memory), so it is not counted.
 
@@ -3685,8 +3687,8 @@ def _restaged_on_cores(
             if here[h.object_fifo] > 1 and h.handle_type == "cons":
                 continue
             held[k] += h.depth * math.prod(h.shape) * bfp.itemsize(h.dtype)
-            locks[k] += 2
             if here[h.object_fifo] == 1 and h.object_fifo in off:
+                locks[k] += 2
                 bds[k] += h.depth
                 way = calls_in if h.handle_type == "cons" else calls_out
                 if (id(h.object_fifo), h.handle_type) not in calls:
@@ -3705,22 +3707,15 @@ def _restaged_on_cores(
         for k, f in enumerate(lanes[0])
     ]
     released = [(id(f), "prod") in calls for f in lanes[0]]
-    # Its other readers drain whole-object segments of a distribute's pool
-    # kept in place: one each on the lane's own core (a step of its worker),
-    # and one at least for those elsewhere (in place beside it, or the
-    # broadcast to them).
-    others = [
-        e.consumer
-        for e in region.edges
-        if (e.producer, e.output) == (edge.producer, edge.output) and e != edge
-    ]
-    worker = next((g for g in region.workers if edge.producer in g), ())
-    readers = sum(r in worker for r in others) + any(r not in worker for r in others)
+    leads = {k for k, _ in pairs}
+    # A segment a DMA fills or drains holds its lock pair on its pool's tile;
+    # one only cores fill and drain may hold it on any tile they reach, so
+    # it is not counted: the pieces a distribute kept in place sends, not
+    # the one its own core reads, nor its other readers' segments.
     for k in cut:
         if cut[k] > 1:
             held[k] += deep * produce * item
-            locks[k] += 2 * cut[k] + 2 * readers * pooled[k]
-    leads = {k for k, _ in pairs}
+            locks[k] += 2 * (cut[k] - (pooled[k] and k in leads))
     for k in range(len(lanes[0])):
         if k in cut and (cut[k] > 1 or k in leads) and not pooled[k]:
             held[k] += deep * produce * item
@@ -3733,7 +3728,12 @@ def _restaged_on_cores(
     joins = {j for k, j, *_ in pieces if taking[j] > 1 or cut[k] == 1}
     for j in joins:
         held[core[j]] += deep * consume * item
-        locks[core[j]] += 2 * taking[j]
+        # Its pieces arrive by DMA but a whole lane leading it in place, read
+        # in place where the sink lane's objects are of rank 1.
+        led = len(sink.obj_shape) == 1 and any(
+            cut[k] == 1 and to == 0 and pooled[k] for k, i, _, to, _ in pieces if i == j
+        )
+        locks[core[j]] += 2 * (taking[j] - led)
     # Pieces moved by DMA take a channel each on circuits. Out of order over
     # packets, those a join takes on one core share one channel, its core's
     # inputs a call deep with them; those leaving a core as it releases
@@ -3930,14 +3930,16 @@ def _barriers(derivation: Derivation, workers: Mapping[int, Worker]) -> int:
 def _locks_past(derivation: Derivation, locks: int) -> str | None:
     """Return why a core of ``derivation``'s fused region holds more locks than a core tile has; else None.
 
-    Each pool on a core holds a lock pair: a fifo end the core moves by
-    DMA (every other end of its fifo off the core array, as ``_bds_past``
-    counts it), a stream's consumer end where no core produces its lane,
-    and an edge's lane between steps on one core, each fifo once. Each core
-    also holds a runtime-parameter barrier a phase (``_barriers``). A lane
-    meeting another core may be the other's pool, and a restage held in L1
-    is counted by ``_restaged_on_cores``, so neither is counted here: a
-    lower bound, what the placer adds it counts itself.
+    A pool a DMA on the core fills or drains holds its lock pair there: a
+    fifo end the core moves by DMA (every other end of its fifo off the core
+    array, as ``_bds_past`` counts it) and a stream's consumer end where no
+    core produces its lane, each fifo once. Each core also holds a
+    runtime-parameter barrier a phase (``_barriers``). A pool only cores
+    fill and drain (an edge's lane between steps on one core, one meeting
+    another core) may hold its pair on any tile they reach, as the lock
+    allocator places it, and a restage held in L1 is counted by
+    ``_restaged_on_cores``, so neither is counted here: a lower bound, what
+    the placer adds it counts itself.
 
     Args:
         derivation: The region's derivation, each step built alone.
@@ -3958,27 +3960,17 @@ def _locks_past(derivation: Derivation, locks: int) -> str | None:
     }
     on_chip: set[ObjectFifo] = set()
     read_at: set[ObjectFifo] = set()
-    joined: dict[tuple[int, int], int] = {}
     for edge, p, c in derivation.wired:
         if edge.across_calls or not _meets_on_chip(derivation, edge, p, c):
             continue
         made = derivation.lanes[p].get(edge.output, [])
         taken = derivation.lanes[c].get(edge.input, [])
         on_chip.update(made)
-        if group.get(p, p) == group.get(c, c) and edge.kind is not EdgeKind.CASCADE:
-            on_chip.update(taken)
-            (source,) = [
-                b for b in derivation.recorded[p][0].op.buffers if b.name == edge.output
-            ]
-            (sink,) = [
-                b for b in derivation.recorded[c][0].op.buffers if b.name == edge.input
-            ]
-            # One pool a lane on the core; a restage's are _restaged_on_cores'.
-            if sink.mismatch(source) is None:
-                for k in range(len(made)):
-                    key = (group.get(p, p), k)
-                    joined[key] = joined.get(key, 0) + 1
-        elif edge.kind is EdgeKind.CASCADE or any(f in made_on_cores for f in made):
+        if (
+            group.get(p, p) == group.get(c, c)
+            or edge.kind is EdgeKind.CASCADE
+            or any(f in made_on_cores for f in made)
+        ):
             on_chip.update(taken)
         else:
             read_at.update(taken)
@@ -4008,7 +4000,7 @@ def _locks_past(derivation: Derivation, locks: int) -> str | None:
                     pools.setdefault(key, set()).add(fifo)
     for key, running in workers.items():
         barriers = _barriers(derivation, running)
-        n = 2 * (len(pools.get(key, ())) + joined.get(key, 0)) + barriers
+        n = 2 * len(pools.get(key, ())) + barriers
         if n > locks:
             s, k = key
             steps = [t for t in range(len(derivation.ops)) if group.get(t, t) == s]

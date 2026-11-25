@@ -6,13 +6,12 @@
 from __future__ import annotations
 
 import dataclasses
-import re
 
 import pytest
+from aie import ir
 from aie.dialects.aie import get_target_model
 from aie.iron import Port, Program
 from aie.iron.dataflow.objectfifo import ObjectFifoHandle
-from aie.passmanager import PassManager
 
 from iron.common.declare import Profile
 from iron.common.declare.composition import Entry, Refinement
@@ -21,9 +20,9 @@ from iron.common.graph.fusion import composed
 from iron.common.graph.sdf import Derivation, analyze
 from iron.common.image.compose import (
     ANNEALED,
-    SEQUENTIAL,
     fused_configuration,
     placer_and_transport,
+    places,
 )
 from iron.common.image.step import HandOff
 from iron.tests.support.tools import DEVICES
@@ -102,16 +101,13 @@ _BUILT_COMBOS = {
 
 # Each device's combos fit refuses at every depth before any build, however
 # placed, and the count it names: a restage held in L1 on a core past a core
-# tile's locks, its pools a pair a segment and its barrier.
+# tile's locks, a pair a segment a DMA there fills or drains and its barrier.
 _REFUSED_COMBOS = {
     "npu1": {},
     "npu2": {
-        (HandOff.SPLIT, "skip", "l1", "min", "same", "recorded"): "takes 19 locks",
-        (HandOff.BROADCAST, "skip", "l1", "knee", "same", "recorded"): (
-            "takes 19 locks"
-        ),
+        (HandOff.SPLIT, "skip", "l1", "min", "same", "recorded"): "takes 21 locks",
         (HandOff.SPLIT, "chain", "later_phase", "more", "same", "recorded"): (
-            "takes 23 locks"
+            "takes 21 locks"
         ),
     },
 }
@@ -386,51 +382,58 @@ def test_a_diamond_held_in_l1_shares_its_joining_core_s_input_channel(shape, dev
     assert max(shared) == 2
 
 
+# fit's lock count on a restage held in L1, and how the composed module's
+# locks are allocated once placed: BROADCAST skip fits a core tile's 16 (15 on
+# its worst core); SPLIT chain does not (21, refused).
+_LOCKS = {
+    "broadcast_skip": (
+        (HandOff.BROADCAST, "skip", "l1", "knee", "same", "recorded"),
+        None,
+    ),
+    "split_chain": (
+        (HandOff.SPLIT, "chain", "later_phase", "more", "same", "recorded"),
+        "takes 21 locks",
+    ),
+}
+
+
 @pytest.mark.parametrize(
     "device", [pytest.param("npu2", id="device_npu2")], indirect=True
 )
-def test_a_refused_combination_s_lock_count_is_its_placed_build_s(device):
-    """BROADCAST skip l1 knee: fit's count of its worst core's locks is the count its composed module holds there, placed by either placer and split.
+@pytest.mark.parametrize("toy", sorted(_LOCKS))
+def test_fit_s_lock_count_agrees_with_the_allocation(toy, device):
+    """Fit refuses a restage held in L1 by its locks exactly where its composed module's locks do not fit once placed.
 
-    A pair a pool segment and one a runtime-parameter barrier; the count
-    does not depend on the edge's depth, so a fixed one stands for the knee.
+    A segment a DMA on a core fills or drains holds its lock pair there; one
+    only cores touch may hold it on any tile they reach. The count does not
+    depend on the edge's depth, so a fixed one stands for the analysis's.
     """
-    combo = (HandOff.BROADCAST, "skip", "l1", "knee", "same", "recorded")
+    combo, refused = _LOCKS[toy]
     _, recording, region, index = combination_toy(device, *combo)
     region = with_resolved_depth(region, index, 2)
     model = get_target_model(device.resolve())
     derivation = Derivation(region, recording, device, Timed(recording).values)
-    held = region.edges[index]
-    ((p, c),) = [(p, c) for e, p, c in derivation.wired if e == held]
-    counted = _restaged_on_cores(derivation, held, (p, c), False, model)
-    assert counted is not None and counted[0] == "locks"
+    counted = []
+    for edge, p, c in derivation.wired:
+        try:
+            counted.append(_restaged_on_cores(derivation, edge, (p, c), False, model))
+        except NotImplementedError:
+            continue
+    locks = [why for what, why in filter(None, counted) if what == "locks"]
     profile = Profile()
     profile.add_entry(Entry(region))
     _, (fusion,) = composed(recording, profile)
     designs = [OperatorDesign(recording.steps[s].op.resolved()) for s in fusion.steps]
     _, chosen, _ = placer_and_transport(fusion, designs)
-    for placer in (SEQUENTIAL, ANNEALED):
-        configured, _ = fused_configuration("locks", chosen, designs)
-        module = Program.compose(
-            [configured], entry=configured.runtimes[0]
-        ).resolve_program()
-        PassManager.parse(
-            f"builtin.module(aie-place-tiles{{placer={placer}}}, aie.device(aie-objectfifo-split))",
-            module.context,
-        ).run(module.operation)
-        text = str(module)
-        locks: dict[str, int] = {}
-        for pool, tile, body in re.findall(
-            r"aie\.objectfifo\.pool @(\S+)\((%\w+)\)[^{]*\{[^}]*\}[^{]*\{(.*?)\n    \}",
-            text,
-            re.S,
-        ):
-            locks[tile] = locks.get(tile, 0) + 2 * body.count("objectfifo.segment")
-        for tile in re.findall(r"= aie\.lock\((%\w+)\)", text):
-            locks[tile] = locks.get(tile, 0) + 1
-        worst = max(
-            n
-            for tile, n in locks.items()
-            if model.is_core_tile(*map(int, re.findall(r"\d+", tile)[-2:]))
-        )
-        assert f"takes {worst} locks" in counted[1], (placer, worst, counted[1])
+    configured, _ = fused_configuration("locks", chosen, designs)
+    text = str(
+        Program.compose([configured], entry=configured.runtimes[0]).resolve_program()
+    )
+    allocated = places(ir.Module.parse(text, ir.Context()), ANNEALED)
+    if refused is None:
+        assert not locks, locks
+        assert allocated is None, allocated
+    else:
+        assert any(refused in why for why in locks), locks
+        assert "could not place locks within tile lock capacity" in (allocated or "")
+

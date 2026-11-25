@@ -536,7 +536,7 @@ def _ropes_on_one_core(n: int) -> tuple[Recording, Region]:
 
 
 def test_three_ropes_on_one_core_fit_behind_one_barrier(device):
-    """Three RoPEs on one core hold 15 locks: seven pools a pair each and one barrier, not one a step (17)."""
+    """Three RoPEs on one core fit: one barrier, not one a step, beside their seven pools."""
     recording, region = _ropes_on_one_core(3)
     profile = Profile()
     profile.add_entry(Entry(region))
@@ -544,15 +544,23 @@ def test_three_ropes_on_one_core_fit_behind_one_barrier(device):
     assert verdict.ok, verdict.why
 
 
-def test_four_ropes_on_one_core_are_refused_by_their_locks_before_the_placer(device):
-    """Four RoPEs on one core hold 19 locks, nine pools and a barrier: fit refuses them by the count."""
+def test_four_ropes_on_one_core_are_refused_by_the_lock_allocation(device):
+    """Four RoPEs on one core pass fit's counts but not the locks' allocation.
+
+    The pools their DMAs fill or drain hold 12 locks and the barrier one,
+    within a core tile's 16: the counts are a lower bound. The three lanes
+    between the steps, filled and drained by the core alone, may hold their
+    pairs on any tile it reaches, but the allocator finds none with room.
+    """
     recording, region = _ropes_on_one_core(4)
     profile = Profile()
     profile.add_entry(Entry(region))
-    verdict = fit(profile, [Timed(recording)], device)
+    verdict = fit(
+        profile, [Timed(recording)], device, placements=("sequential", "sa:1")
+    )
     assert not verdict.ok
-    assert verdict.stage == "counts"
-    assert "holds 19 locks" in (verdict.why or "")
+    assert verdict.stage == "placer"
+    assert "could not place locks within tile lock capacity" in (verdict.why or "")
 
 
 @pytest.mark.supported_devices("npu2")
