@@ -905,16 +905,33 @@ def test_teardown_true_and_false_are_bit_identical(device):
 
 
 @pytest.mark.parametrize(
-    "device",
+    ("device", "switch"),
     [
-        pytest.param(name, id=f"device_{name}", marks=() if name == "npu2" else unbuilt)
-        for name in sorted(DEVICES)
+        *(
+            pytest.param(
+                name,
+                None,
+                id=f"device_{name}",
+                marks=() if name == "npu2" else unbuilt,
+            )
+            for name in sorted(DEVICES)
+        ),
+        # Control packets load only a full ELF's configurations.
+        pytest.param(
+            "npu2",
+            Switch.OVERLAPPED,
+            id="device_npu2-overlapped",
+            marks=_WAITS_ON_CONTROL_PACKETS,
+        ),
     ],
-    indirect=True,
+    indirect=["device"],
 )
 @pytest.mark.supported_devices("npu1", "npu2")
-def test_residency_keeps_a_buffer_on_chip_and_is_bit_identical(device):
-    """``Configuration.resident`` (weights kept on chip into the next configuration) is bit-identical to reloading them."""
+def test_residency_keeps_a_buffer_on_chip_and_is_bit_identical(device, switch):
+    """``Configuration.resident`` (weights kept on chip into the next configuration) is bit-identical to reloading them.
+
+    Each configuration is loaded as ``switch`` enters it.
+    """
     gemv, silu, mul = gemv_silu_mul(M=256, cols=4, tile=64)
     base = Profile()
     base.add_entry(
@@ -929,15 +946,26 @@ def test_residency_keeps_a_buffer_on_chip_and_is_bit_identical(device):
     profile.add_entry(
         Entry(
             root=Configuration(
-                parts=(Member(type(gemv), {"M": gemv.M, "K": gemv.K}),), resident=("A",)
+                parts=(Member(type(gemv), {"M": gemv.M, "K": gemv.K}),),
+                resident=("A",),
+                switch=switch,
             )
         )
     )
     profile.add_entry(
-        Entry(root=Configuration(parts=(Member(type(mul), {"size": mul.size}),)))
+        Entry(
+            root=Configuration(
+                parts=(Member(type(mul), {"size": mul.size}),), switch=switch
+            )
+        )
     )
     recording = gemv_silu_mul_recording("config_resident", gemv, silu, mul)
-    result = check(profile, base, [Timed(recording)], device, Refinement.EXACT)
+    try:
+        result = check(profile, base, [Timed(recording)], device, Refinement.EXACT)
+    except NotImplementedError as e:
+        if switch is Switch.OVERLAPPED and "53f7a87c" not in str(e):
+            pytest.fail(str(e))
+        raise
     assert result.ok, result.why
 
 
