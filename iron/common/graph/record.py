@@ -756,6 +756,10 @@ class Recording:
     # The graph that recorded it, which records it again at other shapes
     # (``recorded_at``); None for one built of steps. Never part of a key.
     graph: Graph | None = dataclasses.field(default=None, compare=False, repr=False)
+    # ``dependences``' last answer, by the steps it was asked of.
+    _dependences: tuple[tuple[int, ...], frozenset[tuple[int, int]]] | None = (
+        dataclasses.field(default=None, init=False, compare=False, repr=False)
+    )
 
     @property
     def version(self) -> Version:
@@ -2538,17 +2542,27 @@ class Recording:
         )
 
     def dependences(self) -> set[tuple[int, int]]:
-        """Index pairs ``(i, j)``, ``i < j``, whose steps are not independent: one writes bytes of a buffer the other reads or writes (``Step.conflicts``)."""
-        uses = [step.roots() for step in self.steps]
-        writes = [set(w) for _, w in uses]
-        touched = [set(r) | set(w) for r, w in uses]
-        return {
-            (i, j)
-            for i in range(len(self.steps))
-            for j in range(i + 1, len(self.steps))
-            if (writes[i] & touched[j] or writes[j] & touched[i])
-            and self.steps[i].conflicts(self.steps[j])
-        }
+        """Index pairs ``(i, j)``, ``i < j``, whose steps are not independent: one writes bytes of a buffer the other reads or writes (``Step.conflicts``).
+
+        Worked out once for the steps it holds: every pair's conflicts, which
+        each ``gatherable`` asks of.
+        """
+        key = tuple(id(step) for step in self.steps)
+        if self._dependences is None or self._dependences[0] != key:
+            uses = [step.roots() for step in self.steps]
+            writes = [set(w) for _, w in uses]
+            touched = [set(r) | set(w) for r, w in uses]
+            self._dependences = (
+                key,
+                frozenset(
+                    (i, j)
+                    for i in range(len(self.steps))
+                    for j in range(i + 1, len(self.steps))
+                    if (writes[i] & touched[j] or writes[j] & touched[i])
+                    and self.steps[i].conflicts(self.steps[j])
+                ),
+            )
+        return set(self._dependences[1])
 
     def gatherable(self, steps: Sequence[int]) -> bool:
         """Whether an order keeping every dependence (``dependences``) runs ``steps`` together.

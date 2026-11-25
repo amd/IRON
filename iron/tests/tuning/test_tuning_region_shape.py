@@ -1589,6 +1589,16 @@ def test_phases_out_of_step_order_are_refused_by_name(device):
     assert "do not follow step order" in (verdict.why or "")
 
 
+def test_a_recording_s_dependences_follow_its_steps(device):
+    """Worked out once for the steps a recording holds, and again once they change: reversed in place, each pair is the reverse's."""
+    recording = toys.crossed_pairs_recording("dependences", *toys.crossed_pairs())
+    last = len(recording.steps) - 1
+    before = recording.dependences()
+    assert before
+    recording.steps.reverse()
+    assert recording.dependences() == {(last - j, last - i) for i, j in before}
+
+
 def test_a_region_matching_no_step_raises_out_of_its_derivation(device):
     """A region of another recording's steps matches none of this one's: an error in the analysis, which raises rather than reading as a refusal."""
     recording = toys.independent_regions_recording("matches_none")
