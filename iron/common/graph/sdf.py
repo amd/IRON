@@ -565,12 +565,13 @@ class Derivation:
     it), carried through the links to the fifos the cores touch. A region edge joins the producer's output lanes to the
     consumer's input lanes as searched channels; a step's own fifos keep the
     depth its build chose; a lane fed from or drained to outside the region
-    is unbounded, unless the device's DDR rates are given: then a host
-    stream fills or drains it, an actor that takes time. A buffer the
-    region's inflows read once is one host stream a lane, an actor whatever
-    the rates, broadcast to its first reader's lanes and each other's (as
-    they are, or restaged where they differ), so a lagging reader holds the
-    rest back.
+    is unbounded, unless the device's DDR rates are given or the composer
+    groups the region into several phases: then a host stream fills or
+    drains it, an actor (taking time at the rates), whose phase ends only
+    once it does. A buffer the region's inflows read once is one host stream
+    a lane, an actor whatever the rates, broadcast to its first reader's
+    lanes and each other's (as they are, or restaged where they differ), so
+    a lagging reader holds the rest back.
 
     A buffer the recording carries from one call to the next (its feedback,
     or a state the graph holds) arrives whole, so its edge starts the call
@@ -596,7 +597,9 @@ class Derivation:
         values: The call's per-call values, by name (``Timed.values``).
         rates: The device's measured DDR rates (``Analysis.rates``); where
             given and not empty, each host transfer is an actor that takes
-            time.
+            time. Where the composer groups the region into several phases,
+            each is an actor rates or none: a phase ends only once its
+            transfers do.
 
     Raises:
         NotImplementedError: What the analysis does not model yet: a
@@ -2392,8 +2395,9 @@ class Derivation:
                         reads[(inp, reader)] = e
                         edge_channels.setdefault(inflow, []).append(e)
         # Where the composer does not group the phases, a host stream's phase
-        # is not known: its lanes stay unbounded, and the period waits.
-        if self.rates is not None and grouped is not None:
+        # is not known: its lanes stay unbounded, and the period waits. Rates
+        # or none, a phase ends only once its host streams do.
+        if grouped is not None and (self.rates is not None or any(grouped)):
             # The region's own host transfers: a fill into a fifo no edge
             # feeds, a drain from one no edge reads.
             for _, recorded in self.recorded:
