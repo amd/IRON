@@ -997,10 +997,19 @@ def cascade_cores(
         Each core pair's relays, sending then receiving.
 
     Raises:
-        NotImplementedError: An end is neither spliced nor joined, or the two
-            ends' cores do not pair one to one with one object type.
+        NotImplementedError: An end is neither spliced nor joined, the two
+            ends' cores do not pair one to one with one object type, or the
+            sending cores' join restores their layout (``Join.from_streams``).
     """
     (source,) = [b for b in producer.op.buffers if b.name == edge.output]
+    # A join that restores its cores' layout (``Join.from_streams``): each
+    # core, or a stage spliced into it, sends its objects in that layout.
+    if source.join is not None and source.join.from_streams is not None:
+        raise NotImplementedError(
+            f"{edge}: a cascade from cores whose join restores the layout their "
+            f"objects are written in (from_streams) is not built yet: each core "
+            f"sends its objects in that layout, which no receiving core reads"
+        )
     if sending is not None:
         sends = [
             (stage.workers[0], stage.op.outputs[0].reader(0))

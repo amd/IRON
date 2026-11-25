@@ -156,6 +156,31 @@ def test_prefill_s_norm_into_its_projection_held_in_ddr_fits_and_builds(device):
     assert built.sequence.fusions
 
 
+# npu1's columns hold the projection alone at the width both members take.
+@pytest.mark.parametrize(
+    "device", [pytest.param("npu2", id="device_npu2")], indirect=True
+)
+def test_a_projection_cascaded_into_its_activation_waits_on_the_layout_its_join_restores(
+    device,
+):
+    """The projection's C on the cascade into its SiLU, both at four columns: fit waits, naming the layout the projection's join restores (``Join.from_streams``), which no receiving core reads."""
+    recording = projected()
+    width = {"num_aie_columns": 4}
+    gemm, silu = (
+        dataclasses.replace(member(step.op), tunables=width) for step in recording.steps
+    )
+    profile = Profile()
+    profile.add_entry(
+        Entry(
+            Region((gemm, silu), (Edge(0, "C", 1, "x", kind=EdgeKind.STAGED),)).held(
+                0, Hold.CASCADE
+            )
+        )
+    )
+    with pytest.raises(NotImplementedError, match="a cascade from cores whose join"):
+        fit(profile, [Timed(recording)], device)
+
+
 def test_a_projection_s_norm_held_on_its_cores_waits_on_the_layout_its_join_restores(
     device,
 ):
