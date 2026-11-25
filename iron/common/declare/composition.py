@@ -238,6 +238,52 @@ class Region:
                 tunables[consumer].setdefault(flag, streams)
         return tuple(tunables)
 
+    def held_forms(self) -> tuple[Region, ...]:
+        """Return the regions one move of holds takes this one to, a whole role's edges held at once.
+
+        A role is one input of one operator class: the edges into it, in
+        ``wiring``'s order. Each role's edges held in ``L1``, on the cascade,
+        in host memory, or left in memory (no edge); for an operator class
+        reading two or more roles on chip, one role's edges in ``L1`` and the
+        others' on the cascade (a reader on one producer's cores taking the
+        rest from its neighbours, as a running sum does); and every edge in
+        host memory, or left in memory. None is this region, and none is
+        repeated.
+        """
+        wired, _ = self.wiring()
+        steps = self.steps()
+        roles: dict[tuple[type, str], list[int]] = {}
+        for index, (edge, _, consumer) in enumerate(wired):
+            roles.setdefault((steps[consumer].cls, edge.input), []).append(index)
+        moves = [
+            {index: place for index in edges}
+            for edges in roles.values()
+            for place in (Hold.L1, Hold.CASCADE, Hold.DDR, Hold.MEMORY)
+        ]
+        for cls in dict.fromkeys(cls for cls, _ in roles):
+            read = [edges for (c, _), edges in roles.items() if c is cls]
+            for spliced in read if len(read) > 1 else ():
+                moves.append(
+                    {
+                        index: Hold.L1 if edges is spliced else Hold.CASCADE
+                        for edges in read
+                        for index in edges
+                    }
+                )
+        moves += [
+            {index: place for index in range(len(wired))}
+            for place in (Hold.DDR, Hold.MEMORY)
+        ]
+        forms: list[Region] = []
+        for move in moves:
+            form = self
+            # Highest first: a MEMORY hold drops its edge, moving those after it.
+            for index in sorted(move, reverse=True):
+                form = form.held(index, move[index])
+            if form != self and form not in forms:
+                forms.append(form)
+        return tuple(forms)
+
     def cores(self, alone: Sequence[int]) -> int:
         """Return the cores its steps take, steps sharing a worker counted once, at the most any of them takes.
 

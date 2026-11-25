@@ -5116,6 +5116,90 @@ def _time_batched(
             graph.release()
 
 
+@dataclass
+class _Held:
+    """The held forms of a region edit ``fit`` refused or waited on, each one move of holds (``Region.held_forms``) its steps' cores may fit.
+
+    Attributes:
+        calls: The graph's calls, every version.
+        device: The device.
+        placed: The cores each step's array places built alone, by call,
+            step and tunables; None where those do not resolve.
+    """
+
+    calls: Sequence[Timed]
+    device: Device
+    placed: dict[tuple[int, int, str], int | None] = field(default_factory=dict)
+
+    def forms(self, edit: Edit) -> list[AddEntry]:
+        """Return ``edit``'s held forms, each an edit of its own, at the first call running its region, past none whose cores the array cannot hold.
+
+        A form is passed over where its steps take more cores than the array
+        has however its analysis turns out (``least``), or where one of its
+        steps does not resolve there: ``fit`` would refuse either at its
+        counts.
+        """
+        if not isinstance(edit, AddEntry) or not isinstance(edit.entry.root, Region):
+            return []
+        for call, timed in enumerate(self.calls):
+            found = timed.recording.occurrences(edit.entry)
+            if found:
+                break
+        else:
+            return []
+        cores = self.device.cols * len(self.device.core_rows)
+        held = []
+        for form in edit.entry.root.held_forms():
+            least = self.least(call, form, found[0])
+            if least is not None and least <= cores:
+                held.append(
+                    dataclasses.replace(
+                        edit, entry=dataclasses.replace(edit.entry, root=form)
+                    )
+                )
+        return held
+
+    def least(self, call: int, region: Region, at: Sequence[int]) -> int | None:
+        """Return the fewest cores ``fit`` can count ``region``'s steps taking in call ``call``; None where a step does not resolve at its tunables there.
+
+        Each step takes its array's built alone, at the tunables the region
+        gives it, and the steps sharing a worker the first one's: the
+        producer the others are spliced into or restaged on, never fewer
+        (``Derivation``). A step whose build waits takes none.
+
+        Args:
+            call: The call, by index in ``calls``.
+            region: The region.
+            at: The recorded step each of its steps is, depth-first.
+        """
+        flat = region.flattened()
+        alone = []
+        for s, given in zip(at, flat.step_tunables(), strict=True):
+            key = (call, s, repr(sorted(given.items())))
+            if key not in self.placed:
+                op = self.calls[call].recording.steps[s].op
+                with set_current_device(self.device):
+                    try:
+                        tuned = (op._with_tunables(**given) if given else op).resolved(
+                            self.device
+                        )
+                    except ValueError:  # unresolvable or incompatible here
+                        self.placed[key] = None
+                    else:
+                        try:
+                            self.placed[key] = len(
+                                BuiltArray(OperatorDesign(tuned)).workers
+                            )
+                        except NotImplementedError:  # its build waits
+                            self.placed[key] = 0
+            count = self.placed[key]
+            if count is None:
+                return None
+            alone.append(count)
+        first = {s: min(worker) for worker in flat.workers for s in worker}
+        return flat.cores([alone[first.get(s, s)] for s in range(len(alone))])
+
+
 def search(
     calls: Sequence[Timed],
     start: Profile,
@@ -5128,7 +5212,9 @@ def search(
     In rounds, each from the profile the last one kept (``start`` first):
     each edit ``candidates`` yields from it is applied to it, fitted
     (``fit``; one that waits or is refused is passed over, as is one that
-    builds what the profile builds) and measured in place against it
+    builds what the profile builds; a region one is a stepping stone, each of
+    its held forms, one move of holds whose steps' cores the array may hold,
+    an edit fitted and priced next, as one) and measured in place against it
     (``measure``); one under ``GAINS`` gains, and one
     that does not build, or builds wrong, is refused and logged. The gainers are
     then taken best first, each applied to the profile so far (a region and
@@ -5161,18 +5247,26 @@ def search(
     begun = time.perf_counter()
     incumbent = start
     tried: set[str] = set()
+    held = _Held(calls, device)
     while budget_s is None or time.perf_counter() - begun < budget_s:
         base = incumbent
         priced: list[tuple[float, Edit]] = []
         edits = candidates(calls, base, device)
+        # A region refused or waited on is a stepping stone: its held forms
+        # are fitted in the same round, before the next edit.
+        stones: list[Edit] = []
         while budget_s is None or time.perf_counter() - begun < budget_s:
-            try:
-                edit = next(edits)
-            except StopIteration:
-                break
-            except NotImplementedError as e:
-                logger.info("search: %s", e)
-                break
+            stone = bool(stones)
+            if stone:
+                edit = stones.pop(0)
+            else:
+                try:
+                    edit = next(edits)
+                except StopIteration:
+                    break
+                except NotImplementedError as e:
+                    logger.info("search: %s", e)
+                    break
             # Entry is unhashable, so an edit is known by its repr.
             if repr(edit) in tried:
                 continue
@@ -5182,11 +5276,15 @@ def search(
                 fitted = fit(edited, calls, device)
             except NotImplementedError as e:
                 logger.info("search: %s waits: %s", edit, e)
-                continue
-            if not fitted.ok:
-                logger.info(
-                    "search: %s refused at %s: %s", edit, fitted.stage, fitted.why
-                )
+                fitted = None
+            else:
+                if not fitted.ok:
+                    logger.info(
+                        "search: %s refused at %s: %s", edit, fitted.stage, fitted.why
+                    )
+            if fitted is None or not fitted.ok:
+                if not stone:
+                    stones += held.forms(edit)
                 continue
             try:
                 with set_current_device(device):
