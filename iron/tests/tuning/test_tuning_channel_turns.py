@@ -4,16 +4,18 @@
 """The turns fit credits a core's channel, read off the placer's own decision for the core (``core_turn_savings``) on real designs."""
 
 import pytest
+from aie.dialects.aie import get_target_model
 
 from iron.common.declare import Profile
 from iron.common.declare.composition import Edge, Entry, Region
 from iron.common.graph.record import Recording
+from iron.common.graph.sdf import Derivation
 from iron.operators import ElementwiseAdd
 from iron.tests.support import sequences
 from iron.tests.support.declare import Forwarded
 from iron.tests.support.toys_edges import member
 from iron.tune.autotune import Timed
-from iron.tune.search import fit
+from iron.tune.search import _locks_past, fit
 
 
 @pytest.mark.parametrize("burst", [2, 2100], ids=["one_period", "past_a_period"])
@@ -54,12 +56,15 @@ def test_a_core_s_inputs_past_its_channels_take_turns_where_the_placer_gives_the
     assert "too many times" in str(refused.value)
 
 
-def test_a_core_past_its_locks_is_refused_where_its_channels_wait(device):
-    """Forwarded's two memtile forwards past a period the placer reads, and four adds on its core: its channels would wait on sharing, its 23 locks are refused.
+def test_a_core_within_its_locks_but_for_its_lanes_between_steps_waits(device):
+    """Forwarded's two memtile forwards past a period the placer reads, and four adds on its core: its channels wait on sharing, and so do its locks.
 
     The channel count waits ("sharing a core's channel with a count only
-    the call knows"); the lock count is past a core tile's whatever its
-    channels do, so fit refuses it by the counts.
+    the call knows"). The pools the core's DMAs fill or drain and its
+    barrier hold 15 locks, within a core tile's 16; the four lanes between
+    its steps, filled and drained by the core alone, take 8 more, which the
+    lock allocator places only on core tiles the module declares
+    (COMPILER-FAILURES #24): 23 on the region's one, a wait, not a refusal.
     """
     tile = 16
     forwarded = Forwarded(tiles=4, burst=2100, tile=tile)
@@ -83,6 +88,10 @@ def test_a_core_past_its_locks_is_refused_where_its_channels_wait(device):
     )
     profile = Profile()
     profile.add_entry(Entry(region))
-    result = fit(profile, [Timed(recording)], device)
-    assert not result.ok and result.stage == "counts"
-    assert "holds 23 locks" in (result.why or "")
+    with pytest.raises(NotImplementedError, match="input channels by DMA"):
+        fit(profile, [Timed(recording)], device)
+    derivation = Derivation(region, recording, device, Timed(recording).values)
+    model = get_target_model(device.resolve())
+    row = next(r for r in range(model.rows()) if model.is_core_tile(0, r))
+    with pytest.raises(NotImplementedError, match="hold 23 locks"):
+        _locks_past(derivation, model.get_num_locks(0, row))

@@ -632,23 +632,22 @@ def test_three_ropes_on_one_core_fit_behind_one_barrier(device):
     assert verdict.ok, verdict.why
 
 
-def test_four_ropes_on_one_core_are_refused_by_the_lock_allocation(device):
-    """Four RoPEs on one core pass fit's counts but not the locks' allocation.
+def test_four_ropes_on_one_core_wait_on_a_neighbouring_core_tile_for_their_locks(
+    device,
+):
+    """Four RoPEs on one core wait on a core tile beside theirs to hold the lock pairs only the core touches.
 
     The pools their DMAs fill or drain hold 12 locks and the barrier one,
-    within a core tile's 16: the counts are a lower bound. The three lanes
-    between the steps, filled and drained by the core alone, may hold their
-    pairs on any tile it reaches, but the allocator finds none with room.
+    within a core tile's 16. The three lanes between the steps, filled and
+    drained by the core alone, take 6 more, which the lock allocator places
+    only on core tiles the module declares: 19 on the region's one
+    (COMPILER-FAILURES #24).
     """
     recording, region = _ropes_on_one_core(4)
     profile = Profile()
     profile.add_entry(Entry(region))
-    verdict = fit(
-        profile, [Timed(recording)], device, placements=("sequential", "sa:1")
-    )
-    assert not verdict.ok
-    assert verdict.stage == "placer"
-    assert "could not place locks within tile lock capacity" in (verdict.why or "")
+    with pytest.raises(NotImplementedError, match="COMPILER-FAILURES #24"):
+        fit(profile, [Timed(recording)], device, placements=("sequential", "sa:1"))
 
 
 @pytest.mark.supported_devices("npu2")

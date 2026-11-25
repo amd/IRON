@@ -2748,7 +2748,11 @@ def fit(
                 why = None
                 unplaceable.append(str(e))
             # Past a core's locks is refused whatever its channels wait on.
-            why = why or _locks_past(derivation, core_locks)
+            if why is None:
+                try:
+                    why = _locks_past(derivation, core_locks)
+                except NotImplementedError as e:
+                    unplaceable.append(str(e))
             if why is not None:
                 return Fit(False, "counts", why)
             for edge, p, c in derivation.wired:
@@ -4442,10 +4446,13 @@ def _locks_past(derivation: Derivation, locks: int) -> str | None:
     core produces its lane, each fifo once. Each core also holds a
     runtime-parameter barrier a phase (``_barriers``). A pool only cores
     fill and drain (an edge's lane between steps on one core, one meeting
-    another core) may hold its pair on any tile they reach, as the lock
-    allocator places it, and a restage held in L1 is counted by
-    ``_restaged_on_cores``, so neither is counted here: a lower bound, what
-    the placer adds it counts itself.
+    another core) may hold its pair on any core tile they reach, as the
+    lock allocator places it, and a restage held in L1 is counted by
+    ``_restaged_on_cores``, so neither is counted against one core: a lower
+    bound, what the placer adds it counts itself. Every pair is held on a
+    core tile the module declares, so the region's cores hold them all
+    together; a lane an edge hands core to core is one fifo, a cascade's
+    none.
 
     Args:
         derivation: The region's derivation, each step built alone.
@@ -4453,6 +4460,12 @@ def _locks_past(derivation: Derivation, locks: int) -> str | None:
 
     Returns:
         The first core past ``locks``, named by its steps and lane, or None.
+
+    Raises:
+        NotImplementedError: Each core is within ``locks`` but the region's
+            cores together are not: the lock allocator spills core-only
+            pairs only onto core tiles the module declares, which the
+            placers do not add (COMPILER-FAILURES #24).
     """
     region = derivation.region
     group = {s: min(worker) for worker in region.workers for s in worker}
@@ -4466,18 +4479,23 @@ def _locks_past(derivation: Derivation, locks: int) -> str | None:
     }
     on_chip: set[ObjectFifo] = set()
     read_at: set[ObjectFifo] = set()
+    # Lanes that are no fifo of their own in the fused build.
+    merged: set[ObjectFifo] = set()
     for edge, p, c in derivation.wired:
         if edge.across_calls or not _meets_on_chip(derivation, edge, p, c):
             continue
         made = derivation.lanes[p].get(edge.output, [])
         taken = derivation.lanes[c].get(edge.input, [])
         on_chip.update(made)
+        if edge.kind is EdgeKind.CASCADE:
+            merged.update(made)
         if (
             group.get(p, p) == group.get(c, c)
             or edge.kind is EdgeKind.CASCADE
             or any(f in made_on_cores for f in made)
         ):
             on_chip.update(taken)
+            merged.update(taken)
         else:
             read_at.update(taken)
     pools: dict[tuple[int, int], set[ObjectFifo]] = {}
@@ -4504,6 +4522,7 @@ def _locks_past(derivation: Derivation, locks: int) -> str | None:
                     )
                 ):
                     pools.setdefault(key, set()).add(fifo)
+    total = 0
     for key, running in workers.items():
         barriers = _barriers(derivation, running)
         n = 2 * len(pools.get(key, ())) + barriers
@@ -4518,6 +4537,26 @@ def _locks_past(derivation: Derivation, locks: int) -> str | None:
                 f"locks, a pair a pool and {barriers} runtime-parameter "
                 f"barrier{'s' if barriers != 1 else ''}; a core tile has {locks}"
             )
+        total += n
+    dma = set().union(*pools.values())
+    core_only = {
+        h.object_fifo
+        for running in workers.values()
+        for worker in running.values()
+        for h in worker.fifos
+        if isinstance(h, ObjectFifoHandle)
+        and h.object_fifo not in dma
+        and h.object_fifo not in merged
+    }
+    total += 2 * len(core_only)
+    if total > locks * len(workers):
+        raise NotImplementedError(
+            f"the region's {len(workers)} core tile{'s' if len(workers) > 1 else ''} "
+            f"hold {total} locks, {2 * len(core_only)} of them pairs only cores "
+            f"fill and drain, past {locks} a tile: core-only lock pairs need a "
+            f"neighbouring core tile the placers don't create yet "
+            f"(COMPILER-FAILURES #24)"
+        )
     return None
 
 
