@@ -4426,11 +4426,13 @@ def _resident_lanes(
     """
     nbytes: dict[str, list[int]] = {}
     kept: dict[str, tuple[str, tuple[int, ...], Any]] = {}
+    together: list[set[str]] = []
     for entry in profile.entries():
         root = entry.root
         found = recording.occurrences(entry)
         if not isinstance(root, Configuration) or not root.resident or not found:
             continue
+        together.append(set(root.resident))
         try:
             with set_current_device(device):
                 members = narrowed(root, found[0], recording).steps()
@@ -4456,7 +4458,7 @@ def _resident_lanes(
                         kept[buffer] = symbol, each, dtype
         except NotImplementedError:
             continue
-    pins = pinned(nbytes, device)
+    pins = pinned(nbytes, device, together)
     return pins, tuple(
         KeptLane(symbol, k, count, dtype, pins[buffer][k])
         for buffer, (symbol, counts, dtype) in kept.items()

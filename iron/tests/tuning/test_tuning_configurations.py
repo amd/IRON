@@ -1276,8 +1276,8 @@ def test_a_buffer_kept_on_chip_is_filled_before_its_reader_each_command(device):
     assert reader.feed_b
     ((name, symbol, counts, columns),) = reader.resident
     assert (name, counts) == ("A", (16384,) * 4) and symbol.startswith("kept_A_")
-    # The four 32 KiB lanes share a memtile, leaving the others whole.
-    assert columns == (0, 0, 0, 0)
+    # Each 32 KiB lane on its own column's memtile.
+    assert columns == (0, 1, 2, 3)
     configured = re.findall(r"aiex\.configure @(\w+)", text)
     assert configured[:2] == [Composition.kept_device, composition.steps[0][0]]
     assert f"@{symbol}_3" in text and "@A_0" not in text
@@ -1376,31 +1376,43 @@ def test_a_staged_edge_is_held_in_what_a_kept_lane_leaves_of_its_memtile():
     assert "a memtile beside the lanes kept on chip holds 131072" in (result.why or "")
 
 
-def test_kept_lanes_share_memtiles_wherever_an_assignment_holds_them():
-    """``pinned`` finds an assignment wherever one exists, filling memtiles so others stay whole.
+def test_kept_lanes_spread_one_to_a_column_and_share_only_where_they_must():
+    """``pinned`` puts each lane on its own column's memtile, or the one with the most room, and packs only where spreading cannot hold them.
 
-    Eight 256 KiB lanes and four of 300 KiB on npu2's eight memtiles: two
-    of 256 on four, one of 300 on each other. Five of 300 leave room for
-    only six of 256; seven lanes on one memtile need more channels than it
-    has each way.
+    A GEMV's four lanes take a column each; three buffers' four lanes take
+    a memtile each. Eight 256 KiB lanes and four of 300 KiB on npu2's eight
+    memtiles do not spread one to a memtile: the 300s keep their columns
+    and the 256s pair on the others. Five 300s leave room for only six
+    256s; a memtile sends one configuration as many lanes as it has
+    channels; each lane counts at its aligned size; and a search no
+    assignment ends returns at once.
     """
     npu2 = from_name("npu2", n_cols=8)
+    four = from_name("npu2", n_cols=4)
+    one = from_name("npu2", n_cols=1)
     model = get_target_model(npu2.resolve())
+    assert pinned({"A": [32 << 10] * 4}, four) == {"A": (0, 1, 2, 3)}
+    pins = pinned({"v": [256 << 10, 256 << 10, 64 << 10], "w": [384 << 10]}, four)
+    assert sorted(c for columns in pins.values() for c in columns) == [0, 1, 2, 3]
     lanes = {"a": [256 << 10] * 8, "b": [300 << 10] * 4}
     pins = pinned(lanes, npu2)
     held = Counter()
     for root, columns in pins.items():
         for k, column in enumerate(columns):
             held[column] += lanes[root][k]
-    assert len(held) == 8 and max(held.values()) <= model.get_mem_tile_size()
-    pins = pinned(
-        {"v": [256 << 10, 256 << 10, 64 << 10], "w": [384 << 10]},
-        from_name("npu2", n_cols=4),
-    )
-    assert {c for columns in pins.values() for c in columns} == {0, 1}
-    for refused in ({"a": [256 << 10] * 8, "b": [300 << 10] * 5}, {"c": [1024] * 7}):
+    assert pins["b"] == (0, 1, 2, 3)
+    assert max(held.values()) <= model.get_mem_tile_size()
+    assert pinned({"A": [1024] * 4, "B": [1024] * 4}, one, [{"A"}, {"B"}])
+    assert pinned({"A": [(256 << 10) - 64, (256 << 10) + 64]}, one)
+    tight = {f"b{j}": [(175 + j * 7 % 16) << 10] for j in range(17)}
+    for refused, device, together in (
+        ({"a": [256 << 10] * 8, "b": [300 << 10] * 5}, npu2, ()),
+        ({"A": [1024] * 4, "B": [1024] * 4}, one, [{"A", "B"}]),
+        ({"A": [(256 << 10) - 32, (256 << 10) + 32]}, one, ()),
+        (tight, npu2, ()),
+    ):
         with pytest.raises(NoMemtileHolds, match="no memtile assignment holds"):
-            pinned(refused, from_name("npu2", n_cols=8 if "a" in refused else 1))
+            pinned(refused, device, together)
 
 
 def test_lanes_sharing_a_memtile_fill_over_one_route():

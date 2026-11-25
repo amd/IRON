@@ -767,17 +767,30 @@ class NoMemtileHolds(ValueError):
     """No assignment of the lanes kept on chip to memtiles holds them all."""
 
 
+# settleResidents aligns each resident to a core's widest vector access: 64
+# bytes on npu2, 32 on npu1; the target model's binding does not say which.
+_RESIDENT_ALIGN = 64
+
+
 def pinned(
-    lanes: Mapping[str, Sequence[int]], device: Device
+    lanes: Mapping[str, Sequence[int]],
+    device: Device,
+    together: Sequence[Collection[str]] = (),
 ) -> dict[str, tuple[int, ...]]:
     """Return the memtile column each lane of each kept buffer is pinned to, by buffer.
 
-    ``lanes`` gives each buffer's lanes' bytes. Every memtile holds its
-    bytes, and as many lanes as it has DMA channels each way: the fill
-    streams every lane into its memtile at once. An exact search: the
-    lanes largest first, each on the fullest memtile that still holds it
-    (the lowest column of a tie), backtracking where the rest do not fit,
-    so the lanes share memtiles and leave the others whole.
+    ``lanes`` gives each buffer's lanes' bytes, and ``together`` the
+    buffers each configuration reading them reads at once. A memtile holds
+    its bytes, each lane at its size aligned as mlir-aie places a resident,
+    and as many lanes one configuration reads as it has DMA channels
+    sending (the fill streams a memtile's lanes in turn on one). An exact
+    search: the lanes largest first, each on the memtile with the most room,
+    its own column (``k mod`` columns) first of a tie, backtracking where
+    the rest do not fit, so lanes spread one to a column and share a
+    memtile only where they must. A branch is cut where the rest pass the
+    bytes free, the lanes every memtile could still take (smallest first),
+    or the channels a configuration's lanes have left; a state that failed
+    is not tried again.
 
     Raises:
         NoMemtileHolds: No assignment holds every lane.
@@ -785,44 +798,79 @@ def pinned(
     model = get_target_model(device.resolve())
     row = next(r for r in range(model.rows()) if model.is_mem_tile(0, r))
     capacity = model.get_mem_tile_size()
-    channels = min(
-        model.get_num_dest_switchbox_connections(0, row, WireBundle.DMA),
-        model.get_num_source_switchbox_connections(0, row, WireBundle.DMA),
-    )
+    sending = model.get_num_source_switchbox_connections(0, row, WireBundle.DMA)
     order = sorted(
-        ((n, root, k) for root in lanes for k, n in enumerate(lanes[root])),
+        (
+            (-(-n // _RESIDENT_ALIGN) * _RESIDENT_ALIGN, root, k)
+            for root in lanes
+            for k, n in enumerate(lanes[root])
+        ),
         key=lambda lane: (-lane[0], lane[1], lane[2]),
     )
+    groups = {
+        root: [g for g, members in enumerate(together) if root in members]
+        for root in lanes
+    }
+    # The bytes of the rest's smallest lanes, by lanes taken, from each lane on.
+    smallest = [
+        list(itertools.accumulate(n for n, _, _ in reversed(order[i:])))
+        for i in range(len(order))
+    ]
+    # Each configuration's lanes, from each lane on.
+    left = [
+        [sum(root in members for _, root, _ in order[i:]) for members in together]
+        for i in range(len(order))
+    ]
     free = [capacity] * device.cols
-    held = [0] * device.cols
+    read = [[0] * len(together) for _ in range(device.cols)]
     column: dict[tuple[str, int], int] = {}
+    failed: set[tuple] = set()
 
     def place(i: int) -> bool:
         if i == len(order):
             return True
-        if sum(n for n, _, _ in order[i:]) > sum(free):
+        state = (i, tuple(sorted((free[c], tuple(read[c])) for c in range(len(free)))))
+        if (
+            state in failed
+            or smallest[i][-1] > sum(free)
+            or sum(bisect.bisect_right(smallest[i], f) for f in free) < len(order) - i
+            or any(
+                left[i][g] > sum(sending - counts[g] for counts in read)
+                for g in range(len(together))
+            )
+        ):
             return False
         n, root, k = order[i]
         tried = set()
-        for c in sorted(range(len(free)), key=lambda c: (free[c], c)):
-            if free[c] < n or held[c] == channels or (free[c], held[c]) in tried:
+        for c in sorted(
+            range(len(free)), key=lambda c: (-free[c], c != k % len(free), c)
+        ):
+            if (
+                free[c] < n
+                or any(read[c][g] == sending for g in groups[root])
+                or (free[c], tuple(read[c])) in tried
+            ):
                 continue
-            tried.add((free[c], held[c]))
+            tried.add((free[c], tuple(read[c])))
             free[c] -= n
-            held[c] += 1
+            for g in groups[root]:
+                read[c][g] += 1
             column[root, k] = c
             if place(i + 1):
                 return True
             free[c] += n
-            held[c] -= 1
+            for g in groups[root]:
+                read[c][g] -= 1
+        failed.add(state)
         return False
 
     if not place(0):
         raise NoMemtileHolds(
             f"keeping {', '.join(sorted(lanes))} on chip: no memtile assignment "
-            f"holds their {len(order)} lanes ({sum(n for n, _, _ in order)} bytes, "
-            f"the largest {order[0][0] if order else 0}) on {device.cols} memtiles "
-            f"of {capacity} bytes and {channels} channels each way"
+            f"holds their {len(order)} lanes ({sum(n for n, _, _ in order)} bytes "
+            f"aligned, the largest {order[0][0] if order else 0}) on {device.cols} "
+            f"memtiles of {capacity} bytes, each sending {sending} lanes a "
+            f"configuration reads"
         )
     return {
         root: tuple(column[root, k] for k in range(len(lanes[root]))) for root in lanes
@@ -1739,10 +1787,12 @@ class Recording:
                 them all (``pinned``).
         """
         kept: dict[int, set[str]] = {}
+        together: list[set[str]] = []
         for entry in profile.entries():
             root = entry.root
             if isinstance(root, Configuration) and root.resident:
                 for match in self.occurrences(entry):
+                    together.append(set(root.resident))
                     for s in match:
                         kept.setdefault(s, set()).update(root.resident)
         if not kept:
@@ -1782,7 +1832,7 @@ class Recording:
                     )
                 nbytes[root] = [n * items[name] for n in each]
         # One memtile for each lane, for every design reading it and the fill alike.
-        pins = pinned(nbytes, steps[min(reading)].op.dev) if reading else {}
+        pins = pinned(nbytes, steps[min(reading)].op.dev, together) if reading else {}
         rebuilt: dict[int, list[Operator]] = {}
         for s, (names, unpinned) in reading.items():
             new = unpinned.replace(
