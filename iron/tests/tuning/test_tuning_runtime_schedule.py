@@ -531,9 +531,10 @@ def test_a_region_of_reads_sized_per_call_is_analysed_on_its_device(
 ):
     """A row written per call and the rows read back sized per call, as one region, are analysed with the fitted device bound.
 
-    A DDR edge fits; a stream edge, one row written and four read, is
-    refused. Copy's lanes read the device's descriptor limits as the analysis derives
-    what each call moves.
+    A DDR edge fits where a full ELF dispatches, and waits on an xclbin per
+    step, whose entries (its phases) take no per-call values; a stream edge,
+    one row written and four read, is refused. Copy's lanes read the device's
+    descriptor limits as the analysis derives what each call moves.
     """
     recording = kv_rows().record(x=(64,))
     write, read = (s.op for s in recording.steps)
@@ -548,8 +549,15 @@ def test_a_region_of_reads_sized_per_call_is_analysed_on_its_device(
     )
     # None bound, as a search fitting another device than the attached one:
     # the analysis reads the fitted device's limits, not the bound one's.
+    calls = [Timed(recording, values={"pos": 3, "n": 4})]
     with aie_utils.set_current_device(None):
-        result = fit(profile, [Timed(recording, values={"pos": 3, "n": 4})], device)
+        if verdict is None and not device.can_dispatch_full_elf:
+            with pytest.raises(
+                NotImplementedError, match="a phased region on an xclbin"
+            ):
+                fit(profile, calls, device)
+            return
+        result = fit(profile, calls, device)
     if verdict is None:
         assert result.ok, result.why
     else:
