@@ -55,18 +55,18 @@ class Join:
         obj_types: Each core's object type.
         depths: Each core fifo's depth.
         tiles: Each lane's memtile.
-        from_streams: Each core's walk of its stream into its place in the
-            lane's object (a layout the memtile restores); None for none.
         walk: How the lane's fifo walks each core's slot (its ``to_stream``),
             which ``Operand.fifos`` fills in.
+        from_streams: Each core's walk of its stream into its place in the
+            lane's object (a layout the memtile restores); None for none.
     """
 
     offsets: list[int]
     obj_types: list[Any]
     depths: list[int]
     tiles: list[Any]
-    from_streams: list[Any] | None = None
     walk: TensorAccessPattern | None = None
+    from_streams: list[Any] | None = None
 
     @property
     def core_walk(self) -> TensorAccessPattern | None:
