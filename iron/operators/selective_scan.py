@@ -12,6 +12,7 @@ from aie.extras.dialects import arith
 from aie.helpers.taplib import TensorAccessPattern
 from aie.iron import Buffer, In, ObjectFifo, Out, TaskGroup, Worker, kernels
 from aie.iron.controlflow import range_
+from aie.iron.device import Device
 from aie.utils.compile.jit.context import compile_context
 from aie.utils.compile.jit.params import param, per_call, tunable, widths
 from aie.utils.compile.utils import resolve_target_arch
@@ -320,16 +321,18 @@ class SelectiveScan(Operator):
         """
         tg = TaskGroup()
         for operand in (self.xbc, self.dt, self.head, self.state):
-            for lane, tap, _, _ in self.lane_transfers(operand):
+            for lane, tap, _, _ in self.lane_transfers(operand, self.dev):
                 operand.fill(tap, lane=lane, group=tg)
         for (lane, y, _, _), (_, final, _, _) in zip(
-            self.lane_transfers(self.y), self.lane_transfers(self.final), strict=True
+            self.lane_transfers(self.y, self.dev),
+            self.lane_transfers(self.final, self.dev),
+            strict=True,
         ):
             self.y.drain(y, lane=lane, group=tg, wait=True)
             self.final.drain(final, lane=lane, group=tg, wait=True)
         tg.finish()
 
-    def lane_transfers(self, operand: Operand) -> LaneTransfers | None:
+    def lane_transfers(self, operand: Operand, dev: Device) -> LaneTransfers | None:
         """``xbc`` and ``dt`` whole once a slice; per core, its heads' parameters, states and finals a slice at a time, and its heads' columns of ``y``."""
         R, H, W, d_inner = self.rows, self.heads, self.width, self.inner
         P, SN = self.head_dim, SLICE * self.state_size

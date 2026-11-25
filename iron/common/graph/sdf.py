@@ -783,14 +783,18 @@ class Derivation:
         # call; one the call does not fix is left out, its loops solved from
         # the objects they move.
         words: dict[str, int] = {}
-        for op, (bound, extents) in zip(self.ops, bindings, strict=True):
-            for v in op.values:
-                if v.name in bound:
-                    name = bound[v.name].value.name
-                    if name in self.values or recording.value_range(name) is not None:
-                        words[v.symbol] = self._evaluate(recording, bound[v.name])
-                elif v.derive is not None:
-                    words[v.symbol] = op.derived_at(v.name, **extents)
+        with set_current_device(device):
+            for op, (bound, extents) in zip(self.ops, bindings, strict=True):
+                for v in op.values:
+                    if v.name in bound:
+                        name = bound[v.name].value.name
+                        if (
+                            name in self.values
+                            or recording.value_range(name) is not None
+                        ):
+                            words[v.symbol] = self._evaluate(recording, bound[v.name])
+                    elif v.derive is not None:
+                        words[v.symbol] = op.derived_at(v.name, **extents)
         # A loop's trips the program reads off this call's words, by id of its scope.
         self.read: dict[int, int | tuple[int, ...]] = {}
         # Per core, by id of its scope, for each of its accesses in program
@@ -918,7 +922,7 @@ class Derivation:
                     continue
                 lanes[b.name] = [h.object_fifo for h in b.lane_handles]
                 obj_elements[b.name] = math.prod(b.obj_shape)
-                for lane, _, length, unit in b.transfers() if per_call else ():
+                for lane, _, length, unit in b.transfers(device) if per_call else ():
                     if length is None:
                         continue
                     tiles = (
@@ -958,7 +962,7 @@ class Derivation:
         for i, (array, _) in enumerate(self.recorded):
             for b in array.op.buffers:
                 if (i, b.name) in self.per_core and b.join is not None:
-                    each = b.moved_per_lane()
+                    each = b.moved_per_lane(self.device)
                     for lane, fifos in enumerate(b.core_fifos):
                         for f in fifos:
                             self.objects.setdefault(
@@ -1821,7 +1825,7 @@ class Derivation:
             NotImplementedError: A lane's per-call length shortens a transfer
                 other than its last.
         """
-        transfers = operand.transfers()
+        transfers = operand.transfers(self.device)
         index = np.arange(operand.elements)
         streams = []
         for lane, handle in enumerate(operand.lane_handles):

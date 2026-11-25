@@ -16,6 +16,7 @@ import pytest
 from aie.helpers.taplib import PerCall, TensorAccessPattern
 
 from iron.common import Precision, Unresolvable
+from iron.common.declare.operand import DescriptorRefused
 from iron.common.image.packaging import Kind
 from iron.common.testing import Case
 from iron.operators.copy import Copy, Gather
@@ -94,7 +95,7 @@ def _same_elements(
 
 def _assert_described_and_faithful(op, name: str) -> None:
     operand = getattr(op, name)
-    described = op.lane_transfers(operand)
+    described = op.lane_transfers(operand, op.dev)
     assert described is not None, f"{type(op).__name__}.{name} was not described"
     # A lane described in several patterns moves them in turn.
     predicted: dict[int, list] = {}
@@ -149,6 +150,8 @@ def test_mha_lanes_are_faithful(dev, case):
     with aie_utils.set_current_device(dev):
         try:
             op = MHA(**case.kwargs).resolved(dev)
+        except DescriptorRefused:
+            raise
         except Unresolvable as e:
             pytest.skip(str(e))
         # Split decode's Q rides KV's lanes: no stream of its own.
@@ -179,7 +182,7 @@ def test_mha_k_and_v_match_the_generated_module_under_a_kv_bound(paired):
         assert len(real) == 1
         (real_param, real_unit), *_ = real.items()
         assert real_param.endswith(f"_{word.name}")
-        described = op.lane_transfers(operand)
+        described = op.lane_transfers(operand, op.dev)
         for lane, tap, length_parameter, length_unit in described:
             assert length_parameter is word
             assert length_unit == real_unit
@@ -216,7 +219,7 @@ def test_gather_y_lanes_match_the_generated_module_under_a_bound(rows):
     op = Gather(rows=64, table_rows=1024, row=256)
     op.use_value("valid_rows", PerCall("n", Kind.SCRATCHPAD, np.int32).affine())
     op = op.resolved(NPU2)
-    described = op.lane_transfers(op.y)
+    described = op.lane_transfers(op.y, op.dev)
     text, tasks = generated_sequence(op, full_elf=True)
     idx = [b.name for b in op.buffers].index("y")
     real_by_lane = {
@@ -281,7 +284,7 @@ def test_projection_gemm_lanes_are_faithful(kwargs, described):
     ).resolved(NPU2)
     for name in ("A", "C"):
         operand = getattr(op, name)
-        result = op.lane_transfers(operand)
+        result = op.lane_transfers(operand, op.dev)
         if not described:
             assert result is None, f"{name}: expected a refusal at {kwargs}"
             continue
@@ -293,8 +296,8 @@ def test_projection_gemm_refuses_a_per_call_bound():
     op = ProjectionGEMM(M=2048, K=512, N=1024, precision=Precision.MEDIUM, bfp16_b=True)
     op.use_value("valid", PerCall("n", Kind.SCRATCHPAD, np.int32).affine())
     op = op.resolved(NPU2)
-    assert op.lane_transfers(op.A) is None
-    assert op.lane_transfers(op.C) is None
+    assert op.lane_transfers(op.A, op.dev) is None
+    assert op.lane_transfers(op.C, op.dev) is None
 
 
 def test_projection_gemm_refuses_a_second_slab_under_a_bound():
@@ -304,8 +307,8 @@ def test_projection_gemm_refuses_a_second_slab_under_a_bound():
     )
     op.use_value("valid", PerCall("n", Kind.SCRATCHPAD, np.int32).affine())
     op = op.resolved(NPU2)
-    assert op.lane_transfers(op.A) is None
-    assert op.lane_transfers(op.C) is None
+    assert op.lane_transfers(op.A, op.dev) is None
+    assert op.lane_transfers(op.C, op.dev) is None
 
 
 def test_projection_gemm_m_chunk_refuses_a_bound_before_building():

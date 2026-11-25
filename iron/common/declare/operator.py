@@ -41,6 +41,7 @@ if TYPE_CHECKING:
     from ..graph.handle import Handle
     from ..image.artifacts import Artifacts
     from ..image.standalone import OperatorImage
+    from .composition import StateLayout
 
 graph_recorder: ContextVar[Any] = ContextVar("graph_recorder", default=None)
 # False while a graph's reference is recorded: a reference runs shapes no
@@ -105,6 +106,22 @@ class Operator(jit.Operator, library=True):
         given: The dimensions (``param()`` fields) its caller gave a value,
             which a profile entry matches on (``Profile.dims``); one that
             ``replace`` resets to ``None`` is no longer given.
+        burst_length: The shim DMA burst length, in bytes, its sequence's
+            host transfers take; 0 for mlir-aie's own (the longest). Part of
+            its design, not its array.
+        transfer_bytes: The bytes each shim DMA task of its sequence's host
+            transfers moves, a transfer cut into that many tasks; 0 for one
+            task a transfer. Part of its design, not its array.
+        relaid: Each operand whose buffer, a state, is laid out otherwise
+            (``StateLayout``), with that layout and the buffer's shape: its
+            sequence walks the buffer so laid out. Part of its design.
+        resident: Each input read from a buffer kept on chip across
+            configurations (``Configuration.resident``), with the symbol its
+            lanes' data is kept by, each lane's elements a call, and the
+            column of the memtile each lane is pinned to (none: the placer's
+            choice): a memtile sends each lane what an earlier configuration
+            left there, which its sequence then does not fill. Part of its
+            design.
     """
 
     _external: ClassVar[Any] = None
@@ -128,6 +145,10 @@ class Operator(jit.Operator, library=True):
     bound_values: dict[str, Affine | None] = {}
     pinned: frozenset[str] = frozenset()
     given: frozenset[str] = frozenset()
+    burst_length: int = 0
+    transfer_bytes: int = 0
+    relaid: tuple[tuple[str, StateLayout, tuple[int, ...]], ...] = ()
+    resident: tuple[tuple[str, str, tuple[int, ...], tuple[int, ...]], ...] = ()
     _image: OperatorImage | None = None
 
     def __init_subclass__(cls, image=None, **kwargs) -> None:
@@ -481,8 +502,10 @@ class Operator(jit.Operator, library=True):
     def has_sequence_override(cls) -> bool:
         return cls.sequence is not Operator.sequence
 
-    def lane_transfers(self, operand: Operand) -> LaneTransfers | None:
+    def lane_transfers(self, operand: Operand, dev: Device) -> LaneTransfers | None:
         """Return ``operand``'s per-lane host access order, where ``sequence(rt)`` is hand-written and the derived order does not hold.
+
+        As ``dev``'s descriptors take it.
 
         Returns:
             ``Operand.transfers()``'s own ``(lane, tap, length_parameter, length_unit)``
@@ -496,7 +519,9 @@ class Operator(jit.Operator, library=True):
     def design_key(self):
         """Identity for sharing a build: equal keys generate byte-identical MLIR.
 
-        A graph's bound per-call values add their names.
+        A graph's bound per-call values add their names, a chosen burst
+        length or transfer size its number, its operands' state layouts, and
+        its inputs kept on chip.
         """
         cls, own = super().design_key()
         if self.bound_values:
@@ -504,7 +529,28 @@ class Operator(jit.Operator, library=True):
                 k: None if v is None else v.name for k, v in self.bound_values.items()
             }
             own += (("values", tuple(sorted(names.items()))),)
+        if self.burst_length:
+            own += (("burst_length", self.burst_length),)
+        if self.transfer_bytes:
+            own += (("transfer_bytes", self.transfer_bytes),)
+        if self.relaid:
+            own += (("relaid", self.relaid),)
+        if self.resident:
+            own += (("resident", self.resident),)
         return cls, own
+
+    def resident_settings(self, operand: str) -> dict[str, Any]:
+        """Return the tunables at which ``operand``'s lanes carry its own buffer alone.
+
+        So a memtile may keep it on chip (``Configuration.resident``); none
+        where they always do.
+        """
+        return {}
+
+    def array_key(self) -> tuple:
+        """Return the identity two operators share their cores by, its inputs kept on chip included: a memtile sends them."""
+        key = super().array_key()
+        return (*key, ("resident", self.resident)) if self.resident else key
 
     def resolved(self, dev: Device | None = None) -> Self:
         """Return this operator resolved for ``dev``, the bound device unless given.
@@ -538,11 +584,16 @@ class Operator(jit.Operator, library=True):
     def replace(self, **changes: Any) -> Self:
         """Return a copy with ``changes``, checked against the device once complete.
 
-        ``changes`` may name any parameter, the ``bound_values`` or the
-        ``pinned`` tunables.
+        ``changes`` may name any parameter, the ``bound_values``, the
+        ``pinned`` tunables, the ``burst_length``, the ``transfer_bytes``,
+        the ``relaid`` operands or the ``resident`` inputs.
         """
         bound_values = changes.pop("bound_values", self.bound_values)
         pinned = changes.pop("pinned", self.pinned)
+        burst_length = changes.pop("burst_length", self.burst_length)
+        transfer_bytes = changes.pop("transfer_bytes", self.transfer_bytes)
+        relaid = changes.pop("relaid", self.relaid)
+        resident = changes.pop("resident", self.resident)
         new = super().replace(**changes)
         reset = {n for n, v in changes.items() if v is None}
         new.bound_values, new.pinned, new.given = (
@@ -550,6 +601,31 @@ class Operator(jit.Operator, library=True):
             pinned,
             self.given - reset,
         )
+        new.burst_length, new.transfer_bytes, new.relaid, new.resident = (
+            burst_length,
+            transfer_bytes,
+            relaid,
+            resident,
+        )
+        extras = (bound_values, pinned, burst_length, transfer_bytes, relaid, resident)
+        twin = new._unresolved
+        # ``resolved`` re-resolves a copy of a resolved operator from its twin.
+        if twin is not new and extras != (
+            twin.bound_values,
+            twin.pinned,
+            twin.burst_length,
+            twin.transfer_bytes,
+            twin.relaid,
+            twin.resident,
+        ):
+            new._unresolved = twin.replace(
+                bound_values=bound_values,
+                pinned=pinned,
+                burst_length=burst_length,
+                transfer_bytes=transfer_bytes,
+                relaid=relaid,
+                resident=resident,
+            )
         new._check_complete()
         return new
 

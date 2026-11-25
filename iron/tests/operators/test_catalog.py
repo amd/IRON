@@ -22,6 +22,7 @@ import pytest
 
 import iron.operators as catalog
 from iron.common import Operator, Unresolvable
+from iron.common.declare.operand import DescriptorRefused
 from iron.common.declare.operator import device_fit
 from iron.common.testing import Case, Testing, run_test, vectors
 from iron.tests.support.declared import declared
@@ -63,6 +64,8 @@ def test_operator(
     try:
         with aie_utils.set_current_device(dev):
             op.resolve(dev)
+    except DescriptorRefused:
+        raise
     except Unresolvable as e:
         pytest.skip(str(e))
     finally:
