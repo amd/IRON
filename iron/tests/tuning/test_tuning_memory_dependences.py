@@ -18,7 +18,9 @@ from iron.common.declare.composition import Configuration, Entry, Refinement, Re
 from iron.common.graph.fusion import composed
 from iron.common.graph.record import Recording
 from iron.common.image.compose import phases
-from iron.common.image.step import Edge, EdgeKind, HandOff
+from iron.common.image.link import FullELF
+from iron.common.image.sequence import Image
+from iron.common.image.step import Edge, EdgeKind, Fusion, FusionKind, HandOff
 from iron.operators import GEMM
 from iron.operators.elementwise_add import ElementwiseAdd
 from iron.operators.gemm import Precision
@@ -197,7 +199,8 @@ def test_an_edge_s_consumer_overwriting_another_input_of_its_producer_waits(
     The edge carries ``h`` on chip, which orders the add's reads of ``h``
     after the GEMM's writes, not its writes of ``X`` after the GEMM's reads.
     The pair waits a phase, which a staged edge between them contradicts:
-    fit refuses it as the composer does.
+    fit refuses it as the composer does, and an image given the fusion
+    without the wait refuses it too.
     """
     n = 64
     silu = SiLU(size=n * n, tile_size=256, num_aie_columns=1)
@@ -226,3 +229,7 @@ def test_an_edge_s_consumer_overwriting_another_input_of_its_producer_waits(
     assert fusion.waits == ((1, 2),)
     with pytest.raises(ValueError, match="runs in no phases"):
         phases(fusion, {1: gemm, 2: add})
+    # Built without the wait, the image refuses it all the same.
+    unwaited = Fusion(FusionKind.STAGED, (1, 2), (Edge(1, "C", 2, "a"),))
+    with pytest.raises(ValueError, match="share a root"):
+        Image(recording, FullELF(), fusions=(unwaited,))._prepare()
