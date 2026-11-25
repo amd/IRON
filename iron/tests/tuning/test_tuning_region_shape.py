@@ -1650,7 +1650,7 @@ def test_an_unworded_own_sequence_operand_s_lanes_are_not_built_yet(device):
     (a,) = [b for b in step.op.resolved(device).buffers if b.name == "A"]
     with set_current_device(device):
         with pytest.raises(Undescribed, match="describe it with lane_transfers"):
-            a.transfers()
+            a.transfers(device)
 
 
 def test_an_undescribed_operand_is_not_admitted(device):

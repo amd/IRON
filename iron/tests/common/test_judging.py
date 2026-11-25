@@ -17,6 +17,7 @@ from aie.utils.verify import Tolerance, compare
 from ml_dtypes import bfloat16
 
 from iron.common import Elementwise, Unresolvable
+from iron.common.declare.operand import DescriptorRefused
 from iron.common.testing import vectors
 from iron.tests.support.declared import declared, unresolvable
 from iron.tests.support.judging import interval
@@ -119,6 +120,8 @@ def test_every_tolerance_says_where_its_numbers_come_from(device):
         for name, cls, case in declared(dev):
             try:
                 op = cls(**case.kwargs).resolved(dev)
+            except DescriptorRefused:
+                raise
             except Unresolvable:
                 continue
             tolerance = op.tolerance()

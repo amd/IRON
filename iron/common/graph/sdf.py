@@ -585,12 +585,13 @@ class Derivation:
     it), carried through the links to the fifos the cores touch. A region edge joins the producer's output lanes to the
     consumer's input lanes as searched channels; a step's own fifos keep the
     depth its build chose; a lane fed from or drained to outside the region
-    is unbounded, unless the device's DDR rates are given: then a host
-    stream fills or drains it, an actor that takes time. A buffer the
-    region's inflows read once is one host stream a lane, an actor whatever
-    the rates, broadcast to its first reader's lanes and each other's (as
-    they are, or restaged where they differ), so a lagging reader holds the
-    rest back.
+    is unbounded, unless the device's DDR rates are given or the composer
+    groups the region into several phases: then a host stream fills or
+    drains it, an actor (taking time at the rates), whose phase ends only
+    once it does. A buffer the region's inflows read once is one host stream
+    a lane, an actor whatever the rates, broadcast to its first reader's
+    lanes and each other's (as they are, or restaged where they differ), so
+    a lagging reader holds the rest back.
 
     A buffer the recording carries from one call to the next (its feedback,
     or a state the graph holds) arrives whole, so its edge starts the call
@@ -616,7 +617,9 @@ class Derivation:
         values: The call's per-call values, by name (``Timed.values``).
         rates: The device's measured DDR rates (``Analysis.rates``); where
             given and not empty, each host transfer is an actor that takes
-            time.
+            time. Where the composer groups the region into several phases,
+            each is an actor rates or none: a phase ends only once its
+            transfers do.
         match: The match analysed (``Recording.occurrences``); None for
             its first.
 
@@ -784,14 +787,18 @@ class Derivation:
         # call; one the call does not fix is left out, its loops solved from
         # the objects they move.
         words: dict[str, int] = {}
-        for op, (bound, extents) in zip(self.ops, bindings, strict=True):
-            for v in op.values:
-                if v.name in bound:
-                    name = bound[v.name].value.name
-                    if name in self.values or recording.value_range(name) is not None:
-                        words[v.symbol] = self._evaluate(recording, bound[v.name])
-                elif v.derive is not None:
-                    words[v.symbol] = op.derived_at(v.name, **extents)
+        with set_current_device(device):
+            for op, (bound, extents) in zip(self.ops, bindings, strict=True):
+                for v in op.values:
+                    if v.name in bound:
+                        name = bound[v.name].value.name
+                        if (
+                            name in self.values
+                            or recording.value_range(name) is not None
+                        ):
+                            words[v.symbol] = self._evaluate(recording, bound[v.name])
+                    elif v.derive is not None:
+                        words[v.symbol] = op.derived_at(v.name, **extents)
         # A loop's trips the program reads off this call's words, by id of its scope.
         self.read: dict[int, int | tuple[int, ...]] = {}
         # Per core, by id of its scope, for each of its accesses in program
@@ -919,7 +926,7 @@ class Derivation:
                     continue
                 lanes[b.name] = [h.object_fifo for h in b.lane_handles]
                 obj_elements[b.name] = math.prod(b.obj_shape)
-                for lane, _, length, unit in b.transfers() if per_call else ():
+                for lane, _, length, unit in b.transfers(device) if per_call else ():
                     if length is None:
                         continue
                     tiles = (
@@ -959,7 +966,7 @@ class Derivation:
         for i, (array, _) in enumerate(self.recorded):
             for b in array.op.buffers:
                 if (i, b.name) in self.per_core and b.join is not None:
-                    each = b.moved_per_lane()
+                    each = b.moved_per_lane(self.device)
                     for lane, fifos in enumerate(b.core_fifos):
                         for f in fifos:
                             self.objects.setdefault(
@@ -1837,7 +1844,7 @@ class Derivation:
             NotImplementedError: A lane's per-call length shortens a transfer
                 other than its last.
         """
-        transfers = operand.transfers()
+        transfers = operand.transfers(self.device)
         index = np.arange(operand.elements)
         streams = []
         for lane, handle in enumerate(operand.lane_handles):
@@ -2544,8 +2551,9 @@ class Derivation:
                         reads[(inp, reader)] = e
                         edge_channels.setdefault(inflow, []).append(e)
         # Where the composer does not group the phases, a host stream's phase
-        # is not known: its lanes stay unbounded, and the period waits.
-        if self.rates is not None and grouped is not None:
+        # is not known: its lanes stay unbounded, and the period waits. Rates
+        # or none, a phase ends only once its host streams do.
+        if grouped is not None and (self.rates is not None or any(grouped)):
             # The region's own host transfers: a fill into a fifo no edge
             # feeds, a drain from one no edge reads.
             for _, recorded in self.recorded:

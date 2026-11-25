@@ -19,7 +19,9 @@ from iron.common.declare.composition import (
     Schedule,
 )
 from iron.common.declare.profile import Profile
-from iron.common.image.step import EdgeKind
+from iron.common.graph.packing import merges
+from iron.common.image.compose import Packing
+from iron.common.image.step import EdgeKind, FusionKind
 from iron.tests.support import hang, toys_schedule
 from iron.tests.support.tools import DEVICES
 from iron.tests.support.toys_edges import kv_write_then_read, member
@@ -264,6 +266,23 @@ def test_several_calls_a_command_are_priced_a_call_at_a_time(device):
     assert measured.ratio < 2, measured
 
 
+@pytest.mark.parametrize(
+    "device", [pytest.param("npu1", id="device_npu1")], indirect=True
+)
+def test_calls_a_command_on_an_xclbin_per_step_are_one_merged_dispatch(device):
+    """On npu1's xclbin per step, the projection toy's four calls a command fit, and its image runs the four as one merged run: one dispatch a command."""
+    recording = toys_schedule.projection_step_recording(
+        "across_calls_xclbin", toys_schedule.projection_step()
+    )
+    profile = Profile()
+    profile.add_schedule(Schedule(version=recording.version, calls_per_command=4))
+    assert fit(profile, [Timed(recording)], device).ok
+    with aie_utils.set_current_device(device):
+        four = recording.scheduled(profile)
+        merged = merges(four, (), Packing(), device)
+    assert [(f.kind, f.steps) for f in merged] == [(FusionKind.MERGE, (0, 1, 2, 3))]
+
+
 @pytest.mark.extensive
 @pytest.mark.supported_devices("npu1", "npu2")
 def test_tuner_keeps_the_call_schedule_that_pays(device):
@@ -310,8 +329,15 @@ def test_a_merge_breaking_a_dependence_is_refused(device):
     assert "depend" in (result.why or "") or "merge" in (result.why or "")
 
 
+@pytest.mark.parametrize(
+    "device", [pytest.param("npu1", id="device_npu1")], indirect=True
+)
 def test_state_resident_across_a_teardown_is_refused(device):
-    """State kept resident into a command that tears its configuration down is refused before any build."""
+    """State kept resident into a command that tears its configuration down is refused before any build, where the device's reset clears data memory (npu1).
+
+    npu2's keeps it (``reset_keeps_data_memory``): there residency across
+    a teardown builds.
+    """
     recording = _kv_recording()
     profile = Profile()
     profile.add_schedule(Schedule(version=recording.version, calls_per_command=2))

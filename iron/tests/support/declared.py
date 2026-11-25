@@ -7,6 +7,7 @@ import aie.utils as aie_utils
 
 import iron.operators as catalog
 from iron.common import Unresolvable
+from iron.common.declare.operand import DescriptorRefused
 
 
 def declared(dev):
@@ -41,6 +42,8 @@ def unresolvable(cls, case, dev) -> str | None:
     with aie_utils.set_current_device(dev):
         try:
             cls(**case.kwargs).resolved(dev)
+        except DescriptorRefused:
+            raise
         except Unresolvable as e:
             return str(e)
     return None

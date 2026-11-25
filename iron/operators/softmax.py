@@ -11,6 +11,7 @@ from aie.helpers.taplib import TensorAccessPattern
 from aie.helpers.util import np_dtype_to_mlir_type
 from aie.iron import Buffer, In, Out, Worker, ceildiv
 from aie.iron.controlflow import range_
+from aie.iron.device import Device
 from aie.iron.kernels import activation, zero
 from aie.utils.compile.jit.params import divisors, param, per_call, tunable, widths
 from aie.utils.compile.utils import resolve_target_arch
@@ -498,7 +499,7 @@ class Softmax(Operator):
             )
         rt.finish(tg)
 
-    def lane_transfers(self, operand: Operand) -> LaneTransfers | None:
+    def lane_transfers(self, operand: Operand, dev: Device) -> LaneTransfers | None:
         """``x``'s rows are read thrice (streamed) or once, over blocks a bound may shorten; ``addend`` and ``y`` read or write that span once."""
         if operand not in (self.x, self.y) and not (
             self.has_addend and operand is self.addend

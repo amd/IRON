@@ -80,5 +80,5 @@ def test_a_padded_pattern_does_not_fit_a_shim_descriptor():
         output_buffer_size=E,
     )
     tap = TensorAccessPattern.full((E,))
-    assert op.x.fits(tap)
-    assert not op.x.fits(tap.pad([(0, 8)]))
+    assert op.x.fits(tap, op.dev)
+    assert not op.x.fits(tap.pad([(0, 8)]), op.dev)

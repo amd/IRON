@@ -609,6 +609,10 @@ class GEMV(Finishing):
         ]
         return Built(workers, rtps)
 
+    def resident_settings(self, operand: str) -> dict[str, Any]:
+        """``feed_b`` for ``A``: B's own stream, not its head tile on A's lanes."""
+        return {"feed_b": True} if operand == "A" else {}
+
     def sequence(self, rt):
         """Sequence per batch and lane: B's head tile (``feed_b``: one fill to B's own stream instead), then A's rows.
 
@@ -633,19 +637,21 @@ class GEMV(Finishing):
                 length_unit=unit,
                 managed=False,
             )
-            for k, tap, word, unit in self.C.transfers()
+            for k, tap, word, unit in self.C.transfers(self.dev)
         ]
         binary_finish = any(f.binary for f in self.finish)
         riding = binary_finish and self.rides
         if binary_finish and not self.rides:
             # finish0's shape matches C's, so the same per-lane walk fills it.
-            for k, tap, word, unit in self.finish0.transfers():
+            for k, tap, word, unit in self.finish0.transfers(self.dev):
                 self.finish0.fill(
                     tap, lane=k, length_parameter=word, length_unit=unit, managed=False
                 )
-        ride_taps = {k: tap for k, tap, _, _ in self.C.transfers()} if riding else {}
+        ride_taps = (
+            {k: tap for k, tap, _, _ in self.C.transfers(self.dev)} if riding else {}
+        )
         reads = (tsi * K) // self.tile_size_output if riding else 0
-        rows = self.A.transfers()
+        rows = self.A.transfers(self.dev)
         if (self.num_matrices or 1) > 1 and self.A.bounded is None:
             parts = TensorAccessPattern.full((M, width)).partition(len(rows), 0)
             rows = [

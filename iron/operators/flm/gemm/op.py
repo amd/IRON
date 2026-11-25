@@ -33,7 +33,7 @@ from aie.iron import (
     ceildiv,
 )
 from aie.iron.controlflow import range_
-from aie.iron.device import Tile
+from aie.iron.device import Device, Tile
 from aie.iron.kernels import fused_mm
 from aie.utils import bfp, set_current_device
 from aie.utils.compile.jit.context import compile_context
@@ -1384,7 +1384,7 @@ class ProjectionGEMM(Operator):
             return False
         return all(p <= queue * passes_cap for p in passes)
 
-    def lane_transfers(self, operand: Operand) -> LaneTransfers | None:
+    def lane_transfers(self, operand: Operand, dev: Device) -> LaneTransfers | None:
         """Return A and C's order, one slab, ``m_chunk=1`` and unbounded.
 
         Past that a second slab, or a row bound's dynamic start (the second half of the

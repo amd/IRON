@@ -422,7 +422,7 @@ class GEMM(Operator):
             )
             for col in range(self.num_aie_columns)
         ]
-        return walks if all(self.C.fits(w) for w in walks) else None
+        return walks if all(self.C.fits(w, self.dev) for w in walks) else None
 
     def matmul(self):
         """Return the m x k x n kernel each core runs."""
@@ -657,7 +657,7 @@ class GEMM(Operator):
             ]
 
         # A B fill the compiler splits is not overlapped: 12 of 16 BDs assumes one.
-        b_unrolled = not all(self.B.fits(tap) for tap in B_tiles)
+        b_unrolled = not all(self.B.fits(tap, self.dev) for tap in B_tiles)
 
         # A bounded call's padding tiles make no C, so no drain in a block
         # proves its fills done before their descriptors are reused: each is
@@ -713,7 +713,11 @@ class GEMM(Operator):
                     C_tiles = (
                         [] if trimmed else [c_tile(col, row_base, current_tb_n_rows)]
                     )
-                    if C_tiles and not c_col_maj and not self.C.fits(C_tiles[0]):
+                    if (
+                        C_tiles
+                        and not c_col_maj
+                        and not self.C.fits(C_tiles[0], self.dev)
+                    ):
                         C_tiles = [
                             c_tile(col, row_base + r, 1)
                             for r in range(current_tb_n_rows)
@@ -735,7 +739,7 @@ class GEMM(Operator):
         if trimmed is not None:
             rt.finish(drains)
 
-    def lane_transfers(self, operand: Operand) -> LaneTransfers | None:
+    def lane_transfers(self, operand: Operand, dev: Device) -> LaneTransfers | None:
         """Return each lane's whole-buffer walk, the one ``sequence`` emits.
 
         A's and B's host order never shortens under a bound: ``sequence`` moves

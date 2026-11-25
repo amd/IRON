@@ -314,9 +314,11 @@ class Sample(Operator):
             streams = sample.select_streams(run, chunk)
             start = c * self.slice_size
             piece = TensorAccessPattern.full((self.vocab,))[start : start + run]
-            halves = self.logits.split(run)
+            halves = self.logits.split(run, self.dev)
             tap = halves and piece.split(0, halves[1]).repeat(streams)
-            taps = [tap] if tap and self.logits.fits(tap) else [piece] * streams
+            taps = (
+                [tap] if tap and self.logits.fits(tap, self.dev) else [piece] * streams
+            )
             for tap in taps:
                 self.logits.fill(tap, lane=c, group=tg)
         self.tokens.drain(self.tokens[:1], group=tg, wait=True, offset_parameter=at)
