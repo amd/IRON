@@ -432,12 +432,15 @@ class Fit:
             or the placer.
         why: The refusal, naming what does not fit.
         breakdown: The placer's penalty components, where it refused.
+        apart: Each region's match no order gathers, its steps run apart
+            (``Recording.gatherable``), by step in the scheduled recording.
     """
 
     ok: bool
     stage: Literal["counts", "analysis", "placer"] | None = None
     why: str | None = None
     breakdown: dict[str, int] = field(default_factory=dict)
+    apart: tuple[tuple[int, ...], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -613,7 +616,7 @@ def candidates(
             if isinstance(root, Member):
                 continue
             try:
-                made, _, found = _built_matches(built, entry, gathered)
+                made, _, found, _ = _built_matches(built, entry, gathered)
             except (NotImplementedError, Unschedulable):
                 continue
             # A carry across calls is built as another region, which its
@@ -2472,14 +2475,16 @@ def fit(
             for s in set(ws):
                 if 0 <= s < len(after):
                     after[s].update(r for r in readers.get(root, []) if r > s)
-        # The steps the composer builds regions over, entry by entry.
+        # The steps the composer builds regions over, entry by entry, and the
+        # matches it runs apart.
         gathered: set[int] = set()
+        apart_from: list[tuple[int, ...]] = []
         for index, entry in enumerate(profile.entries()):
             turns: tuple[tuple[int, int], ...] = ()
             # Fitted at the matches the composer builds it at, a carry across
             # a command's calls as the one region over them.
             try:
-                region, found, free = _built_matches(recording, entry, gathered)
+                region, found, free, apart = _built_matches(recording, entry, gathered)
             except NotImplementedError as e:
                 matched.add(index)
                 waiting.append(str(e))
@@ -2503,7 +2508,16 @@ def fit(
                     matched.add(index)
                 continue
             matched.add(index)
-            # One each of whose matches another's region took gives way.
+            apart_from += apart
+            # One each of whose matches another's region took gives way; one
+            # whose others no order gathers is built nowhere.
+            if not free and apart:
+                return Fit(
+                    False,
+                    "analysis",
+                    f"no match of it is gatherable: its steps at {list(apart[0])} "
+                    f"run apart, a step outside them on a path between two",
+                )
             if not free:
                 continue
             found = free
@@ -3470,7 +3484,7 @@ def fit(
         raise ValueError(f"{unscheduled[0]} schedules none of the calls' versions")
     if waiting:
         raise NotImplementedError(waiting[0])
-    return Fit(True)
+    return Fit(True, apart=tuple(apart_from))
 
 
 def _reached(steps: Sequence[int], after: Sequence[set[int]]) -> set[int]:
@@ -3537,15 +3551,17 @@ def _built_matches(recording: Recording, entry: Entry, gathered: set[int]) -> tu
     Configuration | Region | Member,
     tuple[tuple[int, ...], ...],
     tuple[tuple[int, ...], ...],
+    tuple[tuple[int, ...], ...],
 ]:
-    """Return what ``entry`` is built as in ``recording`` (as its schedule runs it, ``Recording.scheduled``), its matches, and those the composer builds it at.
+    """Return what ``entry`` is built as in ``recording``, its matches, those the composer builds it at, and those no order gathers.
 
-    A carry across a command's calls is built as the one region over its
+    ``recording`` as its schedule runs it (``Recording.scheduled``). A carry across a command's calls is built as the one region over its
     calls (``Recording.spanned``). Otherwise a region, or a configuration
-    holding regions, is built at each match no entry before it took a step
-    of (``gathered``, which this adds to) and, a region's, an order gathers:
-    the composer runs the others apart. ``fit`` and ``candidates`` read the
-    same matches through this.
+    holding regions (the composer builds it as the region of its parts in
+    turn), is built at each match no entry before it took a step of
+    (``gathered``, which this adds to) and an order gathers: the composer
+    runs the others apart. ``fit`` and ``candidates`` read the same
+    matches through this.
 
     Raises:
         NotImplementedError: ``spanned`` does not build the carry yet.
@@ -3561,19 +3577,21 @@ def _built_matches(recording: Recording, entry: Entry, gathered: set[int]) -> tu
         not isinstance(root, Configuration)
         or all(isinstance(p, Member) for p in root.parts)
     ):
-        return root, every, every
-    free = []
+        return root, every, every, ()
+    free, apart = [], []
     for match in every:
-        if gathered & set(match) or (
-            isinstance(root, Region)
-            and spanned is None
+        if gathered & set(match):
+            continue
+        if (
+            spanned is None
             and len(match) > 1
             and not recording.gatherable(sorted(match))
         ):
+            apart.append(match)
             continue
         free.append(match)
         gathered.update(match if len(match) > 1 else ())
-    return root, every, tuple(free)
+    return root, every, tuple(free), tuple(apart)
 
 
 def _analysed_alike(

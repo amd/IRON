@@ -15,6 +15,7 @@ from ml_dtypes import bfloat16
 import iron
 from iron.common.declare import Unresolvable
 from iron.common.declare.composition import (
+    Configuration,
     Edge,
     Entry,
     Hold,
@@ -1444,8 +1445,46 @@ def test_a_match_no_order_gathers_runs_apart(device):
     profile.add_entry(entry)
     verdict = fit(profile, [Timed(recording)], device)
     assert verdict.ok, verdict.why
+    assert verdict.apart == ((0, 2),)
     _, fused = composed(recording.ordered(profile), profile)
     assert [f.steps for f in fused] == [(3, 4)]
+
+
+def _apart_then_together(together: bool = True) -> tuple[Recording, Region]:
+    """Return a ReLU -> Add matching around a Tanh on a path between them, then (``together``) side by side, and its region."""
+    relu0, relu1 = (ReLU(size=M, tile_size=32) for _ in range(2))
+    add0, add1 = (ElementwiseAdd(size=M, tile_size=32) for _ in range(2))
+    tanh = Tanh(size=M, tile_size=32)
+    rows = [(relu0, "x0", "r0"), (tanh, "r0", "t0"), (add0, "r0", "t0", "o0")]
+    if together:
+        rows += [(relu1, "x1", "r1"), (add1, "r1", "z1", "o1")]
+    recording = Recording.of_steps(
+        f"apart_then_together_{together}",
+        sequences.steps(*rows),
+        ["x0", "x1", "z1"] if together else ["x0"],
+        ["o0", "o1"] if together else ["o0"],
+    )
+    return recording, Region((member(relu0), member(add0)), (Edge(0, "y", 1, "a"),))
+
+
+def test_a_configuration_s_match_no_order_gathers_runs_apart(device):
+    """A configuration holding the ReLU -> Add region, matched around a Tanh first: fitted at the second, as the composer builds it, the first run apart."""
+    recording, region = _apart_then_together()
+    profile = Profile()
+    profile.add_entry(Entry(Configuration((region,))))
+    verdict = fit(profile, [Timed(recording)], device)
+    assert verdict.ok, verdict.why
+    assert verdict.apart == ((0, 2),)
+
+
+def test_an_entry_no_match_of_which_is_gatherable_is_refused(device):
+    """The ReLU -> Add region over its first pair alone, around the Tanh: built nowhere, refused by name."""
+    recording, region = _apart_then_together(together=False)
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    verdict = fit(profile, [Timed(recording)], device)
+    assert not verdict.ok and verdict.stage == "analysis"
+    assert "no match of it is gatherable" in (verdict.why or "")
 
 
 def _two_windows_of(names: list[str], held: list[str]) -> Recording:
