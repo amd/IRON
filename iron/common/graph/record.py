@@ -756,8 +756,9 @@ class Recording:
     # The graph that recorded it, which records it again at other shapes
     # (``recorded_at``); None for one built of steps. Never part of a key.
     graph: Graph | None = dataclasses.field(default=None, compare=False, repr=False)
-    # ``dependences``' last answer, by the steps it was asked of.
-    _dependences: tuple[tuple[int, ...], frozenset[tuple[int, int]]] | None = (
+    # ``dependences``' last answer, by the steps it was asked of. A step
+    # ``_read_plain`` rewrites in place keeps it: only its weights' reads move.
+    _dependences: tuple[tuple[Step, ...], frozenset[tuple[int, int]]] | None = (
         dataclasses.field(default=None, init=False, compare=False, repr=False)
     )
 
@@ -2547,13 +2548,16 @@ class Recording:
         Worked out once for the steps it holds: every pair's conflicts, which
         each ``gatherable`` asks of.
         """
-        key = tuple(id(step) for step in self.steps)
-        if self._dependences is None or self._dependences[0] != key:
+        if (
+            self._dependences is None
+            or len(self._dependences[0]) != len(self.steps)
+            or any(a is not b for a, b in zip(self._dependences[0], self.steps))
+        ):
             uses = [step.roots() for step in self.steps]
             writes = [set(w) for _, w in uses]
             touched = [set(r) | set(w) for r, w in uses]
             self._dependences = (
-                key,
+                tuple(self.steps),
                 frozenset(
                     (i, j)
                     for i in range(len(self.steps))
