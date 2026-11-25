@@ -466,22 +466,7 @@ _LOCKS = {
 @pytest.mark.parametrize(
     "device", [pytest.param("npu2", id="device_npu2")], indirect=True
 )
-@pytest.mark.parametrize(
-    "toy",
-    [
-        pytest.param(
-            "broadcast_skip",
-            marks=pytest.mark.xfail(
-                strict=True,
-                raises=ir.MLIRError,
-                reason="its distribute's pool is read in place by other readers too, "
-                "which the allocate takes only with mlir-aie 3ea509ee "
-                "(fifo-depth's batch-4 in-place distribute)",
-            ),
-        ),
-        "split_chain",
-    ],
-)
+@pytest.mark.parametrize("toy", sorted(_LOCKS))
 def test_fit_s_lock_count_agrees_with_the_allocation(toy, device):
     """Fit refuses a restage held in L1 by its locks exactly where its composed module's locks do not fit once placed.
 
@@ -507,17 +492,9 @@ def test_fit_s_lock_count_agrees_with_the_allocation(toy, device):
     designs = [OperatorDesign(recording.steps[s].op.resolved()) for s in fusion.steps]
     _, chosen, _ = placer_and_transport(fusion, designs)
     configured, _ = fused_configuration("locks", chosen, designs)
-    try:
-        text = str(
-            Program.compose(
-                [configured], entry=configured.runtimes[0]
-            ).resolve_program()
-        )
-    except ir.MLIRError as e:
-        # Batch-3's allocate verifier, which batch-4's in-place distribute
-        # passes; any other error fails the test.
-        assert "can only be used in 1-to-1 object FIFOs" in str(e), e
-        raise
+    text = str(
+        Program.compose([configured], entry=configured.runtimes[0]).resolve_program()
+    )
     allocated = places(ir.Module.parse(text, ir.Context()), ANNEALED)
     if refused is None:
         assert not locks, locks

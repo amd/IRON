@@ -531,17 +531,6 @@ def test_a_restage_held_in_l1_counts_no_channel_for_edges_on_chip(device):
     assert result.ok, result.why
 
 
-# The read-elsewhere split's dialect is batch-4's: an allocate on a fifo its
-# distribute fills in place beside its other readers (fifo-depth's
-# inplace-distribute-b4, d83f2a65 and before), and a core reading its own end
-# beside its distribute (packets' core-sharing-b4, 9b2c39c4).
-_READ_ELSEWHERE = (
-    "needs mlir-aie batch-4's in-place distribute (d83f2a65) and core end beside "
-    "it (9b2c39c4)"
-)
-
-
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=_READ_ELSEWHERE)
 def test_a_split_held_in_l1_of_an_output_read_elsewhere_too_is_its_lanes_pool(
     device,
 ):
@@ -556,9 +545,6 @@ def test_a_split_held_in_l1_of_an_output_read_elsewhere_too_is_its_lanes_pool(
     _, (fusion,) = composed(recording, profile)
     designs = [OperatorDesign(recording.steps[s].op.resolved()) for s in fusion.steps]
     _, chosen, refused = placer_and_transport(fusion, designs)
-    # Batch-3's allocate verifier; any other refusal fails the test.
-    if refused is not None and "can only be used in 1-to-1 object FIFOs" not in refused:
-        pytest.fail(f"refused for another reason: {refused}")
     assert refused is None, refused
     _, arrays = fused_configuration("l1", chosen, designs)
     (source,) = [b for b in arrays[0].op.buffers if b.name == "y"]
@@ -601,7 +587,6 @@ def _read_elsewhere_all_held() -> tuple[Recording, Region]:
     )
 
 
-@pytest.mark.xfail(strict=True, raises=NotImplementedError, reason=_READ_ELSEWHERE)
 def test_a_split_read_elsewhere_on_one_worker_with_its_reader_builds(device):
     """Every edge of the read-elsewhere split held in L1 puts the reading SiLU on the split's core.
 
@@ -610,12 +595,7 @@ def test_a_split_read_elsewhere_on_one_worker_with_its_reader_builds(device):
     recording, region = _read_elsewhere_all_held()
     profile = Profile()
     profile.add_entry(Entry(region))
-    try:
-        verdict = fit(profile, [Timed(recording)], device)
-    except NotImplementedError as e:
-        # Batch-3's duplicate-end verifier; any other wait fails the test.
-        assert "its core reads only the first of those ends" in str(e), e
-        raise
+    verdict = fit(profile, [Timed(recording)], device)
     assert verdict.ok, verdict.why
     _, (fusion,) = composed(recording, profile)
     designs = [OperatorDesign(recording.steps[s].op.resolved()) for s in fusion.steps]
