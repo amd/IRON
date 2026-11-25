@@ -466,7 +466,21 @@ _LOCKS = {
 @pytest.mark.parametrize(
     "device", [pytest.param("npu2", id="device_npu2")], indirect=True
 )
-@pytest.mark.parametrize("toy", sorted(_LOCKS))
+@pytest.mark.parametrize(
+    "toy",
+    [
+        pytest.param(
+            "broadcast_skip",
+            marks=pytest.mark.xfail(
+                strict=True,
+                reason="its distribute's pool is read in place by other readers too, "
+                "which the allocate takes only with mlir-aie 3ea509ee "
+                "(fifo-depth's batch-4 in-place distribute)",
+            ),
+        ),
+        "split_chain",
+    ],
+)
 def test_fit_s_lock_count_agrees_with_the_allocation(toy, device):
     """Fit refuses a restage held in L1 by its locks exactly where its composed module's locks do not fit once placed.
 
