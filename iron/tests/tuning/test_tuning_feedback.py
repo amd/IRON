@@ -156,7 +156,12 @@ def test_a_carry_no_caller_starts_is_bit_identical_from_each_end_of_its_range(
 
 
 def test_a_carry_with_no_recorded_range_is_refused_by_name(device):
-    """A call checked apart that carries a value no caller starts and no recorded range bounds is not checked: nothing says where a first call starts it."""
+    """A call checked apart that carries a value no caller starts and no recorded range bounds is not checked: nothing says where a first call starts it.
+
+    On a device with no full ELF, its phased window, whose copies read
+    per-call offsets, waits first: an xclbin's entries take no dispatch-time
+    scalar yet.
+    """
     recording, region = cross_call_trail()
     unbounded = dataclasses.replace(
         recording,
@@ -166,7 +171,14 @@ def test_a_carry_with_no_recorded_range_is_refused_by_name(device):
     )
     profile = Profile()
     profile.add_entry(Entry(region))
-    with pytest.raises(NotImplementedError, match="no recorded range"):
+    with pytest.raises(
+        NotImplementedError,
+        match=(
+            "no recorded range"
+            if device.can_dispatch_full_elf
+            else "per-call values is not built yet"
+        ),
+    ):
         check(profile, Profile(), [Timed(unbounded)], device, Refinement.EXACT)
 
 

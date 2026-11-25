@@ -632,8 +632,8 @@ class PerStepCallable(ImageCallable):
 
     @property
     def dispatches(self) -> int:
-        """Return the commands a call issues from the host: one a step, a fusion's steps one."""
-        return len(self._steps)
+        """Return the commands a call issues from the host: one a step, a fusion's steps one a phase."""
+        return sum(1 + len(link.phases) for link in self._links)
 
     def __init__(self, seq, check: bool = False, arena: ScratchArena | None = None):
         super().__init__(seq, arena)
@@ -783,6 +783,9 @@ class PerStepCallable(ImageCallable):
                     for name in kernel.dispatch_params
                 },
             )
+            # A phased fusion's later phases, each once the one before is done.
+            for phase in self._links[index].phases:
+                phase(*args)
             if checked:
                 written = {
                     spec.name: buf.numpy()[: spec.elements]

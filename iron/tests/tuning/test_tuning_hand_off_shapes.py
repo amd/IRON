@@ -13,27 +13,41 @@ composition contract before any compile, build or device use; a test is ``@unbui
 from __future__ import annotations
 
 import dataclasses
+import re
 
+import numpy as np
 import pytest
+from aie import ir
 from aie.dialects.aie import WireBundle, get_target_model
 from aie.iron import Program
+from aie.passmanager import PassManager
 
 from iron.common.declare import Profile
 from iron.common.declare.composition import Entry, Hold, Refinement, Region
-from iron.common.design import OperatorDesign
+from iron.common.declare.operand import Staging
+from iron.common.design import BuiltArray, OperatorDesign
 from iron.common.graph.fusion import composed
 from iron.common.graph.record import Recording
 from iron.common.graph.sdf import analyze
-from iron.common.image.compose import fits, fused_configuration, placer_and_transport
+from iron.common.image.compose import (
+    Composition,
+    fits,
+    fused_configuration,
+    placer_and_transport,
+)
+from iron.common.image.link import FullELF
+from iron.common.image.sequence import Image
 from iron.common.image.step import Edge, EdgeKind, Fusion, FusionKind, HandOff
 from iron.tests.support import toys_dataflow
 from iron.tests.support.tools import DEVICES
 from iron.tests.support.toys_edges import (
     broadcast_weight_to_columns,
     fan_out_norm_qkv,
+    gemm_tiles_into_norm_rows,
     halves_in_one_object,
     held_in_l1,
     join_in_pairs,
+    join_of_sums_into_one,
     join_of_two_streams,
     join_rows_after_rows,
     join_rows_into_one,
@@ -44,6 +58,7 @@ from iron.tests.support.toys_edges import (
     ratio_three_into_two_from_a_multiply,
     ratio_two_into_three,
     ratio_two_into_three_rows,
+    rows_into_rope,
     slices_qkv,
     split_in_two,
     split_into_rows,
@@ -602,6 +617,254 @@ def test_a_restage_held_in_l1_of_an_output_kept_too_waits(device):
     profile.add_entry(Entry(region))
     with pytest.raises(NotImplementedError, match="read elsewhere too"):
         fit(profile, [Timed(recording)], device)
+
+
+def test_gemm_cores_restaged_on_their_reader_s_core_wait_on_draining_its_pool_in_pieces(
+    device,
+):
+    """GEMM's tiles held in L1 as RMSNorm's rows: GEMM's cores restaged on RMSNorm's core, whose rows are read off the round's pool in pieces.
+
+    RMSNorm is no splice, so GEMM's cores are restaged on its core, each
+    de-blocking its tiles as their join would (a chain of four descriptors
+    a tile); RMSNorm's rows wait on draining the pool in pieces in place.
+    """
+    with pytest.raises(NotImplementedError, match="draining it in pieces"):
+        _composed_in_l1(*held_in_l1(*layout_transpose()))
+
+
+def test_gemm_cores_held_on_their_reader_s_core_are_the_restage_s_lanes(device):
+    """The analysis takes GEMM's two cores, not its one joined lane, as what RMSNorm's lane restaged in L1 reads: two lanes joined into one."""
+    recording, region = held_in_l1(*layout_transpose())
+    (edge,) = region.edges
+    assert analyze(region, recording, device).hand_off[edge] is HandOff.JOIN
+
+
+def test_fit_waits_on_gemm_cores_restaged_on_a_pool_drained_in_pieces(device):
+    """Fit waits, by name, on what the composer does not build: RMSNorm's rows drained in pieces off the pool GEMM's cores fill."""
+    recording, region = held_in_l1(*layout_transpose())
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    with pytest.raises(NotImplementedError, match="draining it in pieces"):
+        fit(profile, [Timed(recording)], device)
+
+
+def test_gemm_cores_handing_off_equal_to_a_reader_s_lanes_held_in_l1_are_counted(
+    device,
+):
+    """GEMM's two cores' tiles, each one of RMSNorm's two rows, held in L1: equal core for core, yet restaged, and fit counts it.
+
+    Each core sends its tile de-blocked, by a chain of descriptors, to its
+    reader's pool. On npu2 each GEMM core's A and B take its input channels,
+    so each core's read waits on sharing one; npu1's de-block chains into
+    more descriptors than a core has.
+    """
+    recording, region = held_in_l1(*gemm_tiles_into_norm_rows())
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    try:
+        result = fit(profile, [Timed(recording)], device)
+    except NotImplementedError as e:
+        assert "over packets or by turns" in str(e) and "core 1" in str(e), e
+    else:
+        assert not result.ok and result.stage == "counts", result
+        assert "restaged in L1" in result.why and "buffer descriptors" in result.why
+
+
+@pytest.mark.parametrize(
+    "device", [pytest.param("npu1", id="device_npu1")], indirect=True
+)
+def test_a_joined_core_s_own_fifo_is_counted_as_deep_as_its_join_keeps_it(device):
+    """GEMM's cores into two norm rows held in L1 one deep: each core's own fifo is two deep all the same, as GEMM's join keeps it.
+
+    So on npu1 its chained de-block takes 2 x 8 descriptors, and core 0's 23
+    are past its 16.
+    """
+    recording, region = held_in_l1(*gemm_tiles_into_norm_rows(), depth=1)
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    result = fit(profile, [Timed(recording)], device)
+    assert not result.ok and result.stage == "counts", result
+    assert "takes 23 buffer descriptors on core 0" in (result.why or "")
+
+
+def test_a_join_held_in_l1_shares_an_input_channel_with_its_core_s_own_inputs(
+    device,
+):
+    """An add's two lanes joined into one held in L1: the other lane's piece shares an input channel with the add's own two.
+
+    The add's own two inputs, filled from the host a call deep, share one of
+    the joining core's input channels (``compose.call_ends``), and the piece
+    joins over packets with them, so fit counts them within a core tile's
+    two and places it.
+    """
+    recording, region = held_in_l1(*join_of_sums_into_one())
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    result = fit(profile, [Timed(recording)], device)
+    assert result.ok, result.why
+
+
+def _lowered(recording, region) -> str:
+    """Return ``region``'s composed module as aie-opt places it and lowers its objectfifos."""
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    _, fused = composed(recording, profile)
+    image = Image(recording, FullELF(), fusions=fused)
+    image._prepare()
+    with ir.Context(), ir.Location.unknown():
+        module = ir.Module.parse(Composition(image).text())
+        PassManager.parse(
+            "builtin.module(aie-canonicalize-device,aie-place-tiles,aie.device("
+            "aie-assign-lock-ids,aie-objectFifo-stateful-transform))"
+        ).run(module.operation)
+        return str(module)
+
+
+def _core_bytes(recording, region, device) -> dict[tuple[int, int], int]:
+    """Return each core tile's bytes in ``region``'s composed module as aie-opt places and lowers it: its buffers (fifos', words') and its core's stack."""
+    default = get_target_model(device.resolve()).get_default_core_stack_size()
+    held: dict[tuple[int, int], int] = {}
+    with ir.Context(), ir.Location.unknown():
+        module = ir.Module.parse(_lowered(recording, region))
+        # Each configuration's device; the one holding the runtime has no cores.
+        for op in (
+            op
+            for device_op in module.body.operations
+            if device_op.operation.name == "aie.device"
+            for op in device_op.regions[0].blocks[0].operations
+        ):
+            if op.operation.name not in ("aie.buffer", "aie.core"):
+                continue
+            tile = op.operands[0].owner
+            at = (
+                ir.IntegerAttr(tile.attributes["col"]).value,
+                ir.IntegerAttr(tile.attributes["row"]).value,
+            )
+            if op.operation.name == "aie.core":
+                held[at] = held.get(at, 0) + (
+                    ir.IntegerAttr(op.attributes["stack_size"]).value
+                    if "stack_size" in op.attributes
+                    else default
+                )
+                continue
+            memref = ir.MemRefType(op.result.type)
+            held[at] = held.get(at, 0) + int(
+                np.prod(memref.shape) * memref.element_type.width // 8
+            )
+    return held
+
+
+@pytest.mark.parametrize("device", WIDE, indirect=True)
+def _restage_bds(text: str) -> list[int]:
+    """Return each memtile's descriptors moving a restage's own fifos (the ones a composition names ``fifo_*``) in lowered module ``text``, sorted."""
+    memtiles = set(re.findall(r"(%\w+) = aie\.tile\(\d+, 1\)", text))
+    counts: dict[str, int] = {}
+    tile = None
+    for line in text.splitlines():
+        opened = re.search(r"aie\.memtile_dma\((%\w+)\)", line)
+        if opened:
+            tile = opened.group(1) if opened.group(1) in memtiles else None
+        elif tile is not None and re.search(r"aie\.dma_bd\(%fifo_", line):
+            counts[tile] = counts.get(tile, 0) + 1
+        elif line.startswith("    }"):
+            tile = None
+    return sorted(counts.values())
+
+
+def test_a_staged_round_whose_memtile_walk_needs_a_chain_fits_and_builds_it(device):
+    """GEMM's two column lanes into RMSNorm's 128 rows through memtiles: each round is joined on one and read off another by a chain of two descriptors.
+
+    Fit counts each memtile's descriptors as the composed module lays them
+    out, its pools two rounds deep: the join's two lanes in and two slots
+    out, 8; the walk's one in and its chain of two out, 6.
+    """
+    recording, region = layout_transpose(rows=128, columns=2)
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    result = fit(profile, [Timed(recording)], device)
+    assert result.ok, result.why
+    text = _lowered(recording, region)
+    pieces = re.findall(r"aie\.dma_bd\([^)]*sizes = \[64, 2, 2, 32\]", text)
+    assert len(pieces) == 2 * 2
+    assert _restage_bds(text) == [6, 8]
+    gemm, norm = (step.op.resolved(device) for step in recording.steps)
+    (made,) = [b for b in BuiltArray(OperatorDesign(gemm)).op.buffers if b.name == "C"]
+    assert Staging(made, norm.x).descriptors([1]) == max(_restage_bds(text))
+
+
+@pytest.mark.parametrize("device", WIDE, indirect=True)
+@pytest.mark.supported_devices("npu2")
+def test_a_staged_round_read_by_a_memtile_chain_is_bit_identical_to_the_steps_run_apart(
+    device,
+):
+    """GEMM's two column lanes into RMSNorm's 128 rows, each round read off the memtile by a chain of two descriptors, match the steps run apart."""
+    recording, region = layout_transpose(rows=128, columns=2)
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    result = check(profile, Profile(), [Timed(recording)], device, Refinement.EXACT)
+    assert result.ok, result.why
+
+
+@pytest.mark.parametrize("device", WIDE, indirect=True)
+def test_a_line_held_in_l1_as_rank_two_rows_reads_its_pool_by_dma_beside_its_inputs(
+    device,
+):
+    """A SiLU's line held in L1 as RoPE's one row: RoPE's read of the pool by DMA takes an input channel beside the core's own inputs.
+
+    Restaged for their object types alone, RoPE reads the pool as its own
+    rank-2 rows, by DMA on a channel of its own. The SiLU's and RoPE's host
+    inputs, a call deep, share the core's other one (``compose.call_ends``),
+    so fit counts two input channels, a core tile's, and places it.
+    """
+    recording, region = held_in_l1(*rows_into_rope())
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    result = fit(profile, [Timed(recording)], device)
+    assert result.ok, result.why
+
+
+@pytest.mark.parametrize("device", WIDE, indirect=True)
+def test_fit_counts_a_rank_two_reader_s_end_as_the_composed_module_allocates(device):
+    """RoPE reading a held line's pool by DMA into rank-2 rows of its own: fit counts the core's bytes as the composed module lays them out.
+
+    Its fifos, its cores' words and its stack: so 4096 columns held three
+    deep are past a core's memory, by the bytes the module takes, and 2048
+    are not.
+    """
+    for cols, past in ((2048, False), (4096, True)):
+        recording, region = rows_into_rope(cols, streamed=True)
+        region = region.held(1, Hold.L1).deepened(1, 3)
+        allocated = max(_core_bytes(recording, region, device).values())
+        profile = Profile()
+        profile.add_entry(Entry(region))
+        result = fit(profile, [Timed(recording)], device)
+        if not past:
+            assert result.ok, result.why
+            continue
+        assert not result.ok
+        assert result.stage == "counts"
+        assert f"takes {allocated} bytes" in (result.why or "")
+
+
+def test_a_ratio_pool_takes_a_descriptor_for_each_end_in_and_out_a_round(device):
+    """Two lanes restaged into three: joined on one memtile and split on another, each counted against its own.
+
+    The join takes a descriptor a round for each of its two ends in and each
+    slot it sends on, the split one for each slot it takes in and each of
+    its three ends out: 6 a round on the split's memtile, the most.
+    """
+    recording, _ = ratio_two_into_three_rows()
+    source, sink = (step.op.resolved(device) for step in recording.steps)
+    (made,) = [
+        b for b in BuiltArray(OperatorDesign(source)).op.buffers if b.name == "y"
+    ]
+    (taken,) = [b for b in BuiltArray(OperatorDesign(sink)).op.buffers if b.name == "x"]
+    staging = Staging(made, taken)
+    ((ins, _, outs, _),) = staging.groups
+    assert (len(ins), len(outs)) == (2, 3)
+    # One round deep is a pool of the two a round fits.
+    assert staging.descriptors([1]) == 2 * 6
+    assert staging.descriptors([4]) == 4 * 6
 
 
 def test_a_restage_past_a_core_is_refused_though_an_earlier_one_waits(device):
