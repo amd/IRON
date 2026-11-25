@@ -37,7 +37,7 @@ from iron.tests.support.toys_edges import member
 from iron.tests.support.tuning import unbuilt
 from iron.tune.autotune import Timed
 from iron.tune.fusions import Applied, _composed_module
-from iron.tune.search import GAINS, check, fit, measure, search
+from iron.tune.search import GAINS, Fit, check, fit, measure, search
 
 pytestmark = pytest.mark.usefixtures("device")
 
@@ -540,6 +540,22 @@ def test_two_calls_a_command_are_fitted_as_the_call_a_command_compile_builds(dev
     assert result.stage == "analysis"
     assert "as Graph.compile builds it" in (result.why or "")
     assert "no limit of the recording bounds it" in (result.why or "")
+
+
+def test_a_round_s_batching_edits_share_one_call_a_command_fit(device):
+    """Fit keeps the call-a-command fit a batching schedule asks for by its profile, and a search round's later edit reads it there rather than fitting it again."""
+    recording = toys.BoundedChain().record(a=(1024,), b=(1024,), c=(1024,))
+    profile = Profile()
+    profile.add_entry(Entry(toys.bounded_chain_region(recording)))
+    profile.add_schedule(Schedule(version=recording.version, calls_per_command=2))
+    calls = [Timed(recording, {"n": 512})]
+    unbatched: dict[str, Fit] = {}
+    assert fit(profile, calls, device, unbatched=unbatched).ok
+    (key,) = unbatched
+    unbatched[key] = Fit(False, "counts", "kept for the round")
+    result = fit(profile, calls, device, unbatched=unbatched)
+    assert not result.ok
+    assert "kept for the round" in (result.why or "")
 
 
 class _TwoChains(iron.Graph):

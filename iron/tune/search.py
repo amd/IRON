@@ -2284,6 +2284,7 @@ def fit(
     device: Device,
     placements: Sequence[str] = PLACEMENTS,
     max_images: int | None = None,
+    unbatched: dict[str, Fit] | None = None,
 ) -> Fit:
     """Decide whether ``profile``'s compositions fit ``device``, before any build.
 
@@ -2412,6 +2413,9 @@ def fit(
         device: The device.
         placements: The placer's settings a fit may try.
         max_images: The images the host may hold loaded at once; None for no limit.
+        unbatched: The call-a-command fits already made for these calls on
+            ``device``, by their profile (``Profile.dumps``), which this one
+            reads and adds to; None to keep none.
 
     Raises:
         ValueError: An entry or a substitution matches none of the calls'
@@ -2474,11 +2478,19 @@ def fit(
                     s, calls_per_command=1, calls_overlapped=0, size=None
                 ),
             )
-        unbatched = fit(alone, calls, device, placements, max_images)
-        if not unbatched.ok:
+        # A profile its operators' catalog does not name keeps no record.
+        try:
+            key = alone.dumps()
+        except ValueError:
+            key = None
+        once = None if unbatched is None or key is None else unbatched.get(key)
+        if once is None:
+            once = fit(alone, calls, device, placements, max_images, unbatched)
+            if unbatched is not None and key is not None:
+                unbatched[key] = once
+        if not once.ok:
             return dataclasses.replace(
-                unbatched,
-                why=f"a call a command, as Graph.compile builds it: {unbatched.why}",
+                once, why=f"a call a command, as Graph.compile builds it: {once.why}"
             )
     waiting = [
         f"fitting {kind} is not built yet"
@@ -6043,6 +6055,8 @@ def search(
     while budget_s is None or time.perf_counter() - begun < budget_s:
         base = incumbent
         priced: list[tuple[float, Edit]] = []
+        # A round's edits share their call-a-command profiles (``fit``).
+        unbatched: dict[str, Fit] = {}
         edits = candidates(calls, base, device)
         while budget_s is None or time.perf_counter() - begun < budget_s:
             try:
@@ -6058,7 +6072,7 @@ def search(
             tried.add(repr(edit))
             edited = edit.apply(base)
             try:
-                fitted = fit(edited, calls, device)
+                fitted = fit(edited, calls, device, unbatched=unbatched)
             except NotImplementedError as e:
                 logger.info("search: %s waits: %s", edit, e)
                 continue
@@ -6108,7 +6122,7 @@ def search(
             # Priced against the round's base, it joins what the takes before
             # it left, which may not fit with it.
             try:
-                fitted = fit(edited, calls, device)
+                fitted = fit(edited, calls, device, unbatched=unbatched)
             except NotImplementedError as e:
                 logger.info("search: %s waits on what it joins: %s", edit, e)
                 continue
