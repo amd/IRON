@@ -244,11 +244,12 @@ def test_an_embedding_lookup_and_its_add_as_one_configuration_fit_and_build(
 
 
 @pytest.mark.parametrize("shape", ["pack", "concurrent"])
-def test_a_gather_beside_another_step_in_one_phase_waits(shape, device):
-    """Gather and an add reading none of its rows, in one phase (a region with no edge, or configurations run at once): fit waits.
+def test_a_gather_beside_another_step_in_one_phase_fits_and_builds(shape, device):
+    """Gather and an add reading none of its rows, in one phase (a region with no edge, or configurations run at once): fit admits it and aiecc builds it.
 
-    Gather's sequence reserves its feed shims' descriptor ids for the phase,
-    and the placer puts the add's tasks on those shims, which aiecc refuses.
+    Gather's sequence releases its feed shims' descriptor ids once its last
+    feed is synced (``aiex.release_bd_ids``), so the add's tasks may take
+    them after it, within the phase.
     """
     recording = beside()
     gather, add = (member(step.op) for step in recording.steps)
@@ -258,21 +259,20 @@ def test_a_gather_beside_another_step_in_one_phase_waits(shape, device):
     else:
         profile.add_entry(Entry(Configuration((gather,), concurrent=0)))
         profile.add_entry(Entry(Configuration((add,), concurrent=0)))
-    with pytest.raises(NotImplementedError, match="reserves its shims' buffer"):
-        fit(profile, [Timed(recording)], device)
+    calls = [Timed(recording)]
+    result = fit(profile, calls, device)
+    assert result.ok, result.why
+    Applied.of(calls[0], profile, device).built(device)
 
 
 @pytest.mark.parametrize("norm", [False, True], ids=["beside_its_copy", "and_its_norm"])
-def test_prefill_s_lookup_beside_the_rotary_table_s_copy_waits_on_the_phase_s_reservation(
-    norm, device
-):
-    """Prefill's embedding lookup beside the rotary table's copy, which reads none of its rows (and its norm a phase later, through host memory): fit waits on the same-phase reservation.
+def test_prefill_s_lookup_beside_the_rotary_table_s_copy_fits(norm, device):
+    """Prefill's embedding lookup beside the rotary table's copy, which reads none of its rows (and its norm a phase later, through host memory): fit admits it.
 
-    COMPILER-FAILURES #23 (mlir-fixes): within the phase Gather's sequence
-    reserves its feed shims' ids, the placer puts the copy's tasks on those
-    shims. This flips to fitting when the placer keeps them off. On npu1,
-    whose phases are an xclbin's entries, the phased region with its norm
-    waits first on the per-call values the xclbin's entries cannot take.
+    Gather releases its feed shims' descriptor ids once its feeds are synced
+    (COMPILER-FAILURES #23). On npu1, whose phases are an xclbin's entries,
+    the phased region with its norm waits on the per-call values the
+    xclbin's entries cannot take.
     """
     model = small()
     model.profile = Profile()
@@ -287,13 +287,14 @@ def test_prefill_s_lookup_beside_the_rotary_table_s_copy_waits_on_the_phase_s_re
     else:
         region = Region((gather, copy))
     profile.add_entry(Entry(region))
-    waits = (
-        "phased region on an xclbin per step"
-        if norm and not device.can_dispatch_full_elf
-        else "Gather beside Copy in one phase"
-    )
-    with pytest.raises(NotImplementedError, match=waits):
-        fit(profile, [Timed(recording)], device)
+    if norm and not device.can_dispatch_full_elf:
+        with pytest.raises(
+            NotImplementedError, match="phased region on an xclbin per step"
+        ):
+            fit(profile, [Timed(recording)], device)
+        return
+    result = fit(profile, [Timed(recording)], device)
+    assert result.ok, result.why
 
 
 @pytest.mark.xfail(

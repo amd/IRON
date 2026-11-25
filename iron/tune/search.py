@@ -3859,32 +3859,6 @@ def fit(
                 (position[a], position[b])
                 for a, b in recording.memory_waits(found[0], region.edges)
             ] + list(turns)
-            # Within the phase a step's sequence reserves its shims' ids in,
-            # BD assignment refuses another member's task the placer puts on
-            # one of those shims. A DDR edge or a wait runs its consumer a
-            # phase later.
-            phase = dict(zip(running, phases or [0] * len(running)))
-            later = ordered + [
-                (e.producer, e.consumer)
-                for e in region.edges
-                if e.kind is EdgeKind.DDR and not e.across_calls
-            ]
-            for _ in running:
-                for a, b in later:
-                    phase[b] = max(phase[b], phase[a] + 1)
-            reserving = [k for k in running if derivation.ops[k].programs_shims]
-            beside = [
-                k for k in running for r in reserving if k != r and phase[k] == phase[r]
-            ]
-            if beside:
-                waiting.append(
-                    f"{type(derivation.ops[reserving[0]]).__name__} beside "
-                    f"{type(derivation.ops[beside[0]]).__name__} in one phase is "
-                    f"not built yet: its sequence reserves its shims' buffer "
-                    f"descriptor ids for the phase, and the placer puts the "
-                    f"other's tasks on those shims"
-                )
-                continue
             tried = [s for s in placements if s in BUILT_PLACERS]
             refusals: list[str] = []
             # As the composer builds it: an inflow restaged makes it staged.
@@ -3996,18 +3970,6 @@ def fit(
             packed = {s for matches, _ in at_once for m in matches for s in m}
             # Their one pack gives way to a region over any of its steps.
             if gathered & packed:
-                continue
-            reserving = [
-                s for s in sorted(packed) if recording.steps[s].op.programs_shims
-            ]
-            if reserving and len(packed) > 1:
-                waiting.append(
-                    f"configurations concurrent as {group} with "
-                    f"{type(recording.steps[reserving[0]].op).__name__} are not "
-                    f"built yet: its sequence reserves its shims' buffer "
-                    f"descriptor ids for their one phase, and the placer puts the "
-                    f"others' tasks on those shims"
-                )
                 continue
             # Every step of every match runs at once in it.
             refused = _independent(
