@@ -35,7 +35,7 @@ from iron.common.graph.record import HostStep, Recording, rows_apart
 from iron.common.graph.sdf import Derivation
 from iron.common.image.link import FullELF
 from iron.common.image.sequence import Image
-from iron.common.image.step import BufferRef, SequenceStep
+from iron.common.image.step import BufferRef, EdgeKind, SequenceStep
 from iron.operators import (
     GEMM,
     GEMV,
@@ -1354,6 +1354,37 @@ def test_a_side_writing_its_own_sequence_is_unstageable(device):
     with set_current_device(device):
         with pytest.raises(Unstageable, match="writes its own sequence"):
             Staging(y, q)
+
+
+def test_a_region_s_phases_are_read_at_the_match_it_analyses(device):
+    """A GEMV -> SiLU through host memory twice, the second apart around a ReLU: analysed at the first, its phases are the composer's there.
+
+    Composed at every match, the second (steps not consecutive) is not built
+    yet, and the first lost its phases with it.
+    """
+    gemv0, gemv1 = (
+        GEMV(M=M, K=M, tile_size_input=4, tile_size_output=32) for _ in range(2)
+    )
+    silu0, silu1 = (SiLU(size=M, tile_size=32) for _ in range(2))
+    relu = ReLU(size=M, tile_size=32)
+    recording = Recording.of_steps(
+        "phases_at_the_match",
+        sequences.steps(
+            (gemv0, "A0", "B0", "mid0"),
+            (silu0, "mid0", "out0"),
+            (gemv1, "A1", "B1", "mid1"),
+            (relu, "x", "y"),
+            (silu1, "mid1", "out1"),
+        ),
+        ["A0", "B0", "A1", "B1", "x"],
+        ["out0", "out1", "y"],
+    )
+    region = Region(
+        (member(gemv0), member(silu0)), (Edge(0, "C", 1, "x", kind=EdgeKind.DDR),)
+    )
+    assert recording.occurrences(Entry(region)) == ((0, 1), (2, 4))
+    derivation = Derivation(region, recording, device, match=(0, 1))
+    assert derivation._step_phases() == [0, 1]
 
 
 def test_a_region_matching_no_step_raises_out_of_its_derivation(device):

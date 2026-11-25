@@ -15,6 +15,7 @@ limit comes from the device's target model.
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 import itertools
 import math
@@ -952,15 +953,22 @@ class Derivation:
             e.kind is EdgeKind.DDR for e in self.region.edges
         ):
             return [0] * len(self.match)
+        # Composed at the match analysed alone, not at every match of its shape.
+        entry = Entry(self.region)
+        at = self.recording.occurrences(entry).index(self.match)
         alone = Profile()
-        alone.add_entry(Entry(self.region))
+        alone.add_entry(
+            dataclasses.replace(
+                entry, scope=dataclasses.replace(entry.scope, occurrences=(at,))
+            )
+        )
         arrays = {s: array for s, (array, _) in zip(self.match, self.recorded)}
         try:
             with set_current_device(self.device):
                 _, fused = composed(self.recording, alone)
                 (fusion,) = [f for f in fused if set(f.steps) == set(self.match)]
                 step = compose.phases(fusion, arrays)
-        except (NotImplementedError, ValueError):
+        except (NotImplementedError, Unschedulable):
             return None
         return [step[s] for s in self.match]
 

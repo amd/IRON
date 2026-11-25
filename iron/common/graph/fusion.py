@@ -22,6 +22,7 @@ from ..declare.composition import (
     RuntimePlan,
     Schedule,
     Switch,
+    Unschedulable,
 )
 from ..declare.operand import Slicing
 from ..declare.profile import Profile
@@ -490,9 +491,9 @@ def composed(
             an edge the composer does not build as its kind (``admits``). An edge out of a buffer steps past
             the region, a DDR edge or the host also read keeps its drain to
             host (a tee, ``Fusion.kept``).
-        ValueError: An edge across calls names a buffer the recording does
-            not carry, or one other than its consumer reads, or an inflow is
-            held other than on chip.
+        Unschedulable: An edge across calls names a buffer the recording
+            does not carry, or one other than its consumer reads, or an inflow
+            is held other than on chip.
     """
     for kind, kept in (
         (
@@ -636,7 +637,7 @@ def composed(
             i for i in flat.inflows if i.kind not in (EdgeKind.STREAM, EdgeKind.STAGED)
         ]
         if read:
-            raise ValueError(
+            raise Unschedulable(
                 f"{read[0]} is held in {read[0].kind.value}: an inflow is read on "
                 f"chip, as a stream or staged; a buffer read in host memory is "
                 f"each reader's own read, no inflow"
@@ -685,7 +686,7 @@ def composed(
                     )
                 )
                 if made != read or not made <= carried:
-                    raise ValueError(
+                    raise Unschedulable(
                         f"{e} carries {sorted(made)} into the next call, which "
                         f"reads {sorted(read)}: a carry across calls is a buffer "
                         f"the recording carries, read where it was written"
