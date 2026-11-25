@@ -716,6 +716,16 @@ def test_a_join_held_in_l1_shares_an_input_channel_with_its_core_s_own_inputs(
     assert result.ok, result.why
 
 
+@pytest.mark.supported_devices("npu2")
+def test_a_join_held_in_l1_sharing_its_core_s_inputs_is_bit_identical(device):
+    """The add's two lanes joined into one held in L1, sharing the joining core's input channel, are bit-identical to the steps run apart."""
+    recording, region = held_in_l1(*join_of_sums_into_one())
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    result = check(profile, Profile(), [Timed(recording)], device, Refinement.EXACT)
+    assert result.ok, result.why
+
+
 def _lowered(recording, region) -> str:
     """Return ``region``'s composed module as aie-opt places it and lowers its objectfifos."""
     profile = Profile()
@@ -832,6 +842,16 @@ def test_a_line_held_in_l1_as_rank_two_rows_reads_its_pool_by_dma_beside_its_inp
     profile = Profile()
     profile.add_entry(Entry(region))
     result = fit(profile, [Timed(recording)], device)
+    assert result.ok, result.why
+
+
+@pytest.mark.supported_devices("npu2")
+def test_a_line_held_in_l1_as_rank_two_rows_is_bit_identical(device):
+    """RoPE reading a SiLU's held line by DMA as its rank-2 rows, beside its own inputs sharing a channel, is bit-identical to the steps run apart."""
+    recording, region = held_in_l1(*rows_into_rope())
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    result = check(profile, Profile(), [Timed(recording)], device, Refinement.EXACT)
     assert result.ok, result.why
 
 
