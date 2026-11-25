@@ -63,6 +63,7 @@ from ..common.declare.operand import (
     DescriptorRefused,
     PastMemtile,
     Staging,
+    Undescribed,
     Unstageable,
     axis_of,
 )
@@ -1369,11 +1370,11 @@ def candidates(
                     # One its own sequence moves, in no declared order, waits.
                     try:
                         taps = tuple(str(tap) for _, tap, _, _ in b.transfers(device))
-                    except ValueError:
+                    except (Undescribed, ValueError):
                         continue
                     through[s] = (
                         name,
-                        (b.elements, np.dtype(b.dtype).name),
+                        (b.elements, bfp.dtype_name(b.dtype)),
                         (b.lanes, b.obj_type, taps),
                     )
             together: list[int] = []

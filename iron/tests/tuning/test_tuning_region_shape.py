@@ -9,10 +9,13 @@ import dataclasses
 
 import numpy as np
 import pytest
+from aie.helpers.taplib import PerCall
 from aie.utils import set_current_device
 from ml_dtypes import bfloat16
 
 import iron
+import iron.operators.flm.gemm.op as flm_gemm
+from iron import Precision
 from iron.common.declare import Unresolvable
 from iron.common.declare.composition import (
     Configuration,
@@ -35,6 +38,7 @@ from iron.common.graph.fusion import admits, composed
 from iron.common.graph.record import HostStep, Recording, rows_apart
 from iron.common.graph.sdf import Derivation
 from iron.common.image.link import FullELF
+from iron.common.image.packaging import Kind
 from iron.common.image.sequence import Image
 from iron.common.image.step import BufferRef, EdgeKind, SequenceStep
 from iron.operators import (
@@ -1685,6 +1689,38 @@ def test_an_unworded_own_sequence_operand_s_lanes_are_not_built_yet(device):
     with set_current_device(device):
         with pytest.raises(Undescribed, match="describe it with lane_transfers"):
             a.transfers(device)
+
+
+@pytest.mark.parametrize(
+    "device", [pytest.param("npu2", id="device_npu2")], indirect=True
+)
+def test_readers_of_an_undescribed_operand_are_no_inflow_and_stop_no_search(device):
+    """Two flm.ProjectionGEMMs reading one A under a per-call row bound: its lanes undescribed, no shared read of it is proposed.
+
+    Candidates runs on to its end rather than stopping at the wait.
+    """
+    gemms = []
+    for _ in range(2):
+        gemm = flm_gemm.ProjectionGEMM(
+            M=256, K=512, N=1024, precision=Precision.MEDIUM, bfp16_b=True
+        )
+        gemm.use_value("valid", PerCall("n", Kind.SCRATCHPAD, np.int32).affine())
+        gemms.append(gemm)
+    recording = Recording.of_steps(
+        "shared_bounded",
+        sequences.steps((gemms[0], "A", "B0", "C0"), (gemms[1], "A", "B1", "C1")),
+        ["A", "B0", "B1"],
+        ["C0", "C1"],
+    )
+    edits = []
+    with pytest.raises(NotImplementedError, match="does not generate yet"):
+        edits.extend(candidates([Timed(recording)], Profile(), device))
+    assert not any(
+        i.buffer == "A"
+        for e in edits
+        if isinstance(e, AddEntry) and isinstance(e.entry.root, Region)
+        for i in e.entry.root.inflows
+    )
 
 
 def test_an_undescribed_operand_is_not_admitted(device):
