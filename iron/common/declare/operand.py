@@ -1088,9 +1088,9 @@ class Staging:
     the reader taking any.
 
     Raises:
-        Unstageable: The two are not one buffer, a side's lanes are not one
-            transfer a lane each visiting its elements once in whole objects
-            (an operator's lanes Staging does not plan: MHA's O, say), a
+        Unstageable: The two are not one buffer, the lanes of a side whose
+            operator writes its own sequence are not one transfer a lane each
+            visiting its elements once in whole objects (MHA's O, say), a
             bound is not honored as above, or no round holds ``sink``'s
             elements in an order one memtile walk reads. A join of more lanes
             than a memtile takes is a join of joins, a split to more than it
@@ -1098,7 +1098,8 @@ class Staging:
         PastMemtile: The most rounds the lanes' order allows leave a round
             past a memtile's memory.
         RuntimeError: A side's lanes move a per-call length no bound of its
-            operator names: its declaration is amiss.
+            operator names, or a derived side's lanes are not one transfer a
+            lane each visiting its elements once in whole objects: a bug.
     """
 
     def __init__(
@@ -1148,19 +1149,29 @@ class Staging:
                         unit,
                     )
                 )
+            # Lanes an operator writing its own sequence declares may be any it
+            # moves, which Staging does not plan; derived ones are one transfer
+            # a lane over each element once in whole objects (``transfers``),
+            # so one that is not is a bug in the derivation.
+            own = (
+                type(side.op).has_sequence_override()
+                or side.op.lane_transfers(side) is not None
+            )
             taps = {lane: tap for lane, tap, _, _ in transfers}
             if len(transfers) != side.lanes or sorted(taps) != list(range(side.lanes)):
-                raise Unstageable(f"{edge}: {side.name} has not one transfer a lane")
+                why = f"{edge}: {side.name} has not one transfer a lane"
+                raise Unstageable(why) if own else RuntimeError(why)
             obj = math.prod(side.obj_shape)
             index = np.arange(side.elements)
             stream = [taps[lane].gather(index) for lane in range(side.lanes)]
             if any(len(s) % obj for s in stream) or not np.array_equal(
                 np.sort(np.concatenate(stream)), index
             ):
-                raise Unstageable(
+                why = (
                     f"{edge}: {side.name}'s lanes do not visit each element once, "
                     f"in whole {side.obj_shape} objects"
                 )
+                raise Unstageable(why) if own else RuntimeError(why)
             streams.append(stream)
         produced, consumed = streams
         produce, consume = math.prod(source.obj_shape), math.prod(sink.obj_shape)
