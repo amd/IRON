@@ -17,6 +17,7 @@ import pytest
 from iron.common.declare import Profile
 from iron.common.declare.composition import (
     Configuration,
+    Edge,
     Entry,
     Hold,
     Refinement,
@@ -25,6 +26,7 @@ from iron.common.declare.composition import (
 from iron.common.image.step import EdgeKind
 from iron.operators import SiLU
 from iron.operators.flm.gemm.design import compute_rows
+from iron.tests.support.llama_model import small
 from iron.tests.support.toys_base_operators import beside, embedded, pair, projected
 from iron.tests.support.toys_edges import member
 from iron.tune.autotune import Timed
@@ -119,6 +121,40 @@ def test_a_gather_beside_another_step_in_one_phase_waits(shape, device):
         profile.add_entry(Entry(Configuration((gather,), concurrent=0)))
         profile.add_entry(Entry(Configuration((add,), concurrent=0)))
     with pytest.raises(NotImplementedError, match="reserves its shims' buffer"):
+        fit(profile, [Timed(recording)], device)
+
+
+@pytest.mark.parametrize("norm", [False, True], ids=["beside_its_copy", "and_its_norm"])
+def test_prefill_s_lookup_beside_the_rotary_table_s_copy_waits_on_the_phase_s_reservation(
+    norm, device
+):
+    """Prefill's embedding lookup beside the rotary table's copy, which reads none of its rows (and its norm a phase later, through host memory): fit waits on the same-phase reservation.
+
+    COMPILER-FAILURES #23 (mlir-fixes): within the phase Gather's sequence
+    reserves its feed shims' ids, the placer puts the copy's tasks on those
+    shims. This flips to fitting when the placer keeps them off. On npu1,
+    whose phases are an xclbin's entries, the phased region with its norm
+    waits first on the per-call values the xclbin's entries cannot take.
+    """
+    model = small()
+    model.profile = Profile()
+    _, prefill = model.shapes()
+    recording = model.record(**prefill)
+    gather, copy, rmsnorm = (member(step.op) for step in recording.steps[:3])
+    profile = Profile()
+    if norm:
+        region = Region(
+            (gather, copy, rmsnorm), (Edge(0, "y", 2, "x", kind=EdgeKind.DDR),)
+        )
+    else:
+        region = Region((gather, copy))
+    profile.add_entry(Entry(region))
+    waits = (
+        "phased region on an xclbin per step"
+        if norm and not device.can_dispatch_full_elf
+        else "Gather beside Copy in one phase"
+    )
+    with pytest.raises(NotImplementedError, match=waits):
         fit(profile, [Timed(recording)], device)
 
 
