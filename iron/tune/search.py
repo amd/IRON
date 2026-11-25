@@ -2780,7 +2780,11 @@ def fit(
         except NotImplementedError as e:
             waiting.append(str(e))
             pins, kept_lanes = {}, ()
-        streams = streams and _reconfigures(recording, profile, device)
+        try:
+            streams = streams and _reconfigures(timed, profile, device)
+        except NotImplementedError as e:
+            waiting.append(str(e))
+            streams = False
         # Every configuration holds each kept lane on its memtile.
         on_memtile = Counter[int]()
         for lane in kept_lanes:
@@ -4419,22 +4423,23 @@ def _bds_past(
     return None
 
 
-def _reconfigures(recording: Recording, profile: Profile, device: Device) -> bool:
-    """Whether ``recording``'s full ELF under ``profile`` configures the array at every call, as the composer decides (``Composition``).
+def _reconfigures(call: Timed, profile: Profile, device: Device) -> bool:
+    """Whether ``call``'s full ELF under ``profile`` configures the array at every call, as the composer decides (``Composition``).
 
-    Where it runs more than one design or fusion, or a traced step: one is
-    configured by the first dispatch alone, so its loads neither expand nor
-    stream. Where applying ``profile`` is not built yet, as fit waits on, it
-    is not: fit places it without the overlay, a verdict no stricter than
-    the build's.
+    Applied as its build applies it (``Applied.of``). Where it runs more than
+    one design or fusion, or a traced step: one is configured by the first
+    dispatch alone, so its loads neither expand nor stream.
+
+    Raises:
+        NotImplementedError: Its build waits on applying ``profile``
+            (``Recording.selected``, ``Recording.scheduled``,
+            ``apply_profile``).
     """
     with set_current_device(device):
-        try:
-            applied, fused, _ = apply_profile(
-                recording.ordered(profile), profile, device
-            )
-        except NotImplementedError:
-            return False
+        selected, chosen = call.recording.selected(
+            profile, call.values, [values for _, values in call.timed_points()]
+        )
+        applied, fused, _ = apply_profile(selected.scheduled(chosen), chosen, device)
         inside = {s for fusion in fused for s in fusion.steps}
         names = {
             OperatorDesign(step.op).name

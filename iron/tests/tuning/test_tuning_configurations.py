@@ -31,6 +31,7 @@ from iron.common.declare.composition import (
     Region,
     Schedule,
     Switch,
+    Variants,
 )
 from iron.common.declare.composition import (
     Edge as CompositionEdge,
@@ -807,12 +808,35 @@ def test_fit_streams_loads_only_where_the_image_reconfigures(device):
             Entry(Configuration(parts=(member(relu),), switch=Switch.OVERLAPPED))
         )
         with aie_utils.set_current_device(None):
-            assert _reconfigures(alone, profile, device) is reconfigures
+            assert _reconfigures(Timed(alone), profile, device) is reconfigures
     recording, two = _two_adds(Switch.OVERLAPPED, None)
     with aie_utils.set_current_device(None):
-        assert _reconfigures(recording, two, device)
+        assert _reconfigures(Timed(recording), two, device)
         with pytest.raises(NotImplementedError, match="53f7a87c"):
             fit(two, [Timed(recording)], device)
+
+
+@_FULL_ELF
+def test_fit_waits_where_applying_the_profile_to_stream_its_loads_waits(device):
+    """Two adds entered as control packets, their calls overlapped in a command: fit waits on applying it, as the build does, to read whether it streams."""
+    recording, profile = _two_adds(Switch.OVERLAPPED, None)
+    profile.add_schedule(Schedule(version=recording.version, calls_overlapped=1))
+    with pytest.raises(NotImplementedError, match="schedules beyond their order"):
+        fit(profile, [Timed(recording)], device)
+
+
+@_FULL_ELF
+def test_whether_an_image_streams_is_read_on_the_design_its_build_selects(device):
+    """Another call's variants, which applying the profile does not build, are selected away first, as the build selects them: two adds still stream."""
+    recording, profile = _two_adds(Switch.OVERLAPPED, None)
+    small = recording.steps[0].op
+    profile.add_variants(
+        Variants(values=("n",), ranges=((((0, 2),), Entry(root=member(small))),))
+    )
+    with aie_utils.set_current_device(device):
+        with pytest.raises(NotImplementedError, match="variants"):
+            apply_profile(recording.ordered(profile), profile, device)
+    assert _reconfigures(Timed(recording), profile, device)
 
 
 @pytest.mark.parametrize("packaging", [None, "xclbin"])
