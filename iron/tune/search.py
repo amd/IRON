@@ -3100,7 +3100,7 @@ def fit(
                             False,
                             "counts",
                             f"step {s} of its region over steps {list(found[0])}: "
-                            f"{m.cls.__name__} at {given}: {e}",
+                            f"{m.cls.__name__}{f' at {given}' if given else ''}: {e}",
                         )
                 core = {s: min(worker) for worker in region.workers for s in worker}
                 links = [

@@ -1300,7 +1300,9 @@ class Staging:
             join of more lanes than a memtile takes is a join of joins, a
             split to more than it sends a split of splits.
         NotImplementedError: ``cores`` whose slots differ in size or do not
-            follow one another, or a bound on their output.
+            follow one another, or a bound on their output; or a round
+            holding ``sink``'s elements in an order only a walk no chain of a
+            memtile's descriptors takes reads.
         PastMemtile: The most rounds the lanes' order allows leave a round
             past a memtile's memory.
         RuntimeError: A derived side's lanes move a per-call length no bound
