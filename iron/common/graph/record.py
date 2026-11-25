@@ -1902,7 +1902,7 @@ class Recording:
         order (the composer runs a phase's sequence after the one before),
         unless a dependence among them runs back: so steps move only where a
         region or the schedule needs them to. A match no order gathers stays as it is,
-        for ``fit`` to refuse or the composer to wait on. Each step keeps its
+        its steps run apart (the composer's and ``fit``'s choice too). Each step keeps its
         place in recorded order (``places``), where entries match as they do
         here.
 

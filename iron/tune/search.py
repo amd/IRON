@@ -610,9 +610,15 @@ def candidates(
             ):
                 free = []
                 for match in found:
-                    if not gathered & set(match):
-                        free.append(match)
-                        gathered.update(match if len(match) > 1 else ())
+                    # A region's match no order gathers runs apart.
+                    if gathered & set(match) or (
+                        isinstance(root, Region)
+                        and len(match) > 1
+                        and not recording.gatherable(sorted(match))
+                    ):
+                        continue
+                    free.append(match)
+                    gathered.update(match if len(match) > 1 else ())
                 found = tuple(free)
             if not isinstance(root, Region) or not found:
                 continue
@@ -2457,16 +2463,23 @@ def fit(
                 continue
             matched.add(index)
             # A region is built at each match no entry before it took a step
-            # of: one each of whose matches another's region took gives way.
+            # of and an order gathers (the composer runs the others apart):
+            # one each of whose matches another's region took gives way.
             if isinstance(region, Region) or (
                 isinstance(region, Configuration)
                 and not all(isinstance(p, Member) for p in region.parts)
             ):
                 free = []
                 for match in found:
-                    if not gathered & set(match):
-                        free.append(match)
-                        gathered.update(match if len(match) > 1 else ())
+                    if gathered & set(match) or (
+                        isinstance(region, Region)
+                        and spanned is None
+                        and len(match) > 1
+                        and not recording.gatherable(sorted(match))
+                    ):
+                        continue
+                    free.append(match)
+                    gathered.update(match if len(match) > 1 else ())
                 if not free:
                     continue
                 found = tuple(free)

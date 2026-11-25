@@ -1385,6 +1385,37 @@ def test_a_region_s_phases_are_read_at_the_match_it_analyses(device):
     assert derivation._step_phases() == [0, 1]
 
 
+def test_a_match_no_order_gathers_runs_apart(device):
+    """A ReLU -> Add entry matching twice: first around a Tanh on a path between them, then side by side; fitted and built at the second alone.
+
+    No order gathers the first, so its steps run apart.
+    """
+    relu0, relu1 = (ReLU(size=M, tile_size=32) for _ in range(2))
+    add0, add1 = (ElementwiseAdd(size=M, tile_size=32) for _ in range(2))
+    tanh = Tanh(size=M, tile_size=32)
+    recording = Recording.of_steps(
+        "apart_and_together",
+        sequences.steps(
+            (relu0, "x0", "r0"),
+            (tanh, "r0", "t0"),
+            (add0, "r0", "t0", "o0"),
+            (relu1, "x1", "r1"),
+            (add1, "r1", "z1", "o1"),
+        ),
+        ["x0", "x1", "z1"],
+        ["o0", "o1"],
+    )
+    entry = Entry(Region((member(relu0), member(add0)), (Edge(0, "y", 1, "a"),)))
+    assert recording.occurrences(entry) == ((0, 2), (3, 4))
+    assert not recording.gatherable([0, 2])
+    profile = Profile()
+    profile.add_entry(entry)
+    verdict = fit(profile, [Timed(recording)], device)
+    assert verdict.ok, verdict.why
+    _, fused = composed(recording.ordered(profile), profile)
+    assert [f.steps for f in fused] == [(3, 4)]
+
+
 def test_a_region_matching_no_step_raises_out_of_its_derivation(device):
     """A region of another recording's steps matches none of this one's: an error in the analysis, which raises rather than reading as a refusal."""
     recording = toys.independent_regions_recording("matches_none")

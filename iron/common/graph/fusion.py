@@ -648,6 +648,19 @@ def composed(
         for match in matches:
             if taken & set(match):
                 continue
+            # A match no order gathers (``Recording.ordered`` leaves it apart)
+            # runs apart, as one another region took does.
+            if (
+                spanned is None
+                and len(match) > 1
+                and not recording.gatherable(sorted(match))
+            ):
+                logger.info(
+                    "composed: %s at steps %s runs apart: no order gathers them",
+                    type(root).__name__,
+                    sorted(match),
+                )
+                continue
             region = root
             if nested:
                 places = recording.places(match)
