@@ -1354,6 +1354,36 @@ def test_a_side_writing_its_own_sequence_is_unstageable(device):
             Staging(y, q)
 
 
+def test_a_bound_no_word_counts_is_unstageable_on_an_own_sequence_side(device):
+    """The small prompt's projection GEMM: its A is bounded per call with no word counting its tiles, so no restage into it is planned.
+
+    Its own sequence moves A; a refusal, not an error.
+    """
+    model = small()
+    model.profile = Profile()
+    _, prompt_shapes = model.shapes()
+    recording = model.record(**prompt_shapes)
+    _, writers = recording.users()
+    step = next(
+        step for step in recording.steps if type(step.op).__name__ == "ProjectionGEMM"
+    )
+    gemm = step.op.resolved(device)
+    (a,) = [b for b in gemm.buffers if b.name == "A"]
+    assert a.unworded is not None
+    root = dict(zip((b.name for b in step.op.buffers), step.refs()))["A"].root
+    (p,) = writers[root]
+    made = recording.steps[p]
+    producer = made.op.resolved(device)
+    (source,) = [
+        b
+        for b, ref in zip(producer.buffers, made.refs())
+        if b.drains and ref.root == root
+    ]
+    with set_current_device(device):
+        with pytest.raises(Unstageable, match="no per-call word counts its tiles"):
+            Staging(source, a)
+
+
 def test_a_region_s_phases_are_read_at_the_match_it_analyses(device):
     """A GEMV -> SiLU through host memory twice, the second apart around a ReLU: analysed at the first, its phases are the composer's there.
 
