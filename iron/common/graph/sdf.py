@@ -18,7 +18,7 @@ from __future__ import annotations
 import functools
 import itertools
 import math
-from collections import Counter
+from collections import Counter, OrderedDict
 from collections.abc import Collection, Hashable, Mapping, Sequence
 from dataclasses import dataclass, field
 from fractions import Fraction
@@ -561,6 +561,104 @@ class Analysis:
         return knees
 
 
+@dataclass
+class Alone:
+    """A member design built alone, as a ``Derivation`` reads it.
+
+    Attributes:
+        array: Its array, built from its operator's design.
+        built: What building it recorded.
+        workers: Its array's workers as built: no derivation adds any.
+        program: Once a derivation asks (``resolve``), its program resolved,
+            what resolving it recorded and the transfers it sized per call.
+    """
+
+    array: BuiltArray
+    built: Recorded
+    workers: tuple[Worker, ...]
+    program: tuple[ir.Module, Recorded, list[tuple[ObjectFifo, Value, int]]] | None = (
+        None
+    )
+
+    def recorded(self) -> Recorded:
+        """Return a copy of what building it recorded, which a derivation extends with what its resolve records."""
+        copy = Recorded()
+        copy.cores = list(self.built.cores)
+        copy.links = list(self.built.links)
+        copy.transfers = list(self.built.transfers)
+        return copy
+
+    def resolve(
+        self, device: Device
+    ) -> tuple[ir.Module, Recorded, list[tuple[ObjectFifo, Value, int]]]:
+        """Return its program resolved on ``device``, what resolving it recorded and the transfers it sized per call, resolved the first time."""
+        if self.program is None:
+            issued: list[tuple[ObjectFifo, Value, int]] = []
+            listened = sized_transfers.set(issued)
+            try:
+                with set_current_device(device), record() as resolved:
+                    module = self.array.program().resolve_program()
+            finally:
+                sized_transfers.reset(listened)
+            self.program = (module, resolved, issued)
+        return self.program
+
+
+class Designs:
+    """The member designs a search's derivations build alone, each built and resolved once.
+
+    A member is built alone where nothing splices or cascades it, no worker
+    shares its cores and no restage lands on them: a derivation reads its
+    array, adds none of its workers and copies its record before extending
+    it. Kept by ``Operator.design_key``, under which equal operators build
+    byte-identical designs, and by which of a derivation's members of that
+    design it is: each member is its own actors, so two of one design in a
+    region are two arrays. The least recently used past ``size`` is dropped;
+    a design whose workers changed after it was kept raises.
+
+    Args:
+        size: The most designs kept.
+    """
+
+    def __init__(self, size: int = 256) -> None:
+        self.size = size
+        self.kept: OrderedDict[Hashable, Alone] = OrderedDict()
+
+    def alone(self, op: Operator, device: Device, copy: int = 0) -> Alone:
+        """Return ``op``'s design built alone on ``device``, built the first time.
+
+        Args:
+            op: The member's operator, resolved.
+            device: The device it is built for.
+            copy: Which of a derivation's members of its design it is.
+
+        Raises:
+            RuntimeError: Its workers changed after it was kept.
+        """
+        key = (op.design_key(), copy)
+        found = self.kept.get(key)
+        if found is None:
+            with set_current_device(device), record() as built:
+                array = BuiltArray(OperatorDesign(op))
+            found = Alone(array, built, tuple(array.workers))
+            self.kept[key] = found
+            if len(self.kept) > self.size:
+                self.kept.popitem(last=False)
+            return found
+        self.kept.move_to_end(key)
+        if tuple(found.array.workers) != found.workers:
+            raise RuntimeError(
+                f"{type(op).__name__}'s design built alone changed after it was "
+                f"kept: {len(found.workers)} workers built, "
+                f"{len(found.array.workers)} now"
+            )
+        return found
+
+    def cores(self, op: Operator, device: Device) -> int:
+        """Return the cores ``op``'s design built alone on ``device`` takes: a worker each."""
+        return len(self.alone(op, device).workers)
+
+
 class Derivation:
     """A region's steps, built with their cores recorded, as one call's actors and channels.
 
@@ -610,6 +708,9 @@ class Derivation:
             time. Where the composer groups the region into several phases,
             each is an actor rates or none: a phase ends only once its
             transfers do.
+        designs: The member designs built alone so far (``Designs``),
+            which a search shares across its derivations; None builds each
+            afresh.
 
     Raises:
         NotImplementedError: What the analysis does not model yet: a
@@ -630,7 +731,10 @@ class Derivation:
         device: Device,
         values: Mapping[str, int] | None = None,
         rates: Mapping[int, float] | None = None,
+        designs: Designs | None = None,
     ) -> None:
+        if designs is None:
+            designs = Designs()
         matches = recording.occurrences(Entry(region))
         if not matches:
             raise ValueError("the region matches none of the recording's steps")
@@ -676,6 +780,10 @@ class Derivation:
         self.spliced: dict[Edge, list[tuple[Worker, Worker, ObjectFifo]]] = {}
         self.per_core: dict[tuple[int, str], list[ObjectFifo]] = {}
         spliced_into: dict[int, tuple[int, Spliced]] = {}
+        # The members built alone, from ``designs``, and how many of each
+        # design so far.
+        held: dict[int, Alone] = {}
+        copies: Counter[Hashable] = Counter()
         # Per step, the graph expression each of its per-call values is bound
         # to, and its extents at this call.
         bindings: list[tuple[dict[str, Any], dict[str, int]]] = []
@@ -710,49 +818,63 @@ class Derivation:
                 ).join
                 is not None
             ]
-            with set_current_device(device), record() as recorded:
-                if not into:
-                    array: BuiltArray = BuiltArray(
-                        OperatorDesign(op), splices=splices.get(i, ())
-                    )
-                else:
-                    (edge, p), *more = into
-                    if more or any(i in g and g != {p, i} for g in groups):
-                        raise NotImplementedError(
-                            f"one core for steps {sorted(g for g in groups if i in g)} "
-                            f"is not built yet: a step spliced into its producer's "
-                            f"cores shares them with no other"
+            if (
+                not into
+                and not splices.get(i)
+                and not any(i in g for g in groups)
+                and not any(
+                    e.kind is EdgeKind.CASCADE and i in (p, c) for e, p, c in self.wired
+                )
+            ):
+                held[i] = designs.alone(op, device, copies[op.design_key()])
+                copies[op.design_key()] += 1
+                array, recorded = held[i].array, held[i].recorded()
+            else:
+                with set_current_device(device), record() as recorded:
+                    if not into:
+                        array = BuiltArray(
+                            OperatorDesign(op), splices=splices.get(i, ())
                         )
-                    producer = self.recorded[p][0]
-                    cascaded = any(
-                        e.kind is EdgeKind.CASCADE and q == i for e, q, _ in self.wired
-                    )
-                    made = splice(
-                        edge,
-                        OperatorDesign(op),
-                        producer,
-                        [e for e, _, c in self.wired if c == i],
-                        cascaded,
-                    )
-                    array = made.array
-                    spliced_into[i] = (p, made)
-                    (source,) = [
-                        b for b in producer.op.buffers if b.name == edge.output
-                    ]
-                    self.spliced[edge] = [
-                        (writer, stage.workers[0], core)
-                        for (writer, stage), core in zip(
-                            made.cores,
-                            [f for fifos in source.core_fifos for f in fifos],
-                            strict=True,
+                    else:
+                        (edge, p), *more = into
+                        if more or any(i in g and g != {p, i} for g in groups):
+                            raise NotImplementedError(
+                                f"one core for steps {sorted(g for g in groups if i in g)} "
+                                f"is not built yet: a step spliced into its producer's "
+                                f"cores shares them with no other"
+                            )
+                        producer = self.recorded[p][0]
+                        cascaded = any(
+                            e.kind is EdgeKind.CASCADE and q == i
+                            for e, q, _ in self.wired
                         )
-                    ]
-                    for name, fifos in made.arriving.items():
-                        self.per_core[(i, name)] = fifos
-                    if cascaded:
-                        self.per_core[(i, array.op.outputs[0].name)] = [
-                            stage.op.outputs[0].lane_fifos[0] for _, stage in made.cores
+                        made = splice(
+                            edge,
+                            OperatorDesign(op),
+                            producer,
+                            [e for e, _, c in self.wired if c == i],
+                            cascaded,
+                        )
+                        array = made.array
+                        spliced_into[i] = (p, made)
+                        (source,) = [
+                            b for b in producer.op.buffers if b.name == edge.output
                         ]
+                        self.spliced[edge] = [
+                            (writer, stage.workers[0], core)
+                            for (writer, stage), core in zip(
+                                made.cores,
+                                [f for fifos in source.core_fifos for f in fifos],
+                                strict=True,
+                            )
+                        ]
+                        for name, fifos in made.arriving.items():
+                            self.per_core[(i, name)] = fifos
+                        if cascaded:
+                            self.per_core[(i, array.op.outputs[0].name)] = [
+                                stage.op.outputs[0].lane_fifos[0]
+                                for _, stage in made.cores
+                            ]
             for b in array.op.buffers:
                 if (b.splices or (i, b.name) in restaged_cores) and b.join is not None:
                     self.per_core[(i, b.name)] = [f for fs in b.core_fifos for f in fs]
@@ -832,37 +954,45 @@ class Derivation:
                     staged = [stage.workers[0] for _, stage in made.cores]
                     arrays[p].workers += staged
                     owner |= {id(w): c for w in staged}
-            listened = sized_transfers.set(issued)
-            try:
-                with set_current_device(device), record() as resolved:
-                    for e, p, c in relayed:
-                        if p not in group:
-                            continue
-                        (sink,) = [b for b in arrays[c].op.buffers if b.name == e.input]
-                        pairs = cascade_cores(
-                            e,
-                            arrays[p],
-                            spliced_into[p][1] if p in spliced_into else None,
-                            spliced_into[c][1] if c in spliced_into else None,
-                            sink,
-                            {},
-                            {},
-                        )
-                        arrays[steps[0]].workers += [w for pair in pairs for w in pair]
-                    if len(steps) == 1:
-                        module = arrays[steps[0]].program().resolve_program()
-                    else:
-                        configured = configuration(
-                            "analysed",
-                            {str(j): arrays[j] for j in steps},
-                            steps=[str(j) for j in steps],
-                            fuse=True,
-                        )
-                        module = Program.compose(
-                            [configured], entry=configured.runtimes[0]
-                        ).resolve_program()
-            finally:
-                sized_transfers.reset(listened)
+            if len(steps) == 1 and steps[0] in held:
+                module, resolved, sized_alone = held[steps[0]].resolve(device)
+                issued += sized_alone
+            else:
+                listened = sized_transfers.set(issued)
+                try:
+                    with set_current_device(device), record() as resolved:
+                        for e, p, c in relayed:
+                            if p not in group:
+                                continue
+                            (sink,) = [
+                                b for b in arrays[c].op.buffers if b.name == e.input
+                            ]
+                            pairs = cascade_cores(
+                                e,
+                                arrays[p],
+                                spliced_into[p][1] if p in spliced_into else None,
+                                spliced_into[c][1] if c in spliced_into else None,
+                                sink,
+                                {},
+                                {},
+                            )
+                            arrays[steps[0]].workers += [
+                                w for pair in pairs for w in pair
+                            ]
+                        if len(steps) == 1:
+                            module = arrays[steps[0]].program().resolve_program()
+                        else:
+                            configured = configuration(
+                                "analysed",
+                                {str(j): arrays[j] for j in steps},
+                                steps=[str(j) for j in steps],
+                                fuse=True,
+                            )
+                            module = Program.compose(
+                                [configured], entry=configured.runtimes[0]
+                            ).resolve_program()
+                finally:
+                    sized_transfers.reset(listened)
             self._read_trips(module, resolved.cores, words)
             # A spliced step's host operands move along its producer's lanes:
             # their transfers are its own. A buffer any of whose lanes is no

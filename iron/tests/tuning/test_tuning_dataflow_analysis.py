@@ -3,6 +3,8 @@
 
 """The SDF analysis on textbook graphs with known exact answers, resolved for a real device."""
 
+import re
+
 import pytest
 from aie import ir
 from aie.dialects.aie import get_target_model
@@ -10,7 +12,7 @@ from aie.dialects.aie import get_target_model
 from iron.common.declare.composition import Edge, Entry, Refinement, Region
 from iron.common.declare.profile import Profile
 from iron.common.graph.record import Recording
-from iron.common.graph.sdf import Derivation, analyze
+from iron.common.graph.sdf import Derivation, Designs, analyze
 from iron.common.image.step import EdgeKind, HandOff
 from iron.operators import MHA
 from iron.tests.support import sequences, toys_composition, toys_edges
@@ -18,7 +20,7 @@ from iron.tests.support import toys_dataflow as toys
 from iron.tests.support.llama_model import small
 from iron.tests.support.toys_edges import member
 from iron.tune.autotune import Timed
-from iron.tune.search import check, fit
+from iron.tune.search import candidates, check, fit
 
 pytestmark = pytest.mark.usefixtures("device")
 
@@ -317,3 +319,81 @@ def test_a_core_s_word_is_its_buffer_s_initial_value_only_where_nothing_writes_i
             name: Derivation._word(load.result, written, {})
             for name, load in loads.items()
         } == {"rows": 9, "filled": None, "scale": None}
+
+
+def test_a_design_kept_alone_is_unchanged_by_a_region_that_joins_its_step(device):
+    """GEMV into SiLU on one core, between derivations of each alone sharing ``Designs``: each step's design kept alone is reused unchanged.
+
+    The joined region builds arrays of its own, which it splices; the
+    designs kept alone keep their workers as built.
+    """
+    pair_fn, recording_fn, output, input = toys_composition.PAIR_TOYS["gemv_silu"]
+    producer, consumer = pair_fn()
+    recording = recording_fn("kept_alone", producer, consumer)
+    parts = (member(producer), member(consumer))
+    joined = Region(parts, (Edge(0, output, 1, input),), workers=((0, 1),))
+    designs = Designs()
+    for part in parts:
+        Derivation(Region((part,)), recording, device, designs=designs)
+    kept = list(designs.kept.values())
+    Derivation(joined, recording, device, designs=designs)
+    for part in parts:
+        Derivation(Region((part,)), recording, device, designs=designs)
+    assert list(designs.kept.values()) == kept
+    assert all(tuple(alone.array.workers) == alone.workers for alone in kept)
+
+
+def test_a_kept_design_whose_workers_changed_is_refused_when_reused(device):
+    """A design ``Designs`` keeps whose array gained a worker after it was kept (as splicing into it would add one): reusing it raises, naming the change."""
+    pair_fn, _, _, _ = toys_composition.PAIR_TOYS["gemv_silu"]
+    producer, _ = pair_fn()
+    op = producer.resolved(device)
+    designs = Designs()
+    alone = designs.alone(op, device)
+    alone.array.workers.append(alone.array.workers[0])
+    with pytest.raises(RuntimeError, match="changed after it was kept"):
+        designs.alone(op, device)
+
+
+@pytest.mark.parametrize(
+    "stride",
+    [
+        pytest.param(100, id="sampled"),
+        pytest.param(1, id="every", marks=pytest.mark.extensive),
+    ],
+)
+def test_a_searchs_shared_designs_fit_each_proposal_as_fresh_ones_do(stride, device):
+    """The small decode's round-one proposals, every ``stride``-th: fit with one ``Designs`` the search shares gives each the verdict fit with its own gives."""
+    model = small()
+    model.profile = Profile()
+    decode, _ = model.shapes()
+    recording = model.record(**decode)
+    calls = [Timed(recording)]
+    shared = Designs()
+    seen = set()
+    compared = 0
+    edits = candidates(calls, Profile(), device)
+    while True:
+        try:
+            edit = next(edits)
+        except StopIteration:
+            break
+        except NotImplementedError:
+            break
+        if repr(edit) in seen:
+            continue
+        seen.add(repr(edit))
+        if (len(seen) - 1) % stride:
+            continue
+        verdicts = []
+        for designed in (None, shared):
+            try:
+                fitted = fit(edit.apply(Profile()), calls, device, designed=designed)
+                said = (fitted.ok, fitted.stage, fitted.why)
+            except (NotImplementedError, ValueError) as e:
+                said = (type(e).__name__, str(e))
+            # A placer's refusal names a temporary file of its own.
+            verdicts.append(re.sub(r"/tmp/\S+\.mlir", "<module>", repr(said)))
+        assert verdicts[0] == verdicts[1], repr(edit)
+        compared += 1
+    assert compared
