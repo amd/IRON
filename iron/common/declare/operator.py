@@ -128,14 +128,21 @@ class Operator(jit.Operator, library=True):
     test: ClassVar[Testing | None] = None
     # True when sequence() calls rt.preamble() itself, behind its first fills.
     own_preamble: ClassVar[bool] = False
+    # True when sequence() writes its shims' buffer descriptors itself, by
+    # control packets, reserving their ids (aiex.reserve_bd_ids).
+    programs_shims: ClassVar[bool] = False
     # A full ELF lowers every operator's sequence under the union.
     aiecc_flags: ClassVar[tuple[str, ...]] = ()
     # One resolved operator per construction (device, design key, pinned and
     # given tunables), so equal operators resolve once a process.
     _resolutions: ClassVar[dict[tuple, Operator]] = {}
     # Per leading operand that may be a view: the param holding its pattern
-    # and the per-call value a dynamic index binds.
-    accept_views: ClassVar[tuple[tuple[str, str], ...]] = ()
+    # and the per-call value a dynamic index binds (None: a static view only).
+    accept_views: ClassVar[tuple[tuple[str, str | None], ...]] = ()
+    # Its views carry their bounds and repeats as its own params, every
+    # leading operand a pattern, and its output takes the view's shape (a
+    # copy); else only a view is a pattern, and the rest stay as given.
+    copies_views: ClassVar[bool] = False
     # Its outputs are discrete choices made from its inputs (a token drawn, a
     # top-k), which an error upstream however small can flip.
     selects: ClassVar[bool] = False
@@ -253,16 +260,45 @@ class Operator(jit.Operator, library=True):
         """
         return None
 
-    def merged(self, calls: int) -> Self:
-        """Return this operator over ``calls`` calls' data at once, each operand the calls' stacked along its leading axis.
+    def merged(self, calls: int, kept: frozenset[str]) -> Self:
+        """Return this operator over ``calls`` calls' data at once, each operand the calls' stacked along its leading axis but those ``kept``.
+
+        Args:
+            calls: The calls merged.
+            kept: The operands, by name, every call reads as one (a weight),
+                which are not stacked.
 
         Raises:
-            NotImplementedError: It does not merge calls into one.
+            NotImplementedError: It does not merge calls into one, or not with
+                those operands kept.
         """
         raise NotImplementedError(
             f"{type(self).__name__}: {calls} calls merged into one call are not "
             f"built yet"
         )
+
+    def equivalents(self) -> dict[str, bool]:
+        """Return the graphs of other operators this operator may run as, by name.
+
+        Each is True where its results are bit-identical to this operator's,
+        False where it is held no worse against this operator's reference (a
+        sum regrouped). None is of lower precision. A graph its device cannot
+        build is the tuner's fit to refuse, not this.
+        """
+        return {}
+
+    def equivalent(self, name: str, operands: Mapping[str, Handle]) -> None:
+        """Record graph ``name`` of ``equivalents`` inside a graph's body, on this operator's operands.
+
+        Args:
+            name: The graph, as ``equivalents`` names it.
+            operands: This operator's buffers' handles by name, its outputs
+                among them: the graph writes its results there.
+
+        Raises:
+            ValueError: This operator declares no graph ``name``.
+        """
+        raise ValueError(f"{type(self).__name__} declares no equivalent graph {name!r}")
 
     def tolerance(self) -> Tolerance | None:
         """Return what each output of the resolved operator is judged by.

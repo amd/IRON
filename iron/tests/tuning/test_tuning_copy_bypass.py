@@ -84,6 +84,23 @@ def test_a_copy_read_outside_its_region_keeps_running_its_reader_reading_its_sou
         fit(profile, [Timed(recording, values=_POSITION)], device)
 
 
+def test_a_bypassed_edge_s_least_depth_leaves_the_build_with_it(device):
+    """Composed with the device, the fusion carries each edge's least depth.
+
+    The bypassed edge, built as no lanes, takes its least with it, and the
+    rest builds.
+    """
+    recording, region = angles_row_into_ropes(readers=2)
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    _, (fusion,) = composed(recording, profile, device=device)
+    assert fusion.bypassed and len(fusion.least) == len(fusion.edges)
+    designs = [OperatorDesign(recording.steps[j].op.resolved()) for j in fusion.steps]
+    _, arrays = fused_configuration("bypass", fusion, designs)
+    (built,) = [b for b in arrays[1].op.buffers if b.name == "angles"]
+    assert built.through is not None
+
+
 def test_a_copy_read_only_by_its_region_s_reader_builds_nothing(device):
     """The angles row read by the q RoPE alone: bypassed with no reader left, the Copy dissolves and builds nothing."""
     recording, region = angles_row_into_ropes(readers=1)
@@ -137,6 +154,42 @@ def test_a_copy_whose_readers_are_all_bypassed_builds_nothing(device):
     assert set(derivation.dissolved) == set(derivation.bypassed)
     copied = derivation.recorded[0][1]
     assert not (copied.cores or copied.links or copied.transfers)
+    if device.can_dispatch_full_elf:
+        result = fit(profile, [Timed(recording, values=_POSITION)], device)
+        assert result.ok, result.why
+        return
+    with pytest.raises(NotImplementedError, match="per-call offset on an xclbin"):
+        fit(profile, [Timed(recording, values=_POSITION)], device)
+
+
+@pytest.mark.parametrize("k_inside", [True, False], ids=["both_ropes", "q_only"])
+def test_an_angles_edge_inside_a_nested_region_is_bypassed_as_a_flat_one(
+    k_inside, device
+):
+    """The Copy and the q RoPE a region nested in the entry's: their edge is bypassed as it is in the one flat region, by the composer and fit alike.
+
+    With the k RoPE in the outer region, both its readers read through the
+    Copy's walk and it builds nothing; with the k RoPE outside, the Copy
+    runs for it.
+    """
+    recording, _ = angles_row_into_ropes(readers=2)
+    copied, q, k = (member(s.op) for s in recording.steps)
+    inner = Region((copied, q), (Edge(0, "y", 1, "angles"),))
+    region = (
+        Region((inner, k), (Edge(0, "y", 2, "angles"),))
+        if k_inside
+        else Region((inner,))
+    )
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    _, (fusion,) = composed(recording, profile)
+    ops = [recording.steps[j].op for j in fusion.steps]
+    pairs = [(0, 1), (0, 2)] if k_inside else [(0, 1)]
+    assert [(e.producer, e.consumer) for e in fusion.bypassed] == pairs
+    assert bool(fusion.dissolved(ops)) is k_inside
+    derivation = Derivation(region, recording, device)
+    assert [(e.producer, e.consumer) for e in derivation.bypassed] == pairs
+    assert bool(derivation.dissolved) is k_inside
     if device.can_dispatch_full_elf:
         result = fit(profile, [Timed(recording, values=_POSITION)], device)
         assert result.ok, result.why

@@ -15,7 +15,7 @@ import hashlib
 import itertools
 import logging
 import math
-from collections.abc import Hashable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Collection, Hashable, Iterable, Iterator, Mapping, Sequence
 from typing import Any
 
 import numpy as np
@@ -316,6 +316,48 @@ def transported(
     return fusion
 
 
+def held_calls(
+    edges: Sequence[Edge],
+    order: Sequence[int],
+    ops: Mapping[int, Operator],
+    phase: Mapping[int, int],
+    kept: Collection[tuple[int, str]],
+    sliced: Collection[tuple[int, str]],
+) -> list[Edge]:
+    """Return each lane's first on-chip reader of several objects run a phase after its producer: it holds the producer's call, whatever depth is chosen.
+
+    At its own end where the lanes meet, else in a restage's memtile pools
+    (``Staging``'s ``later``). None of an output the host keeps, a slice's
+    (its memtile holds the whole output already), or a cascade's.
+
+    Args:
+        edges: The on-chip edges.
+        order: The steps in the order they run: a lane's first reader runs
+            first.
+        ops: Each step's operator.
+        phase: Each step's phase.
+        kept: Each ``(step, output)`` the host keeps (``Fusion.kept``).
+        sliced: Each ``(step, input)`` reading a slice (``Fusion.slices``).
+    """
+    first_reader: dict[tuple[int, str], Edge] = {}
+    for e in sorted(edges, key=lambda e: order.index(e.consumer)):
+        first_reader.setdefault((e.producer, e.output), e)
+    found = []
+    for (p, output), e in first_reader.items():
+        if (
+            (p, output) in kept
+            or e.kind is EdgeKind.CASCADE
+            or phase[e.consumer] <= phase[p]
+            or (e.consumer, e.input) in sliced
+        ):
+            continue
+        (sink,) = [b for b in ops[e.consumer].buffers if b.name == e.input]
+        per_object = math.prod(sink.obj_shape)
+        if not all(n <= per_object for n in sink.moved_per_lane(sink.op.dev).values()):
+            found.append(e)
+    return found
+
+
 def fused_configuration(
     name: str,
     fusion: Fusion,
@@ -369,6 +411,15 @@ def fused_configuration(
     fusion = dataclasses.replace(
         fusion,
         edges=tuple(e for e in fusion.edges if e not in read),
+        least=(
+            tuple(
+                d
+                for e, d in zip(fusion.edges, fusion.least, strict=True)
+                if e not in read
+            )
+            if fusion.least
+            else ()
+        ),
         # A bypassed member's output, read on chip by none, drains as a step's.
         kept=tuple(
             k
@@ -396,8 +447,18 @@ def fused_configuration(
     # a call's objects a lane, since the producer's body runs through before
     # its reader's (``share``), as it does before its cascade relay's.
     chosen = {e: e.depth for e in fusion.edges if e.depth is not None}
+    # Where none is chosen, each is read at least as deep as the analysis's
+    # least (``Fusion.least``).
+    least = {
+        e: d
+        for e, d in zip(fusion.edges, fusion.least)
+        if d is not None and e.depth is None
+    }
+    # Spliced into its cores, a stage holds the same call's objects in the
+    # cores' own (``Operand.pass_objects``).
+    passes: dict[tuple[int, str], int] = {}
     for e in fusion.edges:
-        if e in chosen or not (
+        if not (
             e.kind is EdgeKind.CASCADE
             or any({e.producer, e.consumer} <= set(group) for group in fusion.workers)
         ):
@@ -405,9 +466,11 @@ def fused_configuration(
         made = designs[fusion.steps.index(e.producer)].op
         (source,) = [b for b in made.buffers if b.name == e.output]
         per_object = math.prod(source.obj_shape)
-        chosen[e] = max(
+        objects = max(
             -(-n // per_object) for n in source.moved_per_lane(source.op.dev).values()
         )
+        passes[(e.producer, e.output)] = objects
+        chosen.setdefault(e, max(objects, least.get(e, 0)))
     # A lane's first reader of several objects run a phase after its producer
     # holds the producer's call: at its end, or restaged, in memtile pools (a
     # slice's memtile holds the whole output already).
@@ -415,26 +478,24 @@ def fused_configuration(
     phase = dict(
         zip(fusion.steps, fusion.phases or [0] * len(fusion.steps), strict=True)
     )
-    for (p, output), e in first_reader.items():
-        if (
-            (p, output) in kept
-            or phase[e.consumer] <= phase[p]
-            or (e.consumer, e.input) in {(c, name) for c, name, _ in fusion.slices}
-        ):
-            continue
+    for e in held_calls(
+        fusion.edges,
+        fusion.steps,
+        {j: designs[fusion.steps.index(j)].op for j in fusion.steps},
+        phase,
+        kept,
+        {(c, name) for c, name, _ in fusion.slices},
+    ):
         (source,) = [
-            b for b in designs[fusion.steps.index(p)].op.buffers if b.name == output
+            b
+            for b in designs[fusion.steps.index(e.producer)].op.buffers
+            if b.name == e.output
         ]
         (sink,) = [
             b
             for b in designs[fusion.steps.index(e.consumer)].op.buffers
             if b.name == e.input
         ]
-        per_object = math.prod(sink.obj_shape)
-        if e.kind is EdgeKind.CASCADE or all(
-            n <= per_object for n in sink.moved_per_lane(sink.op.dev).values()
-        ):
-            continue
         # Whatever depth is chosen: a restage's pools hold the call, as the
         # lanes' end does where they meet.
         if (
@@ -640,6 +701,21 @@ def fused_configuration(
                     if reader == j and depth is not None
                 },
             },
+            leasts={
+                **{
+                    e.output: least[e]
+                    for (p, _), e in first_reader.items()
+                    if p == j
+                    and e in least
+                    and e not in chosen
+                    and (p, e.output) not in kept
+                },
+                **{
+                    e.input: least[e]
+                    for e in incoming.get(j, ())
+                    if e in least and e not in chosen
+                },
+            },
             packeted=(
                 [
                     b.name
@@ -680,6 +756,7 @@ def fused_configuration(
                 for e in through
                 if e.producer == j and e.depth is not None
             },
+            passes={o: n for (p, o), n in passes.items() if p == j},
         )
         # A slice read in place pairs its core with its producer's, and links
         # once share() makes them one (``Slicing.wire``).
@@ -961,6 +1038,13 @@ def splice(
                 tiles[b.name] = [ObjectFifo(t, depth=objects) for t in types]
                 arriving[b.name] += tiles[b.name]
                 continue
+            if join.from_streams is not None:
+                raise NotImplementedError(
+                    f"splicing {type(op).__name__} into {type(producer.op).__name__}'s "
+                    f"cores is not built yet where another of its inputs is split "
+                    f"to them: each core's objects are in a layout its join "
+                    f"restores, which the split would have to make"
+                )
             mirror = ObjectFifo(
                 np.ndarray[tuple(source.obj_shape), np.dtype[b.dtype]],
                 depth=source.lane_fifos[lane].depth,
@@ -972,12 +1056,24 @@ def splice(
                 join.offsets, tile=join.tiles[lane], obj_types=types, depths=join.depths
             )
         made = []
+        # Each core's share of a lane's object, from its offset to the next:
+        # several of its own objects where its object is smaller.
+        ends = sorted([*join.offsets, per_object])
         for k, core in enumerate(cores):
             line = math.prod(core.shape)
+            share = min(e for e in ends if e > join.offsets[k]) - join.offsets[k]
             stage = BuiltArray(
-                OperatorDesign(step.consumer_at(line, op.dev, objects * line)),
+                OperatorDesign(
+                    step.consumer_at(line, op.dev, objects * share // line * line)
+                ),
                 words,
                 fed={edge.input: core} | {n: fifos[k] for n, fifos in tiles.items()},
+                # Joined as the producer's core would be, in its layout.
+                walked=(
+                    {out.name: join.from_streams[k]}
+                    if join.from_streams is not None
+                    else None
+                ),
             )
             made.append(stage.op.outputs[0])
             (writer,) = [

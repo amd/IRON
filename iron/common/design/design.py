@@ -203,6 +203,8 @@ class BuiltArray:
             the end an output's lanes bind for their first on-chip reader, or
             an unfed input's fifos (the cascade fills it, or the host a DDR
             edge's).
+        leasts: Operand name -> the least depth the analysis derives for an
+            edge's reading end where none is chosen (``Operand.least_depth``).
         packeted: Operand names whose host fills, or a held restage's
             pieces, ride packet flows (``Operand.packeted``).
         splices: Output names a composition splices a stage into, where
@@ -216,6 +218,10 @@ class BuiltArray:
         drain_depths: Output name -> the depth its lanes' fifos take where
             the host drains them at a dissolved edge's chosen depth
             (``Operand.drain_depth``).
+        walked: Output name -> the walk its on-chip readers take of its
+            stream into their objects (``Operand.walked``).
+        passes: Output name -> the objects each lane moves in a call, which
+            a stage spliced into its cores holds whole (``Operand.pass_objects``).
 
     Raises:
         ValueError: A full ELF is asked to carry a ``DispatchTime`` value, an
@@ -237,12 +243,15 @@ class BuiltArray:
         held: Collection[str] = (),
         later: Collection[str] = (),
         depths: Mapping[str, int] | None = None,
+        leasts: Mapping[str, int] | None = None,
         packeted: Collection[str] = (),
         splices: Collection[str] = (),
         restaged_by: Mapping[str, Operand] | None = None,
         joined_drains: Mapping[str, int] | None = None,
         delivers: Mapping[str, Any] | None = None,
         drain_depths: Mapping[str, int] | None = None,
+        walked: Mapping[str, Any] | None = None,
+        passes: Mapping[str, int] | None = None,
     ):
         words = words or {}
         dispatch = dispatch or {}
@@ -261,6 +270,7 @@ class BuiltArray:
         for name, source in fed.items():
             # A restage held in L1 holds its rounds at the edge's chosen depth.
             operands[name].chosen_depth = (depths or {}).get(name)
+            operands[name].least_depth = (leasts or {}).get(name)
             operands[name].packeted = name in packeted
             operands[name].feed(
                 source, staged=staged, held=name in held, later=name in later
@@ -268,6 +278,7 @@ class BuiltArray:
         for mine, built in zip(op.buffers, view.buffers):
             built.fed_from, built.staged = mine.fed_from, mine.staged
             built.chosen_depth = (depths or {}).get(mine.name)
+            built.least_depth = (leasts or {}).get(mine.name)
             built.packeted = mine.name in packeted
             built.splices = mine.name in splices
             built.restaged_by = (restaged_by or {}).get(mine.name)
@@ -275,6 +286,8 @@ class BuiltArray:
             mine.drain_join = built.drain_join = (joined_drains or {}).get(mine.name, 1)
             mine.delivers = built.delivers = (delivers or {}).get(mine.name)
             built.drain_depth = (drain_depths or {}).get(mine.name)
+            mine.walked = built.walked = (walked or {}).get(mine.name)
+            mine.pass_objects = built.pass_objects = (passes or {}).get(mine.name)
             mine.resident = built.resident = resident.get(mine.name)
         self.built = view.build()
         for mine, built in zip(op.buffers, view.buffers):
