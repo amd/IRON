@@ -5,6 +5,9 @@
 
 from __future__ import annotations
 
+import math
+
+import aie.utils as aie_utils
 import numpy as np
 import pytest
 from ml_dtypes import bfloat16
@@ -21,13 +24,15 @@ from iron.common.declare.composition import (
 from iron.common.declare.profile import Profile
 from iron.common.image.step import EdgeKind
 from iron.operators import GEMV
-from iron.tests.support import toys_schedule
+from iron.tests.support import hang, toys_schedule
+from iron.tests.support.tools import DEVICES
 from iron.tests.support.toys_edges import kv_write_then_read, member
 from iron.tests.support.toys_settings import shared_kv_state
 from iron.tests.support.tuning import scheduled_by_candidates, unbuilt
 from iron.tune.autotune import Timed
-from iron.tune.cli import watchdog_s
-from iron.tune.measure import Timing
+from iron.tune.cli import WATCHDOG_HEADROOM, watchdog_s
+from iron.tune.measure import Cache, Timing
+from iron.tune.measure import measure as time_steps
 from iron.tune.search import check, fit, measure, search
 
 _DECODE_STEPS = 16
@@ -349,19 +354,70 @@ def test_state_resident_across_a_teardown_is_refused(device):
     assert "teardown" in (result.why or "")
 
 
-@unbuilt
-def test_a_command_longer_than_the_watchdog_is_refused(device):
-    """A command whose calls_per_command exceeds the driver's watchdog (IRON's preflight checks 2x the longest) is refused before any build."""
-    if watchdog_s() is None:
-        pytest.skip(
-            "the driver's watchdog is not readable, so fit holds no command to it"
-        )
+def _fit_many_calls(name: str) -> str:
+    """Return how fit takes the decode toy as one command of 16 x 1024 calls on device ``name``: fits, refused and why, or waits and on what."""
+    device = DEVICES[name]()
     recording = _decode_recording()
     profile = Profile()
     profile.add_schedule(
         Schedule(version=recording.version, calls_per_command=_DECODE_STEPS * 1024)
     )
+    with aie_utils.set_current_device(device):
+        try:
+            result = fit(profile, [Timed(recording)], device)
+        except NotImplementedError as e:
+            return f"waits: {e}"
+    return "fits" if result.ok else f"refused: {result.why}"
+
+
+def test_a_command_of_many_calls_is_fitted_in_seconds_with_no_step_time_to_hold_it(
+    device, request
+):
+    """A command of 16 x 1024 calls, with no step time cached to hold it to the driver's watchdog, is fitted in seconds, not hung.
+
+    Its schedule's relations grow with its calls, not their square: about
+    4 s on host 220. Fit runs in a child the bound kills, so a hang fails
+    the test rather than the run; npu1, an xclbin a step, waits on a
+    command of several calls.
+    """
+    said = hang.bounded(60, _fit_many_calls, request.node.callspec.params["device"])
+    assert (
+        said == "fits"
+        or "the driver's watchdog" in said
+        or "several calls a command" in said
+    ), said
+
+
+@unbuilt
+@pytest.mark.supported_devices("npu1", "npu2")
+def test_a_command_longer_than_the_watchdog_is_refused(device):
+    """A command of more calls than the driver's watchdog allows (IRON's preflight holds 2x the longest) is refused at the counts.
+
+    Each step's standalone time is measured into the cost cache fit reads,
+    and the command takes one call more than the watchdog allows at them.
+    """
+    limit = watchdog_s()
+    if limit is None:
+        pytest.skip(
+            "the driver's watchdog is neither readable nor set where modprobe "
+            "loads it, so fit holds no command to it"
+        )
+    recording = _decode_recording()
+    cache = Cache.here()
+    total_us = sum(
+        time_steps(
+            [step.op.resolved(device)],
+            full_elf=True,
+            timing=Timing(rounds=2, calls=8),
+            values=dict(Timed(recording).values),
+            cache=cache,
+        )[0].t_step_us
+        for step in recording.steps
+    )
+    calls = math.floor(limit / (WATCHDOG_HEADROOM * total_us / 1e6)) + 1
+    profile = Profile()
+    profile.add_schedule(Schedule(version=recording.version, calls_per_command=calls))
     result = fit(profile, [Timed(recording)], device)
     assert not result.ok
     assert result.stage == "counts"
-    assert "watchdog" in (result.why or "") or "timeout" in (result.why or "")
+    assert "the driver's watchdog" in (result.why or "")

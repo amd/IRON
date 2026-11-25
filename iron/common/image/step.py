@@ -292,13 +292,18 @@ class Fusion:
             yield i, fusion
             i = i + 1 if fusion is None else fusion.steps[-1] + 1
 
-    def host_refs(self, steps: Sequence[SequenceStep]) -> tuple[BufferRef, ...]:
-        """Its members' buffers in ``steps`` the host sees, in member order: all but those an edge or an inflow feeds on-chip, a kept output included."""
-        elided = (
+    @property
+    def on_chip(self) -> set[tuple[int, str]]:
+        """Each ``(step, buffer name)`` of its members the host does not see: an edge's ends and an inflow's reader, but a kept output."""
+        return (
             {(e.producer, e.output) for e in self.edges} - set(self.kept)
             | {(e.consumer, e.input) for e in self.edges}
             | {(reader, input) for _, _, reader, input, _ in self.inflows}
         )
+
+    def host_refs(self, steps: Sequence[SequenceStep]) -> tuple[BufferRef, ...]:
+        """Its members' buffers in ``steps`` the host sees, in member order (all but ``on_chip``)."""
+        elided = self.on_chip
         return tuple(
             ref
             for j in self.steps
