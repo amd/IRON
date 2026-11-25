@@ -29,6 +29,7 @@ from ml_dtypes import bfloat16
 import iron
 from iron import Precision, Scratchpad
 from iron.common import Unresolvable
+from iron.common.declare.operand import DescriptorRefused
 from iron.common.image.packaging import Kind
 from iron.lm import Conv2d, ImagePatches, LogMel
 from iron.operators.copy import Copy
@@ -60,6 +61,8 @@ def test_operator_lowers_to_instructions(device, cls, case, tmp_path):
     """Each case lowers, or is skipped with why ``device`` cannot resolve it."""
     try:
         op = cls(**case.kwargs).resolved(device)
+    except DescriptorRefused:
+        raise
     except Unresolvable as e:
         pytest.skip(f"not for {device}: {e}")
     lower(op, tmp_path)

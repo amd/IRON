@@ -257,7 +257,7 @@ def settings(
             moved = op._with_tunables(**tunables).resolved(dev)
             if not moved.has_sequence_override():
                 for buf in moved.buffers:
-                    buf.transfers()
+                    buf.transfers(dev)
         except ValueError as e:  # unresolvable, incompatible or untransferable here
             logger.debug("%s at %s dropped: %s", type(op).__name__, tunables, e)
             dropped += 1

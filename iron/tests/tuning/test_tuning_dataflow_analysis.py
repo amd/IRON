@@ -242,6 +242,33 @@ def test_an_input_riding_another_s_lanes_waits_staged_or_on_one_worker(place, de
         Derivation(region, recording, device).analysis()
 
 
+def test_a_lane_moves_the_objects_its_transfers_fill_in_turn(device):
+    """The small decode's MHA: a KV lane's query and its padding fill one object between them, and its keys move their blocks at each descriptor iteration.
+
+    So each lane moves the query object and, a pass for each pair of KV
+    heads it takes, its blocks, as its cores read their passes and blocks
+    off the call's words, and the analysis settles every loop. npu1's key
+    fill is sized per call otherwise (the test above).
+    """
+    model = small()
+    model.profile = Profile()
+    decode, _ = model.shapes()
+    recording = model.record(**decode)
+    op = next(s.op for s in recording.steps if isinstance(s.op, MHA))
+    region = Region((member(op),))
+    if device.resolve().name == "npu1":
+        with pytest.raises(NotImplementedError, match="sized per call"):
+            Derivation(region, recording, device)
+        return
+    derivation = Derivation(region, recording, device)
+    resolved = derivation.ops[0]
+    passes = resolved.num_KV_heads // resolved.lane_heads
+    blocks = -(-resolved.kv_len // (resolved.B_kv * resolved.kv_lanes))
+    kv = [derivation.objects[f] for f in derivation.lanes[0]["KV"]]
+    assert kv == [1 + passes * blocks] * resolved.kv_lanes
+    assert derivation.analysis().consistent
+
+
 def test_each_channel_runs_in_the_phase_its_reader_runs_in(device):
     """Every channel is read in the phase its reader runs in, as the composer groups them.
 
