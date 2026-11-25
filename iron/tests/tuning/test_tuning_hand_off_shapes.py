@@ -619,7 +619,6 @@ def _core_bytes(recording, region, device) -> dict[tuple[int, int], int]:
     return held
 
 
-@pytest.mark.parametrize("device", WIDE, indirect=True)
 def _restage_bds(text: str) -> list[int]:
     """Return each memtile's descriptors moving a restage's own fifos (the ones a composition names ``fifo_*``) in lowered module ``text``, sorted."""
     memtiles = set(re.findall(r"(%\w+) = aie\.tile\(\d+, 1\)", text))
@@ -636,6 +635,7 @@ def _restage_bds(text: str) -> list[int]:
     return sorted(counts.values())
 
 
+@pytest.mark.parametrize("device", WIDE, indirect=True)
 def test_a_staged_round_whose_memtile_walk_needs_a_chain_fits_and_builds_it(device):
     """GEMM's two column lanes into RMSNorm's 128 rows through memtiles: each round is joined on one and read off another by a chain of two descriptors.
 
