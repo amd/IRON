@@ -1984,7 +1984,7 @@ class Staging:
             )
             self.links.append(("join", j, pieces, fifo))
             fifos[j] = fifo
-        self.parts = parts
+        self.piece_fifos = parts
         return fifos
 
     def held_gap(self) -> str | None:
@@ -2104,8 +2104,10 @@ class Staging:
             port = Port.dma(0) if lane in self.shared else None
             for k, j, _, at, _ in pieces:
                 placed = self.placed.get((k, j))
-                if (k, j) in self.parts:
-                    ends.append(self.parts[(k, j)].cons(port=port, from_stream=placed))
+                if (k, j) in self.piece_fifos:
+                    ends.append(
+                        self.piece_fifos[(k, j)].cons(port=port, from_stream=placed)
+                    )
                     continue
                 end = (
                     self.source_fifos[k].cons(self.depth, from_stream=placed)
