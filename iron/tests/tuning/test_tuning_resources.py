@@ -220,6 +220,43 @@ def test_more_buffer_descriptors_than_a_tile_holds_is_refused_before_any_build(d
     assert result.stage == "counts"
 
 
+@pytest.mark.parametrize("depth,fits", [(32, True), (40, False)])
+def test_a_split_pool_s_ends_fit_their_channels_descriptor_ids(depth, fits, device):
+    """SiLU's one lane into ReLU's eight, split in two parts of four: each part's pool takes its end in four descriptors a round and each end out one.
+
+    A memtile's even channels submit one half of its descriptor ids and its
+    odd ones the other, three channels a direction each. Four rounds deep
+    (depth 32) the end in takes 16 and one end out 4 in one half, the other
+    three ends out 12 in the other: it fits. Five (depth 40) take 20 and 5
+    each: 40 descriptors, under 48, but no choice of channels holds them,
+    so the count refuses what every placer would.
+    """
+    lanes = 8
+    if device.cols < lanes:
+        pytest.skip(f"{device.resolve()} has fewer than {lanes} columns")
+    size = lanes * 4096
+    silu = SiLU(size=size, tile_size=4096, num_aie_columns=1)
+    relu = ReLU(size=size, tile_size=4096, num_aie_columns=lanes)
+    recording = Recording.of_steps(
+        "split_in_parts",
+        sequences.steps((silu, "x", "y"), (relu, "y", "z")),
+        ["x"],
+        ["z"],
+    )
+    region = Region(
+        (member(silu), member(relu)),
+        (Edge(0, "y", 1, "x", kind=EdgeKind.STAGED, depth=depth),),
+    )
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    result = fit(profile, [Timed(recording)], device)
+    if fits:
+        assert result.ok, result.why
+        return
+    assert not result.ok and result.stage == "counts"
+    assert "more than their channels' descriptor ids hold" in (result.why or "")
+
+
 def test_a_join_in_parts_counts_the_pools_it_builds(device):
     """Eight lanes joined into one, seven rounds deep, join in two parts of four first: the parts pool their least, the last join the seven.
 
