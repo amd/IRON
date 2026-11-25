@@ -4481,14 +4481,24 @@ def _configuration_fit(
         # Parts run at once are placed as their pack, and regions among its
         # parts as the one region they run in (``in_turn``), in fit.
         return unbuilt
+    tried = [s for s in placements if s in BUILT_PLACERS]
+    untried = [s for s in placements if s not in BUILT_PLACERS]
+    if not tried:
+        return [
+            f"placing it under {', '.join(untried)} is not built yet: the build "
+            f"places only as {', '.join(BUILT_PLACERS)} do"
+        ]
     with set_current_device(device):
         designs = {OperatorDesign(op).name: op for op in derivation.ops}
-        refused = group_fit_verdict(list(designs.values()))
-    if refused is not None and set(placements) != {"sequential"}:
+        refused = group_fit_verdict(
+            list(designs.values()),
+            placers=tuple(BUILT_PLACERS[s] for s in tried),
+        )
+    if refused is not None and untried:
         return [
-            f"the sequential placer refuses it ({refused}); trying "
-            f"{', '.join(s for s in placements if s != 'sequential')} is not "
-            f"built yet"
+            f"the placer refuses it under {', '.join(tried)} ({refused}); trying "
+            f"{', '.join(untried)} is not built yet: the build places only as "
+            f"{', '.join(BUILT_PLACERS)} do"
         ]
     if refused is not None:
         return Fit(False, "placer", refused)

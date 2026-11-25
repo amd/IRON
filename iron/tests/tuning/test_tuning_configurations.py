@@ -256,6 +256,22 @@ def test_concurrency_at_once_of_consecutive_steps_is_bit_identical(device):
     assert result.ok, result.why
 
 
+def test_a_configuration_is_placed_only_by_the_placers_its_fit_may_try(device):
+    """A configuration fits under the sequential placer; asked to try only a placer the build does not take, it waits rather than place under another.
+
+    fit's placements bound the placers a configuration's placement tries,
+    as they bound a region's.
+    """
+    gemv, _, mul = gemv_silu_mul(M=256, cols=2, tile=64)
+    recording = _independent_pair_recording("config_placed_as_asked", gemv, mul)
+    profile = Profile()
+    profile.add_entry(Entry(root=Configuration(parts=(member(gemv), member(mul)))))
+    calls = [Timed(recording)]
+    assert fit(profile, calls, device, placements=("sequential",)).ok
+    with pytest.raises(NotImplementedError, match="placing it under sa:2"):
+        fit(profile, calls, device, placements=("sa:2",))
+
+
 def test_concurrent_configurations_a_region_holds_give_way(device, caplog):
     """A GEMV and the SiLU reading it, concurrent: refused alone, as they depend; after the region of both, their pack gives way to it, logged."""
     recording = independent_regions_recording("config_concurrent_held")
