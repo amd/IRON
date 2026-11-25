@@ -14,6 +14,7 @@ import itertools
 import logging
 import math
 import re
+from collections import Counter
 from collections.abc import (
     Callable,
     Collection,
@@ -535,14 +536,17 @@ def _unsplit(
 
 
 def _in_recorded_order(
-    part: Configuration | Region | Member, first: int = 0
+    part: Configuration | Region | Member,
+    wiring: tuple[Counter, Counter],
+    first: int = 0,
 ) -> list[tuple[int, int]]:
     """Return the pairs of ``part``'s steps, by depth-first index from ``first``, a match runs the first of before the second.
 
-    A configuration's steps all in recorded order. A region's parts in the
-    recorded order of their first steps, and a nested region's own steps in
-    recorded order: its parts run at once, so one sibling's steps may come
-    between another's.
+    A configuration's steps all in recorded order. A region's parts in any
+    order its edges allow, but for two alike parts that swapping maps the
+    root's ``wiring`` onto itself (each edge and inflow by its steps'
+    depth-first indices, its own local ones cleared, counted): the one
+    listed first runs first, so a match and its swap are one match.
     """
     if isinstance(part, Member):
         return []
@@ -553,10 +557,37 @@ def _in_recorded_order(
     starts = []
     at = first
     for sub in part.parts:
-        pairs += _in_recorded_order(sub, at)
+        pairs += _in_recorded_order(sub, wiring, at)
         starts.append(at)
         at += len(sub.steps())
-    return pairs + list(itertools.pairwise(starts))
+    edges, inflows = wiring
+    for (i, a), (j, b) in itertools.combinations(enumerate(part.parts), 2):
+        if repr(a) != repr(b):
+            continue
+        size = len(a.steps())
+        swap = {starts[i] + k: starts[j] + k for k in range(size)}
+        swap |= {v: k for k, v in swap.items()}
+        swapped = Counter(
+            {(e, swap.get(p, p), swap.get(c, c)): n for (e, p, c), n in edges.items()}
+        )
+        fed = Counter({(f, swap.get(c, c)): n for (f, c), n in inflows.items()})
+        if swapped == edges and fed == inflows:
+            pairs.append((starts[i], starts[j]))
+    return pairs
+
+
+def _nested(
+    part: Configuration | Region | Member, match: Sequence[int], first: int = 0
+) -> int | frozenset:
+    """Return the steps ``match`` puts ``part``'s on, from depth-first index ``first``: a member's step, a region's or configuration's parts' as a set."""
+    if isinstance(part, Member):
+        return match[first]
+    nested = []
+    at = first
+    for sub in part.parts:
+        nested.append(_nested(sub, match, at))
+        at += len(sub.steps())
+    return frozenset(nested)
 
 
 @dataclasses.dataclass
@@ -2691,10 +2722,11 @@ class Recording:
     def occurrences(self, entry: Entry) -> tuple[tuple[int, ...], ...]:
         """Return each match of ``entry`` in this recording: the step each of its steps is, depth-first.
 
-        A match puts the entry's steps, in recorded order (a region's
-        nested regions each in it, siblings by their first steps; each
-        step's place before ``ordered`` moved it, ``places``), on steps
-        of their classes whose dims they name (their tunables are what the entry sets,
+        A match puts the entry's steps (a configuration's in recorded
+        order, each step's place before ``ordered`` moved it, ``places``; a
+        region's parts in any order its edges allow, whatever order the
+        profile lists them in, alike parts that swap onto each other as
+        listed) on steps of their classes whose dims they name (their tunables are what the entry sets,
         not what it matches); each edge's producer writes, through its output,
         the buffer its consumer reads through its input; and each inflow's
         consumer reads the inflow's buffer. Overlapping matches are each
@@ -2748,14 +2780,36 @@ class Recording:
                     raise ValueError(
                         f"{members[i].cls.__name__} has no operand {name!r}"
                     )
-        found = _Matcher(
+        shape = (
+            Counter(
+                (dataclasses.replace(e, producer=0, consumer=0), p, c)
+                for e, p, c in wired
+            ),
+            Counter((dataclasses.replace(i, consumer=0), c) for i, c in fed),
+        )
+        # One match per steps, nesting and what each edge and inflow joins,
+        # the first in recorded order: a region's parts listed in another
+        # order match the same, and alike ones swapped are no other match.
+        found = []
+        seen = set()
+        for match in _Matcher(
             fits,
             edges,
             inflows,
             names,
-            _in_recorded_order(entry.root),
+            _in_recorded_order(entry.root, shape),
             self.places(range(len(self.steps))),
-        ).matches()
+        ).matches():
+            key = (
+                _nested(entry.root, match),
+                frozenset(
+                    Counter((match[p], o, match[c], i) for p, o, c, i in edges).items()
+                ),
+                frozenset(Counter((b, match[c], i) for b, c, i in inflows).items()),
+            )
+            if key not in seen:
+                seen.add(key)
+                found.append(match)
         if entry.scope.occurrences is None:
             return tuple(found)
         return tuple(found[k] for k in entry.scope.occurrences if k < len(found))

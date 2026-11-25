@@ -1506,6 +1506,40 @@ def test_an_entry_built_in_one_call_is_not_refused_for_running_apart_in_another(
     assert verdict.apart == ((apart.name, (0, 2)),)
 
 
+def test_a_nested_region_matches_whatever_order_its_parts_are_listed_in(device):
+    """A ReLU read by a Tanh (nested with it) and a SiLU, the SiLU listed first though recorded last: it matches, and fits as the in-order listing does.
+
+    Two alike ReLUs packed still match once, not once and again swapped.
+    """
+    relu, tanh, silu = (cls(size=M, tile_size=32) for cls in (ReLU, Tanh, SiLU))
+    recording = Recording.of_steps(
+        "nested_crossed",
+        sequences.steps((relu, "x", "r"), (tanh, "r", "t"), (silu, "r", "s")),
+        ["x"],
+        ["t", "s"],
+    )
+    inner = Region((member(relu), member(tanh)), (Edge(0, "y", 1, "x"),))
+    crossed = Entry(Region((member(silu), inner), (Edge(1, "y", 0, "x"),)))
+    in_order = Entry(Region((inner, member(silu)), (Edge(0, "y", 2, "x"),)))
+    assert recording.occurrences(crossed) == ((2, 0, 1),)
+    assert recording.occurrences(in_order) == ((0, 1, 2),)
+    verdicts = []
+    for entry in (crossed, in_order):
+        profile = Profile()
+        profile.add_entry(entry)
+        verdicts.append(fit(profile, [Timed(recording)], device))
+    assert verdicts[0].ok and verdicts[1].ok, [v.why for v in verdicts]
+    relu0, relu1 = (ReLU(size=M, tile_size=32) for _ in range(2))
+    pair = Recording.of_steps(
+        "two_relus",
+        sequences.steps((relu0, "a", "b"), (relu1, "c", "d")),
+        ["a", "c"],
+        ["b", "d"],
+    )
+    packed = Entry(Region((member(relu0), member(relu1)), ()))
+    assert pair.occurrences(packed) == ((0, 1),)
+
+
 def _two_windows_of(
     names: list[str], held: list[str], stacked: int = 2 * M * M * 2
 ) -> Recording:
