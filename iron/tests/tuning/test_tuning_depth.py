@@ -19,7 +19,7 @@ from iron.common.declare.composition import Edge, Entry, Hold, Refinement, Regio
 from iron.common.design import OperatorDesign
 from iron.common.graph.fusion import composed
 from iron.common.graph.record import Recording
-from iron.common.graph.sdf import BALANCED_POINTS, _between, analyze, least_depths
+from iron.common.graph.sdf import BALANCED_POINTS, _class_least, analyze, least_depths
 from iron.common.image.compose import fused_configuration
 from iron.common.image.step import EdgeKind, FusionKind, HandOff
 from iron.operators import ElementwiseAdd, ElementwiseMul, RMSNorm
@@ -541,25 +541,34 @@ def test_values_of_dataflows_apart_are_held_apart_and_of_one_on_their_grid(devic
 
 
 @pytest.mark.parametrize(
-    ("ks", "depths", "between"),
+    ("middle", "last", "depths", "held"),
     [
-        ((0, 1, 4, 8), (1, 2, 5, 9), False),
-        ((0, 1, 4, 8), (0, 1, 16, 64), False),
-        ((0, 1, 4, 8), (4, 11, 20, 4), False),
-        ((0, 1, 4, 8), (1, 1, 1, 2), True),
-        ((0, 1, 3, 8), (4, 11, 19, 4), True),
+        (4, 8, (1, 2, 5, 9), 9),
+        (4, 8, (0, 1, 16, 64), 64),
+        (4, 8, (4, 11, 20, 4), 20),
+        (1, 2, (1, 2, 2, 1), 2),
+        (4, 8, (1, 1, 1, 2), None),
+        (3, 8, (4, 11, 19, 4), None),
     ],
-    ids=["linear", "convex", "peak-sampled", "step", "peak-between"],
+    ids=[
+        "linear",
+        "convex",
+        "peak-sampled",
+        "peak-at-the-second",
+        "step",
+        "peak-between",
+    ],
 )
-def test_a_class_s_least_is_read_whole_where_its_samples_are_no_quadratic_or_peak_between(
-    ks, depths, between
-):
-    """A class's least read at its first two, middle and last values: a quadratic through them, peaking at most at one of them, holds; otherwise every value is read.
+def test_a_class_s_least_is_its_samples_most_or_read_whole(middle, last, depths, held):
+    """A class's least read at its first two, middle and last values: where a quadratic through them peaks at most at one, the most of them, the second's too; otherwise every value is read.
 
     Hand-built reads: no operator pair's least varies along a class of its
     balance points.
     """
-    assert _between(ks, depths) is between
+    edge = Edge(0, "y", 1, "a")
+    samples = [{edge: d} for d in depths]
+    expected = None if held is None else {edge: held}
+    assert _class_least(middle, last, samples) == expected
 
 
 def test_a_chosen_depth_names_its_own_edge_in_what_fit_places(device):

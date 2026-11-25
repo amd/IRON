@@ -2780,16 +2780,35 @@ def least_depths(
     matches = recording.occurrences(Entry(region))
     key = None
     if matches:
-        ops = [recording.steps[s].op for s in matches[0]]
-        bound = [b for b in recording.bindings if any(b.op is op for op in ops)]
+        steps = [recording.steps[s] for s in matches[0]]
+        bound = [
+            (k, b)
+            for k, step in enumerate(steps)
+            for b in recording.bindings
+            if b.op is step.op
+        ]
+        readers, _ = recording.users()
+        # An output read past the region drains to the host too, as the
+        # profile's other steps decide.
+        kept = tuple(
+            (k, b.name)
+            for k, step in enumerate(steps)
+            for b, h in zip(step.op.buffers, step.slots)
+            if b.drains
+            and (
+                set(readers.get(h.ref().root, ())) - set(matches[0])
+                or h.ref().root in recording.held
+            )
+        )
         key = (
             repr(region),
-            tuple(op.design_key() for op in ops),
-            tuple(sorted((b.member.name, repr(b.expression)) for b in bound)),
+            tuple(step.op.design_key() for step in steps),
+            tuple(sorted((k, b.member.name, repr(b.expression)) for k, b in bound)),
             tuple(
                 (name, recording.value_range(name))
-                for name in sorted({b.expression.value.name for b in bound})
+                for name in sorted({b.expression.value.name for _, b in bound})
             ),
+            kept,
             device.resolve().name,
         )
         if key in _LEASTS:
@@ -2847,29 +2866,31 @@ def least_depths(
             ).items():
                 least[edge] = max(least.get(edge, 0), depth)
         axes += grid
+    # A class's least is held to a polynomial of degree two in k, and a value
+    # of one dataflow's grid is read on it with the others at their tops.
     for name, lo, hi, _ in axes:
         first, period = derivation.settling(name, lo, hi)
         size = hi - first + 1
         if 3 * period >= size:
             continue  # every value was a balance point
-        middle = first + (size // 2 // period) * period
-        last = hi - period + 1
+        # Offsets of the class's first, second, middle and last values.
+        middle = size // 2 // period * period
+        last = (size - period) // period * period
         for r in range(period):
-            ks = [0, 1, (middle - first) // period, (last - first) // period]
             samples = [
                 _least_at(
                     region,
                     recording,
                     device,
-                    {**tops, name: first + r + k * period},
+                    {**tops, name: first + r + k},
                     seen,
                 )
-                for k in ks
+                for k in (0, period, middle, last)
             ]
-            if not any(
-                _between(ks, [read.get(edge, 0) for read in samples])
-                for edge in set().union(*samples)
-            ):
+            held = _class_least(middle // period, last // period, samples)
+            if held is not None:
+                for edge, depth in held.items():
+                    least[edge] = max(least.get(edge, 0), depth)
                 continue
             every = range(first + r, hi + 1, period)
             if len(every) > BALANCED_POINTS:
@@ -2904,25 +2925,36 @@ def _least_at(
     return seen[point]
 
 
-def _between(ks: Sequence[int], depths: Sequence[int]) -> bool:
-    """Whether a least read at ``ks`` (0, 1, a middle, a last) is no quadratic through them, or one peaking between, past the reads.
+def _class_least(
+    middle: int, last: int, samples: Sequence[Mapping[Edge, int]]
+) -> dict[Edge, int] | None:
+    """Return each edge's most over a class's least read at ``k`` = 0, 1, ``middle`` and ``last``; None where every value of the class must be read.
 
-    Its second differences in ``k`` are those of the counts its class's
-    words give (``Derivation.settling``), of degree two at most.
+    Every value is read where an edge's four reads are no polynomial of
+    degree two in ``k`` (its counts', ``Derivation.settling``), or one
+    peaking between them above them all.
     """
-    k0, k1, km, kz = ks
-    d0, d1, dm, dz = (Fraction(d) for d in depths)
-    # Newton's form through (0, d0), (1, d1), (kz, dz).
-    b = d1 - d0
-    a = ((dz - d0) / kz - b) / (kz - 1)
-    if a * km * (km - 1) + b * km + d0 != dm:
-        return True
-    if a >= 0:
-        return False
-    vertex = Fraction(1, 2) - b / (2 * a)
-    return 0 < vertex < kz and max(
-        a * k * (k - 1) + b * k + d0 for k in (math.floor(vertex), math.ceil(vertex))
-    ) > max(d0, d1, dm, dz)
+    most: dict[Edge, int] = {}
+    for edge in set().union(*samples):
+        d0, d1, dm, dz = (Fraction(read.get(edge, 0)) for read in samples)
+        # Newton's form through (0, d0), (1, d1), (last, dz).
+        b = d1 - d0
+        a = ((dz - d0) / last - b) / (last - 1)
+        if a * middle * (middle - 1) + b * middle + d0 != dm:
+            return None
+        vertex = Fraction(1, 2) - b / (2 * a) if a < 0 else None
+        if (
+            vertex is not None
+            and 0 < vertex < last
+            and max(
+                a * k * (k - 1) + b * k + d0
+                for k in (math.floor(vertex), math.ceil(vertex))
+            )
+            > max(d0, d1, dm, dz)
+        ):
+            return None
+        most[edge] = int(max(d0, d1, dm, dz))
+    return most
 
 
 def analyze(
