@@ -74,7 +74,7 @@ from ..common.graph.carried import CarriedLoop
 from ..common.graph.coded import CodedWeight, encode_all
 from ..common.graph.compiled import CompiledGraph, _words, packaged
 from ..common.graph.fold import apply_folds, composed_folds, fold_candidates
-from ..common.graph.fusion import NoCoreHolds, composed, in_turn, narrowed
+from ..common.graph.fusion import NoCoreHolds, composed, in_turn, keeps, narrowed
 from ..common.graph.record import (
     Limit,
     NoMemtileHolds,
@@ -3323,24 +3323,7 @@ def fit(
                         return Fit(
                             False, "analysis", f"at the least depth it runs at, {why}"
                         )
-            kept = sorted(
-                {
-                    (p, edge.output)
-                    for edge, p, _ in derivation.wired
-                    if edge.kind is not EdgeKind.DDR
-                    and not edge.across_calls
-                    and (
-                        set(readers.get(derivation.refs[p][edge.output].root, []))
-                        - inside
-                        or derivation.refs[p][edge.output].root in recording.held
-                        or any(
-                            (d.producer, d.output) == (edge.producer, edge.output)
-                            and d.kind is EdgeKind.DDR
-                            for d in region.edges
-                        )
-                    )
-                }
-            )
+            kept = keeps(recording, derivation.match, region)
             # Every restage is counted: one past a core's memory, descriptors
             # or locks is refused whatever another waits on. One past its
             # channels is refused only where none waits: what shares a core's

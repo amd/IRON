@@ -15,6 +15,7 @@ limit comes from the device's target model.
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 import itertools
 import math
@@ -645,7 +646,9 @@ class Derivation:
         for e in self.bypassed:
             self.read_through[e] = e.producer
         on_chip = [
-            e for e in region.edges if not e.across_calls and e.kind is not EdgeKind.DDR
+            dataclasses.replace(e, producer=p, consumer=c)
+            for e, p, c in self.wired
+            if not e.across_calls and e.kind is not EdgeKind.DDR
         ]
         for e in unread(self.bypassed, on_chip, keeps(recording, self.match, region)):
             self.dissolved[e] = e.producer

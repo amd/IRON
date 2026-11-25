@@ -307,14 +307,16 @@ def keeps(
     """Return each ``(member, output)`` of ``region``'s on-chip edges, at ``match``, that the host keeps (``Fusion.kept``, by member).
 
     One a step outside the region reads, the host holds, or a DDR edge of
-    the region reads through host memory.
+    the region reads through host memory. Its members are its whole tree's,
+    each edge's ends as ``Region.wiring`` numbers them.
     """
     readers, _ = recording.users()
+    wired, _ = region.wiring()
     found: list[tuple[int, str]] = []
-    for e in region.edges:
-        if e.across_calls or e.kind is EdgeKind.DDR or (e.producer, e.output) in found:
+    for e, p, _ in wired:
+        if e.across_calls or e.kind is EdgeKind.DDR or (p, e.output) in found:
             continue
-        step = recording.steps[match[e.producer]]
+        step = recording.steps[match[p]]
         (root,) = [
             ref.root
             for ref, b in zip(step.refs(), step.op.buffers)
@@ -326,11 +328,11 @@ def keeps(
             or any(
                 d.kind is EdgeKind.DDR
                 and not d.across_calls
-                and (d.producer, d.output) == (e.producer, e.output)
-                for d in region.edges
+                and (q, d.output) == (p, e.output)
+                for d, q, _ in wired
             )
         ):
-            found.append((e.producer, e.output))
+            found.append((p, e.output))
     return found
 
 
