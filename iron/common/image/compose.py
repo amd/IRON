@@ -1195,9 +1195,7 @@ def phases(fusion: Fusion, ops: Mapping[int, Operator]) -> dict[int, int]:
 
     Raises:
         ValueError: The edges' demands contradict (an edge that must start a phase
-            and a chain that must not, between the same members), or members of one
-            phase are not consecutive in ``fusion.steps``, so the phases' sequences
-            could not run in step order.
+            and a chain that must not, between the same members).
         NotImplementedError: Chosen phases a demand does not meet: a reader
             before its producer, a reader of host memory in its writer's
             phase, or an inflow's reader outside its source's.
@@ -1280,15 +1278,6 @@ def phases(fusion: Fusion, ops: Mapping[int, Operator]) -> dict[int, int]:
                 f"that keeps one join the same members, so it runs in no phases"
             )
     order = [phase[j] for j in fusion.steps]
-    if order != sorted(order) and fusion.phases is not None:
-        raise NotImplementedError(
-            f"fusion {fusion.steps}: chosen phases {order} out of step order are "
-            f"not built yet: the phases' sequences run in step order"
-        )
-    if order != sorted(order):
-        raise ValueError(
-            f"fusion {fusion.steps}: its phases {order} do not follow step order"
-        )
     # A phase with no host transfer (each buffer ``Fusion.on_chip``) holds no shim
     # channel: it runs in the latest hosted phase before it, else the first.
     on_chip = fusion.on_chip
@@ -1298,7 +1287,7 @@ def phases(fusion: Fusion, ops: Mapping[int, Operator]) -> dict[int, int]:
             for j in fusion.steps
             if any((j, b.name) not in on_chip for b in ops[j].buffers)
         }
-    ) or [order[0]]
+    ) or [min(order)]
     merged = {
         p: hosted.index(max((q for q in hosted if q <= p), default=hosted[0]))
         for p in set(order)

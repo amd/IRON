@@ -486,7 +486,9 @@ def configuration(
     sequence over it, ``sequence`` if it is alone, else named for its key. Given ``steps`` (keys of ``arrays``), one
     ``sequence`` runs theirs in order, back to back (``MergedRuntime.merge``), or,
     ``fuse``, in one task group (``MergedRuntime.fuse``), each step on an array of its
-    own; with ``phases`` (``steps`` split, in order), one fused sequence per phase,
+    own; with ``phases`` (``steps`` split, each phase's in step order, a later
+    phase's steps possibly before an earlier one's: each reader runs in its
+    producer's phase or later), one fused sequence per phase,
     ``sequence`` then ``sequence_<k>``, which a caller runs in turn: no shim end is in
     flight in two of them, so the phases take the shim's channels in turn. Each
     takes every step's host buffers, running its own steps (``OtherPhase``). A key of
@@ -499,12 +501,20 @@ def configuration(
     Raises:
         ValueError: The arrays are built for different devices, traced with
             different trace sizes, ``fuse`` is given no ``steps``, or ``phases``
-            are not ``steps`` in order or are given without ``fuse``.
+            do not split ``steps``, each in step order, or are given without
+            ``fuse``.
     """
     if fuse and not steps:
         raise ValueError("fuse needs steps to fuse")
-    if phases and (not fuse or [k for phase in phases for k in phase] != list(steps)):
-        raise ValueError(f"phases {phases} are not the fused steps {steps} in order")
+    if phases and (
+        not fuse
+        or sorted(k for phase in phases for k in phase) != sorted(steps)
+        or any(list(phase) != [k for k in steps if k in phase] for phase in phases)
+    ):
+        raise ValueError(
+            f"phases {phases} do not split the fused steps {steps}, each phase's "
+            f"in step order"
+        )
     independent = [key for key in arrays if key not in steps]
     # Fused steps issue at once, so each keeps its own array: on one, a later
     # step's preamble would rewrite words an earlier step's core has not read yet.
