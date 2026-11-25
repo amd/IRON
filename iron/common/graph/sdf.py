@@ -27,6 +27,7 @@ from typing import Any, get_origin
 import numpy as np
 from aie import ir
 from aie.dialects._aie_enum_gen import ObjectFifoLinkMode, ObjectFifoPort
+from aie.dialects.aiex import shim_dims
 from aie.iron import Program, Worker
 from aie.iron.dataflow.objectfifo import ObjectFifo, ObjectFifoHandle, ObjectFifoLink
 from aie.iron.device import Device
@@ -38,7 +39,7 @@ from aie.utils import bfp, set_current_device
 
 from ..declare import Operator, Value
 from ..declare.composition import Entry, Inflow, Region, Unschedulable
-from ..declare.operand import sized_transfers
+from ..declare.operand import concrete, sized_transfers
 from ..declare.profile import Profile
 from ..design import BuiltArray, OperatorDesign, configuration
 from ..elementwise import Elementwise
@@ -926,7 +927,7 @@ class Derivation:
                         continue
                     lanes[b.name] = [h.object_fifo for h in b.lane_handles]
                     obj_elements[b.name] = math.prod(b.obj_shape)
-                    for lane, _, length, unit in (
+                    for lane, tap, length, unit in (
                         b.transfers(device) if per_call else ()
                     ):
                         if length is None:
@@ -936,13 +937,20 @@ class Derivation:
                             if length.name in bound
                             else op.derived_at(length.name, **extents)
                         )
-                        sized.setdefault(lanes[b.name][lane], []).append(tiles * unit)
+                        # The length is each of the descriptor's iterations'.
+                        _, sizes, _ = shim_dims(tap)
+                        iterations, *_ = concrete(sizes, tap)
+                        sized.setdefault(lanes[b.name][lane], []).append(
+                            tiles * unit * iterations
+                        )
                 # A sequence of its own sizes its transfers by values it names.
                 declared = set(sized)
                 own = {f for fifos in lanes.values() for f in fifos}
                 for fifo, value, unit in issued:
                     if fifo in own and fifo not in declared and value.symbol in words:
                         sized.setdefault(fifo, []).append(words[value.symbol] * unit)
+                # A lane's transfers stream into its objects in turn, one transfer
+                # finishing the object the one before began.
                 moved: dict[ObjectFifo, int] = {}
                 for transfer in recorded.transfers:
                     fifo = transfer.fifo
@@ -958,10 +966,13 @@ class Derivation:
                             + " other than by a lane's length; analysing it is not "
                             "modelled yet"
                         )
-                    moved[fifo] = moved.get(fifo, 0) + -(
-                        -elements // math.prod(fifo.shape)
-                    )
-                self.objects.update(moved)
+                    moved[fifo] = moved.get(fifo, 0) + elements
+                self.objects.update(
+                    {
+                        f: -(-elements // math.prod(f.shape))
+                        for f, elements in moved.items()
+                    }
+                )
                 self.lanes.append(lanes)
                 self.obj_elements.append(obj_elements)
                 self._through_links(recorded.links)
