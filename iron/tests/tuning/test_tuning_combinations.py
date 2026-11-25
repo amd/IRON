@@ -20,10 +20,12 @@ from iron.common.graph.fusion import composed
 from iron.common.graph.sdf import Derivation, analyze
 from iron.common.image.compose import (
     ANNEALED,
+    SEQUENTIAL,
     fused_configuration,
     placer_and_transport,
     places,
 )
+from iron.common.image.link import FusedDesign
 from iron.common.image.step import HandOff
 from iron.tests.support.tools import DEVICES
 from iron.tests.support.toys_edges import (
@@ -437,3 +439,35 @@ def test_fit_s_lock_count_agrees_with_the_allocation(toy, device):
         assert any(refused in why for why in locks), locks
         assert "could not place locks within tile lock capacity" in (allocated or "")
 
+
+@pytest.mark.parametrize(
+    "device", [pytest.param("npu2", id="device_npu2")], indirect=True
+)
+def test_an_xclbin_build_places_its_fusion_as_fit_chose(device):
+    """BROADCAST fan_out l1's fusion, which only the annealing placer places, reaches aiecc as an xclbin placed so.
+
+    aiecc's default placer keeps the placement.
+
+    Fit tries every placer a build does (``compose.PLACERS``); the xclbin's
+    module, placed before aiecc, takes the one fit chose.
+    """
+    combo = (HandOff.BROADCAST, "fan_out", "l1", "min_minus_one", "same", "recorded")
+    _, recording, region, index = combination_toy(device, *combo)
+    profile = Profile()
+    profile.add_entry(Entry(with_resolved_depth(region, index, 2)))
+    _, (fusion,) = composed(recording, profile)
+    ops = [recording.steps[s].op.resolved() for s in fusion.steps]
+    placer, _, refused = placer_and_transport(
+        fusion, [OperatorDesign(op) for op in ops]
+    )
+    assert placer == ANNEALED and refused is None, refused
+    design = FusedDesign(fusion, ops)
+    module = design.module(
+        **{
+            f"{v.symbol}_{pos}": 1
+            for pos, d in enumerate(design.designs)
+            for v in d.op.values
+        }
+    )
+    assert "logical_tile" not in str(module)
+    assert places(module, SEQUENTIAL) is None
