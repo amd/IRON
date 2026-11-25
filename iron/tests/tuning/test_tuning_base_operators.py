@@ -23,12 +23,14 @@ from iron.common.declare.composition import (
     Refinement,
     Region,
 )
+from iron.common.graph.sdf import least_depths
 from iron.common.image.step import EdgeKind
 from iron.operators import SiLU
 from iron.operators.flm.gemm.design import compute_rows
 from iron.tests.support.llama_model import small
 from iron.tests.support.toys_base_operators import (
     beside,
+    beside_chain,
     embedded,
     pair,
     projected,
@@ -263,6 +265,26 @@ def test_a_gather_beside_another_step_in_one_phase_fits_and_builds(shape, device
     result = fit(profile, calls, device)
     assert result.ok, result.why
     Applied.of(calls[0], profile, device).built(device)
+
+
+def test_gather_s_host_lanes_gate_no_edge_of_a_phased_region(device):
+    """Gather in the first phase beside an add whose rows a multiply reads a phase later: the edge's least depth is the add's alone.
+
+    Gather's lanes are shim channels only the host reads or writes, no actor
+    of the analysis. A phase waiting on them only waits longer; no edge's
+    producer writes more for it, so no least depth changes.
+    """
+    recording = beside_chain()
+    gather, add, mul = (member(step.op) for step in recording.steps)
+    joined = Region(
+        (gather, add, mul), (Edge(1, "y", 2, "a", kind=EdgeKind.STAGED),)
+    ).held(0, Hold.LATER_PHASE)
+    alone = Region((add, mul), (Edge(0, "y", 1, "a", kind=EdgeKind.STAGED),)).held(
+        0, Hold.LATER_PHASE
+    )
+    beside = list(least_depths(joined, recording, device).values())
+    assert beside == list(least_depths(alone, recording, device).values())
+    assert beside and beside[0] > 1
 
 
 @pytest.mark.parametrize("norm", [False, True], ids=["beside_its_copy", "and_its_norm"])
