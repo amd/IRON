@@ -3345,7 +3345,11 @@ def fit(
                 if counted is not None:
                     past.append(counted)
             for edge in derivation.spliced:
-                counted = _spliced_on_cores(derivation, edge, model)
+                try:
+                    counted = _spliced_on_cores(derivation, edge, model)
+                except NotImplementedError as e:
+                    unbuilt.append(str(e))
+                    continue
                 if counted is not None:
                     past.append(counted)
             # A reader of several objects a phase after its producer holds the
@@ -4035,11 +4039,18 @@ def _spliced_on_cores(
     Each core runs its producer's body and the spliced step's stage
     (``Derivation.spliced``): a fifo with an end off the array or in a
     memtile takes a channel on it, one both ends of which it holds none.
+    Past a core's channels by its producer's own fifos, it is refused; past
+    them only with the stage's, it waits: the stage's fifos may share a
+    channel with them over packets or by turns, which is not counted yet.
 
     Args:
         derivation: The region's derivation.
         edge: The spliced edge.
         model: The device's target model.
+
+    Raises:
+        NotImplementedError: The stage's fifos take a core past its
+            channels its producer's own leave it.
     """
     ends = [s for e, p, c in derivation.wired if e is edge for s in (p, c)]
     off = {
@@ -4062,17 +4073,27 @@ def _spliced_on_cores(
     for k, (writer, stage, _) in enumerate(derivation.spliced[edge]):
         handles = [*writer.fifos, *stage.fifos]
         here = Counter(h.object_fifo for h in handles)
-        taken = Counter(
-            h.handle_type
-            for h in handles
-            if h.object_fifo in off and here[h.object_fifo] == 1
+        taken, own = (
+            Counter(
+                h.handle_type
+                for h in side
+                if h.object_fifo in off and here[h.object_fifo] == 1
+            )
+            for side in (handles, writer.fifos)
         )
         for kind, what in (("cons", "input channels"), ("prod", "output channels")):
-            if taken[kind] > most[kind]:
+            if own[kind] > most[kind]:
                 return what, (
                     f"{edge}, spliced into its producer's cores, takes "
-                    f"{taken[kind]} {what} on core {k} of its steps' worker, "
+                    f"{own[kind]} {what} on core {k} of its steps' worker, "
                     f"however it is placed; a core tile has {most[kind]}"
+                )
+            if taken[kind] > most[kind]:
+                raise NotImplementedError(
+                    f"{edge}, spliced into its producer's cores, takes "
+                    f"{taken[kind]} {what} on core {k} of its steps' worker, of "
+                    f"{most[kind]}: its stage's sharing one of its producer's "
+                    f"over packets or by turns is not built yet"
                 )
     return None
 
