@@ -16,6 +16,7 @@ from iron.common.declare.composition import (
     Member,
     Refinement,
     Region,
+    RuntimePlan,
     Schedule,
     Switch,
 )
@@ -30,7 +31,7 @@ from iron.operators import GEMV, SiLU
 from iron.operators.relu import ReLU
 from iron.operators.sigmoid import Sigmoid
 from iron.operators.tanh import Tanh
-from iron.tests.support import sequences, toys_schedule
+from iron.tests.support import sequences, toys_edges, toys_schedule
 from iron.tests.support.fusable import gemv_silu_mul, gemv_silu_mul_recording
 from iron.tests.support.tools import DEVICES
 from iron.tests.support.toys_composition import independent_regions_recording
@@ -580,6 +581,31 @@ def test_a_member_given_more_columns_than_its_configuration_is_refused(device):
     assert not result.ok
     assert result.stage == "counts"
     assert "columns" in (result.why or "")
+
+
+def test_a_part_whose_regions_choose_two_runtime_plans_is_refused(device):
+    """A configuration's part nesting ``mul`` beside ``add -> norm``, each region choosing its own tasks in flight, is refused.
+
+    One region of steps runs one plan.
+    """
+    recording, _ = toys_edges.chain()
+    add, norm, mul = (step.op for step in recording.steps)
+    part = Region(
+        (
+            Region(
+                (member(add), member(norm)),
+                (CompositionEdge(0, "y", 1, "x"),),
+                runtime=RuntimePlan(in_flight=1),
+            ),
+            Region((member(mul),), runtime=RuntimePlan(in_flight=2)),
+        )
+    )
+    profile = Profile()
+    profile.add_entry(Entry(root=Configuration(parts=(part,))))
+    result = fit(profile, [Timed(recording)], device)
+    assert not result.ok
+    assert result.stage == "analysis"
+    assert "one region of steps runs one plan" in (result.why or "")
 
 
 def test_residency_across_a_teardown_is_refused(device):

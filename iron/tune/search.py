@@ -3953,7 +3953,9 @@ def _configuration_fit(
     """Return ``configuration``'s refusal at ``match``, its steps in ``recording``, or what is not fitted of it yet.
 
     Parts that run at once (``Configuration.concurrent``) must be
-    independent: no step of one on a path (``after``) from another's. The
+    independent: no step of one on a path (``after``) from another's, and a
+    part's nested regions must choose one runtime plan, as one region of
+    steps runs one (``Region.flattened``). The
     cores its steps take are then counted against the array, or the
     ``columns`` it is given, ``core_rows`` cores each: steps of one array
     share its cores unless they run at once, and a region's steps each take
@@ -3983,6 +3985,12 @@ def _configuration_fit(
         refused = _independent(spans, after, recording, "its parts")
         if refused is not None:
             return refused
+    for part in configuration.parts:
+        if isinstance(part, Region):
+            try:
+                part.flattened()
+            except ValueError as e:  # its regions choose different runtime plans
+                return Fit(False, "analysis", str(e))
     try:
         with set_current_device(device):
             configuration = narrowed(configuration, match, recording)
