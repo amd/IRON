@@ -555,6 +555,9 @@ def test_a_split_held_in_l1_of_an_output_read_elsewhere_too_is_its_lanes_pool(
     _, (fusion,) = composed(recording, profile)
     designs = [OperatorDesign(recording.steps[s].op.resolved()) for s in fusion.steps]
     _, chosen, refused = placer_and_transport(fusion, designs)
+    # Batch-3's allocate verifier; any other refusal fails the test.
+    if refused is not None and "can only be used in 1-to-1 object FIFOs" not in refused:
+        pytest.fail(f"refused for another reason: {refused}")
     assert refused is None, refused
     _, arrays = fused_configuration("l1", chosen, designs)
     (source,) = [b for b in arrays[0].op.buffers if b.name == "y"]
@@ -582,7 +585,12 @@ def test_a_split_read_elsewhere_on_one_worker_with_its_reader_builds(device):
     recording, region = _read_elsewhere_all_held()
     profile = Profile()
     profile.add_entry(Entry(region))
-    verdict = fit(profile, [Timed(recording)], device)
+    try:
+        verdict = fit(profile, [Timed(recording)], device)
+    except NotImplementedError as e:
+        # Batch-3's duplicate-end verifier; any other wait fails the test.
+        assert "its core reads only the first of those ends" in str(e), e
+        raise
     assert verdict.ok, verdict.why
     _, (fusion,) = composed(recording, profile)
     designs = [OperatorDesign(recording.steps[s].op.resolved()) for s in fusion.steps]
