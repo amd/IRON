@@ -437,7 +437,7 @@ def test_a_copy_dissolved_beside_a_core_sharing_its_channel_stays_dissolved(devi
     )
     (counted,) = [
         size
-        for b, _, side, size in call_ends(by_circuit[1], on_cores)
+        for b, _, side, size in call_ends(by_circuit[1], on_cores, ())
         if (b.name, side) == ("x", "cons")
     ]
     (moved,) = [b for b in by_circuit[1].op.buffers if b.name == "x"]
@@ -578,7 +578,7 @@ def test_a_held_line_read_by_its_lane_s_readers_is_no_end_a_call_deep(device):
         for h in w.fifos
         if isinstance(h, ObjectFifoHandle)
     )
-    names = {b.name for b, *_ in call_ends(array, on_cores)}
+    names = {b.name for b, *_ in call_ends(array, on_cores, ())}
     assert "row" not in names
     assert names, "its other lanes are still ends a call deep"
 
@@ -746,22 +746,35 @@ def test_a_consumer_spliced_into_a_gemms_cores_is_bit_identical(device):
     assert result.ok, result.why
 
 
-@pytest.mark.parametrize("size", [24576, 40960], ids=["24k", "40k"])
-def test_three_outputs_past_a_core_s_two_channels_share_one_past_its_descriptors(
-    size, device
+@pytest.mark.parametrize(
+    "size,refused",
+    [
+        (4096, None),
+        (24576, "a buffer descriptor each"),
+        (40960, "81920 bytes at the least"),
+    ],
+    ids=["4k", "24k", "40k"],
+)
+def test_a_chain_s_kept_outputs_on_one_core_wait_or_are_refused_before_placement(
+    size, refused, device
 ):
-    """A chain on one core drains three outputs where it has two channels: two share one, a call deep, and their pools pass its descriptors.
+    """A chain on one core reads two kept outputs beside their writers by DMA and drains three: past its channels, it waits or is refused by the counts.
 
-    Two of the outputs are read on chip and kept; the build shares outputs
-    a core releases a call deep (``compose.call_ends``), each object of a
-    shared pool a buffer descriptor, so the core is refused by the counts.
+    Its readers beside their writers take an input channel each, shared by
+    none (``compose.call_ends``), so only the host fill may share: too few,
+    it waits where the pools a share holds fit, and past a core's
+    descriptors or memory the core is refused.
     """
     recording, region = toys.kept_outputs_on_one_core("kept_chain", size, False)
     profile = Profile()
     profile.add_entry(Entry(root=region))
+    if refused is None:
+        with pytest.raises(NotImplementedError, match="a fill not from the host"):
+            fit(profile, [Timed(recording)], device)
+        return
     verdict = fit(profile, [Timed(recording)], device)
     assert not verdict.ok and verdict.stage == "counts"
-    assert "a buffer descriptor each" in (verdict.why or "")
+    assert refused in (verdict.why or "")
 
 
 def test_a_consumer_of_two_producers_on_one_worker_counts_all_three_on_its_core(

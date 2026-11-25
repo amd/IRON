@@ -1249,7 +1249,7 @@ def share(
 
 
 def call_ends(
-    array: BuiltArray, on_cores: Mapping[int, int]
+    array: BuiltArray, on_cores: Mapping[int, int], beside: Collection[int]
 ) -> Iterator[tuple[Operand, ObjectFifo, str, int]]:
     """Yield each of ``array``'s lane fifo ends a core's DMA channel may share a call deep: its operand, fifo, side and bytes a call.
 
@@ -1257,13 +1257,17 @@ def call_ends(
     another core or a memtile, or an output its core releases, each lane's
     call count known (not ``Operator.repeated``) and its lanes built plain
     (not ``Operand.formed``): each pool may hold a call, so none waits on
-    another sharing its channel. ``short_channels``
+    another sharing its channel. A reader beside its writer, on its core,
+    stays on its edge's own fifo: where the fifo moves by DMA (its output
+    kept) it takes a channel, never shared. ``short_channels``
     shares a core's channel among them, and fit
-    (``search._restaged_on_cores``) counts them alike.
+    (``search._bds_past``, ``search._restaged_on_cores``) counts them alike.
 
     Args:
         array: A step's array.
         on_cores: Each fifo's ends on cores, by id.
+        beside: The fifos, by id, read on their writer's core: in a step built
+            alone, the lanes of an input an edge feeds from a step on its core.
     """
     for b in array.op.buffers:
         if b.drains:
@@ -1282,6 +1286,8 @@ def call_ends(
             fifos = [f for f in b.lane_fifos if on_cores[id(f)] == 1]
         else:
             fifos = []
+        if not b.drains:
+            fifos = [f for f in fifos if id(f) not in beside]
         # A walk run a per-call count of times sizes no pool a call deep.
         if not fifos or b.cascade is not None or b.formed or array.op.repeated(b):
             continue
@@ -1351,11 +1357,21 @@ def short_channels(
         for h in core.fifos
         if isinstance(h, ObjectFifoHandle)
     )
+    # The fifos read beside their writer, on its core.
+    beside = {
+        id(h.object_fifo)
+        for core, _ in joined.values()
+        for h in core.fifos
+        if isinstance(h, ObjectFifoHandle)
+        and h.handle_type == "cons"
+        and isinstance(writer := h.object_fifo.prod().endpoint, Worker)
+        and writer.tile is core.tile
+    }
     # Each lane fifo's core end that may share, by fifo and side: its step,
     # operand and bytes a call.
     hosted: dict[tuple[int, str], list[tuple[int, str, int]]] = {}
     for j, array in arrays.items():
-        for b, fifo, side, size in call_ends(array, on_cores):
+        for b, fifo, side, size in call_ends(array, on_cores, beside):
             hosted.setdefault((id(fifo), side), []).append((j, b.name, size))
     # Each piece a restage held in L1 sends off its source lane's core: the
     # step and input whose restage it is. Its pool holds a call already.
@@ -1387,13 +1403,11 @@ def short_channels(
                 continue
             side = h.handle_type
             writer = h.object_fifo.prod().endpoint if side == "cons" else None
-            # A reader beside its writer stays on its edge's own fifo.
             mine = next(
                 (
                     end
                     for end in hosted.get((id(h.object_fifo), side), ())
                     if end[0] in steps
-                    and not (isinstance(writer, Worker) and writer.tile is tile)
                 ),
                 None,
             )
