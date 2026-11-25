@@ -467,13 +467,11 @@ def test_a_reload_is_offered_where_not_torn_down_and_control_packets_either_way(
         profile.add_entry(
             Entry(root=Configuration(parts=configuration.parts, teardown=teardown))
         )
-        switches = []
-        try:
-            for edit in candidates(calls, profile, device):
-                if isinstance(edit, ConfigureEntries) and edit.field == "switch":
-                    switches.append(edit.value)
-        except NotImplementedError:
-            pass  # raised after every edit: the kinds it does not generate yet
+        switches = [
+            edit.value
+            for edit in candidates(calls, profile, device)
+            if isinstance(edit, ConfigureEntries) and edit.field == "switch"
+        ]
         assert switches == offered
         for switch in switches:
             edited = ConfigureEntries(
@@ -1087,15 +1085,11 @@ def test_each_array_of_one_shape_is_proposed_by_its_shape(device):
         device, HandOff.SPLIT, "through_memory", "memtile", "min", "same", "recorded"
     )
     calls = [Timed(recording)]
-    proposed = []
-    try:
-        for edit in candidates(calls, Profile(), device):
-            if isinstance(edit, AddEntry) and isinstance(
-                edit.entry.root, Configuration
-            ):
-                proposed.append(edit)
-    except NotImplementedError:
-        pass
+    proposed = [
+        edit
+        for edit in candidates(calls, Profile(), device)
+        if isinstance(edit, AddEntry) and isinstance(edit.entry.root, Configuration)
+    ]
     assert proposed
     for edit in proposed:
         assert edit.entry.root.parts == (member(recording.steps[0].op),)
@@ -1484,14 +1478,11 @@ def test_a_buffer_kept_on_chip_that_a_step_writes_waits(device):
 
 def _kept_edits(calls, profile, device) -> list[ConfigureEntries]:
     """Return the edits ``candidates`` yields keeping a buffer on chip."""
-    kept = []
-    try:
-        for edit in candidates(calls, profile, device):
-            if isinstance(edit, ConfigureEntries) and edit.field == "resident":
-                kept.append(edit)
-    except NotImplementedError:
-        pass  # raised after every edit: the kinds it does not generate yet
-    return kept
+    return [
+        edit
+        for edit in candidates(calls, profile, device)
+        if isinstance(edit, ConfigureEntries) and edit.field == "resident"
+    ]
 
 
 class _Projection(iron.Graph):

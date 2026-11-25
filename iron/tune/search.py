@@ -490,9 +490,6 @@ NO_WORSE_DRAWS = 4
 # The |e| quantile a no-worse check compares beside the mean square.
 NO_WORSE_QUANTILE = 0.999
 
-# What candidates does not propose yet, named where it stops.
-_NOT_GENERATED = ("a configuration's switch overlapped with compute",)
-
 
 @dataclass(frozen=True)
 class Fit:
@@ -674,10 +671,6 @@ def candidates(
         substitutes: Whether to propose substitutions; False where a
             substitution's own regions are sought, so one graph's proposal
             never runs another's.
-
-    Raises:
-        NotImplementedError: After every edit it yields: the kinds of edit
-            it does not generate yet.
     """
     # What it yielded, each by its repr: an entry's member dims are a dict.
     proposed: set[str] = set()
@@ -1771,9 +1764,6 @@ def candidates(
                     planned.add(repr((version, "order", value)))
                     yield ScheduleVersion(version, "order", value, every)
     yield from _chosen(calls, profile, device)
-    raise NotImplementedError(
-        "candidates does not generate yet: " + ", ".join(_NOT_GENERATED)
-    )
 
 
 def _host_lanes(
