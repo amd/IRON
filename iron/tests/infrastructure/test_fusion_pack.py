@@ -25,10 +25,11 @@ from iron.common.graph.packing import HOST_BUFFERS, merges
 from iron.common.graph.record import Recording
 from iron.common.image.compose import (
     ANNEALED,
-    DEVICE_BUDGET,
     SEQUENTIAL,
     Composition,
     fits,
+    past_device_budget,
+    placement,
     placer_and_transport,
     places,
 )
@@ -250,8 +251,37 @@ def test_a_pack_past_the_device_s_budget_is_refused_without_annealing():
     _, _, refused = placer_and_transport(Fusion(FusionKind.PACK, (0, 1)), designs)
     assert refused is not None
     sequential, annealed = refused.split(f"{ANNEALED}: ")
-    assert any(mark in annealed for mark in DEVICE_BUDGET), refused
+    assert past_device_budget(annealed), refused
     assert annealed.strip() == sequential.split(f"{SEQUENTIAL}: ")[1].strip()
+
+
+def test_shims_short_after_greedy_assignments_are_left_to_the_annealing_placer():
+    """Shims short only after the sequential placer's own assignments leave the annealing placer to try.
+
+    Only a tally of channels used and needed past the shims' whole proves no
+    placer places it.
+    """
+    dev = aie_utils.ensure_current_device()
+    proven = (
+        "error: no ShimNOCTile on the device has 0 input/1 output DMA channel(s) "
+        "free: all 8 ShimNOCTile(s) are at 0/16 input, 16/16 output channels used"
+    )
+    greedy = (
+        "error: no ShimNOCTile on the device has 2 input/0 output DMA channel(s) "
+        "free: all 8 ShimNOCTile(s) are at 14/16 input, 3/16 output channels used"
+    )
+    assert past_device_budget(proven)
+    assert not past_device_budget(greedy)
+    for refused, placed in ((greedy, (ANNEALED, False, 1)), (proven, None)):
+        ran = []
+
+        def refusal(placer: str, *_) -> str | None:
+            ran.append(placer)
+            return refused if placer == SEQUENTIAL else None
+
+        chosen = placement([(False, 1)], refusal, dev)
+        assert chosen == placed or (placed is None and isinstance(chosen, str))
+        assert ran == ([SEQUENTIAL, ANNEALED] if placed else [SEQUENTIAL])
 
 
 def test_a_placement_past_its_bound_is_a_refusal():

@@ -107,9 +107,20 @@ PLACERS = (SEQUENTIAL, ANNEALED)
 # The sequential placer's diagnostic where no shim tile has a channel left.
 SHIM_SHORT = "DMA channel(s) free"
 
-# Refusals of a design past the device's whole budget, which no placement
-# changes: every shim's channels taken, every packet id taken.
-DEVICE_BUDGET = ("not a placement choice", "max number of packet IDs reached")
+# A refusal of a design past one packet id space, the device's: no
+# placement changes it.
+PACKET_IDS_PAST = "max number of packet IDs reached"
+
+# The sequential placer's tally where no tile of a type has the channels a
+# logical tile needs left, after its own assignments.
+_CHANNELS_LEFT = re.compile(
+    r"has (\d+) input/(\d+) output DMA channel\(s\) free: all \d+ \w+\(s\) are "
+    r"at (\d+)/(\d+) input, (\d+)/(\d+) output channels used"
+)
+
+# A placement ended for its time or killed by the host: no verdict of the
+# design's, so not kept.
+TRANSIENT = ("the compiler hung", "the compiler was killed")
 
 
 # An xclbin's per-call values are its sequences' scalars; a dissolved step has none.
@@ -384,6 +395,25 @@ def core_short(diagnostic: str, dev: Device) -> bool:
     return get_target_model(dev.resolve()).is_core_tile(col, row)
 
 
+def past_device_budget(refused: str) -> bool:
+    """Return whether ``refused`` proves no placer places the design: past its one packet id space, or a tile type's channels counted whole.
+
+    The sequential placer's tally of a tile type's channels (``no ... has
+    X input/Y output DMA channel(s) free: all N ... are at a/b input, c/d
+    output``) proves it only where the channels the type's tiles use, with
+    those the tile still needs, exceed the type's whole: short after its own
+    greedy assignments only, another placer may pack the ends otherwise
+    (a shim shared, a logical tile of several ends).
+    """
+    if PACKET_IDS_PAST in refused:
+        return True
+    tally = _CHANNELS_LEFT.search(refused)
+    if tally is None:
+        return False
+    need_in, need_out, used_in, have_in, used_out, have_out = map(int, tally.groups())
+    return used_in + need_in > have_in or used_out + need_out > have_out
+
+
 def placement(
     tries: Iterable[tuple[bool, int]],
     refusal: Callable[[str, bool, int], str | None],
@@ -396,9 +426,9 @@ def placement(
     in turn, ``refusal`` returning why the placer refuses that transport,
     or None: the next try is taken only where the refusal is the channels
     (a shim's, ``SHIM_SHORT``, or a core tile's, ``core_short``); any other
-    moves to the next placer. A transport refused for the device's whole
-    budget (``DEVICE_BUDGET``) is refused so under every later placer,
-    which is not run on it. Fit (``fusions.group_fit_verdict``) and the
+    moves to the next placer. A transport whose refusal proves no placer
+    places it (``past_device_budget``) is refused so under every later
+    placer, which is not run on it. Fit (``fusions.group_fit_verdict``) and the
     build (``placer_and_transport``) both choose so, so neither takes a placement the
     other does not. Refused by several, each placer's refusal is named whole:
     the sequential placer's names the annealing one as a way out, which was
@@ -413,7 +443,7 @@ def placement(
             refused = beyond.get((packets, drains)) or refusal(placer, packets, drains)
             if refused is None:
                 return placer, packets, drains
-            if any(mark in refused for mark in DEVICE_BUDGET):
+            if past_device_budget(refused):
                 beyond[(packets, drains)] = refused
             if SHIM_SHORT not in refused and not core_short(refused, dev):
                 break
@@ -2032,7 +2062,9 @@ class Composition:
                 fusion = None
                 designs = plain
                 key = (*(d.identity for d in plain.values()), self.streams)
-            if key not in _placed and fusion is not None:
+            if key in _placed:
+                placer, refused = _placed[key]
+            elif fusion is not None:
                 placer, _, refused = placer_and_transport(
                     fusion,
                     member_designs,
@@ -2040,8 +2072,7 @@ class Composition:
                     beside=plain,
                     streams=self.streams,
                 )
-                _placed[key] = (placer, refused)
-            elif key not in _placed:
+            else:
                 dev = next(iter(designs.values())).op.dev
                 assert dev is not None, "a packing is placed with a device bound"
                 chosen = placement(
@@ -2051,12 +2082,13 @@ class Composition:
                     ),
                     dev,
                 )
-                _placed[key] = (
+                placer, refused = (
                     (SEQUENTIAL, chosen)
                     if isinstance(chosen, str)
                     else (chosen[0], None)
                 )
-            placer, refused = _placed[key]
+            if refused is None or not any(mark in refused for mark in TRANSIENT):
+                _placed[key] = (placer, refused)
             if refused is not None and packing.required:
                 raise CoResidenceError(
                     f"packing {', '.join(kept)} does not place: {refused}"
@@ -2082,12 +2114,15 @@ class Composition:
                 fusion.packets,
                 self.streams,
             )
-            if key not in _placed:
+            if key in _placed:
+                placer, _ = _placed[key]
+            else:
                 placer, _, refused = placer_and_transport(
                     fusion, member_designs, self.shared_words, streams=self.streams
                 )
-                _placed[key] = (placer, refused)
-            if _placed[key][0] == ANNEALED:
+                if refused is None or not any(mark in refused for mark in TRANSIENT):
+                    _placed[key] = (placer, refused)
+            if placer == ANNEALED:
                 annealed.add(window)
         return Packing(tuple(groups), tuple(sorted(annealed)))
 
