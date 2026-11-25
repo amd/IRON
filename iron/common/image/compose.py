@@ -15,7 +15,7 @@ import hashlib
 import itertools
 import logging
 import math
-from collections.abc import Hashable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Collection, Hashable, Iterable, Iterator, Mapping, Sequence
 from typing import Any
 
 import numpy as np
@@ -316,6 +316,48 @@ def transported(
     return fusion
 
 
+def held_calls(
+    edges: Sequence[Edge],
+    order: Sequence[int],
+    ops: Mapping[int, Operator],
+    phase: Mapping[int, int],
+    kept: Collection[tuple[int, str]],
+    sliced: Collection[tuple[int, str]],
+) -> list[Edge]:
+    """Return each lane's first on-chip reader of several objects run a phase after its producer: it holds the producer's call, whatever depth is chosen.
+
+    At its own end where the lanes meet, else in a restage's memtile pools
+    (``Staging``'s ``later``). None of an output the host keeps, a slice's
+    (its memtile holds the whole output already), or a cascade's.
+
+    Args:
+        edges: The on-chip edges.
+        order: The steps in the order they run: a lane's first reader runs
+            first.
+        ops: Each step's operator.
+        phase: Each step's phase.
+        kept: Each ``(step, output)`` the host keeps (``Fusion.kept``).
+        sliced: Each ``(step, input)`` reading a slice (``Fusion.slices``).
+    """
+    first_reader: dict[tuple[int, str], Edge] = {}
+    for e in sorted(edges, key=lambda e: order.index(e.consumer)):
+        first_reader.setdefault((e.producer, e.output), e)
+    found = []
+    for (p, output), e in first_reader.items():
+        if (
+            (p, output) in kept
+            or e.kind is EdgeKind.CASCADE
+            or phase[e.consumer] <= phase[p]
+            or (e.consumer, e.input) in sliced
+        ):
+            continue
+        (sink,) = [b for b in ops[e.consumer].buffers if b.name == e.input]
+        per_object = math.prod(sink.obj_shape)
+        if not all(n <= per_object for n in sink.moved_per_lane(sink.op.dev).values()):
+            found.append(e)
+    return found
+
+
 def fused_configuration(
     name: str,
     fusion: Fusion,
@@ -415,26 +457,24 @@ def fused_configuration(
     phase = dict(
         zip(fusion.steps, fusion.phases or [0] * len(fusion.steps), strict=True)
     )
-    for (p, output), e in first_reader.items():
-        if (
-            (p, output) in kept
-            or phase[e.consumer] <= phase[p]
-            or (e.consumer, e.input) in {(c, name) for c, name, _ in fusion.slices}
-        ):
-            continue
+    for e in held_calls(
+        fusion.edges,
+        fusion.steps,
+        {j: designs[fusion.steps.index(j)].op for j in fusion.steps},
+        phase,
+        kept,
+        {(c, name) for c, name, _ in fusion.slices},
+    ):
         (source,) = [
-            b for b in designs[fusion.steps.index(p)].op.buffers if b.name == output
+            b
+            for b in designs[fusion.steps.index(e.producer)].op.buffers
+            if b.name == e.output
         ]
         (sink,) = [
             b
             for b in designs[fusion.steps.index(e.consumer)].op.buffers
             if b.name == e.input
         ]
-        per_object = math.prod(sink.obj_shape)
-        if e.kind is EdgeKind.CASCADE or all(
-            n <= per_object for n in sink.moved_per_lane(sink.op.dev).values()
-        ):
-            continue
         # Whatever depth is chosen: a restage's pools hold the call, as the
         # lanes' end does where they meet.
         if (

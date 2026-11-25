@@ -90,6 +90,7 @@ from ..common.image.compose import (
     DISSOLVED_PER_CALL_ON_XCLBIN,
     SEQUENTIAL,
     KeptLane,
+    held_calls,
 )
 from ..common.image.packaging import SCRATCHPAD_WORDS, attached_part
 from ..common.image.step import Edge, EdgeKind, FusionKind, HandOff
@@ -3147,28 +3148,47 @@ def fit(
             # depth-first as the match takes them (``Region.flattened``).
             flat = region.flattened()
             position = {s: i for i, s in enumerate(found[0])}
+            # Each step's phase as the composer lifts the region's chosen ones
+            # past its memory waits and its parts' turns (``composed``).
             phase = flat.step_phases(
-                (position[a], position[b])
-                for a, b in recording.memory_waits(found[0], flat.edges)
+                [
+                    (position[a], position[b])
+                    for a, b in recording.memory_waits(found[0], flat.edges)
+                ]
+                + list(turns)
             )
-            # A staged reader of several objects a phase after its producer
-            # holds the producer's call, whatever depth is chosen
-            # (compose.fused_configuration): counted as built, below, not at
-            # its chosen or least depth.
-            later = [
-                (edge, p, c)
-                for edge, p, c in derivation.wired
-                if phase is not None
-                and phase[c] > phase[p]
-                and edge.kind is EdgeKind.STAGED
-                and not edge.across_calls
-                for taken in derivation.recorded[c][0].op.buffers
-                if taken.name == edge.input
-                and not all(
-                    n <= math.prod(taken.obj_shape)
-                    for n in taken.moved_per_lane(device).values()
-                )
-            ]
+            # A lane's first on-chip reader of several objects a phase after
+            # its producer holds the producer's call, whatever depth is chosen
+            # (``compose.held_calls``, as the composer builds it): counted as
+            # built, below, not at its chosen or least depth.
+            wired = {
+                dataclasses.replace(e, producer=p, consumer=c): (e, p, c)
+                for e, p, c in derivation.wired
+            }
+            later = (
+                []
+                if phase is None
+                else [
+                    wired[e]
+                    for e in held_calls(
+                        [
+                            e
+                            for e in flat.edges
+                            if not e.across_calls
+                            and e.kind is not EdgeKind.DDR
+                            and wired[e][0] not in derivation.read_through
+                        ],
+                        sorted(range(len(found[0])), key=found[0].__getitem__),
+                        {
+                            k: array.op
+                            for k, (array, _) in enumerate(derivation.recorded)
+                        },
+                        dict(enumerate(phase)),
+                        set(keeps(recording, derivation.match, region)),
+                        {(c, name) for c, name, _ in derivation.slices},
+                    )
+                ]
+            )
             unplaceable = []
             for edge, p, c in derivation.wired:
                 if edge.depth is None or (edge, p, c) in later:
@@ -3368,17 +3388,19 @@ def fit(
                     continue
                 if counted is not None:
                     past.append(counted)
-            # A reader of several objects a phase after its producer holds the
-            # producer's call, whatever depth is chosen (compose.fused_
-            # configuration): counted as built. Where the lanes meet, the
-            # reader's own end on its core, filled by DMA; restaged, the
-            # memtile pools (Staging's later), each round a descriptor for
-            # each end joined in and each sent out. Past either, the call
-            # could still wait elsewhere, which the composer does not build.
-            firsts: dict[tuple[int, str], Edge] = {}
-            for edge, p, c in sorted(derivation.wired, key=lambda w: w[2]):
-                firsts.setdefault((p, edge.output), edge)
-            for edge, p, c in later:
+            # A reader of several objects a phase after its producer, its
+            # lane's first not kept, holds the producer's call whatever depth
+            # is chosen (``later``): counted as built. Restaged in a staged
+            # fusion, in the memtile pools (Staging's later), each round a
+            # descriptor for each end joined in and each sent out; else the
+            # reader's own end on its core, filled by DMA. Past either, the
+            # call could still wait elsewhere, which the composer does not
+            # build; nor does it build a restage read a phase later for a
+            # reader holding no call (not its output's first, or kept).
+            staged = EdgeKind.STAGED in {
+                e.kind for e in flat.edges if not e.across_calls
+            } or any(i.kind is EdgeKind.STAGED for i in flat.inflows)
+            for edge, p, c in derivation.wired:
                 (source,) = [
                     b
                     for b in derivation.recorded[p][0].op.buffers
@@ -3389,12 +3411,34 @@ def fit(
                     for b in derivation.recorded[c][0].op.buffers
                     if b.name == edge.input
                 ]
+                if (edge, p, c) not in later:
+                    if (
+                        phase is not None
+                        and phase[c] > phase[p]
+                        and edge.kind is EdgeKind.STAGED
+                        and not edge.across_calls
+                        and (c, edge.input)
+                        not in {(k, name) for k, name, _ in derivation.slices}
+                        and not all(
+                            n <= math.prod(sink.obj_shape)
+                            for n in sink.moved_per_lane(device).values()
+                        )
+                        and sink.mismatch(source, device) is not None
+                    ):
+                        unbuilt.append(
+                            f"{edge} is read a phase after it is written, "
+                            f"restaged for a reader not its output's first: its "
+                            f"memtile takes the call in the producer's objects at "
+                            f"its end in; holding the call elsewhere is not built "
+                            f"yet"
+                        )
+                    continue
                 written = math.prod(source.obj_shape)
                 call = max(
                     -(-n // written) for n in source.moved_per_lane(device).values()
                 )
                 item = bfp.itemsize(source.dtype)
-                if sink.mismatch(source, device) is None:
+                if not staged or sink.mismatch(source, device) is None:
                     depth = max(edge.depth or 0, call)
                     where, tile = (
                         f"its reader's end holds {depth} objects",
@@ -3409,14 +3453,6 @@ def fit(
                         ("buffer descriptors", depth, core_bds),
                         ("objects", depth, locks),
                     ]
-                elif firsts[(p, edge.output)] is not edge or (p, edge.output) in kept:
-                    unbuilt.append(
-                        f"{edge} is read a phase after it is written, restaged for "
-                        f"a reader not its output's first: its memtile takes the "
-                        f"call in the producer's objects at its end in; holding "
-                        f"the call elsewhere is not built yet"
-                    )
-                    continue
                 else:
                     try:
                         with set_current_device(derivation.device):
