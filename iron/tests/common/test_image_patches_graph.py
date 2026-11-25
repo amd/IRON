@@ -97,3 +97,14 @@ def test_an_image_a_call_does_not_hold_is_refused():
     patches = ImagePatches(256, (480, 640))
     with pytest.raises(ValueError, match="does not fit"):
         patches.pack(np.zeros((700, 800, 3), np.uint8), 96, 144)
+
+
+def test_a_caller_s_sizes_take_the_ranges_one_image_buffer_does():
+    """A graph calling ``ImagePatches`` holds each size it passes to the range one image buffer takes: the image's sides up to its larger, the resized ones up to its patches along one."""
+    tower = Tower()
+    rgb = tower.processor.resample.image_chunks, tower.processor.chunk
+    recording = tower.record(rgb=(rgb, np.uint8))
+    assert recording.value_range("height") == (1, 640)
+    assert recording.value_range("width") == (1, 640)
+    assert recording.value_range("out_height") == (16, 256 * 16)
+    assert recording.value_range("out_width") == (16, 256 * 16)
