@@ -42,6 +42,7 @@ from iron.operators import (
     MHA,
     DepthwiseConv1d,
     ElementwiseAdd,
+    ElementwiseMul,
     ReLU,
     RoPE,
     Sigmoid,
@@ -1504,6 +1505,49 @@ def test_an_entry_over_a_recomputed_copy_is_proposed_deeper(device):
         isinstance(edit, DepthEdge) and edit.entry == second
         for edit in candidates([Timed(recording)], profile, device)
     )
+
+
+@pytest.mark.parametrize(
+    "device", [pytest.param("npu2", id="device_npu2")], indirect=True
+)
+def test_phases_out_of_step_order_are_refused_by_name(device):
+    """A residual add, a multiply into a GEMV through host memory, and both into a second add: refused, naming the phases' order.
+
+    The add first, its phase follows the multiply's out of step order, so
+    no fusion runs it; fit waited on the placer before.
+    """
+    add, add2 = (
+        ElementwiseAdd(size=8192, num_aie_columns=2, tile_size=256) for _ in range(2)
+    )
+    mul = ElementwiseMul(size=2048, num_aie_columns=2, tile_size=1024)
+    proj = GEMV(M=8192, K=2048, feed_b=True, num_aie_columns=2)
+    recording = Recording.of_steps(
+        "residual_add_first",
+        sequences.steps(
+            (add, "a", "b", "h"),
+            (mul, "c", "d", "m"),
+            (proj, "W", "m", "g"),
+            (add2, "g", "h", "out"),
+        ),
+        ["a", "b", "c", "d", "W"],
+        ["out"],
+    )
+    profile = Profile()
+    profile.add_entry(
+        Entry(
+            Region(
+                tuple(member(op) for op in (add, mul, proj, add2)),
+                (
+                    Edge(0, "y", 3, "b", kind=EdgeKind.STAGED),
+                    Edge(1, "y", 2, "B", kind=EdgeKind.DDR),
+                    Edge(2, "C", 3, "a", kind=EdgeKind.STAGED),
+                ),
+            )
+        )
+    )
+    verdict = fit(profile, [Timed(recording)], device)
+    assert not verdict.ok and verdict.stage == "analysis"
+    assert "do not follow step order" in (verdict.why or "")
 
 
 def test_a_region_matching_no_step_raises_out_of_its_derivation(device):

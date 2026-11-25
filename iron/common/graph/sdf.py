@@ -947,7 +947,12 @@ class Derivation:
         """Return each of the region's steps' phase as the build's phased fusion groups them (``compose.phases``).
 
         A region without chosen phases or a DDR edge runs in one. None where
-        the composer does not group the steps.
+        the composer does not build the fusion (a carry or an inflow it
+        refuses, which the analysis names itself) or group its steps yet.
+
+        Raises:
+            Unschedulable: The fusion's phases contradict, or do not follow
+                step order (``compose.phases``).
         """
         if self.region.phases is None and not any(
             e.kind is EdgeKind.DDR for e in self.region.edges
@@ -966,9 +971,12 @@ class Derivation:
         try:
             with set_current_device(self.device):
                 _, fused = composed(self.recording, alone)
-                (fusion,) = [f for f in fused if set(f.steps) == set(self.match)]
-                step = compose.phases(fusion, arrays)
         except (NotImplementedError, Unschedulable):
+            return None
+        (fusion,) = [f for f in fused if set(f.steps) == set(self.match)]
+        try:
+            step = compose.phases(fusion, arrays)
+        except NotImplementedError:
             return None
         return [step[s] for s in self.match]
 
