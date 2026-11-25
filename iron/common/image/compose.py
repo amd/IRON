@@ -1266,8 +1266,9 @@ def call_ends(
     Args:
         array: A step's array.
         on_cores: Each fifo's ends on cores, by id.
-        beside: The fifos, by id, read on their writer's core: in a step built
-            alone, the lanes of an input an edge feeds from a step on its core.
+        beside: The fifos, by id, ``array``'s step reads on their writer's
+            core: in a step built alone, the lanes of an input an edge feeds
+            from a step on its core.
     """
     for b in array.op.buffers:
         if b.drains:
@@ -1357,21 +1358,29 @@ def short_channels(
         for h in core.fifos
         if isinstance(h, ObjectFifoHandle)
     )
-    # The fifos read beside their writer, on its core.
-    beside = {
-        id(h.object_fifo)
-        for core, _ in joined.values()
-        for h in core.fifos
-        if isinstance(h, ObjectFifoHandle)
-        and h.handle_type == "cons"
-        and isinstance(writer := h.object_fifo.prod().endpoint, Worker)
-        and writer.tile is core.tile
-    }
+    # The fifos each step reads beside their writer, on its writer's core.
+    beside: dict[int, set[int]] = {}
+    for core, steps in joined.values():
+        for h in core.fifos:
+            if not (
+                isinstance(h, ObjectFifoHandle)
+                and h.handle_type == "cons"
+                and isinstance(writer := h.object_fifo.prod().endpoint, Worker)
+                and writer.tile is core.tile
+            ):
+                continue
+            for j in steps:
+                if any(
+                    isinstance(b.fed_from, Operand)
+                    and any(h.object_fifo is f for f in b.fed_from.lane_fifos)
+                    for b in arrays[j].op.buffers
+                ):
+                    beside.setdefault(j, set()).add(id(h.object_fifo))
     # Each lane fifo's core end that may share, by fifo and side: its step,
     # operand and bytes a call.
     hosted: dict[tuple[int, str], list[tuple[int, str, int]]] = {}
     for j, array in arrays.items():
-        for b, fifo, side, size in call_ends(array, on_cores, beside):
+        for b, fifo, side, size in call_ends(array, on_cores, beside.get(j, ())):
             hosted.setdefault((id(fifo), side), []).append((j, b.name, size))
     # Each piece a restage held in L1 sends off its source lane's core: the
     # step and input whose restage it is. Its pool holds a call already.

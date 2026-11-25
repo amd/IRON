@@ -3712,22 +3712,24 @@ def _restaged_on_cores(
         for h in w.owner.fifos
         if isinstance(h, ObjectFifoHandle)
     )
-    # A reader beside its writer: an input an edge feeds from a step on its
-    # worker, each step built alone reading it as a fill of its own.
+    # Each step's reads beside their writer: an input an edge feeds from a
+    # step on its worker, the step built alone reading it as a fill of its own.
     worked = {s: min(w) for w in region.workers for s in w}
-    beside = {
-        id(f)
-        for e, q, r in derivation.wired
-        if e.kind is EdgeKind.STREAM
-        and not e.across_calls
-        and worked.get(q, q) == worked.get(r, r)
-        for f in derivation.lanes[r].get(e.input, [])
-    }
+    beside: dict[int, set[int]] = {}
+    for e, q, r in derivation.wired:
+        if (
+            e.kind is EdgeKind.STREAM
+            and not e.across_calls
+            and worked.get(q, q) == worked.get(r, r)
+        ):
+            beside.setdefault(r, set()).update(
+                id(f) for f in derivation.lanes[r].get(e.input, [])
+            )
     calls = {
         (id(fifo), side)
         for step in ends
         for _, fifo, side, _ in call_ends(
-            derivation.recorded[step][0], on_cores, beside
+            derivation.recorded[step][0], on_cores, beside.get(step, ())
         )
     }
     # Per core, the channels its ends take each, and its ends a call deep
@@ -3994,6 +3996,7 @@ def _bds_past(
     readers, _ = derivation.recording.users()
     within = set(derivation.match)
     kept: set[ObjectFifo] = set()
+    beside_pools: dict[ObjectFifo, int] = {}
     on_chip: set[ObjectFifo] = set()
     read_at: dict[ObjectFifo, int] = {}
     for edge, p, c in derivation.wired:
@@ -4011,9 +4014,11 @@ def _bds_past(
         if set(readers.get(root, [])) - within or root in derivation.recording.held:
             kept.update(made)
             # A reader beside its writer of an output the host keeps too
-            # receives it by DMA: its own fill as built alone stands in.
+            # receives it by DMA, its pool the edge's depth: its own fill as
+            # built alone stands in.
             if edge.kind is EdgeKind.STREAM and group.get(p, p) == group.get(c, c):
                 kept.update(taken)
+                beside_pools.update(dict.fromkeys(taken, depths[edge]))
         on_chip.update(made)
         if (
             edge.kind is EdgeKind.CASCADE
@@ -4033,20 +4038,22 @@ def _bds_past(
         for h in w.fifos
         if isinstance(h, ObjectFifoHandle)
     )
-    # A reader beside its writer: an input an edge feeds from a step on its
-    # worker, each step built alone reading it as a fill of its own.
-    beside = {
-        id(f)
-        for e, p, c in derivation.wired
-        if e.kind is EdgeKind.STREAM
-        and not e.across_calls
-        and group.get(p, p) == group.get(c, c)
-        for f in derivation.lanes[c].get(e.input, [])
-    }
+    # Each step's reads beside their writer: an input an edge feeds from a
+    # step on its worker, the step built alone reading it as a fill of its own.
+    beside: dict[int, set[int]] = {}
+    for e, p, c in derivation.wired:
+        if (
+            e.kind is EdgeKind.STREAM
+            and not e.across_calls
+            and group.get(p, p) == group.get(c, c)
+        ):
+            beside.setdefault(c, set()).update(
+                id(f) for f in derivation.lanes[c].get(e.input, [])
+            )
     calls = {
         (id(fifo), side): size
-        for array, _ in derivation.recorded
-        for _, fifo, side, size in call_ends(array, on_cores, beside)
+        for s, (array, _) in enumerate(derivation.recorded)
+        for _, fifo, side, size in call_ends(array, on_cores, beside.get(s, ()))
     }
     moved: dict[tuple[int, int], int] = {}
     steps: dict[tuple[int, int], set[int]] = {}
@@ -4083,8 +4090,8 @@ def _bds_past(
                     counted = h.depth
                 # A reader beside its writer of an output the host keeps too
                 # receives it by DMA, its pool its own.
-                elif id(fifo) in beside and fifo in kept:
-                    counted = h.depth
+                elif fifo in beside_pools:
+                    counted = beside_pools[fifo]
                 elif fifo not in kept or (
                     h.handle_type == "cons"
                     and not any(core[id(e)] == key for e in cores if id(e) in core)

@@ -53,6 +53,7 @@ from iron.operators import (
     Softmax,
 )
 from iron.operators.elementwise_add import RowwiseAdd
+from iron.operators.relu import ReLU
 from iron.tests.support import sequences, toys_schedule
 from iron.tests.support import toys_composition as toys
 from iron.tests.support.tools import DEVICES
@@ -747,25 +748,29 @@ def test_a_consumer_spliced_into_a_gemms_cores_is_bit_identical(device):
 
 
 @pytest.mark.parametrize(
-    "size,refused",
+    "size,depth,refused",
     [
-        (4096, None),
-        (24576, "a buffer descriptor each"),
-        (40960, "81920 bytes at the least"),
+        (4096, None, None),
+        (4096, 6, "moves 19 objects by DMA"),
+        (24576, None, "a buffer descriptor each"),
+        (40960, None, "81920 bytes at the least"),
     ],
-    ids=["4k", "24k", "40k"],
+    ids=["4k", "4k_6_deep", "24k", "40k"],
 )
 def test_a_chain_s_kept_outputs_on_one_core_wait_or_are_refused_before_placement(
-    size, refused, device
+    size, depth, refused, device
 ):
     """A chain on one core reads two kept outputs beside their writers by DMA and drains three: past its channels, it waits or is refused by the counts.
 
     Its readers beside their writers take an input channel each, shared by
     none (``compose.call_ends``), so only the host fill may share: too few,
     it waits where the pools a share holds fit, and past a core's
-    descriptors or memory the core is refused.
+    descriptors or memory the core is refused. A reader beside its writer
+    holds the edge's depth, as its build reads it.
     """
     recording, region = toys.kept_outputs_on_one_core("kept_chain", size, False)
+    if depth is not None:
+        region = region.deepened(0, depth)
     profile = Profile()
     profile.add_entry(Entry(root=region))
     if refused is None:
@@ -775,6 +780,48 @@ def test_a_chain_s_kept_outputs_on_one_core_wait_or_are_refused_before_placement
     verdict = fit(profile, [Timed(recording)], device)
     assert not verdict.ok and verdict.stage == "counts"
     assert refused in (verdict.why or "")
+
+
+def test_a_lane_read_beside_its_writer_still_shares_its_other_reader_s_end(device):
+    """A SiLU's output read beside it by a ReLU and, on a core of its own, by an add that runs out of inputs: the add's end of it shares the add's channel.
+
+    The add's worker also reads, beside the add, its kept output by DMA, so
+    of its four inputs only the SiLU's lane and its two host fills share; a
+    reader beside its writer keeps its own end alone (``compose.call_ends``),
+    so the composer and fit both share the add's, and it places.
+    """
+    size, tile = 2048, 1024
+    silu = SiLU(size=size, tile_size=tile, num_aie_columns=1)
+    relu = ReLU(size=size, tile_size=tile, num_aie_columns=1)
+    add, then = (
+        ElementwiseAdd(size=size, tile_size=tile, num_aie_columns=1) for _ in range(2)
+    )
+    outside = ReLU(size=size, tile_size=tile, num_aie_columns=1)
+    recording = Recording.of_steps(
+        "lane_read_beside_and_apart",
+        sequences.steps(
+            (silu, "x", "a"),
+            (relu, "a", "b"),
+            (add, "a", "r", "c"),
+            (then, "c", "s", "d"),
+            (outside, "c", "e"),
+        ),
+        ["x", "r", "s"],
+        ["b", "d", "e"],
+    )
+    region = Region(
+        parts=(member(silu), member(relu), member(add), member(then)),
+        edges=(
+            CompositionEdge(0, "y", 1, "x"),
+            CompositionEdge(0, "y", 2, "a"),
+            CompositionEdge(2, "y", 3, "a"),
+        ),
+        workers=((0, 1), (2, 3)),
+    )
+    profile = Profile()
+    profile.add_entry(Entry(root=region))
+    verdict = fit(profile, [Timed(recording)], device, placements=tuple(BUILT_PLACERS))
+    assert verdict.ok, verdict.why
 
 
 def test_a_consumer_of_two_producers_on_one_worker_counts_all_three_on_its_core(
