@@ -521,6 +521,12 @@ def refuse_group(
         write(found[1], f"refused: {reason}")
 
 
+# The rules a cached fit verdict was reached and read under: bumped when they
+# change (a refusal's notes kept, e92ed07d), so a verdict cached under older
+# ones misses rather than keep their judgement.
+FIT_RULES = 2
+
+
 def _fit_record(
     ops: Sequence[Operator],
     fit_cache: Path,
@@ -568,7 +574,11 @@ def _fit_record(
     text = str(module)
     key = hashlib.sha256(
         repr(
-            (text, sorted(d.compilable().artifact_hash for d in designs.values()))
+            (
+                FIT_RULES,
+                text,
+                sorted(d.compilable().artifact_hash for d in designs.values()),
+            )
         ).encode()
     ).hexdigest()[:24]
     return text, fit_cache / key
