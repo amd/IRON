@@ -433,14 +433,15 @@ class Fit:
         why: The refusal, naming what does not fit.
         breakdown: The placer's penalty components, where it refused.
         apart: Each region's match no order gathers, its steps run apart
-            (``Recording.gatherable``), by step in the scheduled recording.
+            (``Recording.gatherable``): the call's recording name and the
+            match's steps in its scheduled recording.
     """
 
     ok: bool
     stage: Literal["counts", "analysis", "placer"] | None = None
     why: str | None = None
     breakdown: dict[str, int] = field(default_factory=dict)
-    apart: tuple[tuple[int, ...], ...] = ()
+    apart: tuple[tuple[str, tuple[int, ...]], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -2329,6 +2330,11 @@ def fit(
             )
     matched: set[int] = set()
     scheduled: set[int] = set()
+    # Entries the composer builds in some call, and each one's first match
+    # that runs apart: one built in no call is refused.
+    built_in_some: set[int] = set()
+    apart_from: list[tuple[str, tuple[int, ...]]] = []
+    first_apart: dict[int, tuple[str, tuple[int, ...]]] = {}
     for timed in calls:
         recording = timed.recording
         coded = {
@@ -2475,10 +2481,8 @@ def fit(
             for s in set(ws):
                 if 0 <= s < len(after):
                     after[s].update(r for r in readers.get(root, []) if r > s)
-        # The steps the composer builds regions over, entry by entry, and the
-        # matches it runs apart.
+        # The steps the composer builds regions over, entry by entry.
         gathered: set[int] = set()
-        apart_from: list[tuple[int, ...]] = []
         for index, entry in enumerate(profile.entries()):
             turns: tuple[tuple[int, int], ...] = ()
             # Fitted at the matches the composer builds it at, a carry across
@@ -2508,18 +2512,13 @@ def fit(
                     matched.add(index)
                 continue
             matched.add(index)
-            apart_from += apart
-            # One each of whose matches another's region took gives way; one
-            # whose others no order gathers is built nowhere.
-            if not free and apart:
-                return Fit(
-                    False,
-                    "analysis",
-                    f"no match of it is gatherable: its steps at {list(apart[0])} "
-                    f"run apart, a step outside them on a path between two",
-                )
+            apart_from += [(recording.name, a) for a in apart]
+            if apart:
+                first_apart.setdefault(index, (recording.name, apart[0]))
+            # One each of whose matches another's region took gives way.
             if not free:
                 continue
+            built_in_some.add(index)
             found = free
             match = found[0]
             inside = set(match)
@@ -3465,6 +3464,14 @@ def fit(
                 )
                 if kept
             ]
+    for index, (name, steps) in first_apart.items():
+        if index not in built_in_some:
+            return Fit(
+                False,
+                "analysis",
+                f"no match of it is gatherable: its steps at {list(steps)} of "
+                f"{name} run apart, a step outside them on a path between two",
+            )
     # A width left to the placer was placed with its pack, above.
     for group, at_once in concurrent.items():
         taken = sum(c.columns for c in at_once if c.columns is not None)

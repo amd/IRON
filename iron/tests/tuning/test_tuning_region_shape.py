@@ -1445,7 +1445,7 @@ def test_a_match_no_order_gathers_runs_apart(device):
     profile.add_entry(entry)
     verdict = fit(profile, [Timed(recording)], device)
     assert verdict.ok, verdict.why
-    assert verdict.apart == ((0, 2),)
+    assert verdict.apart == (("apart_and_together", (0, 2)),)
     _, fused = composed(recording.ordered(profile), profile)
     assert [f.steps for f in fused] == [(3, 4)]
 
@@ -1474,7 +1474,7 @@ def test_a_configuration_s_match_no_order_gathers_runs_apart(device):
     profile.add_entry(Entry(Configuration((region,))))
     verdict = fit(profile, [Timed(recording)], device)
     assert verdict.ok, verdict.why
-    assert verdict.apart == ((0, 2),)
+    assert verdict.apart == ((recording.name, (0, 2)),)
 
 
 def test_an_entry_no_match_of_which_is_gatherable_is_refused(device):
@@ -1485,6 +1485,25 @@ def test_an_entry_no_match_of_which_is_gatherable_is_refused(device):
     verdict = fit(profile, [Timed(recording)], device)
     assert not verdict.ok and verdict.stage == "analysis"
     assert "no match of it is gatherable" in (verdict.why or "")
+
+
+def test_an_entry_built_in_one_call_is_not_refused_for_running_apart_in_another(
+    device,
+):
+    """The ReLU -> Add region side by side in one call and around the Tanh in another: built in the first, so it fits, the second's match run apart."""
+    apart, region = _apart_then_together(together=False)
+    relu, add = (ReLU(size=M, tile_size=32), ElementwiseAdd(size=M, tile_size=32))
+    together = Recording.of_steps(
+        "side_by_side",
+        sequences.steps((relu, "x1", "r1"), (add, "r1", "z1", "o1")),
+        ["x1", "z1"],
+        ["o1"],
+    )
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    verdict = fit(profile, [Timed(together), Timed(apart)], device)
+    assert verdict.ok, verdict.why
+    assert verdict.apart == ((apart.name, (0, 2)),)
 
 
 def _two_windows_of(names: list[str], held: list[str]) -> Recording:
