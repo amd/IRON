@@ -658,8 +658,34 @@ def candidates(
             # Every edge and inflow of the tree, nested regions' too, in
             # ``wiring``'s order, each as the one region of its steps names it.
             wired, fed = root.wiring()
-            for index in range(len(wired)):
+            for index, (e, producer, consumer) in enumerate(wired):
+                # A lane its build pins to shim channels reaches its reader
+                # through host memory alone: it is held on chip nowhere.
+                pinned = False
+                if e.kind is EdgeKind.DDR and not e.across_calls:
+                    ops = [
+                        recording.steps[found[0][k]].op for k in (producer, consumer)
+                    ]
+                    try:
+                        Derivation(
+                            Region(
+                                tuple(
+                                    Member(type(op), Profile.dims(type(op), vars(op)))
+                                    for op in ops
+                                ),
+                                (Edge(0, e.output, 1, e.input, kind=EdgeKind.STAGED),),
+                            ),
+                            recording,
+                            device,
+                            timed.values,
+                        )
+                    except PinnedLane:
+                        pinned = True
+                    except (NotImplementedError, ValueError):
+                        pass
                 for place in Hold:
+                    if pinned and place not in (Hold.DDR, Hold.MEMORY):
+                        continue
                     if repr((entry, index, place)) in holds:
                         continue
                     if root.held(index, place) == root:

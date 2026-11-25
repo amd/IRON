@@ -53,6 +53,20 @@ def test_a_base_operator_and_its_neighbour_are_proposed_as_a_region(
     )
 
 
+def test_a_lookup_held_in_ddr_is_offered_no_hold_on_chip(device):
+    """From the lookup held in host memory into its add, ``candidates`` offers no hold of that edge on chip, where the lookup's rows, drained on shim channels its build pins, never go."""
+    recording = embedded()
+    profile = Profile()
+    profile.add_entry(pair(recording, "y", "a", EdgeKind.DDR))
+    holds = set()
+    # It names what it does not generate yet after its last edit.
+    with pytest.raises(NotImplementedError, match="does not generate yet"):
+        for edit in candidates([Timed(recording)], profile, device):
+            if isinstance(edit, HoldEdge):
+                holds.add(edit.place)
+    assert holds <= {Hold.MEMORY}
+
+
 def test_an_embedding_lookup_and_its_add_are_proposed_as_a_region_that_fits(device):
     """From a blank profile, the first region ``candidates`` proposes over the lookup and its add fits: a search reaches it."""
     recording = embedded()
