@@ -7,11 +7,16 @@ from __future__ import annotations
 
 import logging
 import re
+import struct
+from collections import Counter
+from pathlib import Path
 
 import aie.utils as aie_utils
+import numpy as np
 import pytest
 from aie.dialects.aie import get_target_model
 from aie.iron.device import from_name
+from aie.utils import txn_trace
 
 import iron
 from iron.common.declare.composition import (
@@ -38,6 +43,7 @@ from iron.common.image.step import EdgeKind, HandOff
 from iron.operators import GEMV, SiLU
 from iron.operators.copy import Copy
 from iron.operators.elementwise_add import ElementwiseAdd
+from iron.operators.gelu import GELU
 from iron.operators.relu import ReLU
 from iron.operators.sigmoid import Sigmoid
 from iron.operators.tanh import Tanh
@@ -49,6 +55,8 @@ from iron.tests.support.toys_edges import combination_toy, member
 from iron.tests.support.toys_settings import small_integer_weight
 from iron.tests.support.tuning import reached_by_candidates, unbuilt
 from iron.tune.autotune import Timed
+from iron.tune.fusions import Applied, compare_graphs
+from iron.tune.measure import Timing
 from iron.tune.search import (
     AddEntry,
     ConfigureEntries,
@@ -526,6 +534,140 @@ def test_changed_cores_are_bit_identical_to_a_reload(device):
     _, base = _two_adds(Switch.RELOAD, None)
     result = check(profile, base, [Timed(recording)], device, Refinement.EXACT)
     assert result.ok, result.why
+
+
+def _two_widths(
+    switch: Switch | None, teardown: bool | None
+) -> tuple[Recording, Profile]:
+    """Return GELU at one column and at two, alternating twice, and a profile entering each width's configuration by ``switch``.
+
+    Both widths place their first core on one tile running one program
+    (about 11 KiB); only the wider has a second core.
+    """
+    narrow = GELU(size=4096, tile_size=256, num_aie_columns=1)
+    wide = GELU(size=4096, tile_size=256, num_aie_columns=2)
+    recording = Recording.of_steps(
+        "config_two_widths",
+        sequences.steps(
+            (narrow, "x0", "x1"),
+            (wide, "x1", "x2"),
+            (narrow, "x2", "x3"),
+            (wide, "x3", "x4"),
+        ),
+        ["x0"],
+        ["x4"],
+    )
+    profile = Profile()
+    for op in (narrow, wide):
+        profile.add_entry(
+            Entry(
+                root=Configuration(
+                    parts=(member(op),), switch=switch, teardown=teardown
+                )
+            )
+        )
+    return recording, profile
+
+
+def _program_loads(elf: Path, device) -> Counter[tuple[int, int]]:
+    """Return how many times each core's program memory is loaded across a full ELF's commands (``.ctrltext`` sections)."""
+    model = get_target_model(device.resolve())
+    rows = (1 << (model.get_column_shift() - model.get_row_shift())) - 1
+    data = elf.read_bytes()
+    (sections,) = struct.unpack_from("<I", data, 0x20)
+    size, count, names = struct.unpack_from("<HHH", data, 0x2E)
+    (strings,) = struct.unpack_from("<I", data, sections + names * size + 0x10)
+    loads: Counter[tuple[int, int]] = Counter()
+    for k in range(count):
+        name, _, _, _, offset, length = struct.unpack_from(
+            "<IIIIII", data, sections + k * size
+        )
+        end = data.index(b"\0", strings + name)
+        if not data[strings + name : end].startswith(b".ctrltext"):
+            continue
+        words = np.frombuffer(data[offset : offset + length], dtype=np.uint32)
+        for op in txn_trace.decode(words):
+            col = op.addr >> model.get_column_shift()
+            row = (op.addr >> model.get_row_shift()) & rows
+            # A core's program memory starts 0x20000 into its tile (aie-codegen's
+            # ProgMemHostOffset); the target model does not say so.
+            if (
+                op.kind in ("blockwrite", "write32")
+                and model.is_core_tile(col, row)
+                and op.addr & ((1 << model.get_row_shift()) - 1) == 0x20000
+            ):
+                loads[(col, row)] += 1
+    return loads
+
+
+# mlir-aie keeps a core's program across a teardown only where the two ELF
+# files are byte-identical, and an ELF's symbol table lists the buffers of the
+# neighbours it can address, which another width moves.
+_PROGRAMS_BY_THEIR_BYTES = pytest.mark.xfail(
+    strict=True,
+    raises=AssertionError,
+    reason="mlir-aie keeps a core's program only where whole ELF files match, "
+    "not its program memory's bytes",
+)
+
+
+@_FULL_ELF
+@_PROGRAMS_BY_THEIR_BYTES
+def test_changed_cores_load_the_program_a_core_shares_once_a_command(device):
+    """GELU at one column and two, alternating twice: the program both widths' first core runs loads once a command.
+
+    The wider's second core, which the narrower lacks, loads each time the
+    wider is entered.
+    """
+    recording, profile = _two_widths(Switch.CHANGED_CORES, True)
+    with aie_utils.set_current_device(device):
+        applied, fused, packing = apply_profile(recording, profile, device)
+        _, torn, entered = packaged(applied, profile)
+        image = unbuilt_image(
+            applied,
+            Plan(
+                full_elf=True,
+                reasons=[],
+                values=[],
+                teardown=torn,
+                switch=entered,
+            ),
+            fusions=fused,
+            packing=packing,
+        )
+        image.compile()
+    built = Path(image.packaging.design.get_cache_entry().directory)
+    tiles: dict[str, set[tuple[int, int]]] = {}
+    for found in built.glob("elfs_*_core_*"):
+        design, tile = found.name.removeprefix("elfs_").rsplit("_core_", 1)
+        col, row = map(int, tile.split("_"))
+        tiles.setdefault(design, set()).add((col, row))
+    narrow, wide = sorted(tiles.values(), key=len)
+    loads = _program_loads(built / "design.elf", device)
+    assert {tile: loads[tile] for tile in wide} == {
+        tile: 1 if tile in narrow else 2 for tile in wide
+    }
+
+
+@_FULL_ELF
+@_PROGRAMS_BY_THEIR_BYTES
+@pytest.mark.supported_devices("npu2")
+def test_changed_cores_keeping_a_program_are_bit_identical_and_faster(
+    device, record_property
+):
+    """GELU at one column and two, alternating, entered by their changed cores: bit-identical to each configuration loaded whole after a reset, and faster."""
+    recording, changed = _two_widths(Switch.CHANGED_CORES, True)
+    _, whole = _two_widths(None, None)
+    call = Timed(recording)
+    delta, error = compare_graphs(
+        call,
+        Applied.of(call, whole, device).built(device),
+        Applied.of(call, changed, device).built(device),
+        timing=Timing(rounds=5, calls=20),
+    )
+    record_property("changed_cores_delta_s", delta)
+    record_property("changed_cores_delta_error_s", error)
+    assert delta < 0, (delta, error)
 
 
 @_FULL_ELF
