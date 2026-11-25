@@ -785,15 +785,16 @@ class Derivation:
             steps = sorted(group)
             arrays = {j: self.recorded[j][0] for j in steps}
             # A lane pinned to shim channels its build places itself (a
-            # DmaEndpoint) on an edge kept on chip waits; one only the host
-            # reads or writes, like one over a flow it routes itself, carries
-            # no edge's objects, and the analysis leaves it out (below).
+            # DmaEndpoint) on an edge or an inflow kept on chip, in a call or
+            # across calls, waits; one only the host reads or writes, like one
+            # over a flow it routes itself, carries no edge's objects, and the
+            # analysis leaves it out (below).
             on_chip = {
                 end
                 for e, p, c in self.wired
-                if e.kind is not EdgeKind.DDR and not e.across_calls
+                if e.kind is not EdgeKind.DDR
                 for end in ((p, e.output), (c, e.input))
-            }
+            } | {(c, i.input) for i, c in self.fed}
             pinned = [
                 (type(arrays[j].op).__name__, b.name, type(h).__name__)
                 for j in steps
