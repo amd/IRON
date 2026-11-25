@@ -658,7 +658,7 @@ def composed(
             # Each step as the build makes it: its shape's entries, then the region's.
             tuned = [
                 recording.steps[s].op._with_tunables(
-                    **{**profile.moved(recording.steps[s].op), **given[k]}
+                    **profile.as_built(recording.steps[s].op, given[k])
                 )
                 for k, s in enumerate(match)
             ]

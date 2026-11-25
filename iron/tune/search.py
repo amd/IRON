@@ -644,7 +644,9 @@ def candidates(
     ceiling: Ceiling | None = None
     looked = False
     for timed in calls:
-        recording = timed.recording
+        # Each step as the profile's shape entries tune it, as fit and the
+        # build take it before a region's own tunables.
+        recording = profile.tuned(timed.recording)
         for entry in profile.entries():
             root = entry.root
             if not isinstance(root, Region):
@@ -2609,29 +2611,30 @@ def fit(
                 f"{recording.name}: {type(coded[weight][0]).__name__} reads "
                 f"{weight.name} coded by declaration, and {why}",
             )
-        steps = list(recording.steps)
-        retuned: dict[int, list] = {}
-        for i, step in enumerate(steps):
-            op = step.op
-            tunables = profile.moved(op)
-            if not tunables:
+        # Each step at its shape's entries, unresolved, as the build takes it
+        # before a region's own tunables (``Profile.as_built``).
+        tuned = profile.tuned(recording)
+        for step, was in zip(tuned.steps, recording.steps, strict=True):
+            if step.op is was.op:
                 continue
+            tunables = profile.moved(was.op)
             try:
                 with set_current_device(device):
-                    tuned = op._with_tunables(**tunables).resolved(device)
+                    resolved = step.op.resolved(device)
             except ValueError as e:  # unresolvable or incompatible here
-                return Fit(False, "counts", f"{type(op).__name__} at {tunables}: {e}")
+                return Fit(
+                    False, "counts", f"{type(was.op).__name__} at {tunables}: {e}"
+                )
             with set_current_device(device):
-                refused = refusal(tuned)
+                refused = refusal(resolved)
             if refused is not None:
                 return Fit(
-                    False, "placer", f"{type(op).__name__} at {tunables}: {refused}"
+                    False,
+                    "placer",
+                    f"{type(was.op).__name__} at {tunables}: {refused}",
                 )
-            retuned.setdefault(id(op), []).append(tuned)
-            steps[i] = dataclasses.replace(step, op=tuned)
-        if retuned:
-            recording = dataclasses.replace(recording, steps=steps)
-            recording.rebind(retuned)
+        recording = tuned
+        steps = list(recording.steps)
         # Each step that reads its weight coded: under its own flag, or fed
         # on chip by a step reading coded by declaration (Decode).
         coded = {
@@ -3007,7 +3010,7 @@ def fit(
                 try:
                     with set_current_device(device):
                         ops.append(
-                            (op._with_tunables(**given) if given else op).resolved(
+                            op._with_tunables(**profile.as_built(op, given)).resolved(
                                 device
                             )
                         )
@@ -5721,13 +5724,14 @@ class _Held:
     device: Device
     placed: dict[tuple[int, int, str], int | None] = field(default_factory=dict)
 
-    def forms(self, edit: Edit) -> list[AddEntry]:
+    def forms(self, edit: Edit, profile: Profile) -> list[AddEntry]:
         """Return ``edit``'s held forms, each an edit of its own, at the first call running its region, past none whose cores the array cannot hold.
 
         A form is passed over where its steps take more cores than the array
         has however its analysis turns out (``least``), or where one of its
         steps does not resolve there: ``fit`` would refuse either at its
-        counts.
+        counts. ``profile`` is the one ``edit`` is made to; its shape entries
+        tune the steps first (``Profile.as_built``).
         """
         if not isinstance(edit, AddEntry) or not isinstance(edit.entry.root, Region):
             return []
@@ -5740,7 +5744,7 @@ class _Held:
         cores = self.device.cols * len(self.device.core_rows)
         held = []
         for form in edit.entry.root.held_forms():
-            least = self.least(call, form, found[0])
+            least = self.least(call, form, found[0], profile)
             if least is not None and least <= cores:
                 held.append(
                     dataclasses.replace(
@@ -5749,30 +5753,36 @@ class _Held:
                 )
         return held
 
-    def least(self, call: int, region: Region, at: Sequence[int]) -> int | None:
-        """Return the fewest cores ``fit`` can count ``region``'s steps taking in call ``call``; None where a step does not resolve at its tunables there.
+    def least(
+        self, call: int, region: Region, at: Sequence[int], profile: Profile
+    ) -> int | None:
+        """Return the fewest cores ``fit`` can count ``region``'s steps taking in call ``call``; None where ``fit`` refuses it before.
 
-        Each step takes its array's built alone, at the tunables the region
-        gives it, and the steps sharing a worker the first one's: the
-        producer the others are spliced into or restaged on, never fewer
-        (``Derivation``). A step whose build waits takes none.
+        That is where a step does not resolve at its tunables there, or the
+        region's nested regions choose different runtime plans. Each step takes its array's built alone, as ``profile`` and the region
+        tune it (``Profile.as_built``), and the steps sharing a worker the
+        first one's: the producer the others are spliced into or restaged
+        on, never fewer (``Derivation``). A step whose build waits takes none.
 
         Args:
             call: The call, by index in ``calls``.
             region: The region.
             at: The recorded step each of its steps is, depth-first.
+            profile: The profile the region is added to.
         """
-        flat = region.flattened()
+        try:
+            flat = region.flattened()
+        except ValueError:  # its regions choose different runtime plans
+            return None
         alone = []
         for s, given in zip(at, flat.step_tunables(), strict=True):
-            key = (call, s, repr(sorted(given.items())))
+            op = self.calls[call].recording.steps[s].op
+            built = profile.as_built(op, given)
+            key = (call, s, repr(sorted(built.items())))
             if key not in self.placed:
-                op = self.calls[call].recording.steps[s].op
                 with set_current_device(self.device):
                     try:
-                        tuned = (op._with_tunables(**given) if given else op).resolved(
-                            self.device
-                        )
+                        tuned = op._with_tunables(**built).resolved(self.device)
                     except ValueError:  # unresolvable or incompatible here
                         self.placed[key] = None
                     else:
@@ -5874,7 +5884,7 @@ def search(
                     )
             if fitted is None or not fitted.ok:
                 if not stone:
-                    stones += held.forms(edit)
+                    stones += held.forms(edit, base)
                 continue
             try:
                 with set_current_device(device):

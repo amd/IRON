@@ -897,20 +897,12 @@ def apply_profile(
     )
     if folds:
         recording = apply_folds(recording, folds)
-    entries: dict[int, dict[str, Any]] = {}
-    for i, step in enumerate(recording.steps):
-        moved = profile.moved(step.op)
-        if moved:
-            entries[i] = moved
     tunables, regions = composed(recording, profile)
-    recording = rebuild(
-        recording,
-        {
-            i: {**entries.get(i, {}), **tunables.get(i, {})}
-            for i in entries.keys() | tunables.keys()
-        },
-        dev,
-    )
+    built = {
+        i: profile.as_built(step.op, tunables.get(i, {}))
+        for i, step in enumerate(recording.steps)
+    }
+    recording = rebuild(recording, {i: t for i, t in built.items() if t}, dev)
     # A region of one step whose runtime plan chooses a burst length or a
     # transfer size: its operator's sequence takes them, the first entry
     # naming the step winning.

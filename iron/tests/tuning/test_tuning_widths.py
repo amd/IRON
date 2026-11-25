@@ -22,14 +22,15 @@ from iron.common.declare.composition import (
 )
 from iron.common.declare.profile import Profile
 from iron.common.design import OperatorDesign
+from iron.common.graph.record import Recording
 from iron.common.image.compose import SHIM_SHORT, fits
 from iron.common.image.step import Edge, EdgeKind, Fusion, FusionKind
 from iron.operators.elementwise_mul import ElementwiseMul
 from iron.operators.gemv import GEMV
 from iron.operators.rms_norm import RMSNorm
 from iron.operators.silu import SiLU
+from iron.tests.support import sequences, toys_edges, toys_schedule
 from iron.tests.support import toys_dataflow as toys
-from iron.tests.support import toys_edges, toys_schedule
 from iron.tests.support.fusable import gemv_silu_mul_recording
 from iron.tests.support.toys_edges import member
 from iron.tune.autotune import Timed
@@ -138,6 +139,45 @@ def test_a_shape_entry_and_a_region_width_build_as_fit_takes_them(device):
     result = fit(entries, [Timed(recording)], device)
     assert result.ok, result.why
     Applied.of(Timed(recording), entries, device)
+
+
+def test_a_region_width_resolves_its_steps_again_over_their_shape_entry(device):
+    """SiLU -> multiply at the array's width, SiLU's shape entry at half of it: fit takes the region as the build makes it.
+
+    The entry alone resolves SiLU's line at 256 elements, which does not
+    split the region's width; the build takes the entry and the region's
+    width together on the recorded step, so the line resolves again (192),
+    and fit does the same.
+    """
+    size = 384 * device.cols
+    silu, mul = SiLU(size=size), ElementwiseMul(size=size)
+    recording = Recording.of_steps(
+        f"entry_then_width_{size}",
+        sequences.steps((silu, "x", "s"), (mul, "s", "u", "out")),
+        ["x", "u"],
+        ["out"],
+    )
+    profile = Profile()
+    profile.add(SiLU, size=size, num_aie_columns=device.cols // 2)
+    profile.add_entry(
+        Entry(
+            Region(
+                tuple(
+                    dataclasses.replace(
+                        member(op), tunables={"num_aie_columns": device.cols}
+                    )
+                    for op in (silu, mul)
+                ),
+                (CompositionEdge(0, "y", 1, "a"),),
+            )
+        )
+    )
+    with set_current_device(device):
+        alone = silu._with_tunables(num_aie_columns=device.cols // 2).resolved(device)
+    assert size % (device.cols * alone.tile_size)
+    result = fit(profile, [Timed(recording)], device)
+    assert result.ok, result.why
+    Applied.of(Timed(recording), profile, device)
 
 
 @pytest.mark.supported_devices("npu1", "npu2")
