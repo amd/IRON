@@ -373,21 +373,19 @@ def test_slices_held_in_l1_sharing_a_core_s_output_channel_are_refused_by_its_de
 def test_a_restage_held_in_l1_on_a_core_taking_three_inputs_shares_them_a_call_deep(
     device,
 ):
-    """A ratio held in L1 whose joining core takes three inputs besides its pieces is not refused for its input channels.
+    """A ratio held in L1 whose joining core takes three inputs besides its pieces is not refused for its input channels: it waits on the restage.
 
     GEMV's ``A`` and the multiply's ``b``, a call deep, share one with the
     pieces, as the build shares them; GEMV's ``B``, read on every core,
-    keeps its own.
+    keeps its own. What waits is the restage itself, a round its sink
+    reads in another order (``_restaged_on_cores``).
     """
     recording, region = held_in_l1(*ratio_two_into_three(device))
     profile = Profile()
     profile.add_entry(Entry(region))
-    try:
-        result = fit(profile, [Timed(recording)], device)
-    except NotImplementedError as e:
-        assert "input channels" not in str(e)
-        return
-    assert "input channels" not in (result.why or "")
+    with pytest.raises(NotImplementedError, match="a restage held in L1") as waited:
+        fit(profile, [Timed(recording)], device)
+    assert "input channels" not in str(waited.value)
 
 
 def test_a_restage_held_in_l1_past_a_cores_memory_is_refused_before_any_build(
