@@ -1288,9 +1288,9 @@ def test_a_buffer_kept_on_chip_is_filled_before_its_reader_each_command(device):
             r"(?ms)^  aie\.device\(\w+\) @(\w+) \{(.*?)^  \}", text
         )
     }
-    pinned_at = [(str(c), "1") for c in columns]
-    assert memtiles[Composition.kept_device] == pinned_at
-    assert memtiles[composition.steps[0][0]] == pinned_at
+    pinned_at = {(str(c), "1") for c in columns}
+    assert set(memtiles[Composition.kept_device]) == pinned_at
+    assert set(memtiles[composition.steps[0][0]]) == pinned_at
 
 
 @pytest.mark.parametrize("entered", [False, True], ids=["alone", "configured"])
@@ -1401,6 +1401,48 @@ def test_kept_lanes_share_memtiles_wherever_an_assignment_holds_them():
     for refused in ({"a": [256 << 10] * 8, "b": [300 << 10] * 5}, {"c": [1024] * 7}):
         with pytest.raises(NoMemtileHolds, match="no memtile assignment holds"):
             pinned(refused, from_name("npu2", n_cols=8 if "a" in refused else 1))
+
+
+def test_lanes_sharing_a_memtile_fill_over_one_route():
+    """Two GEMVs on npu2's one column each keep a 128 KiB ``A``, read by configurations of their own: both on its memtile, filled over one route.
+
+    The lanes fill in turn. Each configuration reads one lane, well within the memtile's sending
+    channels, so fit admits it.
+    """
+    npu2 = from_name("npu2", n_cols=1)
+    tall, wide = (
+        GEMV(
+            M=m,
+            K=k,
+            tile_size_input=4,
+            tile_size_output=64,
+            num_aie_columns=1,
+            feed_b=True,
+        )
+        for m, k in ((256, 256), (128, 512))
+    )
+    recording = Recording.of_steps(
+        "config_kept_shared_memtile",
+        sequences.steps((tall, "A", "B", "C"), (wide, "D", "E", "F")),
+        ["A", "B", "D", "E"],
+        ["C", "F"],
+    )
+    profile = Profile()
+    for op, kept in ((tall, "A"), (wide, "D")):
+        profile.add_entry(Entry(Configuration(parts=(member(op),), resident=(kept,))))
+    assert fit(profile, [Timed(recording)], npu2, placements=("sequential",)).ok
+    with aie_utils.set_current_device(npu2):
+        applied, fused, packing = apply_profile(recording, profile, npu2)
+        text = Composition(
+            Image(applied, FullELF(packing=packing), fusions=fused).prepare()
+        ).text()
+    assert [s.op.resident[0][3] for s in applied.steps] == [(0,), (0,)]
+    (fill,) = re.findall(
+        rf"(?ms)^  aie\.device\(\w+\) @{Composition.kept_device} \{{(.*?)^  \}}",
+        text,
+    )
+    assert len(re.findall(r"aie\.route from", fill)) == 1
+    assert len(re.findall(r"_fill = aie\.buffer", fill)) == 2
 
 
 def test_lanes_no_memtile_assignment_holds_are_refused_by_fit_and_the_build():
