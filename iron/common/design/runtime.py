@@ -589,7 +589,10 @@ class OperatorRuntime(Runtime):
         common["burst_length"] = self.burst_length
         listening = sized_transfers.get()
         if listening is not None and length_parameter is not None and not pinned:
-            listening.append((handle.object_fifo, length_parameter, length_unit))
+            listening.append((handle.object_fifo, length_parameter, length_unit, 0))
+        elif listening is not None and repeat_parameter is not None and not pinned:
+            # Repeated, the whole walk moves once more than its count.
+            listening.append((handle.object_fifo, repeat_parameter, prod(tap.sizes), 1))
         on_channel = self.on_channel.get(symbol, 0)
         if self.transfer_bytes and not pinned:
             # Cut into tasks, every task on a lane's channel is this runtime's,

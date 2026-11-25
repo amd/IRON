@@ -118,6 +118,42 @@ def test_the_tuner_proposes_a_narrowed_projection_into_its_activation_that_fits(
     assert result.ok, result.why
 
 
+# npu1's four columns hold the projection alone, and two of them too few of
+# its A forwards (refused by the counts).
+@pytest.mark.parametrize(
+    "device", [pytest.param("npu2", id="device_npu2")], indirect=True
+)
+def test_prefill_s_norm_into_its_projection_held_in_ddr_fits_and_builds(device):
+    """Prefill's RMSNorm into its first projection, at four columns, the norm's rows held in host memory: fit admits it and aiecc builds it.
+
+    The projection's sequence repeats each lane's fill of A over the row
+    blocks a call's row bound reaches, a per-call repeat count, which the
+    analysis counts as the fill's walk once more than the count.
+    """
+    model = small()
+    model.profile = Profile()
+    _, prefill = model.shapes()
+    recording = model.record(**prefill)
+    width = {"num_aie_columns": 4}
+    norm, gemm = (
+        dataclasses.replace(member(recording.steps[k].op), tunables=width)
+        for k in (2, 3)
+    )
+    profile = Profile()
+    profile.add_entry(
+        Entry(
+            Region((norm, gemm), (Edge(0, "y", 1, "A", kind=EdgeKind.STAGED),)).held(
+                0, Hold.DDR
+            )
+        )
+    )
+    calls = [Timed(recording)]
+    result = fit(profile, calls, device)
+    assert result.ok, result.why
+    built = Applied.of(calls[0], profile, device).built(device)
+    assert built.sequence.fusions
+
+
 def test_a_projection_s_norm_held_on_its_cores_waits_on_the_layout_its_join_restores(
     device,
 ):

@@ -384,17 +384,16 @@ def _small_prompt():
     return model.record(**prefill)
 
 
-def test_a_prompt_projection_waits_on_its_bounded_fill_not_its_flows(device):
-    """A prompt projection's ``B`` flows carry no edge and are left out; its ``A``, which its own sequence moves per call, waits."""
+def test_a_prompt_projection_counts_its_bounded_fill_and_leaves_out_its_flows(device):
+    """A prompt projection is analysed: its ``B`` flows carry no edge and are left out, and its ``A``, which its own sequence repeats per call over the row blocks the bound reaches, moves its walk once more than that count."""
     recording = _small_prompt()
     projection = next(
         step.op
         for step in recording.steps
         if type(step.op).__name__ == "ProjectionGEMM"
     )
-    with pytest.raises(NotImplementedError, match="is sized per call") as waited:
-        Derivation(Region((member(projection),)), recording, device)
-    assert "Flow" not in str(waited.value)
+    analysis = Derivation(Region((member(projection),)), recording, device).analysis()
+    assert analysis.consistent, analysis.why
 
 
 @pytest.mark.extensive

@@ -790,7 +790,7 @@ class Derivation:
         )
         # Each transfer a sequence sizes per call by a value of its own choosing
         # (not a lane's declared length), as it issues them.
-        issued: list[tuple[ObjectFifo, Value, int]] = []
+        issued: list[tuple[ObjectFifo, Value, int, int]] = []
         part = {i: frozenset([i]) for i in range(len(self.recorded))}
         for p, c in [(p, c) for c, (p, _) in spliced_into.items()] + [
             (p, c) for _, p, c in relayed
@@ -946,9 +946,11 @@ class Derivation:
             # A sequence of its own sizes its transfers by values it names.
             declared = set(sized)
             own = {f for fifos in lanes.values() for f in fifos}
-            for fifo, value, unit in issued:
+            for fifo, value, unit, added in issued:
                 if fifo in own and fifo not in declared and value.symbol in words:
-                    sized.setdefault(fifo, []).append(words[value.symbol] * unit)
+                    sized.setdefault(fifo, []).append(
+                        (words[value.symbol] + added) * unit
+                    )
             # A lane's transfers stream into its objects in turn, one transfer
             # finishing the object the one before began.
             moved: dict[ObjectFifo, int] = {}
@@ -1148,7 +1150,13 @@ class Derivation:
                 for b in array.op.buffers:
                     if not b.streamed or not b.lane_handles:
                         continue
-                    for _, _, length, unit in b.transfers(self.device):
+                    # One its own sequence moves in no declared order follows
+                    # the words above.
+                    try:
+                        described = b.transfers(self.device)
+                    except ValueError:
+                        described = []
+                    for _, _, length, unit in described:
                         if length is not None and length.name in words:
                             row.append(
                                 -(-words[length.name] * unit // math.prod(b.obj_shape))
