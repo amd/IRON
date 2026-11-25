@@ -1619,6 +1619,17 @@ class Staging:
         row = next(r for r in range(tm.rows()) if tm.is_mem_tile(0, r))
         self.fan_in = tm.get_num_dest_switchbox_connections(0, row, WireBundle.DMA)
         self.fan_out = tm.get_num_source_switchbox_connections(0, row, WireBundle.DMA)
+        # Each memtile channel's descriptor ids, by direction (``unplaced``).
+        self.reach = {
+            "in": [
+                tuple(tm.get_bd_id_range_for_channel(0, row, c))
+                for c in range(self.fan_in)
+            ],
+            "out": [
+                tuple(tm.get_bd_id_range_for_channel(0, row, c))
+                for c in range(self.fan_out)
+            ],
+        }
         self.capacity = tm.get_mem_tile_size()
         self.holder = "a memtile"
         if held:
@@ -1901,18 +1912,7 @@ class Staging:
         dialect allocates them, the pool's ends must fit some choice of
         channels.
         """
-        tm = get_target_model(self.sink.op.dev.resolve())
-        row = next(r for r in range(tm.rows()) if tm.is_mem_tile(0, r))
-        reach = {
-            "in": [
-                tuple(tm.get_bd_id_range_for_channel(0, row, c))
-                for c in range(self.fan_in)
-            ],
-            "out": [
-                tuple(tm.get_bd_id_range_for_channel(0, row, c))
-                for c in range(self.fan_out)
-            ],
-        }
+        reach = self.reach
         ranges = sorted(set(reach["in"]) | set(reach["out"]))
         for group in self.levels(pools):
             for ins, outs, _, rounds in group:
