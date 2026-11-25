@@ -759,7 +759,7 @@ def test_a_consumer_spliced_into_a_gemms_cores_is_bit_identical(device):
     "size,depth,refused",
     [
         (4096, None, None),
-        (4096, 6, "moves 19 objects by DMA"),
+        (4096, 6, "moves 20 objects by DMA"),
         (24576, None, "a buffer descriptor each"),
         (40960, None, "81920 bytes at the least"),
     ],
@@ -774,7 +774,8 @@ def test_a_chain_s_kept_outputs_on_one_core_wait_or_are_refused_before_placement
     none (``compose.call_ends``), so only the host fill may share: too few,
     it waits where the pools a share holds fit, and past a core's
     descriptors or memory the core is refused. A reader beside its writer
-    holds the edge's depth, as its build reads it.
+    holds the edge's depth, or its fifo's own where it chooses none, as its
+    build binds it.
     """
     recording, region = toys.kept_outputs_on_one_core("kept_chain", size, False)
     if depth is not None:

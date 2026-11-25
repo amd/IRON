@@ -4186,7 +4186,7 @@ def _bds_past(
             # built alone stands in.
             if edge.kind is EdgeKind.STREAM and group.get(p, p) == group.get(c, c):
                 kept.update(taken)
-                beside_pools.update(dict.fromkeys(taken, depths[edge]))
+                beside_pools.update({f: max(depths[edge], f.depth) for f in taken})
         on_chip.update(made)
         if (
             edge.kind is EdgeKind.CASCADE
