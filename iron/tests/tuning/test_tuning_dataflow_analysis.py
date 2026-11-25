@@ -7,7 +7,7 @@ import pytest
 from aie import ir
 from aie.dialects.aie import get_target_model
 
-from iron.common.declare.composition import Edge, Entry, Refinement, Region
+from iron.common.declare.composition import Edge, Entry, Member, Refinement, Region
 from iron.common.declare.profile import Profile
 from iron.common.graph.record import Recording
 from iron.common.graph.sdf import Derivation, analyze
@@ -202,15 +202,35 @@ def test_a_step_is_derived_as_its_resolved_operator(device):
     assert derivation.ops[0].B_kv == op.resolved(device).B_kv
 
 
-def test_an_output_its_lane_writes_twice_waits_to_be_restaged(device):
-    """The small decode's MHA into o_proj's GEMV: npu2's split MHA drains O on one lane, a transfer a KV group, each packing a head twice (``MHA.split_drain``).
-
-    The lane moves every group's transfer in turn, so it writes each of O's
-    elements twice, and restaging that into the GEMV's B waits by name.
-    """
+def test_an_output_streamed_a_row_once_is_restaged_into_its_reader(device):
+    """The small decode's MHA into o_proj's GEMV, its B streamed: npu2's split MHA streams each of a group's four heads once (``MHA.split_rows``), one walk over every group, which a staged edge restages: it fits."""
     if device.resolve().name != "npu2":
         pytest.skip("the small model's profile splits MHA on npu2 only")
     model = small()
+    decode, _ = model.shapes()
+    recording = model.record(**decode)
+    at = next(i for i, s in enumerate(recording.steps) if isinstance(s.op, MHA))
+    mha, gemv = (s.op for s in recording.steps[at : at + 2])
+    streamed = Member(type(gemv), member(gemv).dims, {"feed_b": True})
+    region = Region(
+        (member(mha), streamed), (Edge(0, "O", 1, "B", kind=EdgeKind.STAGED),)
+    )
+    assert Derivation(region, recording, device).analysis().consistent
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    verdict = fit(profile, [Timed(recording)], device)
+    assert verdict.ok, verdict.why
+
+
+def test_an_output_its_lane_writes_twice_waits_to_be_restaged(device):
+    """The small decode at a group of three heads, its MHA into o_proj's GEMV: npu2's split MHA packs the middle head of each group into rows again (``MHA.split_drain``).
+
+    The lane moves those rows too, so it writes some of O's elements twice,
+    and restaging that into the GEMV's B waits by name.
+    """
+    if device.resolve().name != "npu2":
+        pytest.skip("the small model's profile splits MHA on npu2 only")
+    model = small(num_attention_heads=12, num_key_value_heads=4)
     decode, _ = model.shapes()
     recording = model.record(**decode)
     at = next(i for i, s in enumerate(recording.steps) if isinstance(s.op, MHA))

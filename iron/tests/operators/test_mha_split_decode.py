@@ -83,19 +83,50 @@ def test_a_lane_streams_every_nth_block_of_each_pass(
 
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("heads,kv_heads,d,pipelines", CASES)
-def test_o_returns_each_packed_row_to_its_head(device, heads, kv_heads, d, pipelines):
-    """mha.cc's take_q packs rows ``i`` and ``i + 4`` from neighbouring heads of the group; O's walk takes each row back to its head.
+def test_o_streams_each_packed_row_back_to_its_head(
+    device, heads, kv_heads, d, pipelines
+):
+    """mha.cc's take_q packs rows ``i`` and ``i + 4`` from neighbouring heads of the group; the memtile's walk off the merging core's objects and the shim's take each row back to its head.
 
-    Every head of the group is packed at least once.
+    The memtile holds two objects, a KV group's each, and walks each in its
+    own slot. An even group streams rows ``a * 4 + c`` once each (a lone
+    head its one row), which one walk over every group drains, so every
+    element of O is written once; an odd group's repeats stream too, a walk
+    a group writing them again with the same values.
     """
     op = _split(device, heads, kv_heads, d, pipelines)
-    g = heads // kv_heads
+    dev, _ = DEVICES[device]
+    g, B_q = heads // kv_heads, op.B_q
     pairs = 1 if g == 1 else g - 1 if g % 2 else g // 2
     step = 0 if g == 1 else 1 if g % 2 else 2
-    rows = [step * (i % pairs) + (j and g > 1) for j in (0, 1) for i in range(4)]
-    assert sorted(set(rows)) == list(range(g))
-    o = np.arange(heads * d).reshape(op.O.shape)
+    packed = [step * (i % pairs) + (j and g > 1) for j in (0, 1) for i in range(4)]
+    assert sorted(set(packed)) == list(range(g))
+    with aie_utils.set_current_device(dev):
+        kernel = op.fused_kernel(dev, B_q, op.B_kv, 1, op.lane_heads)
+    o_tiled = kernel.contract.layouts[2].stream
+    # Where rescale_O puts each element of its rows, row by row.
+    at = o_tiled.gather(np.arange(B_q * d).reshape(o_tiled.tensor_dims))
+    rows = op.split_rows(o_tiled)
+    places = np.arange(heads * d).reshape(op.O.shape)
+    o = np.full(heads * d, -1)
+    written = np.zeros(heads * d, dtype=int)
+    streamed = [a * 4 + c for a in range(min(g, 2)) for c in range(max(g // 2, 1))]
+    stream = []
     for kv_head in range(kv_heads):
-        drained = op.split_out(kv_head).gather(o).reshape(8, d)
-        want = (kv_head * g + np.array(rows))[:, None] * d + np.arange(d)
-        assert np.array_equal(drained, want), kv_head
+        slots = np.full((2, B_q * d), -2)
+        head = kv_head * g + np.array(packed)
+        slots[kv_head % 2, at] = (head[:, None] * d + np.arange(d)).ravel()
+        stream.append(
+            rows.gather(slots.reshape(2 * B_q, d)).reshape(2, -1)[kv_head % 2]
+        )
+        assert stream[-1].size == op.O.obj_shape[0] * d
+        if g % 2 == 0 or g == 1:
+            assert np.array_equal(stream[-1].reshape(-1, d)[:, 0] // d, head[streamed])
+    drains = [tap.gather(places) for tap in op.split_out()]
+    assert len(drains) == (kv_heads if g % 2 and g > 1 else 1)
+    drain = np.concatenate(drains)
+    o[drain] = np.concatenate(stream)
+    np.add.at(written, drain, 1)
+    assert np.array_equal(o, np.arange(heads * d))
+    if g % 2 == 0 or g == 1:
+        assert (written == 1).all()

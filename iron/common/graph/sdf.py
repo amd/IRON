@@ -1594,11 +1594,22 @@ class Derivation:
 
         A join's sources, or a split's destinations, each take the share
         from its offset to the next (else its own object); a forward's one
-        side is its larger end, whose object the other's take whole.
+        side is its larger end, whose object the other's take whole. A
+        forward walking the stream of its input's objects (its ``to_stream``'s
+        tensor several of them) sends each walk's outer count of its own
+        objects a tensor of them, whatever part of each it moves.
         """
         srcs = [h.object_fifo for h in link.srcs]
         dsts = [h.object_fifo for h in link.dsts]
         if len(srcs) == len(dsts) == 1:
+            walk, taken = dsts[0].to_stream, math.prod(srcs[0].shape)
+            if walk is not None and math.prod(walk.tensor_dims) > taken:
+                walked = math.prod(walk.tensor_dims) // taken
+                return (
+                    srcs[0],
+                    dsts,
+                    [math.prod(dsts[0].shape) * walk.sizes[0] // walked],
+                )
             one, other = sorted((srcs[0], dsts[0]), key=lambda f: -math.prod(f.shape))
             return one, [other], [math.prod(one.shape)]
         one, many, offsets = (
