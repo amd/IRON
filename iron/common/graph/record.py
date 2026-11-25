@@ -1832,7 +1832,11 @@ class Recording:
                     )
                 nbytes[root] = [n * items[name] for n in each]
         # One memtile for each lane, for every design reading it and the fill alike.
-        pins = pinned(nbytes, steps[min(reading)].op.dev, together) if reading else {}
+        pins: dict[str, tuple[int, ...]] = {}
+        if reading:
+            dev = steps[min(reading)].op.dev
+            assert dev is not None, "a step reading a kept buffer is resolved"
+            pins = pinned(nbytes, dev, together)
         rebuilt: dict[int, list[Operator]] = {}
         for s, (names, unpinned) in reading.items():
             new = unpinned.replace(
