@@ -27,7 +27,13 @@ from iron.common.image.step import EdgeKind
 from iron.operators import SiLU
 from iron.operators.flm.gemm.design import compute_rows
 from iron.tests.support.llama_model import small
-from iron.tests.support.toys_base_operators import beside, embedded, pair, projected
+from iron.tests.support.toys_base_operators import (
+    beside,
+    embedded,
+    pair,
+    projected,
+    projected_norm,
+)
 from iron.tests.support.toys_edges import member
 from iron.tune.autotune import Timed
 from iron.tune.fusions import Applied
@@ -80,6 +86,33 @@ def test_an_embedding_lookup_and_its_add_are_proposed_as_a_region_that_fits(devi
     )
     assert [e.kind for e in edit.entry.root.edges] == [EdgeKind.DDR]
     assert fit(edit.apply(Profile()), calls, device).ok
+
+
+def test_a_projection_s_norm_held_on_its_cores_waits_on_the_layout_its_join_restores(
+    device,
+):
+    """The projection's rows into an RMSNorm held on the projection's worker: fit and the build (``Applied.of``) both wait.
+
+    The norm is not spliced into the projection's cores, so it would restage
+    their own fifos. Each core writes its objects in a layout the
+    projection's join restores (``Join.from_streams``), which no core's walk
+    reads.
+    """
+    recording = projected_norm()
+    gemm, norm = (member(step.op) for step in recording.steps)
+    region = Region(
+        (
+            dataclasses.replace(gemm, tunables={"cols": 4}),
+            dataclasses.replace(norm, tunables={"num_aie_columns": 4}),
+        ),
+        (Edge(0, "C", 1, "x", kind=EdgeKind.STAGED),),
+    ).held(0, Hold.L1)
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    with pytest.raises(NotImplementedError, match="from_streams"):
+        fit(profile, [Timed(recording)], device)
+    with pytest.raises(NotImplementedError, match="from_streams"):
+        Applied.of(Timed(recording), profile, device)
 
 
 def test_a_projection_as_wide_as_the_device_leaves_its_activation_no_core(device):

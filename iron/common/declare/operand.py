@@ -92,9 +92,17 @@ class Join:
         ``core_fifos``.
 
         Raises:
-            NotImplementedError: The slots do not cover an object once, or the
-                walk reads neither one slot nor a whole object.
+            NotImplementedError: The slots do not cover an object once, the
+                walk reads neither one slot nor a whole object, or the join
+                restores a layout its cores write (``from_streams``).
         """
+        if self.from_streams is not None:
+            raise NotImplementedError(
+                "a restage held in L1 of cores whose join restores the layout "
+                "their objects are written in (from_streams) is not built yet: "
+                "each core's elements are in that layout, which no core's walk "
+                "reads"
+            )
         sizes = [math.prod(np_ndarray_type_get_shape(t)) for t in self.obj_types]
         index = np.arange(obj)
         slots = [at + np.arange(size) for at, size in zip(self.offsets, sizes)]

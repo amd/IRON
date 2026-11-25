@@ -19,7 +19,7 @@ from iron.common.declare import Profile
 from iron.common.declare.composition import Edge, Entry, Region
 from iron.common.graph.record import Recording
 from iron.common.image.step import EdgeKind
-from iron.operators import ElementwiseAdd, SiLU
+from iron.operators import ElementwiseAdd, RMSNorm, SiLU
 from iron.operators.copy import Copy, Gather
 from iron.operators.flm.gemm.design import Epilogue
 from iron.operators.flm.gemm.op import ProjectionGEMM
@@ -74,6 +74,23 @@ class Projected(iron.Graph):
         return SiLU.step(y)
 
 
+class ProjectedNorm(iron.Graph):
+    """``x`` times a weight as a checkpoint stores it, into an RMSNorm over its rows: a reader not spliced into the projection's cores."""
+
+    def __init__(self, weight: np.ndarray):
+        self.weight = iron.weight(weight)
+
+    def body(self, x):
+        y = ProjectionGEMM.step(
+            x,
+            self.weight,
+            b_col_maj=True,
+            epilogue_modes=(Epilogue.NONE,),
+            precision=Precision.MEDIUM,
+        )
+        return RMSNorm.step(y)
+
+
 def alone(op: Operator) -> Recording:
     """Return ``op`` recorded alone as a model calls it.
 
@@ -110,6 +127,12 @@ def projected(
     weight = np.random.default_rng(1).standard_normal((N, K)).astype(bfloat16)
     given = Profile() if profile is None else profile
     return Projected(weight, given).record(x=((M, K), bfloat16))
+
+
+def projected_norm(M: int = 256, K: int = 512, N: int = 512) -> Recording:
+    """Return ``ProjectedNorm`` recorded for an ``(M, K)`` ``x`` and an ``(N, K)`` weight."""
+    weight = np.random.default_rng(1).standard_normal((N, K)).astype(bfloat16)
+    return ProjectedNorm(weight).record(x=((M, K), bfloat16))
 
 
 def pair(recording: Recording, output: str, input: str, kind: EdgeKind) -> Entry:
