@@ -206,14 +206,29 @@ class Ledger:
     ) -> Entry:
         """Return the entry for this failure, added if its signature is new; a fixed one seen again is reopened.
 
-        ``streams``: ``module`` was placed loading its configurations as
-        control packets (``place``), as its recheck replays it.
+        Args:
+            kind: What failed.
+            device: The device it failed on.
+            diagnostic: The failure's text, its signature's source.
+            context: What was being built.
+            module: The composed module that reproduces it, kept beside the
+                ledger.
+            streams: ``module`` was placed loading its configurations as
+                control packets (``place``), as its recheck replays it: an
+                entry of its own beside one placed plainly.
+
+        Returns:
+            The entry, new or seen before.
         """
         sig = signature(kind, diagnostic)
         with self._locked():
             entries = self.entries()
             for entry in entries:
-                if entry.signature == sig and entry.device == device:
+                if (
+                    entry.signature == sig
+                    and entry.device == device
+                    and entry.streams == streams
+                ):
                     if entry.status != "open":
                         entry.status, entry.fixed_by = "open", None
                         self._write(entries)

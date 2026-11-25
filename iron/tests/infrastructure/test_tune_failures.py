@@ -148,6 +148,16 @@ def test_a_repro_placed_with_control_packets_is_rechecked_so(npu2, tmp_path):
     assert [e.streams for e in ledger.entries()] == [True]
     [(entry, verdict)] = ledger.recheck()
     assert entry.streams and verdict == "fits"
+    # The same failure placed plainly is an entry of its own.
+    ledger.record(
+        Kind.CRASH,
+        "npu2",
+        "aie-opt: an assertion placing beside the control overlay",
+        "placing a ReLU loaded plainly",
+        module=_module(ReLU(size=2048, num_aie_columns=1).resolved(npu2)),
+    )
+    assert sorted(e.streams for e in ledger.entries()) == [False, True]
+    ledger.path.write_text(ledger.path.read_text().splitlines(keepends=True)[0])
     line = ledger.path.read_text().replace(', "streams": true', "")
     ledger.path.write_text(line)
     assert [e.streams for e in ledger.entries()] == [False]
