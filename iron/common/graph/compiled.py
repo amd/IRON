@@ -969,7 +969,9 @@ def packaged(
     A full ELF where its version's schedule packages one, an xclbin per step
     where it packages that, and None where it chooses neither; teardown
     where a configuration entry it runs is torn down after use; the switch
-    its configuration entries name (``Plan.switch``), or None. A full reload
+    its configuration entries name (``Plan.switch``), or None. aiecc enters
+    every configuration of an image alike, so an entry naming no switch, and
+    a configuration no entry names, take the one another names. A full reload
     (``Switch.RELOAD``) leaves each configuration's PDI to the firmware, and
     an overlapped one (``Switch.OVERLAPPED``) streams it as control packets.
     One entered by its changed cores (``Switch.CHANGED_CORES``) is its

@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 import re
 import struct
@@ -751,6 +752,39 @@ def test_an_overlapped_switch_streams_each_configuration_as_control_packets(
     assert "iron.load_pdi_to_ctrl_pkt = true" in text
     assert "iron.expand_load_pdis" not in text
     assert f"iron.reconfig_teardown = {'true' if teardown else 'false'}" in text
+
+
+@_FULL_ELF
+def test_a_switch_one_entry_names_enters_every_configuration(device):
+    """One add's configuration entered as control packets, the other's naming no switch: the image streams both, as aiecc loads every one alike."""
+    recording, profile = _two_adds(None, None)
+    first, second = profile.entries()
+    mixed = Profile()
+    mixed.add_entry(
+        dataclasses.replace(
+            first, root=dataclasses.replace(first.root, switch=Switch.OVERLAPPED)
+        )
+    )
+    mixed.add_entry(second)
+    with aie_utils.set_current_device(device):
+        applied, fused, packing = apply_profile(recording, mixed, device)
+        _, torn, entered = packaged(applied, mixed)
+        composition = Composition(
+            unbuilt_image(
+                applied,
+                Plan(
+                    full_elf=True,
+                    reasons=[],
+                    values=[],
+                    teardown=torn,
+                    switch=entered,
+                ),
+                fusions=fused,
+                packing=packing,
+            )
+        )
+    assert entered is Switch.OVERLAPPED and composition.streams
+    assert len(re.findall(r"aiex\.configure @", composition.text())) == 2
 
 
 @pytest.mark.parametrize("packaging", [None, "xclbin"])

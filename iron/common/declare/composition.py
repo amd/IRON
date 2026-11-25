@@ -558,7 +558,9 @@ class Configuration:
         resident: Buffers kept on chip into the next configuration.
         columns: A partial width as a column count; the placer chooses which.
         concurrent: Configurations sharing this id run at once, on disjoint columns.
-        switch: How a call enters it; None for a full reload.
+        switch: How a call enters it; None expands each load into writes.
+            An image enters every configuration alike, so one entry's
+            switch enters those naming none too (``packaged``).
     """
 
     parts: tuple[Region | Member, ...]
