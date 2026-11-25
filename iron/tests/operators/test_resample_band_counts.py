@@ -61,3 +61,24 @@ def test_each_band_reads_the_image_chunks_resize_counts_gives_it(
     read = derivation.read[id(needs)]
     assert (read if isinstance(read, tuple) else (read,) * counts.bands) == counts.needs
     assert derivation.analysis().consistent
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [range(1, 257), range(300, 6001, 97)],
+    ids=["up_to_256", "past_300"],
+)
+def test_a_middle_band_reads_within_2_rows_of_the_least(rows):
+    """Every band but the first and the last two reads within 2 rows of the least of them, at each output height of whole bands up to 672.
+
+    ``Resample.band_rows`` encodes them in 2 bits by that bound. A row of 64
+    pixels is one chunk, so a band's chunks are its rows.
+    """
+    spreads = [
+        max(middle) - min(middle)
+        for n in rows
+        for out_rows in range(16, 673, 16)
+        if (middle := vision.resize_counts(n, 64, out_rows, 64).needs[1:-2])
+    ]
+    assert spreads
+    assert max(spreads) <= 2

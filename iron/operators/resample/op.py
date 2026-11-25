@@ -608,14 +608,21 @@ class Resample(Operator):
         `vision.resize_counts`' rows each of the call's whole bands reads
         (its chunks over a row's): the first, the last two, and every other
         as `band_base` plus a 2-bit code, band `b`'s bits `2 * (b % 16)` on
-        of `band_codes_<b // 16>`. The rows a band reads past the one
-        before step by `16 * rows / out_rows`, so one rounding apart is
-        within 3 of the least.
+        of `band_codes_<b // 16>`.
+
+        The middle bands are within 2 of the least. A band reads up to its
+        last output row `y`'s reach, `floor(s * (y + 0.5) + S + 0.5)` (`s =
+        rows / out_rows`, the support `S` `2 * s` down, else 2), clamped to
+        the image. Unclamped, 16 rows on it reaches `floor(16 * s)` or one
+        more. A middle band's `y` is at most `out_rows - 33`, so its reach
+        is clamped only where `S + 0.5 >= 32.5 * s`: never down, and up
+        past 13 times only, where `16 * s < 1.25` and every middle band
+        reads at most 2 rows. A table no chunk holds (`resize_counts`' first
+        band reads every row) reads 0 a middle band.
 
         Raises:
-            RuntimeError: A band past the first and before the last two reads
-                more than 3 rows past the least of them, which the rounding
-                above rules out.
+            RuntimeError: A middle band reads more than 3 rows past the least
+                of them, which the above rules out.
         """
         rows, columns = self.rows, self.columns
         per_row = -(-3 * columns // self.chunk) if columns > 0 else 0
