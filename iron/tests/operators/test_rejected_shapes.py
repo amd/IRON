@@ -119,12 +119,22 @@ def test_transfer_size_not_dividing_a_bounded_row_is_rejected(npu2):
     assert copy().resolved(npu2).tile_size == G * D
 
 
-def test_a_bound_landing_on_the_descriptors_iteration_is_refused(npu2):
-    """A 4-D walk bounded on its outermost axis, the three below it not merging: refused by name.
+@pytest.mark.parametrize(
+    ("bound", "refusal"),
+    [
+        (0, "lands on the descriptor's iteration"),
+        (2, "lands below a descriptor dimension of 3 entries"),
+        (3, "lands below a descriptor dimension of 5 entries"),
+        (1, None),
+    ],
+)
+def test_a_bound_a_descriptors_length_cannot_cut_is_refused(bound, refusal, npu2):
+    """A 4-D walk of [8, 3, 5, 64] whose axes do not merge, bounded on each axis: only the one D2 takes is placed.
 
-    The bound would land on the descriptor's iteration, whose passes a
-    per-call length does not count: the copy would move its iterations'
-    rows each per row its reference moves.
+    A per-call length cuts the descriptor's length, not a dimension's wrap:
+    on the iteration it counts nothing, and below a dimension of several
+    entries (D2's 3 above D1, D1's 5 above D0) it bounds the first entry
+    alone. Bounded on axis 1, D2, nothing lies above it below the iteration.
     """
     copy = Copy(
         input_buffer_size=8 * 6 * 10 * 128,
@@ -132,14 +142,18 @@ def test_a_bound_landing_on_the_descriptors_iteration_is_refused(npu2):
             (8, 6, 10, 128), 0, [8, 3, 5, 64], [7680, 2560, 256, 1]
         ),
         dst=TensorAccessPattern((8, 960), 0, [8, 960], [960, 1]),
-        src_bound=0,
+        src_bound=bound,
         dst_bound=0,
         dtype=bfloat16,
     )
     resolved = copy.resolved(npu2)
-    with pytest.raises(Unresolvable, match="lands on the descriptor's iteration"):
+    if refusal is None:
+        ((_, tap, _, unit),) = resolved.x.transfers(npu2)
+        assert unit == 5 * 64
+        return
+    with pytest.raises(Unresolvable, match=refusal):
         resolved.x.transfers(npu2)
-    with pytest.raises(Unresolvable, match="lands on the descriptor's iteration"):
+    with pytest.raises(Unresolvable, match=refusal):
         OperatorDesign(resolved).module()
 
 
