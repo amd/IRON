@@ -385,7 +385,7 @@ def _small_prompt():
 
 
 def test_a_prompt_projection_counts_its_bounded_fill_and_leaves_out_its_flows(device):
-    """A prompt projection is analysed: its ``B`` flows carry no edge and are left out, and its ``A``, which its own sequence repeats per call over the row blocks the bound reaches, moves its walk once more than that count."""
+    """A prompt projection is analysed: its ``B`` flows carry no edge and are left out, and its ``A``, which its own sequence repeats per call over the row blocks the bound reaches, moves its descriptor's run once per iteration that count sets."""
     recording = _small_prompt()
     projection = next(
         step.op
@@ -393,6 +393,29 @@ def test_a_prompt_projection_counts_its_bounded_fill_and_leaves_out_its_flows(de
         if type(step.op).__name__ == "ProjectionGEMM"
     )
     analysis = Derivation(Region((member(projection),)), recording, device).analysis()
+    assert analysis.consistent, analysis.why
+
+
+@pytest.mark.parametrize("rows", [256, 512])
+def test_a_prompt_projection_s_repeated_fills_count_each_iteration_s_run(rows, device):
+    """A 512-row prompt chunk's projection, called at 256 and at 512 rows, is consistent: each of its A fills moves its descriptor's run once per iteration the call's repeat count sets.
+
+    A's walk keeps an outer dimension below the repeat count (its sizes[0]
+    above 1 at this chunk), so the whole walk once a repetition counts A
+    twice.
+    """
+    model = small(max_seq_len=512, prefill_chunk=512)
+    model.profile = Profile()
+    _, prefill = model.shapes()
+    recording = model.record(**prefill)
+    projection = next(
+        step.op
+        for step in recording.steps
+        if type(step.op).__name__ == "ProjectionGEMM"
+    )
+    analysis = Derivation(
+        Region((member(projection),)), recording, device, {"rows": rows}
+    ).analysis()
     assert analysis.consistent, analysis.why
 
 

@@ -38,6 +38,7 @@ from ..declare.operand import (
     Operand,
     active_runtime,
     concrete,
+    SizedTransfer,
     lane_streams,
     sized_transfers,
 )
@@ -588,11 +589,24 @@ class OperatorRuntime(Runtime):
             common = dict(wait=wait or settled, managed=False)
         common["burst_length"] = self.burst_length
         listening = sized_transfers.get()
-        if listening is not None and length_parameter is not None and not pinned:
-            listening.append((handle.object_fifo, length_parameter, length_unit, 0))
-        elif listening is not None and repeat_parameter is not None and not pinned:
-            # Repeated, the whole walk moves once more than its count.
-            listening.append((handle.object_fifo, repeat_parameter, prod(tap.sizes), 1))
+        sized = length_parameter is not None or repeat_parameter is not None
+        if listening is not None and sized and not pinned:
+            # The descriptor's iterations, each a run of everything below
+            # them; a per-call length patches dimension ``dim`` of that run.
+            listening.append(
+                SizedTransfer(
+                    handle.object_fifo,
+                    length_parameter,
+                    (
+                        prod(static_sizes[1:dim]) * (length_unit or 1)
+                        if dim is not None
+                        else 0
+                    ),
+                    repeat_parameter,
+                    prod(static_sizes[1:]),
+                    static_sizes[0],
+                )
+            )
         on_channel = self.on_channel.get(symbol, 0)
         if self.transfer_bytes and not pinned:
             # Cut into tasks, every task on a lane's channel is this runtime's,

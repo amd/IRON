@@ -37,9 +37,9 @@ from aie.iron.trace import Access, Scope, record
 from aie.iron.trace import Recording as Recorded
 from aie.utils import bfp, set_current_device
 
-from ..declare import Operator, Value
+from ..declare import Operator
 from ..declare.composition import Entry, Inflow, Region
-from ..declare.operand import concrete, sized_transfers
+from ..declare.operand import SizedTransfer, concrete, sized_transfers
 from ..declare.profile import Profile
 from ..design import BuiltArray, OperatorDesign, configuration
 from ..elementwise import Elementwise
@@ -790,7 +790,9 @@ class Derivation:
         )
         # Each transfer a sequence sizes per call by a value of its own choosing
         # (not a lane's declared length), as it issues them.
-        issued: list[tuple[ObjectFifo, Value, int, int]] = []
+        issued: list[SizedTransfer] = []
+        # Each transfer a step's own sequence sizes per call (``settling``).
+        self.issued = issued
         part = {i: frozenset([i]) for i in range(len(self.recorded))}
         for p, c in [(p, c) for c, (p, _) in spliced_into.items()] + [
             (p, c) for _, p, c in relayed
@@ -946,11 +948,13 @@ class Derivation:
             # A sequence of its own sizes its transfers by values it names.
             declared = set(sized)
             own = {f for fifos in lanes.values() for f in fifos}
-            for fifo, value, unit, added in issued:
-                if fifo in own and fifo not in declared and value.symbol in words:
-                    sized.setdefault(fifo, []).append(
-                        (words[value.symbol] + added) * unit
-                    )
+            for transfer in issued:
+                fifo = transfer.fifo
+                if fifo not in own or fifo in declared:
+                    continue
+                elements = transfer.elements(words)
+                if elements is not None:
+                    sized.setdefault(fifo, []).append(elements)
             # A lane's transfers stream into its objects in turn, one transfer
             # finishing the object the one before began.
             moved: dict[ObjectFifo, int] = {}
@@ -1161,6 +1165,27 @@ class Derivation:
                             row.append(
                                 -(-words[length.name] * unit // math.prod(b.obj_shape))
                             )
+                # Each transfer its own sequence sizes per call, in objects of
+                # its fifo: a unit that is no whole number of them sets a
+                # longer period.
+                # A word's symbol names the device it is written on.
+                with set_current_device(self.device):
+                    symbols = {
+                        v.symbol: words[v.name] for v in op.values if v.name in words
+                    }
+                own = {
+                    h.object_fifo
+                    for b in array.op.buffers
+                    for h in b.lane_handles or ()
+                    if isinstance(h, ObjectFifoHandle)
+                }
+                for transfer in self.issued:
+                    if transfer.fifo not in own:
+                        continue
+                    with set_current_device(self.device):
+                        elements = transfer.elements(symbols)
+                    if elements is not None:
+                        row.append(-(-elements // math.prod(transfer.fifo.shape)))
                 rows.append(row)
             series += [list(column) for column in zip(*rows)]
         settled, period = 0, 1
