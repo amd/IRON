@@ -76,6 +76,7 @@ from ..common.graph.compiled import (
 from ..common.graph.fold import apply_folds, composed_folds, fold_candidates
 from ..common.graph.fusion import composed, in_turn, narrowed
 from ..common.graph.record import (
+    RESIDENT_ALIGN,
     Limit,
     NoMemtileHolds,
     NotLegalAtCapacity,
@@ -2776,11 +2777,15 @@ def fit(
             pins, kept_lanes = _resident_lanes(recording, profile, device)
         except NoMemtileHolds as e:
             return Fit(False, "counts", f"{recording.name}: {e}")
+        except NotImplementedError as e:
+            waiting.append(str(e))
+            pins, kept_lanes = {}, ()
         streams = streams and _reconfigures(recording, profile, device)
         # Every configuration holds each kept lane on its memtile.
         on_memtile = Counter[int]()
         for lane in kept_lanes:
-            on_memtile[lane.column] += lane.count * np.dtype(lane.dtype).itemsize
+            nbytes = lane.count * np.dtype(lane.dtype).itemsize
+            on_memtile[lane.column] += -(-nbytes // RESIDENT_ALIGN) * RESIDENT_ALIGN
         held_in = {
             EdgeKind.STREAM: ("a core tile", model.get_local_memory_size(), None),
             EdgeKind.STAGED: (
@@ -4455,6 +4460,7 @@ def _resident_lanes(
     Raises:
         NoMemtileHolds: No assignment of the lanes to memtiles holds them
             all, as the build refuses (``pinned``).
+        NotImplementedError: Pinning them runs past the search's steps.
     """
     nbytes: dict[str, list[int]] = {}
     kept: dict[str, tuple[str, tuple[int, ...], Any]] = {}

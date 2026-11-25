@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import dataclasses
 import logging
+import random
 import re
 import struct
 from collections import Counter
@@ -1426,6 +1427,30 @@ def test_kept_lanes_spread_one_to_a_column_and_share_only_where_they_must():
     assert pinned({"A": [1024] * 4, "B": [1024] * 4}, one, [{"A"}, {"B"}])
     assert pinned({"A": [(256 << 10) - 64, (256 << 10) + 64]}, one)
     tight = {f"b{j}": [(175 + j * 7 % 16) << 10] for j in range(17)}
+    # Near full, many lanes of few sizes: a buffer's lanes searched in one
+    # order pin at once; past its steps, the search waits.
+    many = {
+        f"w{j}": [kib << 10] * n
+        for j, (n, kib) in enumerate(
+            [(2, 170), (8, 108), (8, 167), (4, 73), (8, 114), (2, 146)]
+        )
+    }
+    assert sorted(len(columns) for columns in pinned(many, npu2).values()) == [
+        2,
+        2,
+        4,
+        8,
+        8,
+        8,
+    ]
+    rng = random.Random(4)
+    sizes = [rng.uniform(0.5, 1.5) for _ in range(24)]
+    full = {
+        f"b{j}": [int(r * 0.97 * (512 << 10) * 8 / sum(sizes)) // 64 * 64]
+        for j, r in enumerate(sizes)
+    }
+    with pytest.raises(NotImplementedError, match="not searched further yet"):
+        pinned(full, npu2)
     for refused, device, together in (
         ({"a": [256 << 10] * 8, "b": [300 << 10] * 5}, npu2, ()),
         ({"A": [1024] * 4, "B": [1024] * 4}, one, [{"A", "B"}]),

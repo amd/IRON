@@ -769,7 +769,10 @@ class NoMemtileHolds(ValueError):
 
 # settleResidents aligns each resident to a core's widest vector access: 64
 # bytes on npu2, 32 on npu1; the target model's binding does not say which.
-_RESIDENT_ALIGN = 64
+RESIDENT_ALIGN = 64
+
+# The steps `pinned` searches for a spread, then best fit, before it waits.
+_SPREAD_STEPS, _FIT_STEPS = 5_000, 20_000
 
 
 def pinned(
@@ -787,13 +790,17 @@ def pinned(
     search: the lanes largest first, each on the memtile with the most room,
     its own column (``k mod`` columns) first of a tie, backtracking where
     the rest do not fit, so lanes spread one to a column and share a
-    memtile only where they must. A branch is cut where the rest pass the
-    bytes free, the lanes every memtile could still take (smallest first),
-    or the channels a configuration's lanes have left; a state that failed
-    is not tried again.
+    memtile only where they must; past a few thousand steps (near full),
+    best fit, which finds a tight assignment sooner. A branch is cut where
+    the rest pass the bytes free, the lanes every memtile could still take
+    (smallest first), or the channels a configuration's lanes have left; a
+    state that failed is not tried again, and a buffer's interchangeable
+    lanes are searched in one order of columns, each then given its own
+    column where it can.
 
     Raises:
         NoMemtileHolds: No assignment holds every lane.
+        NotImplementedError: The search runs past its steps without an answer.
     """
     model = get_target_model(device.resolve())
     row = next(r for r in range(model.rows()) if model.is_mem_tile(0, r))
@@ -801,7 +808,7 @@ def pinned(
     sending = model.get_num_source_switchbox_connections(0, row, WireBundle.DMA)
     order = sorted(
         (
-            (-(-n // _RESIDENT_ALIGN) * _RESIDENT_ALIGN, root, k)
+            (-(-n // RESIDENT_ALIGN) * RESIDENT_ALIGN, root, k)
             for root in lanes
             for k, n in enumerate(lanes[root])
         ),
@@ -811,6 +818,11 @@ def pinned(
         root: [g for g, members in enumerate(together) if root in members]
         for root in lanes
     }
+    # Each lane's run, the lanes of one buffer and size: its first lane and length.
+    firsts: list[int] = []
+    for i, (n, root, _) in enumerate(order):
+        firsts.append(firsts[-1] if i and order[i - 1][:2] == (n, root) else i)
+    runs = [(first, firsts.count(first)) for first in firsts]
     # The bytes of the rest's smallest lanes, by lanes taken, from each lane on.
     smallest = [
         list(itertools.accumulate(n for n, _, _ in reversed(order[i:])))
@@ -825,14 +837,27 @@ def pinned(
     read = [[0] * len(together) for _ in range(device.cols)]
     column: dict[tuple[str, int], int] = {}
     failed: set[tuple] = set()
+    # Steps left in this pass of the search.
+    left_steps = [0]
 
-    def place(i: int) -> bool:
+    def place(i: int, spread: bool) -> bool | None:
+        """Pin lanes ``i`` on: True where they fit, False where none can, None out of steps."""
         if i == len(order):
             return True
-        state = (i, tuple(sorted((free[c], tuple(read[c])) for c in range(len(free)))))
+        left_steps[0] -= 1
+        if left_steps[0] < 0:
+            return None
+        n, root, k = order[i]
+        # A buffer's lanes of one size are interchangeable: each takes a column
+        # at or after the one before, so one of their orders is searched.
+        first, length = runs[i]
+        run = first < i
+        low = column[root, order[i - 1][2]] if run else 0
+        states = [(free[c], tuple(read[c])) for c in range(len(free))]
+        state = (i, tuple(sorted(states)), tuple(sorted(states[low:])) if run else ())
         if (
             state in failed
-            or smallest[i][-1] > sum(free)
+            or smallest[i][-1] > sum(f for f in free if f >= order[-1][0])
             or sum(bisect.bisect_right(smallest[i], f) for f in free) < len(order) - i
             or any(
                 left[i][g] > sum(sending - counts[g] for counts in read)
@@ -840,31 +865,62 @@ def pinned(
             )
         ):
             return False
-        n, root, k = order[i]
+        target = -1
+        if not spread:
+            # Best fit, the lowest column of a tie, so a state tried stands for
+            # every later column in it.
+            candidates = sorted(range(low, len(free)), key=lambda c: (free[c], c))
+        elif run:
+            # As the run would spread from its first lane's column on; else
+            # the most room, the lowest column of a tie.
+            start = column[root, order[first][2]]
+            ahead = len(free) - start
+            target = sorted(start + x % ahead for x in range(length))[i - first]
+            candidates = [target] + sorted(
+                (c for c in range(low, len(free)) if c != target),
+                key=lambda c: (-free[c], c),
+            )
+        else:
+            candidates = sorted(
+                range(len(free)), key=lambda c: (-free[c], c != k % len(free), c)
+            )
         tried = set()
-        for c in sorted(
-            range(len(free)), key=lambda c: (-free[c], c != k % len(free), c)
-        ):
-            if (
-                free[c] < n
-                or any(read[c][g] == sending for g in groups[root])
-                or (free[c], tuple(read[c])) in tried
-            ):
+        for c in candidates:
+            if free[c] < n or any(read[c][g] == sending for g in groups[root]):
                 continue
-            tried.add((free[c], tuple(read[c])))
+            if c != target:
+                if (free[c], tuple(read[c])) in tried:
+                    continue
+                tried.add((free[c], tuple(read[c])))
             free[c] -= n
             for g in groups[root]:
                 read[c][g] += 1
             column[root, k] = c
-            if place(i + 1):
+            found = place(i + 1, spread)
+            if found:
                 return True
             free[c] += n
             for g in groups[root]:
                 read[c][g] -= 1
+            if found is None:
+                return None
         failed.add(state)
         return False
 
-    if not place(0):
+    # Spread first; near full, where a spread is hard to find, best fit.
+    for spread, steps in ((True, _SPREAD_STEPS), (False, _FIT_STEPS)):
+        left_steps[0] = steps
+        found = place(0, spread)
+        if found is not None:
+            break
+    if found is None:
+        raise NotImplementedError(
+            f"keeping {', '.join(sorted(lanes))} on chip: pinning their "
+            f"{len(order)} lanes ({sum(n for n, _, _ in order)} bytes aligned) on "
+            f"{device.cols} memtiles takes past {_SPREAD_STEPS + _FIT_STEPS} steps "
+            f"of the search, which is not searched further yet"
+        )
+    if not found:
         raise NoMemtileHolds(
             f"keeping {', '.join(sorted(lanes))} on chip: no memtile assignment "
             f"holds their {len(order)} lanes ({sum(n for n, _, _ in order)} bytes "
@@ -872,6 +928,20 @@ def pinned(
             f"memtiles of {capacity} bytes, each sending {sending} lanes a "
             f"configuration reads"
         )
+    # Each run's columns go back to its lanes, each on its own column first.
+    for root in lanes:
+        by_size: dict[int, list[int]] = {}
+        for k, n in enumerate(lanes[root]):
+            by_size.setdefault(-(-n // RESIDENT_ALIGN), []).append(k)
+        for ks in by_size.values():
+            spare = sorted(column[root, k] for k in ks)
+            on_own = set()
+            for k in ks:
+                if k % device.cols in spare:
+                    spare.remove(k % device.cols)
+                    on_own.add(k)
+            for k in ks:
+                column[root, k] = k % device.cols if k in on_own else spare.pop(0)
     return {
         root: tuple(column[root, k] for k in range(len(lanes[root]))) for root in lanes
     }
