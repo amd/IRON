@@ -2891,7 +2891,7 @@ def fit(
                         )
                         or (
                             part is region
-                            and recording.memory_waits(found[0], part.edges)
+                            and recording.memory_waits(found[0], part.flattened().edges)
                         )
                     )
                     and any(
@@ -3489,7 +3489,10 @@ def fit(
                         f"{edge}: a {edge.kind.value} whose ends' objects differ "
                         f"({made} elements and {taken}) is not built yet: {why}"
                     )
-            kinds = {e.kind for e in region.edges if not e.across_calls}
+            # The tree as one region, as the composer builds it, its steps
+            # depth-first as the match takes them (``Region.flattened``).
+            flat = region.flattened()
+            kinds = {e.kind for e in flat.edges if not e.across_calls}
             if "sequential" not in placements:
                 unplaceable.append(
                     "placing with anything but the sequential placer is not built yet"
@@ -3503,7 +3506,7 @@ def fit(
             # region names no edge for, as its steps run, and its DDR edges'
             # fills; a region it composes as no fusion (one step) keeps its
             # chosen phases.
-            chosen = region.step_phases()
+            chosen = flat.step_phases()
             phases = None if chosen is None else tuple(chosen[k] for k in running)
             filled: tuple[tuple[int, str, int], ...] = ()
             if not unplaceable:
@@ -3522,22 +3525,22 @@ def fit(
                 continue
             ordered = [
                 (position[a], position[b])
-                for a, b in recording.memory_waits(found[0], region.edges)
+                for a, b in recording.memory_waits(found[0], flat.edges)
             ] + list(turns)
             tried = [s for s in placements if s in BUILT_PLACERS]
             refusals: list[str] = []
             # As the composer builds it: an inflow restaged makes it staged.
             if EdgeKind.STAGED in kinds or any(
-                i.kind is EdgeKind.STAGED for i in region.inflows
+                i.kind is EdgeKind.STAGED for i in flat.inflows
             ):
                 placed_as = FusionKind.STAGED
             elif kinds or ordered:
                 placed_as = FusionKind.STREAM
             else:
-                placed_as = FusionKind.PACK if region.inflows else None
+                placed_as = FusionKind.PACK if flat.inflows else None
             # Its transfers cut and burst as its plan chooses, so the
             # composition issues them as the build does (``OperatorRuntime``).
-            plan = region.runtime or RuntimePlan()
+            plan = flat.runtime or RuntimePlan()
             access = {
                 name: value
                 for name, value in (
@@ -3560,19 +3563,19 @@ def fit(
                             # around the call, as the composer builds it.
                             edges=[
                                 (to[e.producer], e.output, to[e.consumer], e.input)
-                                for e in region.edges
+                                for e in flat.edges
                                 if e.kind in (EdgeKind.STREAM, EdgeKind.STAGED)
                                 and not e.across_calls
                             ],
                             cascades=[
                                 (to[e.producer], e.output, to[e.consumer], e.input)
-                                for e in region.edges
+                                for e in flat.edges
                                 if e.kind is EdgeKind.CASCADE and not e.across_calls
                             ],
                             kept=[(to[p], output) for p, output in kept],
                             depths={
                                 (to[e.producer], e.output): e.depth
-                                for e in region.edges
+                                for e in flat.edges
                                 if e.depth is not None
                                 and e.kind is not EdgeKind.DDR
                                 and not e.across_calls
@@ -3580,7 +3583,7 @@ def fit(
                             waits=[
                                 *(
                                     (to[e.producer], to[e.consumer])
-                                    for e in region.edges
+                                    for e in flat.edges
                                     if e.kind is EdgeKind.DDR and not e.across_calls
                                 ),
                                 *((to[a], to[b]) for a, b in ordered),
@@ -3588,7 +3591,7 @@ def fit(
                             # A step alone on a worker is a step on its own cores.
                             workers=tuple(
                                 tuple(to[s] for s in g)
-                                for g in region.workers
+                                for g in flat.workers
                                 if len(g) > 1
                             ),
                             phases=phases,
@@ -3600,7 +3603,7 @@ def fit(
                             ],
                             inflows=[
                                 (to[first], into, to[i.consumer], i.input, i.depth)
-                                for first, into, i in region.shared_reads(ordered)
+                                for first, into, i in flat.shared_reads(ordered)
                             ],
                             bypassed=[
                                 (to[e.producer], e.output, to[e.consumer], e.input)

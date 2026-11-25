@@ -145,6 +145,42 @@ def test_a_copy_whose_readers_are_all_bypassed_builds_nothing(device):
         fit(profile, [Timed(recording, values=_POSITION)], device)
 
 
+@pytest.mark.parametrize("k_inside", [True, False], ids=["both_ropes", "q_only"])
+def test_an_angles_edge_inside_a_nested_region_is_bypassed_as_a_flat_one(
+    k_inside, device
+):
+    """The Copy and the q RoPE a region nested in the entry's: their edge is bypassed as it is in the one flat region, by the composer and fit alike.
+
+    With the k RoPE in the outer region, both its readers read through the
+    Copy's walk and it builds nothing; with the k RoPE outside, the Copy
+    runs for it.
+    """
+    recording, _ = angles_row_into_ropes(readers=2)
+    copied, q, k = (member(s.op) for s in recording.steps)
+    inner = Region((copied, q), (Edge(0, "y", 1, "angles"),))
+    region = (
+        Region((inner, k), (Edge(0, "y", 2, "angles"),))
+        if k_inside
+        else Region((inner,))
+    )
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    _, (fusion,) = composed(recording, profile)
+    ops = [recording.steps[j].op for j in fusion.steps]
+    pairs = [(0, 1), (0, 2)] if k_inside else [(0, 1)]
+    assert [(e.producer, e.consumer) for e in fusion.bypassed] == pairs
+    assert bool(fusion.dissolved(ops)) is k_inside
+    derivation = Derivation(region, recording, device)
+    assert [(e.producer, e.consumer) for e in derivation.bypassed] == pairs
+    assert bool(derivation.dissolved) is k_inside
+    if device.can_dispatch_full_elf:
+        result = fit(profile, [Timed(recording, values=_POSITION)], device)
+        assert result.ok, result.why
+        return
+    with pytest.raises(NotImplementedError, match="per-call offset on an xclbin"):
+        fit(profile, [Timed(recording, values=_POSITION)], device)
+
+
 def test_a_reader_of_part_of_a_copy_is_not_bypassed(device):
     """A RoPE reading the first of two copied angle rows reads part of the Copy's output: not bypassed, its slice waits as a stream's does.
 

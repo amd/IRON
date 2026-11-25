@@ -632,26 +632,34 @@ class Derivation:
         self.rates = dict(rates) if rates else None
         self.wired, self.fed = region.wiring()
         groups = [set(group) for group in region.workers]
+        # The tree as one region, its steps depth-first as the match takes
+        # them: each edge's ends numbered as ``wiring`` numbers them, as
+        # ``composed`` decides on the region it flattens.
+        flat = region.flattened()
+        wired = {
+            dataclasses.replace(e, producer=p, consumer=c): e for e, p, c in self.wired
+        }
         # A step that passes through, held in L1 beside one that computes, is
         # that step's DMA: it has no actors, and its edge is the neighbour's
         # host stream.
-        self.dissolved = dissolves(recording, self.match, region)
+        self.dissolved = {
+            wired[e]: j for e, j in dissolves(recording, self.match, flat).items()
+        }
         # An edge out of a Copy the composer builds as no lanes: its reader
         # reads the Copy's source through its walk, the Copy still running
         # where another step or the host reads its output, else dissolved
-        # (``Fusion.bypassed``), as ``composed`` decides.
+        # (``Fusion.bypassed``), as ``composed`` decides. Each numbered as
+        # ``wiring`` numbers its ends.
         with set_current_device(device):
-            self.bypassed = bypasses(recording, self.match, region)
-        self.read_through = dict(self.dissolved)
-        for e in self.bypassed:
-            self.read_through[e] = e.producer
+            self.bypassed = bypasses(recording, self.match, flat)
+        self.read_through = dict(self.dissolved) | {
+            wired[e]: e.producer for e in self.bypassed
+        }
         on_chip = [
-            dataclasses.replace(e, producer=p, consumer=c)
-            for e, p, c in self.wired
-            if not e.across_calls and e.kind is not EdgeKind.DDR
+            e for e in flat.edges if not e.across_calls and e.kind is not EdgeKind.DDR
         ]
-        for e in unread(self.bypassed, on_chip, keeps(recording, self.match, region)):
-            self.dissolved[e] = e.producer
+        for e in unread(self.bypassed, on_chip, keeps(recording, self.match, flat)):
+            self.dissolved[wired[e]] = e.producer
         # Each edge's walk its neighbour's lanes land through, and the per-call
         # value offsetting it.
         self.through: dict[Edge, tuple[TensorAccessPattern, Value | None]] = {}
@@ -888,6 +896,7 @@ class Derivation:
                 step = fifo_step.get(transfer.fifo, steps[0])
                 self.recorded[step][1].transfers.append(transfer)
             self.recorded[steps[0]][1].links.extend(resolved.links)
+        ends = {e: (p, c) for e, p, c in self.wired}
         for e, j in self.read_through.items():
             if e in self.dissolved:
                 recorded = self.recorded[j][1]
@@ -895,9 +904,8 @@ class Derivation:
                 recorded.links.clear()
                 recorded.transfers.clear()
             # Its neighbour's lanes land through its walk as the build moves them.
-            neighbour, name = (
-                (e.producer, e.output) if j == e.consumer else (e.consumer, e.input)
-            )
+            p, c = ends[e]
+            neighbour, name = (p, e.output) if j == c else (c, e.input)
             (moved,) = [
                 b for b in self.recorded[neighbour][0].op.buffers if b.name == name
             ]

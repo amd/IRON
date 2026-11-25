@@ -874,8 +874,8 @@ def composed(
                         f"reads {sorted(read)}: a carry across calls is a buffer "
                         f"the recording carries, read where it was written"
                     )
-            dissolves(recording, match, root)
-            bypass = bypasses(recording, match, root)
+            dissolves(recording, match, region)
+            bypass = bypasses(recording, match, region)
             ordered = (
                 *recording.memory_waits(match, region.edges),
                 *((match[a], match[b]) for a, b in turns),
