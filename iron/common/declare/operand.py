@@ -997,9 +997,9 @@ class Operand:
         Raises:
             ValueError: ``along`` moves another count of elements, no ``obj_shape=``, or the split does not divide, cannot
                 bound that axis, or does not fit a descriptor.
-            NotImplementedError: Its operator writes its own sequence, a
-                bound sizes it that no per-call word counts the tiles of,
-                and ``lane_transfers`` does not describe it.
+            Undescribed: Its operator writes its own sequence, a bound sizes
+                it that no per-call word counts the tiles of, and
+                ``lane_transfers`` does not describe it.
         """
         name = f"{type(self.op).__name__}.{self.name}"
         along = self.along
@@ -1084,7 +1084,7 @@ class Operand:
         if described is not None:
             return described
         if self.unworded is not None and type(self.op).has_sequence_override():
-            raise NotImplementedError(
+            raise Undescribed(
                 f"{name}: {self.unworded} bounds it, but no per-call word counts "
                 f"its tiles: its own sequence moves it; describe it with "
                 f"lane_transfers"
@@ -1169,6 +1169,10 @@ class Operand:
 
     def __repr__(self) -> str:
         return repr(self._decl)
+
+
+class Undescribed(NotImplementedError):
+    """An operand its operator's own sequence moves, bounded per call with no word counting its tiles, whose lanes ``lane_transfers`` does not describe."""
 
 
 class Unstageable(ValueError):

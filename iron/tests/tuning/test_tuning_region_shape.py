@@ -27,11 +27,11 @@ from iron.common.declare.composition import (
     Schedule,
     Scope,
 )
-from iron.common.declare.operand import Staging, Unstageable
+from iron.common.declare.operand import Staging, Undescribed, Unstageable
 from iron.common.declare.profile import Profile
 from iron.common.elementwise import FinishStep
 from iron.common.graph.compiled import apply_profile
-from iron.common.graph.fusion import composed
+from iron.common.graph.fusion import admits, composed
 from iron.common.graph.record import HostStep, Recording, rows_apart
 from iron.common.graph.sdf import Derivation
 from iron.common.image.link import FullELF
@@ -1632,10 +1632,33 @@ def test_an_unworded_own_sequence_operand_s_lanes_are_not_built_yet(device):
     )
     (a,) = [b for b in step.op.resolved(device).buffers if b.name == "A"]
     with set_current_device(device):
-        with pytest.raises(
-            NotImplementedError, match="describe it with lane_transfers"
-        ):
+        with pytest.raises(Undescribed, match="describe it with lane_transfers"):
             a.transfers()
+
+
+def test_an_undescribed_operand_is_not_admitted(device):
+    """The small prompt's projection GEMM's A, its lanes undescribed (``Undescribed``): fed by its producer neither streamed nor staged."""
+    model = small()
+    model.profile = Profile()
+    _, prompt_shapes = model.shapes()
+    recording = model.record(**prompt_shapes)
+    _, writers = recording.users()
+    step = next(
+        step for step in recording.steps if type(step.op).__name__ == "ProjectionGEMM"
+    )
+    root = dict(zip((b.name for b in step.op.buffers), step.refs()))["A"].root
+    (p,) = writers[root]
+    made = recording.steps[p]
+    output = next(
+        b.name
+        for b, ref in zip(made.op.buffers, made.refs())
+        if b.drains and ref.root == root
+    )
+    with set_current_device(device):
+        assert (
+            admits(made.op.resolved(device), output, step.op.resolved(device), "A")
+            is None
+        )
 
 
 def test_a_region_matching_no_step_raises_out_of_its_derivation(device):

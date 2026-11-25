@@ -24,7 +24,7 @@ from ..declare.composition import (
     Switch,
     Unschedulable,
 )
-from ..declare.operand import Slicing
+from ..declare.operand import Slicing, Undescribed
 from ..declare.profile import Profile
 from ..design import BuiltArray, OperatorDesign
 from ..image.step import Edge, EdgeKind, Fusion, FusionKind
@@ -45,9 +45,11 @@ def admits(
 
     ``STREAM`` where the pair's ``BuiltArray``s build fed directly (``Operand.feed``'s
     checks pass), else ``STAGED`` where they build staged through memtiles; None where
-    neither does, or neither is built yet (an operand whose own sequence moves it,
-    which ``lane_transfers`` does not describe). Whether it places is left to the
-    widths its members run at fused, which a tuner chooses.
+    neither does, or an operand's lanes are undescribed (``Undescribed``). Whether it
+    places is left to the widths its members run at fused, which a tuner chooses.
+
+    Raises:
+        NotImplementedError: A feed the build does not make yet, naming it.
     """
     try:
         producer_design = OperatorDesign(producer)
@@ -86,7 +88,7 @@ def admits(
                 fed={input_: source},
                 staged=kind is FusionKind.STAGED,
             )
-        except (NotImplementedError, ValueError):  # not built yet, or refused
+        except (Undescribed, ValueError):
             continue
         found = kind
         break
