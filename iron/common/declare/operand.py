@@ -997,6 +997,9 @@ class Operand:
         Raises:
             ValueError: ``along`` moves another count of elements, no ``obj_shape=``, or the split does not divide, cannot
                 bound that axis, or does not fit a descriptor.
+            NotImplementedError: Its operator writes its own sequence, a
+                bound sizes it that no per-call word counts the tiles of,
+                and ``lane_transfers`` does not describe it.
         """
         name = f"{type(self.op).__name__}.{self.name}"
         along = self.along
@@ -1080,6 +1083,12 @@ class Operand:
         described = self.op.lane_transfers(self)
         if described is not None:
             return described
+        if self.unworded is not None and type(self.op).has_sequence_override():
+            raise NotImplementedError(
+                f"{name}: {self.unworded} bounds it, but no per-call word counts "
+                f"its tiles: its own sequence moves it; describe it with "
+                f"lane_transfers"
+            )
         count, shape = self.lanes, self.shape
         bounded = self.bounded
         if bounded is None:
@@ -1276,10 +1285,12 @@ class Staging:
                     f"its own sequence, whose lanes Staging does not plan"
                 )
             # Lanes an operator writing its own sequence declares (its own, or
-            # an output's it moves along) may be any it moves, which Staging
-            # does not plan; derived ones hold to ``transfers``, so one that
-            # does not is a bug in the derivation.
-            moved = [s for s in (side, side.along) if s is not None]
+            # an output's it moves along, to the chain's end) may be any it
+            # moves, which Staging does not plan; derived ones hold to
+            # ``transfers``, so one that does not is a bug in the derivation.
+            moved = [side]
+            while moved[-1].along is not None:
+                moved.append(moved[-1].along)
             own = any(
                 type(s.op).has_sequence_override() or s.op.lane_transfers(s) is not None
                 for s in moved

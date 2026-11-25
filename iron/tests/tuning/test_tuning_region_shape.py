@@ -1599,6 +1599,26 @@ def test_a_recording_s_dependences_follow_its_steps(device):
     assert recording.dependences() == {(last - j, last - i) for i, j in before}
 
 
+def test_an_unworded_own_sequence_operand_s_lanes_are_not_built_yet(device):
+    """The small prompt's projection GEMM's A: bounded per call with no word counting its tiles, its lanes are not built yet.
+
+    Its sequence is its own, which ``lane_transfers`` does not describe.
+    """
+    model = small()
+    model.profile = Profile()
+    _, prompt_shapes = model.shapes()
+    recording = model.record(**prompt_shapes)
+    step = next(
+        step for step in recording.steps if type(step.op).__name__ == "ProjectionGEMM"
+    )
+    (a,) = [b for b in step.op.resolved(device).buffers if b.name == "A"]
+    with set_current_device(device):
+        with pytest.raises(
+            NotImplementedError, match="describe it with lane_transfers"
+        ):
+            a.transfers()
+
+
 def test_a_region_matching_no_step_raises_out_of_its_derivation(device):
     """A region of another recording's steps matches none of this one's: an error in the analysis, which raises rather than reading as a refusal."""
     recording = toys.independent_regions_recording("matches_none")

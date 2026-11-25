@@ -45,8 +45,9 @@ def admits(
 
     ``STREAM`` where the pair's ``BuiltArray``s build fed directly (``Operand.feed``'s
     checks pass), else ``STAGED`` where they build staged through memtiles; None where
-    neither does. Whether it places is left to the widths its members run at fused,
-    which a tuner chooses.
+    neither does, or neither is built yet (an operand whose own sequence moves it,
+    which ``lane_transfers`` does not describe). Whether it places is left to the
+    widths its members run at fused, which a tuner chooses.
     """
     try:
         producer_design = OperatorDesign(producer)
@@ -85,7 +86,7 @@ def admits(
                 fed={input_: source},
                 staged=kind is FusionKind.STAGED,
             )
-        except ValueError:
+        except (NotImplementedError, ValueError):  # not built yet, or refused
             continue
         found = kind
         break
