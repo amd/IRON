@@ -319,7 +319,7 @@ def test_an_inflow_s_source_sent_as_packets_feeds_its_readers_too(device):
     )
     profile = Profile()
     profile.add_entry(Entry(root=region))
-    built, (fusion,), _ = apply_profile(recording.ordered(profile), profile, device)
+    built, (fusion,), _ = apply_profile(recording, profile, device)
     inputs = drawn_inputs(built, 0)
     outputs = []
     for fusions in ((dataclasses.replace(fusion, packets=True),), ()):

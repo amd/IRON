@@ -7,8 +7,9 @@ loaded together, run in schedule order) or a ``Region`` (parts run at once,
 linked on chip by ``Edge``s). A ``Member`` is one step, named by its
 operator class, dims and tunables as a profile entry names it. Beside the
 entries, a profile carries per-version ``Schedule``s, per-call
-``Variants`` and ``Binding``s, and one ``StateLayout`` per persistent
-buffer. A composition names choices only; what the operators and the
+``Variants`` and ``Binding``s, one ``StateLayout`` per persistent buffer,
+and ``Substitution``s, steps run as an equivalent graph of other
+operators. A composition names choices only; what the operators and the
 recording already fix (an edge's tokens, lanes, type and initial values, a
 dependence through memory) the dataflow analysis derives. Placement and
 transport are the compiler's: a composition names counts and constraints,
@@ -793,6 +794,22 @@ class StateLayout:
         for size, stride in zip(sizes, strides):
             index = index[..., None] + stride * np.arange(size, dtype=np.int64)
         return index.reshape(-1)
+
+
+@dataclass(frozen=True)
+class Substitution:
+    """Steps of one shape run as a graph of other operators their operator declares equivalent (``Operator.equivalents``).
+
+    Applied before the entries, which name the steps the graph records.
+
+    Attributes:
+        member: The steps replaced: each of its class whose dims it names, by
+            shape alone (no tunables).
+        by: The graph, by the name its operator declares it under.
+    """
+
+    member: Member
+    by: str
 
 
 def streamed_flags(cls: type) -> dict[str, tuple[str, bool]]:

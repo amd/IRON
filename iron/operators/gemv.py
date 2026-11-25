@@ -1,17 +1,26 @@
 # SPDX-FileCopyrightText: Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import functools
 import math
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Self
 
 import aie.dialects.index as index
 import numpy as np
 from aie.dialects.aie import AIETileType, T
 from aie.helpers.taplib import TensorAccessPattern
-from aie.iron import Buffer, ExternalFunction, In, Out, Worker, ceildiv
+from aie.iron import Buffer, ExternalFunction, In, InOut, Out, Worker, ceildiv
 from aie.iron.controlflow import range_
 from aie.iron.device import Device
-from aie.iron.kernels import datamovement, eltwise, linalg
+from aie.iron.kernels import (
+    KernelContract,
+    Param,
+    Trace,
+    datamovement,
+    eltwise,
+    linalg,
+    zero,
+)
 from aie.utils.compile.jit.params import (
     Select,
     divisors,
@@ -23,8 +32,8 @@ from aie.utils.compile.jit.params import (
 from aie.utils.verify import Tolerance
 from ml_dtypes import bfloat16
 
-from iron.common import Built, Rtp, Unresolvable
-from iron.common.declare.operand import concrete
+from iron.common import Built, Precision, Rtp, Unresolvable
+from iron.common.declare.operand import concrete, viewed
 from iron.common.elementwise import (
     Finish,
     Finishing,
@@ -33,6 +42,9 @@ from iron.common.elementwise import (
     finish_reference,
 )
 from iron.common.testing import Case, Testing
+from iron.operators.convert import Convert
+from iron.operators.elementwise_add import ElementwiseAdd
+from iron.operators.gemm import GEMM
 
 # Bytes [at, at + n) of B from one head tile of a coded A stream: whole
 # 64-byte vectors, as a coded tile and B are.
@@ -46,6 +58,21 @@ extern "C" void coded_head_copy(const uint8_t *__restrict head,
     aie::store_v(b + at + i, aie::load_v<64>(head + i));
 }
 """
+
+
+def coded_head_copy_ref(head, at, n, *, elements: int):
+    """Return ``coded_head_copy``'s B each call: ``elements`` zeroed bf16 values, bytes ``[at, at + n)`` the head tile's first ``n``.
+
+    Args:
+        head: Each call's head tile, ``(calls, ...)`` bytes.
+        at: Where in B's bytes the copy lands.
+        n: The bytes copied.
+        elements: B's length.
+    """
+    head = np.asarray(head, np.uint8).reshape(len(head), -1)
+    b = np.zeros((len(head), 2 * elements), np.uint8)
+    b[:, at : at + n] = head[:, :n]
+    return b.view(bfloat16)
 
 
 def _cases(cls, dev: Device):
@@ -140,10 +167,16 @@ class GEMV(Finishing):
     ``B.feed()`` can then take from another operator's output on-chip.
     """
 
+    accept_views = (("a_view", None), ("b_view", None))
+
     test = Testing(_cases, draw=lambda op: dict(normal=(op.A, op.B)))
 
     M: int = param()
     K: int = param()
+    # A's or B's walk of a wider host buffer where the step reads a view of it
+    # (``accept_views``, ``Operand.view``); None: the operand as it is.
+    a_view: TensorAccessPattern | None = param(default=None, repr=False)
+    b_view: TensorAccessPattern | None = param(default=None, repr=False)
     # float32: C is the kernel's float32 sums, unrounded.
     output_dtype: Any = param(default=bfloat16, repr=False, array=True)
     # None: a single batch, with no batch dimension.
@@ -250,6 +283,12 @@ class GEMV(Finishing):
                 f"GEMV: output_dtype must be bfloat16 or float32, got "
                 f"{np.dtype(self.output_dtype)}"
             )
+        viewed = self.a_view is not None or self.b_view is not None
+        if viewed and (self.coded_a or self.finish or (self.num_matrices or 1) > 1):
+            raise NotImplementedError(
+                "GEMV: reading a view of wider rows with coded A, a finish step "
+                "or several matrices is not built yet"
+            )
         f32 = np.dtype(self.output_dtype) == np.dtype(np.float32)
         if f32 and (self.coded_a or self.finish):
             raise ValueError(
@@ -283,11 +322,6 @@ class GEMV(Finishing):
                     "GEMV: feed_b already holds both of a core's input "
                     "channels, leaving none for a finish step's other input "
                     "that does not ride A's"
-                )
-            if self.repeat > 1:
-                raise ValueError(
-                    f"GEMV: repeat ({self.repeat}) computes its batches out of "
-                    f"order, which a finish step's input does not follow"
                 )
 
     def _validate_coded(self):
@@ -375,9 +409,7 @@ class GEMV(Finishing):
         item = np.dtype(bfloat16).itemsize
         line = self.K * item
         out = new.tile_size_output * np.dtype(new.C.dtype).itemsize
-        tile_bytes = (
-            new.tile_size_input * new.A.shape[-1] * np.dtype(new.A.dtype).itemsize
-        )
+        tile_bytes = math.prod(new.A.obj_shape) * np.dtype(new.A.dtype).itemsize
         rest = line + new.C.depth * out + dev.default_core_stack_bytes
         # A folded finish chain's tiles as `Finish` holds them: tile i, the
         # kernel's own then each step's but the last, in scratch i % 2, one
@@ -432,10 +464,99 @@ class GEMV(Finishing):
                     f"{self.tile_size_output}-row tiles: {e}"
                 ) from e
 
+    def merged(self, calls: int, kept: frozenset[str]) -> Self:
+        batches = calls * (self.num_batches or 1)
+        if self.a_view is not None or self.b_view is not None:
+            raise NotImplementedError(
+                f"GEMV: {calls} calls merged into one, reading views of wider "
+                f"rows, are not built yet"
+            )
+        if kept - {"A"}:
+            raise NotImplementedError(
+                f"GEMV: {calls} calls merged into one, each reading the one "
+                f"{', '.join(sorted(kept - {'A'}))}, are not built yet"
+            )
+        if "A" not in kept:
+            # Each call's matrices after the last call's, a batch of B each.
+            return self.replace(num_batches=batches)
+        if self.num_matrices not in (None, 1) or self.coded_a:
+            raise NotImplementedError(
+                f"GEMV: {calls} calls merged into one, each reading the one A, "
+                f"of {self.num_matrices} matrices or coded, are not built yet"
+            )
+        return self.replace(num_batches=batches, repeat=batches)
+
+    # The most K splits declared: the fewest windows that are whole runs of
+    # B's copy vectors and the kernel's, a few of them.
+    K_SPLITS: ClassVar[int] = 3
+
+    def equivalents(self) -> dict[str, bool]:
+        """GEMM where batches share one matrix; where a core cannot hold K, K split into windows whose float32 partials sum, rounded once.
+
+        Each K window is a GEMV of its own reading it out of A's and B's
+        wider rows (``a_view``, ``b_view``): the one design a K past a core
+        has. Where this GEMV runs, the partials only add their sums, so no
+        split is declared. Neither is bit-identical: each sums in another
+        order.
+        """
+        if self.coded_a or self.finish:
+            return {}
+        found = {}
+        if self.num_batches is not None and self.repeat == self.num_batches:
+            found["gemm"] = False
+        try:
+            self.resolved()
+            return found
+        except ValueError:
+            pass
+        splits = [
+            s
+            for s in range(2, self.K // (2 * self._COPY_ELEMENTS) + 1)
+            if self.K % s == 0 and (self.K // s) % self._COPY_ELEMENTS == 0
+        ]
+        found |= {f"k_split_{s}": False for s in splits[: self.K_SPLITS]}
+        return found
+
+    def equivalent(self, name, operands) -> None:
+        if name not in self.equivalents():
+            super().equivalent(name, operands)
+        A, B, C = operands["A"], operands["B"], operands["C"]
+        if name == "gemm":
+            GEMM.step(
+                B,
+                A.reshape(self.M, self.K),
+                C,
+                b_col_maj=True,
+                precision=Precision.HIGHEST,
+                output_dtype=self.output_dtype,
+            )
+            return
+        splits = int(name.removeprefix("k_split_"))
+        share = self.K // splits
+        elements = C.elements
+        total = None
+        for j in range(splits):
+            window = slice(j * share, (j + 1) * share)
+            part = GEMV.step(
+                A[(slice(None),) * (len(A.shape) - 1) + (window,)],
+                B[(slice(None),) * (len(B.shape) - 1) + (window,)],
+                num_batches=self.num_batches,
+                repeat=self.repeat,
+                output_dtype=np.float32,
+            ).reshape(elements)
+            last = j == splits - 1 and np.dtype(C.dtype) == np.dtype(np.float32)
+            if total is None:
+                total = part
+            elif last:
+                ElementwiseAdd.step(total, part, C.reshape(elements), dtype=np.float32)
+            else:
+                total = ElementwiseAdd.step(total, part, dtype=np.float32)
+        if np.dtype(C.dtype) != np.dtype(np.float32):
+            Convert.step(total, C.reshape(elements))
+
     def fold(self, consumer, at: int):
-        # repeat computes its batches out of order, which a finish input does
-        # not follow; finish steps run on bf16 tiles.
-        if self.repeat > 1 or np.dtype(self.output_dtype) == np.dtype(np.float32):
+        # Finish steps run on bf16 tiles.
+        if np.dtype(self.output_dtype) == np.dtype(np.float32):
             return None
         return super().fold(consumer, at)
 
@@ -526,6 +647,14 @@ class GEMV(Finishing):
                     source_string=CODED_HEAD_COPY,
                     arg_types=[self.A.obj_type, vector, np.int32, np.int32],
                     symbol_prefix="coded_head_" + "x".join(map(str, self.A.obj_shape)),
+                    contract=KernelContract(
+                        roles=(In, InOut, Param, Param),
+                        reference=functools.partial(coded_head_copy_ref, elements=K),
+                        initializers=((1, lambda fn: zero(K, bfloat16)),),
+                        tolerance=Tolerance.exact(note="a byte copy"),
+                        trace=Trace.whole_call(),
+                        ops_per_call=0,
+                    ),
                 )
                 tile, total = math.prod(self.A.obj_shape), 2 * K
                 head_copies = [
@@ -686,10 +815,13 @@ class GEMV(Finishing):
                 )
                 for k, tap, word, unit in rows
             ]
+        # B's row as a walk of its host buffer: its view's where it reads one.
+        logical_b = tuple(self.B.logical_shape)
         for b in range(self.num_batches or 1):
             if self.feed_b:
+                row = TensorAccessPattern(logical_b, b * K, [1, K], [0, 1])
                 self.B.fill(
-                    TensorAccessPattern(self.B.shape, b * K, [1, K], [0, 1]),
+                    row if self.b_view is None else viewed(self.b_view, row),
                     managed=False,
                 )
             elif self.coded_a:
@@ -705,11 +837,12 @@ class GEMV(Finishing):
                     )
             else:
                 # B's row repeated over an A tile in the iteration dim (stride 0).
+                head = TensorAccessPattern(
+                    logical_b, b * K, [tsi, 1, 1, K], [0, 0, 0, 1]
+                )
                 heads = [
                     (
-                        TensorAccessPattern(
-                            self.B.shape, b * K, [tsi, 1, 1, K], [0, 0, 0, 1]
-                        ),
+                        head if self.b_view is None else viewed(self.b_view, head),
                         self.B,
                     )
                 ]
