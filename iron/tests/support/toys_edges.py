@@ -982,6 +982,24 @@ def split_into_rows_read_elsewhere(size=256, rows=2):
     return recording, region
 
 
+def split_into_rows_and_a_memtile_split(size=256, rows=2):
+    """One SiLU lane split into one RMSNorm's ``rows`` row lanes, and through a memtile into another's: two links read the lane, each pool its own."""
+    silu = SiLU(size=rows * size, num_aie_columns=1, tile_size=rows * size)
+    norm = RMSNorm(rows=rows, tile_size=size, num_aie_columns=rows)
+    other = RMSNorm(rows=rows, tile_size=size, num_aie_columns=rows)
+    steps = sequences.steps(
+        (silu, "x", "mid"), (norm, "mid", "out"), (other, "mid", "out2")
+    )
+    recording = Recording.of_steps(
+        "toy_split_rows_and_a_memtile_split", steps, ["x"], ["out", "out2"]
+    )
+    region = Region(
+        (member(silu), member(norm), member(other)),
+        (Edge(0, "y", 1, "x"), Edge(0, "y", 2, "x", kind=EdgeKind.STAGED)),
+    )
+    return recording, region
+
+
 def kept_split_beside_a_deep_join(size=256, depth=40):
     """Two restages held in L1 in one region: a split the host drains too, then a join ``depth`` rounds deep.
 

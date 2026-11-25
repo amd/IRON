@@ -62,6 +62,7 @@ from iron.tests.support.toys_edges import (
     slices_qkv,
     split_in_two,
     split_into_rows,
+    split_into_rows_and_a_memtile_split,
     split_into_rows_read_elsewhere,
 )
 from iron.tests.support.tuning import unbuilt
@@ -566,6 +567,30 @@ def test_a_split_held_in_l1_of_an_output_read_elsewhere_too_is_its_lanes_pool(
         w for w in arrays[0].workers if any(h.object_fifo is lane for h in w.fifos)
     ]
     assert lane.delegate_tile is writer.tile
+
+
+def test_a_lane_two_links_read_whose_pools_it_owns_is_kept_in_place_for_neither(
+    device,
+):
+    """A SiLU's lane split held in L1 for one RMSNorm and through a memtile for another: two distributes read it, each pool its own.
+
+    The allocate takes the lane for one of them at most, so it is kept in
+    place for neither: the held split's pool is filled from it by DMA, and
+    the region places.
+    """
+    recording, region = split_into_rows_and_a_memtile_split()
+    profile = Profile()
+    profile.add_entry(Entry(region.held(0, Hold.L1).deepened(0, 2)))
+    _, (fusion,) = composed(recording, profile)
+    designs = [OperatorDesign(recording.steps[s].op.resolved()) for s in fusion.steps]
+    _, chosen, refused = placer_and_transport(fusion, designs)
+    assert refused is None, refused
+    _, arrays = fused_configuration("l1", chosen, designs)
+    (source,) = [b for b in arrays[0].op.buffers if b.name == "y"]
+    (lane,) = source.lane_fifos
+    reading = [link for link in lane.links if link.srcs[0].object_fifo is lane]
+    assert [len(link.dsts) for link in reading] == [2, 2]
+    assert lane.delegate_tile is None
 
 
 def _read_elsewhere_all_held() -> tuple[Recording, Region]:

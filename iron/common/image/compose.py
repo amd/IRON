@@ -1022,6 +1022,17 @@ def fused_configuration(
                 for fifos in (restage.source_fifos, sink.staged)
             )
         )
+    # The allocate takes a fifo read by one link at most whose pool it owns (a
+    # distribute's or a forward's, its one input): read by more, it moves by DMA.
+    fifos = {id(h.object_fifo): h.object_fifo for w in cores for h in w.fifos}
+    for fifo in fifos.values():
+        owning = [
+            link
+            for link in fifo.links
+            if len(link.srcs) == 1 and link.srcs[0].object_fifo is fifo
+        ]
+        if fifo.delegate_tile is not None and len(owning) > 1:
+            fifo.delegate_tile = None
     if fusion.packets and shared is None:
         short = short_channels(
             {j: arrays[j] for j in fusion.steps},
