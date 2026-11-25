@@ -519,6 +519,23 @@ def test_a_region_reading_a_value_bound_nowhere_is_refused_at_fit(device):
     assert "no limit of the recording bounds it" in (result.why or "")
 
 
+def test_a_call_giving_no_value_a_region_reads_is_refused_at_fit_naming_it(device):
+    """The add and multiply over a value no limit bounds, timed with no values: fit refuses the region at the analysis, naming the value, rather than raising."""
+    recording = _UnboundedValid().record(a=(1024,), b=(1024,), c=(1024,))
+    profile = Profile()
+    profile.add_entry(
+        Entry(
+            Region(
+                tuple(member(s.op) for s in recording.steps), (Edge(0, "y", 1, "a"),)
+            )
+        )
+    )
+    result = fit(profile, [Timed(recording)], device)
+    assert not result.ok
+    assert result.stage == "analysis"
+    assert "does not give n" in (result.why or "")
+
+
 def test_two_calls_a_command_are_fitted_as_the_call_a_command_compile_builds(device):
     """Two calls a command of the add and multiply over a value bound nowhere: ``Graph.compile`` builds a call a command, so fit refuses that image at the analysis.
 

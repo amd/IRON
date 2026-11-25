@@ -3391,6 +3391,10 @@ def fit(
                 except NotImplementedError as e:
                     waiting.append(str(e))
                     continue
+                except ValueError as e:
+                    # A value the call does not give and no limit bounds,
+                    # named: the region is analysed nowhere.
+                    return Fit(False, "analysis", str(e))
                 alone = [len(recorded.cores) for _, recorded in derivation.recorded]
             needed = region.cores(alone)
             if needed > cores_on_array:
