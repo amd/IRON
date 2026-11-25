@@ -84,6 +84,23 @@ def test_a_copy_read_outside_its_region_keeps_running_its_reader_reading_its_sou
         fit(profile, [Timed(recording, values=_POSITION)], device)
 
 
+def test_a_bypassed_edge_s_least_depth_leaves_the_build_with_it(device):
+    """Composed with the device, the fusion carries each edge's least depth.
+
+    The bypassed edge, built as no lanes, takes its least with it, and the
+    rest builds.
+    """
+    recording, region = angles_row_into_ropes(readers=2)
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    _, (fusion,) = composed(recording, profile, device=device)
+    assert fusion.bypassed and len(fusion.least) == len(fusion.edges)
+    designs = [OperatorDesign(recording.steps[j].op.resolved()) for j in fusion.steps]
+    _, arrays = fused_configuration("bypass", fusion, designs)
+    (built,) = [b for b in arrays[1].op.buffers if b.name == "angles"]
+    assert built.through is not None
+
+
 def test_a_copy_read_only_by_its_region_s_reader_builds_nothing(device):
     """The angles row read by the q RoPE alone: bypassed with no reader left, the Copy dissolves and builds nothing."""
     recording, region = angles_row_into_ropes(readers=1)

@@ -411,6 +411,15 @@ def fused_configuration(
     fusion = dataclasses.replace(
         fusion,
         edges=tuple(e for e in fusion.edges if e not in read),
+        least=(
+            tuple(
+                d
+                for e, d in zip(fusion.edges, fusion.least, strict=True)
+                if e not in read
+            )
+            if fusion.least
+            else ()
+        ),
         # A bypassed member's output, read on chip by none, drains as a step's.
         kept=tuple(
             k
