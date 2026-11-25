@@ -4631,13 +4631,6 @@ def _configuration_fit(
         f"building a configuration with {what} is not built yet"
         for what, kept in (
             (
-                # aiecc's control-packet path clones a run's lock ahead of
-                # its tile until the install carries this fix.
-                "control-packet loads (OVERLAPPED), which compile only with "
-                "mlir-aie 53f7a87c,",
-                configuration.switch is Switch.OVERLAPPED,
-            ),
-            (
                 "buffers resident on chip and regions among its parts",
                 configuration.resident
                 and not all(isinstance(p, Member) for p in configuration.parts),

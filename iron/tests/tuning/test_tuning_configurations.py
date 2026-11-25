@@ -483,11 +483,7 @@ def test_a_reload_is_offered_where_not_torn_down_and_control_packets_either_way(
             edited = ConfigureEntries(
                 tuple(profile.entries()), "switch", switch, frozenset()
             ).apply(profile)
-            if switch is Switch.OVERLAPPED:
-                with pytest.raises(NotImplementedError, match="53f7a87c"):
-                    fit(edited, calls, device)
-            else:
-                assert fit(edited, calls, device).ok
+            assert fit(edited, calls, device).ok
 
 
 def _two_adds(
@@ -621,12 +617,11 @@ def _program_loads(elf: Path, device) -> Counter[tuple[int, int]]:
     for op in txn_trace.decode(words):
         col = op.addr >> model.get_column_shift()
         row = (op.addr >> model.get_row_shift()) & rows
-        # A core's program memory starts 0x20000 into its tile (aie-codegen's
-        # ProgMemHostOffset); the target model does not say so.
         if (
             op.kind in ("blockwrite", "write32")
             and model.is_core_tile(col, row)
-            and op.addr & ((1 << model.get_row_shift()) - 1) == 0x20000
+            and op.addr & ((1 << model.get_row_shift()) - 1)
+            == model.get_program_memory_address()
         ):
             loads[(col, row)] += 1
     return loads
@@ -666,19 +661,7 @@ def _built_loads(
     )
 
 
-# mlir-aie keeps a core's program across a teardown only where the two ELF
-# files are byte-identical, and an ELF's symbol table lists the buffers of the
-# neighbours it can address, which another width moves.
-_PROGRAMS_BY_THEIR_BYTES = pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="mlir-aie keeps a core's program only where whole ELF files match, "
-    "not its program memory's bytes",
-)
-
-
 @_FULL_ELF
-@_PROGRAMS_BY_THEIR_BYTES
 def test_changed_cores_load_the_program_a_core_shares_once_a_command(device):
     """GELU at one column and two, alternating twice: the program both widths' first core runs loads once a command.
 
@@ -812,8 +795,7 @@ def test_fit_streams_loads_only_where_the_image_reconfigures(device):
     recording, two = _two_adds(Switch.OVERLAPPED, None)
     with aie_utils.set_current_device(None):
         assert _reconfigures(Timed(recording), two, device)
-        with pytest.raises(NotImplementedError, match="53f7a87c"):
-            fit(two, [Timed(recording)], device)
+        assert fit(two, [Timed(recording)], device).ok
 
 
 @_FULL_ELF
@@ -841,40 +823,18 @@ def test_whether_an_image_streams_is_read_on_the_design_its_build_selects(device
 
 @pytest.mark.parametrize("packaging", [None, "xclbin"])
 def test_an_overlapped_switch_without_a_full_elf_is_refused(packaging, device):
-    """Control packets load a full ELF's configurations: refused before any build where none is built (npu1, or an xclbin per step).
-
-    Where one is, fit waits until the install carries mlir-aie's 53f7a87c.
-    """
+    """Control packets load a full ELF's configurations: refused before any build where none is built (npu1, or an xclbin per step), fitted where one is."""
     recording, profile = _two_adds(Switch.OVERLAPPED, None)
     profile.add_schedule(Schedule(version=recording.version, packaging=packaging))
-    if device.can_dispatch_full_elf and packaging is None:
-        with pytest.raises(NotImplementedError, match="53f7a87c"):
-            fit(profile, [Timed(recording)], device)
-        return
     result = fit(profile, [Timed(recording)], device)
+    if device.can_dispatch_full_elf and packaging is None:
+        assert result.ok, result.why
+        return
     assert not result.ok and result.stage == "analysis"
     assert "which loads none" in (result.why or "")
 
 
-_LOCK_AHEAD_OF_ITS_TILE = pytest.mark.xfail(
-    strict=True,
-    raises=RuntimeError,
-    reason="mlir-aie: aie-materialize-runtime-sequences clones a run's lock ahead "
-    "of the tile the control overlay's import declares in the caller (operand #0 "
-    "does not dominate this use)",
-)
-
-_WAITS_ON_CONTROL_PACKETS = pytest.mark.xfail(
-    strict=True,
-    raises=NotImplementedError,
-    reason="fit's own wait on control-packet loads: once the compile test XPASSes "
-    "(an install carrying mlir-aie 53f7a87c), delete the wait and both markers in "
-    "one commit",
-)
-
-
 @_FULL_ELF
-@_LOCK_AHEAD_OF_ITS_TILE
 def test_an_overlapped_switch_compiles(device):
     """Two configurations entered as control packets compile into one full ELF, without a device."""
     recording, profile = _two_adds(Switch.OVERLAPPED, None)
@@ -893,27 +853,16 @@ def test_an_overlapped_switch_compiles(device):
             fusions=fused,
             packing=packing,
         )
-        try:
-            image.compile()
-        except RuntimeError as e:
-            if "does not dominate this use" not in str(e):
-                pytest.fail(str(e))
-            raise
+        image.compile()
 
 
 @_FULL_ELF
-@_WAITS_ON_CONTROL_PACKETS
 @pytest.mark.supported_devices("npu2")
 def test_an_overlapped_switch_is_bit_identical_to_a_reload(device):
     """Two configurations entered as control packets are bit-identical to each reloaded whole."""
     recording, profile = _two_adds(Switch.OVERLAPPED, None)
     _, base = _two_adds(Switch.RELOAD, None)
-    try:
-        result = check(profile, base, [Timed(recording)], device, Refinement.EXACT)
-    except NotImplementedError as e:
-        if "53f7a87c" not in str(e):
-            pytest.fail(str(e))
-        raise
+    result = check(profile, base, [Timed(recording)], device, Refinement.EXACT)
     assert result.ok, result.why
 
 
@@ -1004,12 +953,7 @@ def test_teardown_true_and_false_are_bit_identical(device):
             for name in sorted(DEVICES)
         ),
         # Control packets load only a full ELF's configurations.
-        pytest.param(
-            "npu2",
-            Switch.OVERLAPPED,
-            id="device_npu2-overlapped",
-            marks=_WAITS_ON_CONTROL_PACKETS,
-        ),
+        pytest.param("npu2", Switch.OVERLAPPED, id="device_npu2-overlapped"),
     ],
     indirect=["device"],
 )
@@ -1047,12 +991,7 @@ def test_residency_keeps_a_buffer_on_chip_and_is_bit_identical(device, switch):
         )
     )
     recording = gemv_silu_mul_recording("config_resident", gemv, silu, mul)
-    try:
-        result = check(profile, base, [Timed(recording)], device, Refinement.EXACT)
-    except NotImplementedError as e:
-        if switch is Switch.OVERLAPPED and "53f7a87c" not in str(e):
-            pytest.fail(str(e))
-        raise
+    result = check(profile, base, [Timed(recording)], device, Refinement.EXACT)
     assert result.ok, result.why
 
 
