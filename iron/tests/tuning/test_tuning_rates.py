@@ -25,9 +25,10 @@ from iron.tests.support import sequences, toys_edges
 from iron.tests.support import toys_dataflow as toys
 from iron.tests.support.declare import Coded, Ramp, Triangle
 from iron.tests.support.tools import DEVICES
+from iron.tests.support.toys_settings import BoundRows
 from iron.tests.support.tuning import unbuilt
 from iron.tune.autotune import Timed
-from iron.tune.search import _balanced_at, candidates, check, fit, search
+from iron.tune.search import BindValue, _balanced_at, candidates, check, fit, search
 
 pytestmark = pytest.mark.usefixtures("device")
 
@@ -548,6 +549,21 @@ def test_candidates_size_no_capacity_of_a_derived_version(device):
     recording = toys.BoundedChain().record(a=(1024,), b=(1024,), c=(1024,)).repeated(2)
     with pytest.raises(NotImplementedError, match="does not generate yet"):
         list(candidates([Timed(recording)], Profile(), device))
+
+
+def test_candidates_offer_no_compile_binding_of_a_derived_version(device):
+    """``BoundRows`` two calls a command, a derived version: no image a value is offered, and candidates does not raise.
+
+    Nothing records a derived version again at another capacity.
+    """
+    recording = BoundRows().record(x=(2, 256), b=(2, 256)).repeated(2)
+    edits = []
+    with pytest.raises(NotImplementedError, match="does not generate yet"):
+        edits.extend(candidates([Timed(recording)], Profile(), device))
+    assert not any(
+        isinstance(e, BindValue) and e.binding.how == "compile" and e.variants
+        for e in edits
+    )
 
 
 def test_counts_that_settle_past_a_bounds_first_value_are_held_at_four_values(device):

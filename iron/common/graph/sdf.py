@@ -911,55 +911,60 @@ class Derivation:
         self.objects: dict[ObjectFifo, int] = {}
         self.lanes: list[dict[str, list[ObjectFifo]]] = []
         self.obj_elements: list[dict[str, int]] = []
-        for op, (array, recorded), (bound, extents) in zip(
-            self.ops, self.recorded, bindings, strict=True
-        ):
-            lanes: dict[str, list[ObjectFifo]] = {}
-            obj_elements: dict[str, int] = {}
-            # Per fifo, the elements each transfer its lane's per-call length
-            # sizes moves this call, in order.
-            sized: dict[ObjectFifo, list[int]] = {}
-            per_call = any(t.elements is None for t in recorded.transfers)
-            for b in array.op.buffers:
-                if not b.streamed or not b.lane_handles:
-                    continue
-                lanes[b.name] = [h.object_fifo for h in b.lane_handles]
-                obj_elements[b.name] = math.prod(b.obj_shape)
-                for lane, _, length, unit in b.transfers(device) if per_call else ():
-                    if length is None:
+        with set_current_device(device):
+            for op, (array, recorded), (bound, extents) in zip(
+                self.ops, self.recorded, bindings, strict=True
+            ):
+                lanes: dict[str, list[ObjectFifo]] = {}
+                obj_elements: dict[str, int] = {}
+                # Per fifo, the elements each transfer its lane's per-call length
+                # sizes moves this call, in order.
+                sized: dict[ObjectFifo, list[int]] = {}
+                per_call = any(t.elements is None for t in recorded.transfers)
+                for b in array.op.buffers:
+                    if not b.streamed or not b.lane_handles:
                         continue
-                    tiles = (
-                        self._evaluate(recording, bound[length.name])
-                        if length.name in bound
-                        else op.derived_at(length.name, **extents)
+                    lanes[b.name] = [h.object_fifo for h in b.lane_handles]
+                    obj_elements[b.name] = math.prod(b.obj_shape)
+                    for lane, _, length, unit in (
+                        b.transfers(device) if per_call else ()
+                    ):
+                        if length is None:
+                            continue
+                        tiles = (
+                            self._evaluate(recording, bound[length.name])
+                            if length.name in bound
+                            else op.derived_at(length.name, **extents)
+                        )
+                        sized.setdefault(lanes[b.name][lane], []).append(tiles * unit)
+                # A sequence of its own sizes its transfers by values it names.
+                declared = set(sized)
+                own = {f for fifos in lanes.values() for f in fifos}
+                for fifo, value, unit in issued:
+                    if fifo in own and fifo not in declared and value.symbol in words:
+                        sized.setdefault(fifo, []).append(words[value.symbol] * unit)
+                moved: dict[ObjectFifo, int] = {}
+                for transfer in recorded.transfers:
+                    fifo = transfer.fifo
+                    elements = transfer.elements
+                    if elements is None and sized.get(fifo):
+                        elements = sized[fifo].pop(0)
+                    if elements is None:
+                        site = transfer.site
+                        raise NotImplementedError(
+                            f"{type(array.op).__name__}'s {transfer.kind} of "
+                            f"{fifo.name} is sized per call"
+                            + (f" ({site.filename}:{site.line})" if site else "")
+                            + " other than by a lane's length; analysing it is not "
+                            "modelled yet"
+                        )
+                    moved[fifo] = moved.get(fifo, 0) + -(
+                        -elements // math.prod(fifo.shape)
                     )
-                    sized.setdefault(lanes[b.name][lane], []).append(tiles * unit)
-            # A sequence of its own sizes its transfers by values it names.
-            declared = set(sized)
-            own = {f for fifos in lanes.values() for f in fifos}
-            for fifo, value, unit in issued:
-                if fifo in own and fifo not in declared and value.symbol in words:
-                    sized.setdefault(fifo, []).append(words[value.symbol] * unit)
-            moved: dict[ObjectFifo, int] = {}
-            for transfer in recorded.transfers:
-                fifo = transfer.fifo
-                elements = transfer.elements
-                if elements is None and sized.get(fifo):
-                    elements = sized[fifo].pop(0)
-                if elements is None:
-                    site = transfer.site
-                    raise NotImplementedError(
-                        f"{type(array.op).__name__}'s {transfer.kind} of "
-                        f"{fifo.name} is sized per call"
-                        + (f" ({site.filename}:{site.line})" if site else "")
-                        + " other than by a lane's length; analysing it is not "
-                        "modelled yet"
-                    )
-                moved[fifo] = moved.get(fifo, 0) + -(-elements // math.prod(fifo.shape))
-            self.objects.update(moved)
-            self.lanes.append(lanes)
-            self.obj_elements.append(obj_elements)
-            self._through_links(recorded.links)
+                self.objects.update(moved)
+                self.lanes.append(lanes)
+                self.obj_elements.append(obj_elements)
+                self._through_links(recorded.links)
         # A joined output's core fifos each move what the lane they join into
         # would drain (``Operand.moved_per_lane``), whatever reads them instead.
         for i, (array, _) in enumerate(self.recorded):

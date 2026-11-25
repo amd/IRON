@@ -2083,7 +2083,7 @@ def _chosen(calls: Sequence[Timed], profile: Profile, device: Device) -> Iterato
                         sized.append(
                             recording.at_capacity({name: at}) if at else recording
                         )
-            except (NotImplementedError, NotLegalAtCapacity):
+            except (NotImplementedError, Unschedulable):
                 continue
             changed = sorted(
                 {
