@@ -1506,8 +1506,10 @@ def test_an_entry_built_in_one_call_is_not_refused_for_running_apart_in_another(
     assert verdict.apart == ((apart.name, (0, 2)),)
 
 
-def _two_windows_of(names: list[str], held: list[str]) -> Recording:
-    """Return GEMV -> SiLU twice, each GEMV's A the given buffer or part of one, the outputs ``held``."""
+def _two_windows_of(
+    names: list[str], held: list[str], stacked: int = 2 * M * M * 2
+) -> Recording:
+    """Return GEMV -> SiLU twice, each GEMV's A the given buffer or part of one (of ``W``, ``stacked`` bytes), the outputs ``held``."""
     steps = []
     for k, a in enumerate(names):
         gemv = GEMV(M=M, K=M, tile_size_input=4, tile_size_output=32)
@@ -1519,7 +1521,7 @@ def _two_windows_of(names: list[str], held: list[str]) -> Recording:
         sorted({a.root if isinstance(a, BufferRef) else a for a in names})
         + ["B0", "B1"],
         held,
-        pinned={"W": 2 * M * M * 2},
+        pinned={"W": stacked},
     )
 
 
@@ -1541,6 +1543,21 @@ def test_layers_sliced_from_one_stacked_buffer_are_analysed_alike(device):
         [BufferRef("W", 0, half), BufferRef("W", half, half)], ["out0", "out1"]
     )
     assert _analysed_alike(recording, (0, 1)) == _analysed_alike(recording, (2, 3))
+
+
+def test_a_layer_off_the_address_granule_is_analysed_apart_from_an_aligned_one(device):
+    """Two GEMV -> SiLU windows reading their A from one stacked buffer, the second two bytes past a 4-byte granule: neither stands for the other.
+
+    The build refuses a shim transfer starting off the granule, so the
+    aligned window's analysis says nothing of the other's.
+    """
+    half = M * M * 2
+    recording = _two_windows_of(
+        [BufferRef("W", 0, half), BufferRef("W", half + 2, half)],
+        ["out0", "out1"],
+        stacked=2 * half + 2,
+    )
+    assert _analysed_alike(recording, (0, 1)) != _analysed_alike(recording, (2, 3))
 
 
 def test_an_entry_over_a_recomputed_copy_is_proposed_deeper(device):

@@ -66,7 +66,7 @@ from ..common.graph.fold import apply_folds, composed_folds, fold_candidates
 from ..common.graph.fusion import composed, in_turn, narrowed
 from ..common.graph.record import Limit, NotLegalAtCapacity, Recording, rows_apart
 from ..common.graph.sdf import Analysis, Derivation
-from ..common.image.compose import ANNEALED, SEQUENTIAL
+from ..common.image.compose import ANNEALED, SEQUENTIAL, SHIM_ADDRESS_ALIGNMENT
 from ..common.image.packaging import SCRATCHPAD_WORDS, attached_part
 from ..common.image.step import Edge, EdgeKind, FusionKind, HandOff
 from .autotune import Point, Timed, refusal, settings
@@ -3609,7 +3609,9 @@ def _analysed_alike(
     Each step in that order: its design (``Operator.design_key``), its
     per-call bindings, and each buffer it names: its size, its offset from
     the match's first in that buffer (layers sliced from one stacked buffer
-    alike), the match's first buffer that is it (which steps share one), and
+    alike) and within the shim's address granule (``SHIM_ADDRESS_ALIGNMENT``:
+    a misaligned layer builds apart from an aligned one), the match's first
+    buffer that is it (which steps share one), and
     whether the host holds it or a step outside the match reads it (a drain
     kept beside the region's own). Two matches alike in all analyse and
     build alike, so one stands for the other.
@@ -3640,6 +3642,7 @@ def _analysed_alike(
                 (
                     ref.nbytes,
                     ref.start - first[ref.root],
+                    ref.start % SHIM_ADDRESS_ALIGNMENT,
                     roots.index(ref.root),
                     visible[ref.root],
                 )
