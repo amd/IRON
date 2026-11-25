@@ -811,7 +811,9 @@ class Copy(Operator):
 
         Raises:
             ValueError: The bound is on a channel-split innermost axis.
-            DescriptorRefused: A bounded share fits no one descriptor.
+            DescriptorRefused: A bounded share fits no one descriptor, or its
+                bounded axis lands on the descriptor's iteration, whose passes
+                a per-call length does not count.
         """
         shares = self._shares(tap)
         if bound is None:
@@ -871,6 +873,14 @@ class Copy(Operator):
                 raise DescriptorRefused(
                     f"Copy: {tap} does not fit one descriptor per channel, which a "
                     f"bounded axis needs (its size is patched in place)"
+                )
+            # A per-call length counts passes of the dimensions below the
+            # iteration, at each of its iterations (DMATask).
+            if not on_d2 and dim == 0:
+                raise DescriptorRefused(
+                    f"Copy: {tap} bounded on axis {bound} lands on the descriptor's "
+                    f"iteration, whose passes a per-call length does not count; bound "
+                    f"an axis with at most two below it that do not merge"
                 )
             _, raw_sizes, _ = shim_dims(placed)
             sizes = concrete(raw_sizes, placed)
