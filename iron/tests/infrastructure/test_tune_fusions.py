@@ -15,6 +15,7 @@ from pathlib import Path
 import aie.utils as aie_utils
 import numpy as np
 import pytest
+from aie.iron.device import from_name
 from aie.utils.verify import Tolerance, compare
 from ml_dtypes import bfloat16
 
@@ -1241,3 +1242,24 @@ def test_a_sequence_bug_composing_a_group_raises_rather_than_refuses(tmp_path):
     op = _UnnamedLane(size=2048, tile_size=256, num_aie_columns=2)
     with pytest.raises(ValueError, match="name a lane"):
         group_fit_verdict([op], fit_cache=tmp_path)
+
+
+def test_a_drain_join_no_descriptor_takes_is_refused(tmp_path):
+    """Two 2-lane ReLUs packed on a one-column npu2 run the shim short; their drains joined two to a host lane walk no one descriptor: refused.
+
+    A verdict, not a raise: ``group_fit_verdict`` retries a group short of
+    shim channels with its drains joined.
+    """
+    npu2 = from_name("npu2", n_cols=1)
+    with aie_utils.set_current_device(npu2):
+        ops = [
+            ReLU(
+                size=(1 << 22) + 4096 * k,
+                tile_size=256,
+                num_aie_columns=1,
+                num_channels=2,
+            ).resolved(npu2)
+            for k in range(2)
+        ]
+        refused = group_fit_verdict(ops, kind=FusionKind.PACK, fit_cache=tmp_path)
+    assert refused is not None and "no one-descriptor host pattern" in refused

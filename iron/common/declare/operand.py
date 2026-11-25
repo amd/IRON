@@ -926,8 +926,11 @@ class Operand:
         per lane; under a bound, round-robin by tile instead.
 
         Raises:
-            ValueError: ``along`` moves another count of elements, no ``obj_shape=``, or the split does not divide, cannot
-                bound that axis, or does not fit a descriptor.
+            ValueError: ``along`` moves another count of elements, no
+                ``obj_shape=``, or the split does not divide or cannot bound
+                that axis.
+            DescriptorRefused: The split, or a drain join's run, fits no
+                one descriptor.
         """
         name = f"{type(self.op).__name__}.{self.name}"
         along = self.along
@@ -969,8 +972,9 @@ class Operand:
 
         Raises:
             ValueError: A lane moves a per-call count or more than one
-                transfer, the run's walk is no one-descriptor pattern, or it
-                is not the lanes' elements in that order.
+                transfer.
+            DescriptorRefused: No one-descriptor pattern walks the lanes'
+                elements in that order.
         """
         taps = dict.fromkeys(range(self.lanes))
         for lane, tap, word, _ in lanes:
@@ -997,7 +1001,7 @@ class Operand:
                 or not np.array_equal(joined.gather(index), want)
                 or not self.fits(joined, dev)
             ):
-                raise ValueError(
+                raise DescriptorRefused(
                     f"{self.name}'s lanes {run}, joined an object of each a round, "
                     f"have no one-descriptor host pattern"
                 )
@@ -1007,7 +1011,14 @@ class Operand:
     def _lane_transfers(
         self, dev: Device
     ) -> list[tuple[int, TensorAccessPattern, Value | None, int | None]]:
-        """Return each lane's transfers as its cores move them (``transfers``, before any drain join)."""
+        """Return each lane's transfers as its cores move them (``transfers``, before any drain join).
+
+        Raises:
+            ValueError: Its lanes do not divide its shape, or a bound is not
+                derived here.
+            DescriptorRefused: A bounded tile, or a lane's round-robin walk,
+                fits no one descriptor.
+        """
         name = f"{type(self.op).__name__}.{self.name}"
         described = self.op.lane_transfers(self, dev)
         if described is not None:
@@ -1056,7 +1067,7 @@ class Operand:
         run = tile_rows * inner
         halves = self.split(run, dev)
         if halves is None:
-            raise ValueError(
+            raise DescriptorRefused(
                 f"{self.name}: a {run}-element tile does not fit one descriptor"
             )
         # A unit D1 is stripped, which would drop the tile count into D1's
@@ -1071,7 +1082,7 @@ class Operand:
         for lane in range(lanes):
             tap = tiled[:, :, lane].split(2, halves[1])
             if not self.fits(tap, dev):
-                raise ValueError(
+                raise DescriptorRefused(
                     f"{self.name} {shape}: the round-robin split over {lanes} "
                     f"lanes does not fit one descriptor per lane"
                 )
