@@ -243,6 +243,33 @@ def test_every_held_form_of_the_gemm_reducer_s_plain_region_is_fitted(splits, de
     assert verdicts
 
 
+@pytest.mark.parametrize(("device", "splits"), GEMM_CHAINS, indirect=["device"])
+def test_running_sums_through_host_memory_on_the_partials_cores_are_refused(
+    splits, device
+):
+    """Each add spliced into its partial's GEMM cores, its running sum read from host memory: three input channels on a core of two.
+
+    A core takes the GEMM's two inputs and the sum. The cascade carries the
+    sum core to core instead, on no channel (``cascade_reducer_region``).
+    """
+    recording = toys.reduction_recording(
+        f"gemm_memory_sums_{splits}",
+        toys.gemm_k_split_partials(GEMM_M, GEMM_K, GEMM_N, splits),
+    )
+    region = toys.fan_in_reducer_region(recording)
+    for index in reversed(range(len(region.edges))):
+        region = region.held(
+            index, Hold.L1 if region.edges[index].input == "b" else Hold.MEMORY
+        )
+    profile = Profile()
+    profile.add_entry(Entry(root=region))
+    result = fit(profile, [Timed(recording)], device)
+    assert not result.ok and result.stage == "counts"
+    assert "spliced into its producer's cores, takes 3 input channels" in (
+        result.why or ""
+    )
+
+
 @pytest.mark.extensive
 @pytest.mark.supported_devices("npu1", "npu2")
 @pytest.mark.parametrize(

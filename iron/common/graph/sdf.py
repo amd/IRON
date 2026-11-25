@@ -959,11 +959,18 @@ class Derivation:
     def _step_phases(self) -> list[int] | None:
         """Return each of the region's steps' phase as the build's phased fusion groups them (``compose.phases``).
 
-        A region without chosen phases or a DDR edge runs in one. None where
-        the composer does not group the steps.
+        A region without chosen phases, a DDR edge or a step reading what
+        another writes to host memory runs in one. None where the composer
+        does not group the steps.
+
+        Raises:
+            ValueError: Its edges' demands contradict, so it runs in no
+                phases (``compose.phases``).
         """
-        if self.region.phases is None and not any(
-            e.kind is EdgeKind.DDR for e in self.region.edges
+        if (
+            self.region.phases is None
+            and not any(e.kind is EdgeKind.DDR for e in self.region.edges)
+            and not self.recording.memory_waits(self.match, self.region.edges)
         ):
             return [0] * len(self.match)
         alone = Profile()
@@ -972,9 +979,13 @@ class Derivation:
         try:
             with set_current_device(self.device):
                 _, fused = composed(self.recording, alone)
-                (fusion,) = [f for f in fused if set(f.steps) == set(self.match)]
-                step = compose.phases(fusion, ops)
         except (NotImplementedError, ValueError):
+            return None
+        (fusion,) = [f for f in fused if set(f.steps) == set(self.match)]
+        try:
+            with set_current_device(self.device):
+                step = compose.phases(fusion, ops)
+        except NotImplementedError:
             return None
         return [step[s] for s in self.match]
 
@@ -2157,7 +2168,11 @@ class Derivation:
         hosted: dict[int, ObjectFifo] = {}
         # One phase source for channels and actors: the composer's grouping,
         # else the chosen phases, whose period then waits (Flow.period).
-        grouped = self._step_phases()
+        try:
+            grouped = self._step_phases()
+            contradicts = None
+        except ValueError as e:  # its demands put it in no phases
+            grouped, contradicts = None, str(e)
         phases = self.region.phases
         position = {s: i for i, s in enumerate(self.match)}
         waits = [
@@ -2589,7 +2604,7 @@ class Derivation:
                 for edge, es in edge_channels.items()
                 if depths
             },
-            why=why or deadlock or next(iter(uncarried), None),
+            why=why or contradicts or deadlock or next(iter(uncarried), None),
             flow=flow,
             channels=edge_channels,
             fixed=fixed,

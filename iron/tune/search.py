@@ -3344,6 +3344,10 @@ def fit(
                     continue
                 if counted is not None:
                     past.append(counted)
+            for edge in derivation.spliced:
+                counted = _spliced_on_cores(derivation, edge, model)
+                if counted is not None:
+                    past.append(counted)
             # A reader of several objects a phase after its producer holds the
             # producer's call, whatever depth is chosen (compose.fused_
             # configuration): counted as built. Where the lanes meet, the
@@ -3636,8 +3640,6 @@ def fit(
                     continue
                 except DescriptorRefused as e:
                     return Fit(False, "placer", f"composing it: {e}")
-                except ValueError as e:  # the composer's phases refuse it
-                    return Fit(False, "analysis", f"composing it: {e}")
             if len(refusals) < len(tried):
                 continue
             untried = [s for s in placements if s not in BUILT_PLACERS]
@@ -4022,6 +4024,56 @@ def _held_past(
         return f"{edge} holds {held_as}, a buffer descriptor each; {tile} has {bds}"
     if pooled > locks:
         return f"{edge} holds {held_as}, more than a lock counts ({locks})"
+    return None
+
+
+def _spliced_on_cores(
+    derivation: Derivation, edge: Edge, model
+) -> tuple[str, str] | None:
+    """Return the channels a core ``edge``'s splice is past under every placement, and why; else None.
+
+    Each core runs its producer's body and the spliced step's stage
+    (``Derivation.spliced``): a fifo with an end off the array or in a
+    memtile takes a channel on it, one both ends of which it holds none.
+
+    Args:
+        derivation: The region's derivation.
+        edge: The spliced edge.
+        model: The device's target model.
+    """
+    ends = [s for e, p, c in derivation.wired if e is edge for s in (p, c)]
+    off = {
+        f
+        for step in ends
+        for f in (
+            *(t.fifo for t in derivation.recorded[step][1].transfers),
+            *(
+                h.object_fifo
+                for link in derivation.recorded[step][1].links
+                for h in (*link.srcs, *link.dsts)
+            ),
+        )
+    }
+    col, row = 0, next(r for r in range(model.rows()) if model.is_core_tile(0, r))
+    most = {
+        "cons": model.get_num_dest_switchbox_connections(col, row, WireBundle.DMA),
+        "prod": model.get_num_source_switchbox_connections(col, row, WireBundle.DMA),
+    }
+    for k, (writer, stage, _) in enumerate(derivation.spliced[edge]):
+        handles = [*writer.fifos, *stage.fifos]
+        here = Counter(h.object_fifo for h in handles)
+        taken = Counter(
+            h.handle_type
+            for h in handles
+            if h.object_fifo in off and here[h.object_fifo] == 1
+        )
+        for kind, what in (("cons", "input channels"), ("prod", "output channels")):
+            if taken[kind] > most[kind]:
+                return what, (
+                    f"{edge}, spliced into its producer's cores, takes "
+                    f"{taken[kind]} {what} on core {k} of its steps' worker, "
+                    f"however it is placed; a core tile has {most[kind]}"
+                )
     return None
 
 
