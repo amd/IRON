@@ -67,7 +67,12 @@ from ..common.declare.operand import (
 from ..common.design import BuiltArray, OperatorDesign
 from ..common.graph.carried import CarriedLoop
 from ..common.graph.coded import CodedWeight, encode_all
-from ..common.graph.compiled import CompiledGraph, _words, packaged
+from ..common.graph.compiled import (
+    CompiledGraph,
+    _words,
+    apply_profile,
+    packaged,
+)
 from ..common.graph.fold import apply_folds, composed_folds, fold_candidates
 from ..common.graph.fusion import composed, in_turn, narrowed
 from ..common.graph.record import (
@@ -2771,6 +2776,7 @@ def fit(
             pins, kept_lanes = _resident_lanes(recording, profile, device)
         except NoMemtileHolds as e:
             return Fit(False, "counts", f"{recording.name}: {e}")
+        streams = streams and _reconfigures(recording, profile, device)
         # Every configuration holds each kept lane on its memtile.
         on_memtile = Counter[int]()
         for lane in kept_lanes:
@@ -4406,6 +4412,32 @@ def _bds_past(
                 f"objects by DMA, a buffer descriptor each; a core tile has {bds}"
             )
     return None
+
+
+def _reconfigures(recording: Recording, profile: Profile, device: Device) -> bool:
+    """Whether ``recording``'s full ELF under ``profile`` configures the array at every call, as the composer decides (``Composition``).
+
+    Where it runs more than one design or fusion: one is configured by the
+    first dispatch alone, so its loads neither expand nor stream. Where
+    applying ``profile`` is not built yet, as fit waits on, it is taken to.
+    """
+    try:
+        with set_current_device(device):
+            applied, fused, _ = apply_profile(
+                recording.ordered(profile), profile, device
+            )
+    except NotImplementedError:
+        return True
+    inside = {s for fusion in fused for s in fusion.steps}
+    names = {
+        OperatorDesign(step.op).name
+        for s, step in enumerate(applied.steps)
+        if s not in inside
+    } | {
+        fusion.name([OperatorDesign(applied.steps[s].op).name for s in fusion.steps])
+        for fusion in fused
+    }
+    return len(names) > 1
 
 
 def _resident_lanes(

@@ -67,6 +67,7 @@ from iron.tune.measure import Timing
 from iron.tune.search import (
     AddEntry,
     ConfigureEntries,
+    _reconfigures,
     candidates,
     check,
     fit,
@@ -785,6 +786,25 @@ def test_a_switch_one_entry_names_enters_every_configuration(device):
         )
     assert entered is Switch.OVERLAPPED and composition.streams
     assert len(re.findall(r"aiex\.configure @", composition.text())) == 2
+
+
+@_FULL_ELF
+def test_fit_streams_loads_only_where_the_image_reconfigures(device):
+    """The control overlay is placed only where the composer streams loads: two adds' image does, one design's does not.
+
+    An image of one design is configured by its first dispatch alone.
+    """
+    relu = ReLU(size=2048, tile_size=256, num_aie_columns=1)
+    alone = Recording.of_steps(
+        "config_one_design", sequences.steps((relu, "x", "y")), ["x"], ["y"]
+    )
+    profile = Profile()
+    profile.add_entry(
+        Entry(Configuration(parts=(member(relu),), switch=Switch.OVERLAPPED))
+    )
+    assert not _reconfigures(alone, profile, device)
+    recording, two = _two_adds(Switch.OVERLAPPED, None)
+    assert _reconfigures(recording, two, device)
 
 
 @pytest.mark.parametrize("packaging", [None, "xclbin"])
