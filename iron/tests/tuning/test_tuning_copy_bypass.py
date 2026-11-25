@@ -5,8 +5,11 @@
 
 from __future__ import annotations
 
+import re
+
 import numpy as np
 import pytest
+from aie.iron import Program
 from aie.utils import set_current_device
 from aie.utils.verify import Tolerance, compare
 from ml_dtypes import bfloat16
@@ -101,6 +104,42 @@ def test_a_copy_into_a_norm_builds_as_lanes(device):
     region = Region((member(copy), member(norm)), (Edge(0, "y", 1, "x"),))
     fusion, _ = _composed(recording, region)
     assert not fusion.bypassed
+
+
+def test_a_copy_whose_readers_are_all_bypassed_builds_nothing(device):
+    """Both RoPEs in the region, each reading the angles row through the Copy's walk: no reader is left, so the Copy builds nothing.
+
+    Each RoPE's x, angles and y lanes are the module's six fifos, none of
+    them the Copy's. The analysis clears the Copy too, so fit counts
+    nothing for it.
+    """
+    recording, _ = angles_row_into_ropes(readers=2)
+    region = Region(
+        tuple(member(s.op) for s in recording.steps),
+        (Edge(0, "y", 1, "angles"), Edge(0, "y", 2, "angles")),
+    )
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    _, (fusion,) = composed(recording, profile)
+    ops = [recording.steps[j].op for j in fusion.steps]
+    assert len(fusion.bypassed) == 2
+    assert set(fusion.dissolved(ops)) == set(fusion.bypassed)
+    designs = [OperatorDesign(recording.steps[j].op.resolved()) for j in fusion.steps]
+    configured, _ = fused_configuration("bypass", fusion, designs)
+    text = str(
+        Program.compose([configured], entry=configured.runtimes[0]).resolve_program()
+    )
+    assert len(re.findall(r"aie\.objectfifo @", text)) == 6
+    derivation = Derivation(region, recording, device)
+    assert set(derivation.dissolved) == set(derivation.bypassed)
+    copied = derivation.recorded[0][1]
+    assert not (copied.cores or copied.links or copied.transfers)
+    if device.can_dispatch_full_elf:
+        result = fit(profile, [Timed(recording, values=_POSITION)], device)
+        assert result.ok, result.why
+        return
+    with pytest.raises(NotImplementedError, match="per-call offset on an xclbin"):
+        fit(profile, [Timed(recording, values=_POSITION)], device)
 
 
 def _rewritten_angles(writer_first: bool):

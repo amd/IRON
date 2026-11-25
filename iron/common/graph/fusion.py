@@ -302,6 +302,39 @@ def dissolves(
     return found
 
 
+def keeps(
+    recording: Recording, match: Sequence[int], region: Region
+) -> list[tuple[int, str]]:
+    """Return each ``(member, output)`` of ``region``'s on-chip edges, at ``match``, that the host keeps (``Fusion.kept``, by member).
+
+    One a step outside the region reads, the host holds, or a DDR edge of
+    the region reads through host memory.
+    """
+    readers, _ = recording.users()
+    found: list[tuple[int, str]] = []
+    for e in region.edges:
+        if e.across_calls or e.kind is EdgeKind.DDR or (e.producer, e.output) in found:
+            continue
+        step = recording.steps[match[e.producer]]
+        (root,) = [
+            ref.root
+            for ref, b in zip(step.refs(), step.op.buffers)
+            if b.name == e.output
+        ]
+        if (
+            set(readers.get(root, [])) - set(match)
+            or root in recording.held
+            or any(
+                d.kind is EdgeKind.DDR
+                and not d.across_calls
+                and (d.producer, d.output) == (e.producer, e.output)
+                for d in region.edges
+            )
+        ):
+            found.append((e.producer, e.output))
+    return found
+
+
 def bypasses(recording: Recording, match: Sequence[int], region: Region) -> list[Edge]:
     """Return each of ``region``'s stream edges, at ``match``, whose reader reads its producer's source through its walk (``Fusion.bypassed``).
 
@@ -309,11 +342,11 @@ def bypasses(recording: Recording, match: Sequence[int], region: Region) -> list
 
     A stream out of a step that passes through (``Operator.moved_through``,
     a Copy) to a reader on cores apart, which the composer builds as no
-    lanes of the two (``admits``): the reader's fill reads what the
-    producer reads, as its walk moves it, at its per-call offset. The
-    producer still runs where another step or the host reads its output;
-    else it builds nothing (``Fusion.dissolved``). The region's step
-    tunables resolve each end, with the device bound.
+    lanes of the two (``admits``): the reader's fill reads what the producer reads, as its
+    walk moves it, at its per-call offset. The producer still runs where
+    another step or the host reads its output; else it builds nothing
+    (``Fusion.dissolved``, ``step.unread``). The region's step tunables
+    resolve each end, with the device bound.
 
     Raises:
         NotImplementedError: A step between the two writes the producer's
@@ -674,7 +707,6 @@ def composed(
     tunables: dict[int, dict[str, Any]] = {}
     fused: list[Fusion] = []
     taken: set[int] = set()
-    readers, _ = recording.users()
     # The steps of the configurations concurrent under each id, run as one pack.
     at_once: dict[int, set[int]] = {}
     for entry in profile.entries():
@@ -850,7 +882,7 @@ def composed(
                     (match.index(a), match.index(b)) for a, b in ordered
                 )
             )
-            kept: list[tuple[int, str]] = []
+            kept = [(match[m], output) for m, output in keeps(recording, match, region)]
             slices: list[tuple[int, str, int]] = []
             sliced: dict[tuple[int, str, bool], list[tuple[Operator, str, int]]] = {}
             for e in on_chip:
@@ -868,16 +900,6 @@ def composed(
                     )
                     if b.name == e.input
                 ]
-                root_name = made_ref.root
-                if (
-                    set(readers.get(root_name, [])) - set(match)
-                    or root_name in recording.held
-                    or any(
-                        (d.producer, d.output) == (e.producer, e.output)
-                        for d in through_memory
-                    )
-                ) and (match[e.producer], e.output) not in kept:
-                    kept.append((match[e.producer], e.output))
                 # Each as the region builds it, its tunables there.
                 p, c = (
                     recording.steps[match[i]].op._with_tunables(**given[i]).resolved()

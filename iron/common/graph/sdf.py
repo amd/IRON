@@ -45,9 +45,9 @@ from ..design import BuiltArray, OperatorDesign, configuration
 from ..elementwise import Elementwise
 from ..image import compose
 from ..image.compose import Spliced, cascade_cores, splice, spliceable
-from ..image.step import BufferRef, Edge, EdgeKind, HandOff
+from ..image.step import BufferRef, Edge, EdgeKind, HandOff, unread
 from .clock import kernel_cycles
-from .fusion import bypasses, composed, dissolves
+from .fusion import bypasses, composed, dissolves, keeps
 from .record import Recording
 
 
@@ -635,35 +635,20 @@ class Derivation:
         # that step's DMA: it has no actors, and its edge is the neighbour's
         # host stream.
         self.dissolved = dissolves(recording, self.match, region)
-        # A stream out of a Copy the composer builds as no lanes: its reader
+        # An edge out of a Copy the composer builds as no lanes: its reader
         # reads the Copy's source through its walk, the Copy still running
         # where another step or the host reads its output, else dissolved
-        # (``Fusion.bypassed``).
-        readers, _ = recording.users()
+        # (``Fusion.bypassed``), as ``composed`` decides.
         with set_current_device(device):
             self.bypassed = bypasses(recording, self.match, region)
         self.read_through = dict(self.dissolved)
         for e in self.bypassed:
-            step = recording.steps[self.match[e.producer]]
-            (made,) = [
-                ref.root
-                for ref, b in zip(step.refs(), step.op.buffers)
-                if b.name == e.output
-            ]
-            kept = (
-                set(readers.get(made, [])) - set(self.match)
-                or made in recording.held
-                or any(
-                    d.kind is EdgeKind.DDR
-                    and (d.producer, d.output) == (e.producer, e.output)
-                    for d in region.edges
-                )
-            )
-            if not kept and not any(
-                d != e and e.producer in (d.producer, d.consumer) for d in region.edges
-            ):
-                self.dissolved[e] = e.producer
             self.read_through[e] = e.producer
+        on_chip = [
+            e for e in region.edges if not e.across_calls and e.kind is not EdgeKind.DDR
+        ]
+        for e in unread(self.bypassed, on_chip, keeps(recording, self.match, region)):
+            self.dissolved[e] = e.producer
         # Each edge's walk its neighbour's lanes land through, and the per-call
         # value offsetting it.
         self.through: dict[Edge, tuple[TensorAccessPattern, Value | None]] = {}

@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
 
@@ -294,8 +294,8 @@ class Fusion:
     def dissolved(self, ops: Sequence[Operator]) -> dict[Edge, int]:
         """Return each edge whose member at one end passes through, dissolved into the other's DMA, and that member (``dissolved``).
 
-        A ``bypassed`` edge's member dissolves where it has no reader left:
-        on no other edge, its output kept for none.
+        A ``bypassed`` edge's member dissolves where it has no reader left
+        (``unread``).
 
         Args:
             ops: The members' operators, in ``steps``' order.
@@ -303,11 +303,8 @@ class Fusion:
         found = dissolved(
             self.edges, self.workers, dict(zip(self.steps, ops, strict=True))
         )
-        for e in self.bypassed:
-            if (e.producer, e.output) not in self.kept and not any(
-                d != e and e.producer in (d.producer, d.consumer) for d in self.edges
-            ):
-                found[e] = e.producer
+        for e in unread(self.bypassed, self.edges, self.kept):
+            found[e] = e.producer
         return found
 
     def read_through(self, ops: Sequence[Operator]) -> dict[Edge, int]:
@@ -456,6 +453,34 @@ def dissolved(
         if through:
             found[e] = (free or through)[0]
     return found
+
+
+def unread(
+    bypassed: Sequence[Edge],
+    edges: Sequence[Edge],
+    kept: Collection[tuple[int, str]],
+) -> list[Edge]:
+    """Return each of ``bypassed`` whose producer no reader is left: its output ``kept`` for none, and on no other of ``edges`` but those bypassed out of it.
+
+    Each bypassed edge's reader reads the producer's source through its
+    walk (``Fusion.bypassed``), so the producer runs only for a reader that
+    reads what it makes.
+
+    Args:
+        bypassed: The bypassed edges.
+        edges: The on-chip edges, ``bypassed`` among them.
+        kept: Each ``(step, output)`` the host keeps (``Fusion.kept``).
+    """
+    return [
+        e
+        for e in bypassed
+        if (e.producer, e.output) not in kept
+        and all(
+            e.producer not in (d.producer, d.consumer)
+            or (d in bypassed and d.producer == e.producer)
+            for d in edges
+        )
+    ]
 
 
 @dataclass(frozen=True)
