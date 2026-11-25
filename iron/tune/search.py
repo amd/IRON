@@ -92,7 +92,7 @@ class Edit(Protocol):
 
     @property
     def touches(self) -> frozenset[int]:
-        """The steps the edit affects, by index in the recording."""
+        """The steps the edit affects, by index in the recording, or by place in the version its schedule builds for an edit of a built region's edges or plan (``Recording.places``)."""
         ...
 
     @property
@@ -146,8 +146,10 @@ class HoldEdge:
         entry: The entry, as the profile holds it.
         index: The edge, by its index in the entry's root region.
         place: Where its value waits.
-        touches: The steps the region composes, by index in the recording it
-            was found in.
+        touches: The steps the region composes, by place in the version
+            its schedule builds (``Recording.scheduled``,
+            ``Recording.places``): under fission or several calls a command,
+            not the recorded steps' indices.
         refinement: How the edited build relates to the untuned build.
     """
 
@@ -175,8 +177,10 @@ class DepthEdge:
         entry: The entry, as the profile holds it.
         index: The edge, by its index in the entry's root region.
         depth: The objects it holds.
-        touches: The steps the region composes, by index in the recording it
-            was found in.
+        touches: The steps the region composes, by place in the version
+            its schedule builds (``Recording.scheduled``,
+            ``Recording.places``): under fission or several calls a command,
+            not the recorded steps' indices.
         refinement: How the edited build relates to the untuned build.
     """
 
@@ -206,8 +210,10 @@ class DepthInflow:
         entry: The entry, as the profile holds it.
         index: The inflow, by its index in the entry's root region.
         depth: The objects its reader's end holds.
-        touches: The steps the region composes, by index in the recording it
-            was found in.
+        touches: The steps the region composes, by place in the version
+            its schedule builds (``Recording.scheduled``,
+            ``Recording.places``): under fission or several calls a command,
+            not the recorded steps' indices.
         refinement: How the edited build relates to the untuned build.
     """
 
@@ -237,8 +243,10 @@ class PlanRegion:
         entry: The entry, as the profile holds it.
         field: The ``RuntimePlan`` field set.
         value: Its value.
-        touches: The steps the region composes, by index in the recording it
-            was found in.
+        touches: The steps the region composes, by place in the version
+            its schedule builds (``Recording.scheduled``,
+            ``Recording.places``): under fission or several calls a command,
+            not the recorded steps' indices.
         refinement: How the edited build relates to the untuned build.
     """
 
