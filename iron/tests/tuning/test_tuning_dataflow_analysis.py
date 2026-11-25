@@ -12,7 +12,7 @@ from iron.common.declare.profile import Profile
 from iron.common.graph.record import Recording
 from iron.common.graph.sdf import Derivation, analyze
 from iron.common.image.step import EdgeKind, HandOff
-from iron.operators import MHA
+from iron.operators import MHA, RoPE
 from iron.tests.support import sequences, toys_composition, toys_edges
 from iron.tests.support import toys_dataflow as toys
 from iron.tests.support.llama_model import small
@@ -218,6 +218,36 @@ def test_an_output_its_lane_writes_twice_waits_to_be_restaged(device):
     region = Region((member(mha), member(gemv)), (Edge(0, "O", 1, "B"),))
     with pytest.raises(NotImplementedError, match="written twice"):
         Derivation(region, recording, device).analysis()
+
+
+def test_a_query_an_edge_feeds_streams_on_its_own_into_a_split_mha(device):
+    """The small decode's query RoPE into its split MHA's Q: the edge feeds Q on a fifo of its own (``feed_q``).
+
+    Unfed, Q rides each KV lane's first object from the host, which a fed
+    input cannot. The region, through the K RoPE and the two cache writes,
+    sets ``feed_q`` as GEMV's ``feed_b``; every KV lane's core reads Q
+    whole, and the analysis hands the RoPE's lanes to Q's.
+    """
+    if device.resolve().name != "npu2":
+        pytest.skip("the small model's profile splits MHA on npu2 only")
+    model = small()
+    decode, _ = model.shapes()
+    recording = model.record(**decode)
+    at = next(i for i, s in enumerate(recording.steps) if isinstance(s.op, MHA))
+    mha = recording.steps[at].op
+    rope = max(
+        i
+        for i, s in enumerate(recording.steps[:at])
+        if isinstance(s.op, RoPE) and s.op.rows == mha.num_heads
+    )
+    parts = tuple(member(s.op) for s in recording.steps[rope : at + 1])
+    edge = Edge(0, "y", len(parts) - 1, "Q", kind=EdgeKind.STAGED)
+    region = Region(parts, (edge,))
+    assert mha.resolved(device).split and not mha.resolved(device).Q.streamed
+    derivation = Derivation(region, recording, device)
+    assert edge in derivation.analysis().hand_off
+    fed = derivation.ops[-1]
+    assert fed.split and fed.Q.streamed and fed.feed_q
 
 
 def test_a_lane_moves_the_objects_its_transfers_fill_in_turn(device):
