@@ -1120,8 +1120,8 @@ class Operand:
         Raises:
             ValueError: Its lanes do not divide its shape, or a bound is not
                 derived here.
-            DescriptorRefused: A bounded tile, or a lane's round-robin walk,
-                fits no one descriptor.
+            DescriptorRefused: A bounded tile, a lane's round-robin walk, or
+                the dimensions bounding its axis needs, fits no one descriptor.
         """
         name = f"{type(self.op).__name__}.{self.name}"
         described = self.op.lane_transfers(self, dev)
@@ -1163,7 +1163,7 @@ class Operand:
                 f"{tile_rows}-row tiles over {lanes} lanes"
             )
         if axis > 1:
-            raise ValueError(
+            raise DescriptorRefused(
                 f"{self.name} {shape}: bounding axis {axis} needs {axis + 3} "
                 f"descriptor dimensions; a descriptor has four"
             )

@@ -15,6 +15,7 @@ from pathlib import Path
 import aie.utils as aie_utils
 import numpy as np
 import pytest
+from aie.helpers.taplib import TensorAccessPattern
 from aie.iron.device import from_name
 from aie.utils.verify import Tolerance, compare
 from ml_dtypes import bfloat16
@@ -30,6 +31,7 @@ from iron.common.image.packaging import plan
 from iron.common.image.step import Edge, Fusion, FusionKind
 from iron.lm.generation import Sampler
 from iron.lm.tune import calls
+from iron.operators.copy import Copy
 from iron.operators.elementwise_add import ElementwiseAdd
 from iron.operators.elementwise_mul import ElementwiseMul
 from iron.operators.gemv import GEMV
@@ -1297,3 +1299,20 @@ def test_a_group_loaded_as_control_packets_counts_the_overlays_shim_channel(tmp_
     for plain, streamed in (verdicts, built):
         assert plain is not None and "2/2 output channels used" in plain
         assert streamed is not None and "3/2 output channels used" in streamed
+
+
+def test_a_bounded_copy_no_descriptor_takes_is_refused(tmp_path):
+    """A Copy bounded on its first axis, each bounded row 1032 strided rows of 1032, fits no one descriptor: a verdict, not a raise.
+
+    A descriptor dimension other than the bounded one wraps at 1023.
+    """
+    npu2 = from_name("npu2", n_cols=8)
+    with aie_utils.set_current_device(npu2):
+        src = TensorAccessPattern(
+            (2, 1032, 2064), 0, [2, 1032, 1032], [1032 * 2064, 2064, 1]
+        )
+        op = Copy(
+            input_buffer_size=2 * 1032 * 2064, src=src, src_bound=0, num_channels=1
+        ).resolved(npu2)
+        refused = group_fit_verdict([op], fit_cache=tmp_path)
+    assert refused is not None and "does not fit one descriptor per channel" in refused
