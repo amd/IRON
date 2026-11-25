@@ -881,6 +881,8 @@ def pinned(
                 key=lambda c: (-free[c], c),
             )
         else:
+            if length > 1:
+                target = k % len(free)
             candidates = sorted(
                 range(len(free)), key=lambda c: (-free[c], c != k % len(free), c)
             )
@@ -888,6 +890,8 @@ def pinned(
         for c in candidates:
             if free[c] < n or any(read[c][g] == sending for g in groups[root]):
                 continue
+            # A state's lowest column stands for its later ones, which leave a
+            # run's later lanes fewer; a target, tried out of order, for none.
             if c != target:
                 if (free[c], tuple(read[c])) in tried:
                     continue

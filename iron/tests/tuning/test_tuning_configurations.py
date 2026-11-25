@@ -1438,10 +1438,13 @@ def test_kept_lanes_spread_one_to_a_column_and_share_only_where_they_must():
     and the 256s pair on the others. Five 300s leave room for only six
     256s; a memtile sends one configuration as many lanes as it has
     channels; each lane counts at its aligned size; and a search no
-    assignment ends returns at once.
+    assignment ends returns at once. A buffer's two 300 KiB lanes and one
+    of 100 KiB on two columns: the 300s take a column each, though the
+    first's own column is the last.
     """
     npu2 = from_name("npu2", n_cols=8)
     four = from_name("npu2", n_cols=4)
+    two = from_name("npu2", n_cols=2)
     one = from_name("npu2", n_cols=1)
     model = get_target_model(npu2.resolve())
     assert pinned({"A": [32 << 10] * 4}, four) == {"A": (0, 1, 2, 3)}
@@ -1457,6 +1460,8 @@ def test_kept_lanes_spread_one_to_a_column_and_share_only_where_they_must():
     assert max(held.values()) <= model.get_mem_tile_size()
     assert pinned({"A": [1024] * 4, "B": [1024] * 4}, one, [{"A"}, {"B"}])
     assert pinned({"A": [(256 << 10) - 64, (256 << 10) + 64]}, one)
+    _, *wide = pinned({"B": [100 << 10, 300 << 10, 300 << 10]}, two)["B"]
+    assert sorted(wide) == [0, 1]
     tight = {f"b{j}": [(175 + j * 7 % 16) << 10] for j in range(17)}
     # Near full, many lanes of few sizes: a buffer's lanes searched in one
     # order pin at once; past its steps, the search waits.
