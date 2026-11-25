@@ -1672,19 +1672,14 @@ class Staging:
             return self.held_fifos()
         source, sink = self.source, self.sink
         fifos: list[Any] = [None] * sink.lanes
-        for (ins, taken, outs, given), walk, pool in zip(
-            self.groups, self.walks, self.pooled(sink.chosen_depth), strict=True
+        for group, ((ins, taken, outs, given), walk, pool) in enumerate(
+            zip(self.groups, self.walks, self.pooled(sink.chosen_depth), strict=True)
         ):
             ends = [source.reader(k) for k in ins]
             if len(outs) == 1:
                 fifos[outs[0]] = self.joined(ends, taken, pool, sink.obj_type, walk)
                 continue
-            if (
-                walk is None
-                and not self.later
-                and len(ins) == 1
-                and taken[0] == math.prod(source.obj_shape)
-            ):
+            if self.direct(group):
                 end = ends[0]
             else:
                 end = self.joined(ends, taken, pool, None, walk).cons()
@@ -1719,24 +1714,36 @@ class Staging:
         sends, joins or splits in parts first (``parts``). The inner joins
         hold their own least rounds (``least``); the last join, and the
         splits after it, the group's ``pools`` rounds, a round's two at least.
+        A split of a source lane's own objects (``direct``) holds its
+        ``pools`` rounds as they are, the lane's end.
         """
         found = []
-        for pool, (ins, taken, outs, given), walk, bds in zip(
-            pools, self.groups, self.walks, self.round_bds, strict=True
+        for group, (pool, (_, taken, outs, given), walk, bds) in enumerate(
+            zip(pools, self.groups, self.walks, self.round_bds, strict=True)
         ):
+            if self.direct(group):
+                found.append(self._splits(given, pool))
+                continue
             last = max(pool, self.least(sum(taken)))
-            # A split of a source lane's own objects takes no join first.
-            direct = (
-                len(outs) > 1
-                and walk is None
-                and not self.later
-                and len(ins) == 1
-                and taken[0] == self.produce
-            )
-            joins = [] if direct else self._joins(taken, walk, bds, last)
+            joins = self._joins(taken, walk, bds, last)
             splits = self._splits(given, last) if len(outs) > 1 else []
             found.append(joins + splits)
         return found
+
+    def direct(self, group: int) -> bool:
+        """Return whether group ``group`` splits a source lane's own objects, joining none first.
+
+        Its split reads the lane's end on its memtile, as deep as the edge's
+        chosen depth (``Operand.bind``).
+        """
+        ins, taken, outs, _ = self.groups[group]
+        return (
+            len(outs) > 1
+            and self.walks[group] is None
+            and not self.later
+            and len(ins) == 1
+            and taken[0] == self.produce
+        )
 
     def _joins(
         self, slots: list[int], walk: TensorAccessPattern | None, bds: int, rounds: int
@@ -2052,11 +2059,17 @@ class Staging:
         Two where two rounds fit a memtile, else one: a round is a slot of
         whole objects from each lane it joins, so ``depth`` objects a lane
         take as many rounds as hold them, where that is more. ``later``, a
-        call's rounds at least.
+        call's rounds at least. A ``direct`` split's lane end holds
+        ``depth`` as it is.
         """
         produce = math.prod(self.source.obj_shape)
         pools = []
-        for (_, taken, _, _), rounds in zip(self.groups, self.rounds, strict=True):
+        for group, ((_, taken, _, _), rounds) in enumerate(
+            zip(self.groups, self.rounds, strict=True)
+        ):
+            if depth is not None and self.direct(group):
+                pools.append(depth)
+                continue
             pool = self.least(sum(taken))
             if depth is not None:
                 pool = max(pool, *(-(-depth * produce // slot) for slot in taken))
