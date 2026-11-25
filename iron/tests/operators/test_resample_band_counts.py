@@ -82,3 +82,23 @@ def test_a_middle_band_reads_within_2_rows_of_the_least(rows):
     ]
     assert spreads
     assert max(spreads) <= 2
+
+
+@pytest.mark.parametrize("device", ["npu1", "npu2"])
+@pytest.mark.parametrize(
+    "out_rows, out_columns", [(100, 144), (96, 136)], ids=["rows", "columns"]
+)
+def test_a_call_not_whole_patches_raises_on_the_host(
+    out_rows, out_columns, device, request
+):
+    """A call of 37x53 resized to a size not whole 16x16 patches raises before any dispatch, naming the size and the band's 16 rows."""
+    dev = request.getfixturevalue(device)
+    op = Resample(height=37, width=53, out_height=96, out_width=144).resolved(dev)
+    with pytest.raises(ValueError, match=f"resized to {out_rows}x{out_columns}"):
+        op.derived_at(
+            "band_first",
+            rows=37,
+            columns=53,
+            out_rows=out_rows,
+            out_columns=out_columns,
+        )

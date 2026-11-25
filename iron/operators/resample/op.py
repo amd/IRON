@@ -473,7 +473,9 @@ class Resample(Operator):
     each band of 16 rows down them. Patch `(py, px)` is row `py * pad + px`
     of `patches`, `pad` the patch columns padded past the cores with zeros:
     row `pad - 1` is the zero patch padding gathers. The resized sizes are
-    whole patches; a call's sizes that are not write zeros.
+    whole patches: a call's that are not raise on the host before dispatch
+    (`band_rows`), so the kernel's zeros for counts it does not expect are
+    its defence only.
     """
 
     test = Testing(
@@ -618,12 +620,21 @@ class Resample(Operator):
         is clamped only where `S + 0.5 >= 32.5 * s`: never down, and up
         past 13 times only, where `16 * s < 1.25` and every middle band
         reads at most 2 rows. A table no chunk holds (`resize_counts`' first
-        band reads every row) reads 0 a middle band.
+        band reads every row) reads 0 a middle band. In float64, a floor at
+        an exact integer can flip, one row more: within 3, the codes' reach.
 
         Raises:
+            ValueError: The call's resized size is not whole patches: no
+                band of rows or strip of columns is partial.
             RuntimeError: A middle band reads more than 3 rows past the least
                 of them, which the above rules out.
         """
+        if self.out_rows % SIDE or self.out_columns % SIDE:
+            raise ValueError(
+                f"Resample: a call resized to {self.out_rows}x{self.out_columns} "
+                f"is not whole {SIDE}x{SIDE} patches: each band is {SIDE} rows "
+                f"and each strip {SIDE} columns"
+            )
         rows, columns = self.rows, self.columns
         per_row = -(-3 * columns // self.chunk) if columns > 0 else 0
         counts = vision.resize_counts(
