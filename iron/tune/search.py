@@ -2700,9 +2700,10 @@ def fit(
             )
     matched: set[int] = set()
     scheduled: set[int] = set()
-    # Entries the composer builds in some call, and each one's first match
-    # that runs apart: one built in no call is refused.
-    built_in_some: set[int] = set()
+    # Entries the composer builds in some call or may (a call waits on it),
+    # and each one's first match that runs apart: one built in no call is
+    # refused.
+    built_or_waiting: set[int] = set()
     apart_from: list[tuple[str, tuple[int, ...]]] = []
     first_apart: dict[int, tuple[str, tuple[int, ...]]] = {}
     for timed in calls:
@@ -2916,6 +2917,7 @@ def fit(
                 region, found, free, apart = _built_matches(recording, entry, gathered)
             except NotImplementedError as e:
                 matched.add(index)
+                built_or_waiting.add(index)
                 waiting.append(str(e))
                 continue
             except Unschedulable as e:
@@ -2943,7 +2945,7 @@ def fit(
             # One each of whose matches another's region took gives way.
             if not free:
                 continue
-            built_in_some.add(index)
+            built_or_waiting.add(index)
             found = free
             match = found[0]
             inside = set(match)
@@ -3945,7 +3947,7 @@ def fit(
                 if kept
             ]
     for index, (name, steps) in first_apart.items():
-        if index not in built_in_some:
+        if index not in built_or_waiting:
             return Fit(
                 False,
                 "analysis",

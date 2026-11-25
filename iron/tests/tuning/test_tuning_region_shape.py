@@ -1573,6 +1573,45 @@ def test_a_nested_region_matches_whatever_order_its_parts_are_listed_in(device):
     assert pair.occurrences(packed) == ((0, 1),)
 
 
+def test_an_entry_waiting_in_one_call_and_apart_in_another_waits(device):
+    """An accumulator carried into a multiply, waiting in one call and run apart in another: the wait wins.
+
+    Two calls a command of one version, its first match alone scoped, wait;
+    another version's match runs around a Tanh. The entry may yet be built
+    in the first.
+    """
+    size = 64
+    add, mul = (
+        cls(size=size, num_aie_columns=1, tile_size=size)
+        for cls in (ElementwiseAdd, ElementwiseMul)
+    )
+    carried = Recording.of_steps(
+        "carried_into_mul",
+        sequences.steps((add, "acc", "x", "acc"), (mul, "acc", "up", "out")),
+        ["x", "up"],
+        ["out"],
+        feedback=["acc"],
+    )
+    tanh = Tanh(size=size, num_aie_columns=1, tile_size=size)
+    around = Recording.of_steps(
+        "carried_around_a_tanh",
+        sequences.steps(
+            (add, "acc", "x", "acc"), (tanh, "acc", "t"), (mul, "acc", "t", "out")
+        ),
+        ["x"],
+        ["out"],
+        feedback=["acc"],
+    )
+    region = Region(
+        (member(add), member(mul)), (Edge(0, "y", 0, "a"), Edge(0, "y", 1, "a"))
+    )
+    profile = Profile()
+    profile.add_entry(Entry(region, Scope(occurrences=(0,))))
+    profile.add_schedule(Schedule(version=carried.version, calls_per_command=2))
+    with pytest.raises(NotImplementedError, match="some calls of a command only"):
+        fit(profile, [Timed(carried), Timed(around)], device)
+
+
 def _two_windows_of(
     names: list[str], held: list[str], stacked: int = 2 * M * M * 2
 ) -> Recording:
