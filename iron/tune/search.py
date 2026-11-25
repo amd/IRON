@@ -71,7 +71,7 @@ from ..common.graph.record import (
     Recording,
     rows_apart,
 )
-from ..common.graph.sdf import BALANCED_POINTS, Derivation
+from ..common.graph.sdf import BALANCED_POINTS, Derivation, PinnedLane
 from ..common.image.compose import ANNEALED, SEQUENTIAL
 from ..common.image.packaging import SCRATCHPAD_WORDS, attached_part
 from ..common.image.step import Edge, EdgeKind, Fusion, FusionKind, HandOff
@@ -808,6 +808,10 @@ def candidates(
                                         timed.values,
                                     )
                                     shape = pair_of.analysis().hand_off[edge]
+                                except PinnedLane:
+                                    # No fifo carries a lane its build pins
+                                    # to shim channels: host memory does.
+                                    kinds[pair] = EdgeKind.DDR
                                 except NotImplementedError:
                                     kinds[pair] = EdgeKind.STAGED
                                 except ValueError:

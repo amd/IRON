@@ -55,6 +55,10 @@ from .record import Recording
 BALANCED_POINTS = 512
 
 
+class PinnedLane(NotImplementedError):
+    """A lane its build pins to shim channels (a ``DmaEndpoint``) on an edge or inflow kept on chip: no object fifo carries it, which the analysis does not model."""
+
+
 @dataclass(frozen=True)
 class Event:
     """One objectFIFO acquire or release an actor makes, in program order.
@@ -804,7 +808,7 @@ class Derivation:
                 if isinstance(h, DmaEndpoint)
             ]
             if pinned:
-                raise NotImplementedError(
+                raise PinnedLane(
                     f"{pinned[0][0]}.{pinned[0][1]} moves over a {pinned[0][2]} its "
                     f"build places itself, no object fifo; analysing it is not "
                     f"modelled yet"

@@ -34,22 +34,37 @@ from iron.tune.search import AddEntry, HoldEdge, candidates, check, fit
 
 
 @pytest.mark.parametrize(
-    "record,output,input",
+    "record,output,input,kind",
     [
-        pytest.param(embedded, "y", "a", id="embedding_lookup_into_add"),
-        pytest.param(projected, "C", "x", id="projection_into_silu"),
+        pytest.param(embedded, "y", "a", EdgeKind.DDR, id="embedding_lookup_into_add"),
+        pytest.param(projected, "C", "x", EdgeKind.STAGED, id="projection_into_silu"),
     ],
 )
 def test_a_base_operator_and_its_neighbour_are_proposed_as_a_region(
-    record, output, input, device
+    record, output, input, kind, device
 ):
-    """``candidates`` proposes the two steps as one region, the producer's output staged into the neighbour."""
+    """``candidates`` proposes the two steps as one region: the projection's output staged into its activation, the lookup's rows, which its build drains on shim channels it pins, through host memory."""
     recording = record()
-    entry = pair(recording, output, input, EdgeKind.STAGED)
+    entry = pair(recording, output, input, kind)
     assert any(
         isinstance(edit, AddEntry) and edit.entry == entry
         for edit in candidates([Timed(recording)], Profile(), device)
     )
+
+
+def test_an_embedding_lookup_and_its_add_are_proposed_as_a_region_that_fits(device):
+    """From a blank profile, the first region ``candidates`` proposes over the lookup and its add fits: a search reaches it."""
+    recording = embedded()
+    calls = [Timed(recording)]
+    edit = next(
+        edit
+        for edit in candidates(calls, Profile(), device)
+        if isinstance(edit, AddEntry)
+        and isinstance(edit.entry.root, Region)
+        and len(edit.entry.root.steps()) == 2
+    )
+    assert [e.kind for e in edit.entry.root.edges] == [EdgeKind.DDR]
+    assert fit(edit.apply(Profile()), calls, device).ok
 
 
 def test_a_projection_as_wide_as_the_device_leaves_its_activation_no_core(device):
