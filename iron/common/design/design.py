@@ -174,6 +174,8 @@ class BuiltArray:
             pieces, ride packet flows (``Operand.packeted``).
         splices: Output names a composition splices a stage into, where
             their build joins their cores' fifos (``Operand.splices``).
+        restaged_by: Output name -> the input whose restage held in L1
+            reads its cores' fifos instead of a stage (``Operand.restaged_by``).
         joined_drains: Output name -> the lanes each host lane joins in a
             memtile (``Operand.drain_join``).
         delivers: Output name -> the object type its first on-chip reader
@@ -201,6 +203,7 @@ class BuiltArray:
         depths: Mapping[str, int] | None = None,
         packeted: Collection[str] = (),
         splices: Collection[str] = (),
+        restaged_by: Mapping[str, Operand] | None = None,
         joined_drains: Mapping[str, int] | None = None,
         delivers: Mapping[str, Any] | None = None,
     ):
@@ -244,6 +247,8 @@ class BuiltArray:
             built.chosen_depth = (depths or {}).get(mine.name)
             built.packeted = mine.name in packeted
             built.splices = mine.name in splices
+            built.restaged_by = (restaged_by or {}).get(mine.name)
+            built.as_host = mine
             mine.drain_join = built.drain_join = (joined_drains or {}).get(mine.name, 1)
             mine.delivers = built.delivers = (delivers or {}).get(mine.name)
         self.built = view.build()

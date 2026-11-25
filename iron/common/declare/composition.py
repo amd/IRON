@@ -18,7 +18,7 @@ never tiles or channels.
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Any, Literal
@@ -237,6 +237,18 @@ class Region:
             for flag, streams in streamed_flags(steps[consumer].cls).values():
                 tunables[consumer].setdefault(flag, streams)
         return tuple(tunables)
+
+    def cores(self, alone: Sequence[int]) -> int:
+        """Return the cores its steps take, steps sharing a worker counted once, at the most any of them takes.
+
+        Args:
+            alone: The cores each of its steps takes built alone, depth-first.
+        """
+        workers = self.flattened().workers
+        shared = {s for worker in workers for s in worker}
+        return sum(k for s, k in enumerate(alone) if s not in shared) + sum(
+            max(alone[s] for s in worker) for worker in workers
+        )
 
     def shared_reads(
         self, waits: Iterable[tuple[int, int]] = ()

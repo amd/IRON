@@ -45,9 +45,29 @@ def test_a_watchdog_is_read_in_seconds_from_either_parameter(tmp_path):
     (tmp_path / "new" / "tdr_timeout_ms").write_text("20000\n")
     (tmp_path / "old").mkdir()
     (tmp_path / "old" / "timeout_in_sec").write_text("10\n")
-    assert watchdog_s(tmp_path / "new") == 20.0
-    assert watchdog_s(tmp_path / "old") == 10.0
-    assert watchdog_s(tmp_path) is None
+    (tmp_path / "off").mkdir()
+    (tmp_path / "off" / "tdr_timeout_ms").write_text("0\n")
+    assert watchdog_s(tmp_path / "new", ()) == 20.0
+    assert watchdog_s(tmp_path / "old", ()) == 10.0
+    assert watchdog_s(tmp_path / "off", ()) is None
+    assert watchdog_s(tmp_path, ()) is None
+
+
+def test_a_watchdog_root_alone_reads_is_read_from_the_options_modprobe_loads(
+    tmp_path,
+):
+    """Where the module's parameter is root's alone, the ``options amdxdna`` line modprobe loads it with, the first directory's that sets it."""
+    first, second = tmp_path / "etc", tmp_path / "lib"
+    first.mkdir()
+    second.mkdir()
+    (first / "amdxdna-tdr.conf").write_text(
+        "# the NPU's command timeout\noptions amdxdna tdr_timeout_ms=150000\n"
+    )
+    (second / "amdxdna.conf").write_text("options amdxdna tdr_timeout_ms=2000\n")
+    (first / "other.conf").write_text("options amdgpu tdr_timeout_ms=1\n")
+    assert watchdog_s(tmp_path / "unreadable", (first, second)) == 150.0
+    assert watchdog_s(tmp_path / "unreadable", (second, first)) == 2.0
+    assert watchdog_s(tmp_path / "unreadable", (tmp_path / "none",)) is None
 
 
 def test_calls_that_do_not_record_stop_the_tune_before_any_search(npu2, tmp_path):

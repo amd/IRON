@@ -6,6 +6,7 @@
 No toolchain and no NPU above the "On the device" line.
 """
 
+import dataclasses
 import re
 import statistics
 from pathlib import Path
@@ -14,13 +15,14 @@ import aie.utils as aie_utils
 import numpy as np
 import pytest
 from aie import ir
+from aie.helpers.taplib import TensorAccessPattern
 from aie.passmanager import PassManager
 from aie.utils.verify import Tolerance, compare
 from ml_dtypes import bfloat16
 
 import iron
 from iron import Profile, Scratchpad
-from iron.common.declare.operand import Staging
+from iron.common.declare.operand import Join, Staging
 from iron.common.design import BuiltArray, OperatorDesign, configuration
 from iron.common.graph.fusion import candidates
 from iron.common.graph.fusion import fusions as graph_fusions
@@ -356,6 +358,93 @@ def test_gemm_tiles_are_read_off_the_memtile_in_row_order():
     assert (walk.sizes, walk.strides) == ((64, 4, 32), (32, 2048, 1))
 
 
+def test_a_round_read_by_a_walk_past_a_memtile_descriptor_moves_as_a_chain():
+    """GEMM's two column lanes into RMSNorm's 128 rows: the memtile reads each round as a chain of two descriptors, which its pool's descriptors count.
+
+    The round's walk, its 128 rows past a memtile descriptor's outermost
+    field, is split into two runs of 64 for the chain to peel.
+    """
+    recording, _ = toys_edges.layout_transpose(rows=128, columns=2)
+    gemm, norm = (s.op.resolved() for s in recording.steps)
+    plan = Staging(gemm.C, norm.x)
+    (walk,) = plan.walks
+    assert (walk.sizes, walk.strides) == ((2, 64, 2, 2, 32), (2048, 32, 4096, 8192, 1))
+    assert plan.round_bds == [2]
+    # Two rounds deep: the join's memtile takes two lanes in and two slots
+    # out a round, 8; the walk's, one in and the chain of two out, 6.
+    assert plan.descriptors([2]) == 2 * (2 + 2)
+
+
+def test_a_round_held_in_l1_is_not_held_to_a_memtile_walk():
+    """GEMM's eight cores into RMSNorm's rows held in L1: no memtile walks the round, so a walk no memtile descriptor reads at once refuses nothing.
+
+    The round, in five dimensions, lands piece by piece, waiting only on
+    draining in pieces.
+    """
+    recording, _ = toys_edges.layout_transpose(rows=128, columns=2)
+    gemm, norm = (s.op.resolved() for s in recording.steps)
+    joined = BuiltArray(OperatorDesign(gemm), splices=["C"]).op.C
+    plan = Staging(joined, norm.x, held=True, cores=joined.join)
+    ((ins, *_),) = plan.groups
+    assert sorted(ins) == list(range(8))
+    (walk,) = plan.walks
+    assert len(walk.sizes) == 5
+    assert "draining it in pieces" in plan.held_gap()
+
+
+def test_gemm_cores_held_on_a_norm_core_land_each_core_s_tiles_in_its_rows():
+    """GEMM's two cores' 32x32 tiles held in L1 as RMSNorm's rows: each core's four tiles a slot of one round, landing in its band of rows by a walk of its own.
+
+    Each core de-blocks its tiles as their join would, in four dimensions,
+    which a core tile's descriptors walk as a chain of four; RMSNorm reads
+    its rows off the round's pool, which waits on draining it in pieces.
+    """
+    recording, _ = toys_edges.layout_transpose()
+    gemm, norm = (s.op.resolved() for s in recording.steps)
+    joined = BuiltArray(OperatorDesign(gemm), splices=["C"]).op.C
+    plan = Staging(joined, norm.x, held=True, cores=joined.join)
+    assert plan.groups == [([0, 1], [4096, 4096], [0], [8192])]
+    assert plan.pieces == [(0, 0, 0, 0, 4096), (1, 0, 0, 4096, 4096)]
+    assert plan.pairs == [(0, 0)]
+    assert {
+        piece: (walk.sizes, walk.strides) for piece, walk in plan.placed.items()
+    } == {(0, 0): ((4, 32, 32), (32, 128, 1)), (1, 0): ((4, 32, 32), (32, 128, 1))}
+    assert plan.walk_bds == {None: 4, (0, 0): 1, (1, 0): 1}
+    assert "draining it in pieces" in plan.held_gap()
+
+
+def test_cores_joined_side_by_side_move_their_columns_whichever_way_the_lane_walks():
+    """Two cores' 32x16 column halves joined side by side into a 32x32 lane object: each core moves its own columns, as the lane's walk places them.
+
+    Walked across the object a row at a time, a core's elements are spread
+    over the lane's stream, not a run of it; walked a slot at a time, each
+    core's run, in the walk's order.
+    """
+    half = np.ndarray[(512,), np.dtype[bfloat16]]
+    rows, cols = np.divmod(np.arange(512), 16)
+    columns = [rows * 32 + core * 16 + cols for core in (0, 1)]
+    across = Join(
+        [0, 512],
+        [half, half],
+        [2, 2],
+        [None],
+        TensorAccessPattern((1024,), 0, [32, 2, 16], [16, 512, 1]),
+    )
+    # The lane's stream is the 32x32 rows in order.
+    for got, want in zip(across.core_streams([np.arange(1024)], 1024), columns):
+        assert np.array_equal(got, want)
+    assert across.core_walk is None
+    # Walked a slot at a time, column by column, the lane's stream is each
+    # core's columns in turn, and so is the core's own walk.
+    by_slot = dataclasses.replace(
+        across, walk=TensorAccessPattern((512,), 0, [16, 32], [1, 16])
+    )
+    stream = np.concatenate([c.reshape(32, 16).T.reshape(-1) for c in columns])
+    for got, want in zip(by_slot.core_streams([stream], 1024), columns):
+        assert np.array_equal(got, want.reshape(32, 16).T.reshape(-1))
+    assert by_slot.core_walk is by_slot.walk
+
+
 def test_column_halves_join_and_are_read_off_the_memtile_in_rows():
     """Prefill's QK^T float32 scores, a column half a lane, into the mask add's lanes of whole rows.
 
@@ -519,11 +608,11 @@ def test_a_later_reader_holds_its_lanes_whole_call():
     with ir.Context(), ir.Location.unknown():
         diagnostic = places(ir.Module.parse(text))
     assert diagnostic is None, diagnostic
-    # The producer's own end may spell its depth 0, spread by its core's
-    # acquires as one depth is; the readers' ends are what hold the lane.
+    # The producer's end left to the fifo's own depth: 2, or 0 where the
+    # dialect spreads it as one depth.
     later = re.findall(
         r"aie\.objectfifo @\S+\(%\w+, \{%\w+, %\w+\}, "
-        r"\[\d+ : i32, 2 : i32, 4 : i32\]\)",
+        r"\[[02] : i32, 2 : i32, 4 : i32\]\)",
         text,
     )
     assert len(later) == 2, text

@@ -31,13 +31,13 @@ import numpy as np
 from aie import ir
 from aie.dialects.aie import WireBundle, get_target_model
 from aie.helpers.taplib import Affine
-from aie.iron import Worker
+from aie.iron import Buffer, Worker
 from aie.iron.dataflow.objectfifo import ObjectFifo, ObjectFifoHandle
 from aie.iron.device import Device
 from aie.utils import bfp, set_current_device
 from aie.utils.compile.jit.params import OperatorParam
 
-from ..common.declare import Profile
+from ..common.declare import Profile, Rtp
 from ..common.declare.composition import (
     Binding,
     Configuration,
@@ -57,7 +57,7 @@ from ..common.declare.composition import (
     streamed_flags,
 )
 from ..common.declare.operand import PastMemtile, Staging, axis_of
-from ..common.design import OperatorDesign
+from ..common.design import BuiltArray, OperatorDesign
 from ..common.graph.carried import CarriedLoop
 from ..common.graph.coded import CodedWeight, encode_all
 from ..common.graph.compiled import CompiledGraph, _words
@@ -493,9 +493,10 @@ def candidates(
     builds it is ``fit``'s to say, not this. Each member names its step's shape
     and nothing else (``Profile.dims`` of it, tunables None), so a region
     edit composes with an edit of the same steps' tunables. Each region
-    follows at every other column count its members' domains share, every
-    member at it, whatever its call gave (a region's widths override those, as a
-    fusion's tunables do). Then each buffer's readers, as many as the array
+    follows at every other column count its members' domains share and each
+    member's operator resolves at (as ``fit``'s counts hold it), every member at
+    it, whatever its call gave (a region's widths override those, as a fusion's
+    tunables do). Then each buffer's readers, as many as the array
     has cores and independent of one another, as a region run at once where
     a legal order gathers them and they are not consecutive already. Then
     each fold IRON admits (``fold_candidates``),
@@ -689,7 +690,17 @@ def candidates(
                 unpinned = step.op.replace(pinned=frozenset()).resolved(device)
                 domains = unpinned._domains(device)
                 recorded.append(vars(step.op.resolved(device)).get("num_aie_columns"))
-            columns.append(set(domains.get("num_aie_columns", ())))
+            # A width its operator refuses at this shape (its lines do not
+            # divide), as ``fit``'s counts do, is no region's.
+            widths = set()
+            for width in domains.get("num_aie_columns", ()):
+                try:
+                    with set_current_device(device):
+                        step.op._with_tunables(num_aie_columns=width).resolved(device)
+                except ValueError:  # unresolvable or incompatible here
+                    continue
+                widths.add(width)
+            columns.append(widths)
         for lo in range(len(steps)):
             for hi in range(lo + 1, min(lo + cores, len(steps))):
                 if recording.crosses_host(lo, hi):
@@ -1551,16 +1562,12 @@ def _chosen(calls: Sequence[Timed], profile: Profile, device: Device) -> Iterato
         recording = timed.recording
         steps = recording.steps
         readers, writers = recording.users()
-        after = [
-            {
-                r
-                for root, ws in writers.items()
-                if s in ws
-                for r in readers.get(root, [])
-                if r > s
-            }
-            for s in range(len(steps))
-        ]
+        # Each step's later readers of what it writes, root by root.
+        after: list[set[int]] = [set() for _ in steps]
+        for root, ws in writers.items():
+            for s in set(ws):
+                if 0 <= s < len(after):
+                    after[s].update(r for r in readers.get(root, []) if r > s)
         found_at = {k: recording.occurrences(entry) for k, entry in enumerate(entries)}
         for k, entry in enumerate(entries):
             found = found_at[k]
@@ -2320,6 +2327,46 @@ def fit(
                     f"coding the weight step {i} reads but not step {plain[0]}'s "
                     f"splits it",
                 )
+        # A command outlasting the driver's watchdog is refused before its
+        # schedule builds it, a recording as long as its calls.
+        for schedule in profile.schedules():
+            if schedule.version != recording.version or schedule.calls_per_command <= 1:
+                continue
+            limit = watchdog_s()
+            unknown = "the driver's watchdog is not readable" if limit is None else None
+            total_us = 0.0
+            if unknown is None:
+                try:
+                    cache = Cache.here()
+                except (OSError, subprocess.CalledProcessError, RuntimeError):
+                    unknown = "xrt-smi reports no platform to key cached times"
+            for i, step in enumerate(recording.steps if unknown is None else ()):
+                with set_current_device(device):
+                    measured = cache.get(cache.key(step.op, dict(timed.values)))
+                if measured is None:
+                    unknown = f"step {i} has no cached standalone time"
+                    break
+                total_us += measured.t_step_us
+            if unknown is not None:
+                logger.info(
+                    "fit: %s's %d calls a command are not held to the watchdog: %s",
+                    recording.name,
+                    schedule.calls_per_command,
+                    unknown,
+                )
+            elif (
+                limit is not None
+                and limit
+                < WATCHDOG_HEADROOM * schedule.calls_per_command * total_us / 1e6
+            ):
+                return Fit(
+                    False,
+                    "counts",
+                    f"its {schedule.calls_per_command} calls a command take "
+                    f"about {schedule.calls_per_command * total_us / 1e6:.2f} "
+                    f"s; the driver's watchdog ({limit:g} s) allows "
+                    f"1/{WATCHDOG_HEADROOM:g} of it",
+                )
         # The rest is fitted as built: its version as its schedule runs it,
         # its regions' steps gathered (``Recording.ordered``).
         single = recording
@@ -2337,16 +2384,12 @@ def fit(
         readers, writers = recording.users()
         applied: list[Configuration | Region | Member] = []
         together: dict[int, list[tuple[tuple[tuple[int, ...], ...], Entry]]] = {}
-        after = [
-            {
-                r
-                for root, ws in writers.items()
-                if s in ws
-                for r in readers.get(root, [])
-                if r > s
-            }
-            for s in range(len(recording.steps))
-        ]
+        # Each step's later readers of what it writes, root by root.
+        after: list[set[int]] = [set() for _ in recording.steps]
+        for root, ws in writers.items():
+            for s in set(ws):
+                if 0 <= s < len(after):
+                    after[s].update(r for r in readers.get(root, []) if r > s)
         # The steps the composer builds regions over, entry by entry.
         gathered: set[int] = set()
         for index, entry in enumerate(profile.entries()):
@@ -2547,12 +2590,16 @@ def fit(
                     elif refused is not None:
                         return Fit(False, "placer", refused)
                     continue
+            ops = []
             for s, m, given in zip(found[0], region.steps(), region.step_tunables()):
-                if not given:
-                    continue
+                op = recording.steps[s].op
                 try:
                     with set_current_device(device):
-                        recording.steps[s].op._with_tunables(**given).resolved(device)
+                        ops.append(
+                            (op._with_tunables(**given) if given else op).resolved(
+                                device
+                            )
+                        )
                 except ValueError as e:  # unresolvable or incompatible here
                     return Fit(False, "counts", f"{m.cls.__name__} at {given}: {e}")
             core = {s: min(worker) for worker in region.workers for s in worker}
@@ -2595,24 +2642,28 @@ def fit(
                         f"cores of {device.resolve()}'s {cascade_cols} columns and "
                         f"{cascade_rows} rows",
                     )
-            if not looked:
-                ceiling, looked = Ceiling.stored(device.name), True
-            try:
-                derivation = Derivation(
-                    region,
-                    recording,
-                    device,
-                    timed.values,
-                    None if ceiling is None else ceiling.mixed,
-                )
-            except NotImplementedError as e:
-                waiting.append(str(e))
-                continue
-            cores = [len(recorded.cores) for _, recorded in derivation.recorded]
-            shared = {s for worker in region.workers for s in worker}
-            needed = sum(k for s, k in enumerate(cores) if s not in shared) + sum(
-                max(cores[s] for s in worker) for worker in region.workers
-            )
+            # A step no other is spliced or cascaded into builds as it does
+            # alone (``Derivation``), so its cores count before the analysis.
+            alone = None
+            if not region.workers and not links:
+                with set_current_device(device):
+                    alone = [len(BuiltArray(OperatorDesign(op)).workers) for op in ops]
+            if alone is None or region.cores(alone) <= cores_on_array:
+                if not looked:
+                    ceiling, looked = Ceiling.stored(device.name), True
+                try:
+                    derivation = Derivation(
+                        region,
+                        recording,
+                        device,
+                        timed.values,
+                        None if ceiling is None else ceiling.mixed,
+                    )
+                except NotImplementedError as e:
+                    waiting.append(str(e))
+                    continue
+                alone = [len(recorded.cores) for _, recorded in derivation.recorded]
+            needed = region.cores(alone)
             if needed > cores_on_array:
                 return Fit(
                     False,
@@ -2748,11 +2799,37 @@ def fit(
                     # A broadcast's lanes meet as they are, each read by
                     # several: a cascade's relay is one of them.
                     shape = analysis.hand_off[edge]
-                    if shape in (HandOff.EQUAL, HandOff.BROADCAST):
-                        continue
-                    if edge.kind is EdgeKind.STREAM and any(
+                    held = edge.kind is EdgeKind.STREAM and any(
                         {p, c} <= set(group) for group in region.workers
+                    )
+                    # Held on one worker, a joined output's cores a reader is
+                    # not spliced into, and lanes meeting in order, object for
+                    # object, but in objects of another shape, are restaged
+                    # all the same (compose.fused_configuration).
+                    if shape in (HandOff.EQUAL, HandOff.BROADCAST):
+                        if not held or edge in derivation.spliced:
+                            continue
+                    if (
+                        shape in (HandOff.EQUAL, HandOff.BROADCAST)
+                        and (p, edge.output) not in derivation.per_core
                     ):
+                        (made,) = [
+                            b
+                            for b in derivation.recorded[p][0].op.buffers
+                            if b.name == edge.output
+                        ]
+                        (read,) = [
+                            b
+                            for b in derivation.recorded[c][0].op.buffers
+                            if b.name == edge.input
+                        ]
+                        if (
+                            made.lanes != read.lanes
+                            or math.prod(made.obj_shape) != math.prod(read.obj_shape)
+                            or read.mismatch(made) is None
+                        ):
+                            continue
+                    if held:
                         on_cores.append((edge, p, c))
                         continue
                     return Fit(
@@ -2926,19 +3003,7 @@ def fit(
                         ),
                         (
                             "buffer descriptors",
-                            max(
-                                pool
-                                * (
-                                    1
-                                    + max(
-                                        min(len(ins), staging.fan_in),
-                                        min(len(outs), staging.fan_out),
-                                    )
-                                )
-                                for pool, (ins, _, outs, _) in zip(
-                                    pools, staging.groups, strict=True
-                                )
-                            ),
+                            staging.descriptors(pools),
                             held_in[EdgeKind.STAGED][2],
                         ),
                         ("rounds", max(pools), locks),
@@ -3164,12 +3229,13 @@ def fit(
                     return Fit(False, "placer", refused)
         # A returned output each step reads only where this call already wrote
         # it is the host's after each call, though pinned as written in parts.
-        handed = {
-            root
-            for root in {h.ref().root for h in recording.returned}
-            if -1 not in writers.get(root, [-1]) + readers.get(root, [])
-            and recording.reads_only_written(root)
-        }
+        handed = recording.reads_only_written(
+            {
+                root
+                for root in {h.ref().root for h in recording.returned}
+                if -1 not in writers.get(root, [-1]) + readers.get(root, [])
+            }
+        )
         persist = (
             set(recording.feedback)
             | {h.ref().root for _, h in recording.states.values()}
@@ -3212,44 +3278,6 @@ def fit(
                             f"write {len(words)} scratchpad words; a command's "
                             f"scratchpad holds {SCRATCHPAD_WORDS}",
                         )
-                limit = watchdog_s()
-                unknown = (
-                    "the driver's watchdog is not readable" if limit is None else None
-                )
-                total_us = 0.0
-                if unknown is None:
-                    try:
-                        cache = Cache.here()
-                    except (OSError, subprocess.CalledProcessError, RuntimeError):
-                        unknown = "xrt-smi reports no platform to key cached times"
-                for i, step in enumerate(single.steps if unknown is None else ()):
-                    with set_current_device(device):
-                        measured = cache.get(cache.key(step.op, dict(timed.values)))
-                    if measured is None:
-                        unknown = f"step {i} has no cached standalone time"
-                        break
-                    total_us += measured.t_step_us
-                if unknown is not None:
-                    logger.info(
-                        "fit: %s's %d calls a command are not held to the "
-                        "watchdog: %s",
-                        recording.name,
-                        schedule.calls_per_command,
-                        unknown,
-                    )
-                elif (
-                    limit is not None
-                    and limit
-                    < WATCHDOG_HEADROOM * schedule.calls_per_command * total_us / 1e6
-                ):
-                    return Fit(
-                        False,
-                        "counts",
-                        f"its {schedule.calls_per_command} calls a command take "
-                        f"about {schedule.calls_per_command * total_us / 1e6:.2f} "
-                        f"s; the driver's watchdog ({limit:g} s) allows "
-                        f"1/{WATCHDOG_HEADROOM:g} of it",
-                    )
             waiting += [
                 f"building a schedule's {what} is not built yet"
                 for what, kept in (
@@ -3547,12 +3575,13 @@ def _restaged_on_cores(
 
     Raises:
         NotImplementedError: What ``Staging.held_fifos`` or the composer
-            does not build: a slice, a restage ``Staging`` does not plan, a round
-            read in another order than it is joined, a slot of several
-            objects, an output also read elsewhere, or pieces past a core's
-            channels on circuits that share one only where packets are not
-            built yet (out of one core, or into a join of whole source lanes
-            or of a pool read through a DMA).
+            does not build: a slice, a restage ``Staging`` does not plan or
+            does not hold in L1 (``Staging.held_gap``), an output also read
+            elsewhere, pieces past a core's channels on circuits that share
+            one only where packets are not built yet (out of one core, or
+            into a join of whole source lanes or of a pool read through a
+            DMA), or the restage's flows past a core's channels that its
+            steps' own fifos leave room for, sharing one of theirs.
     """
     p, c = ends
     region = derivation.region
@@ -3590,28 +3619,36 @@ def _restaged_on_cores(
             )
         pairs, rounds, pieces, planned = [(0, 0)], [1], [], True
         item = bfp.itemsize(sink.dtype)
+        joined, taken_of, given_of, staging = False, {0: produce}, {0: consume}, None
     else:
+        # A joined output's cores are its lanes (Staging's cores).
+        joined = (p, edge.output) in derivation.per_core
         try:
             with set_current_device(derivation.device):
-                staging = Staging(source, sink, held=True)
+                staging = Staging(
+                    source, sink, held=True, cores=source.join if joined else None
+                )
         except ValueError as e:
             raise NotImplementedError(
                 f"{edge}: a restage held in L1 that Staging does not plan is not "
                 f"built yet: {e}"
             ) from e
-        planned = not (
-            any(walk is not None for walk in staging.walks)
-            or any(t != produce for _, taken, _, _ in staging.groups for t in taken)
-            or any(g != consume for _, _, _, given in staging.groups for g in given)
-        )
+        planned = staging.held_gap() is None
         pairs, rounds, item = staging.pairs, staging.rounds, staging.item
         # Unplanned, the steps' own fifos alone are counted.
         pieces = staging.pieces if planned else []
+        produce = staging.produce
+        taken_of = {k: t for ins, ts, _, _ in staging.groups for k, t in zip(ins, ts)}
+        given_of = {j: g for _, _, outs, gs in staging.groups for j, g in zip(outs, gs)}
     chosen = edge.depth
     if chosen is None:
-        chosen = max(-(-n // produce) for n in source.moved_per_lane().values())
+        whole = math.prod(source.obj_shape)
+        chosen = max(-(-n // whole) for n in source.moved_per_lane().values())
     deep = max([chosen, *rounds])
-    lanes = (derivation.lanes[p][edge.output], derivation.lanes[c][edge.input])
+    lanes = (
+        derivation.per_core.get((p, edge.output), derivation.lanes[p][edge.output]),
+        derivation.lanes[c][edge.input],
+    )
     # Source lane k on core k; a sink lane on its pair's core, else its own.
     paired = {j: k for k, j in pairs}
     core = [paired.get(j, len(lanes[0]) + j) for j in range(len(lanes[1]))]
@@ -3640,6 +3677,8 @@ def _restaged_on_cores(
         )
     }
     on_core: list[list] = [[] for _ in range(cores)]
+    # The workers each core runs, one body each.
+    run_on: list[dict[int, Worker]] = [{} for _ in range(cores)]
     for step, fifos, at in ((p, lanes[0], range(len(lanes[0]))), (c, lanes[1], core)):
         for k, fifo in zip(at, fifos):
             # A lane several cores read: the first on core k, the rest apart.
@@ -3650,13 +3689,29 @@ def _restaged_on_cores(
             ):
                 if n:
                     on_core.append([])
-                on_core[len(on_core) - 1 if n else k] += [
+                    run_on.append({})
+                at_core = len(on_core) - 1 if n else k
+                run_on[at_core][id(worker)] = worker
+                on_core[at_core] += [
                     h
                     for h in worker.fifos
                     if h.object_fifo not in on_chip
                     and h.object_fifo not in (*lanes[0], *lanes[1])
                 ]
     inputs, outputs, held, bds, locks = ([0] * len(on_core) for _ in range(5))
+    # A core's stack, its bodies' largest or the target's default, and each
+    # body's words and buffers (an Rtp's among them), as the build lays them:
+    # a buffer several cores take is placed once, on the first.
+    placed: set[int] = set()
+    for k, workers in enumerate(run_on):
+        stacks = [w.stack_size for w in workers.values() if w.stack_size is not None]
+        held[k] += max(stacks) if stacks else model.get_default_core_stack_size()
+        for w in workers.values():
+            for arg in w.fn_args:
+                kept = arg.buffer if isinstance(arg, Rtp) else arg
+                if isinstance(kept, Buffer) and id(kept) not in placed:
+                    placed.add(id(kept))
+                    held[k] += math.prod(kept.shape) * bfp.itemsize(kept.dtype)
     for k, handles in enumerate(on_core):
         here = Counter(h.object_fifo for h in handles)
         for h in handles:
@@ -3673,13 +3728,13 @@ def _restaged_on_cores(
     taking = Counter(j for _, j, *_ in pieces)
     for k in cut:
         if cut[k] > 1:
-            held[k] += deep * produce * item
+            held[k] += deep * taken_of[k] * item
             locks[k] += 2 * cut[k]
     # A sink lane joins its pieces, or forwards a whole source lane, into a
     # pool on its core; one distributed piece alone is the sink's fifo.
     joins = {j for k, j, *_ in pieces if taking[j] > 1 or cut[k] == 1}
     for j in joins:
-        held[core[j]] += deep * consume * item
+        held[core[j]] += deep * given_of[j] * item
         locks[core[j]] += 2 * taking[j]
     # Pieces moved by DMA take a channel each on circuits. Out of order over
     # packets, those into one core share one channel (and those out of one
@@ -3689,37 +3744,90 @@ def _restaged_on_cores(
     # A join shares its channel only into a pool its core reads in place, of
     # pieces a distribute sends: a whole source lane's fifo is its producer's.
     shares = [True] * len(on_core)
+    # A joined output's core walking its objects as its lane does (a chain
+    # of descriptors an object where deeper than one), or delivering several
+    # a round, moves by DMA, as does a piece landing by a walk.
+    walked = (
+        {
+            k
+            for k in range(len(lanes[0]))
+            if source.join.core_walk is not None or taken_of[k] != produce
+        }
+        if joined
+        else set()
+    )
+    # A joined output's core's own fifo is as deep as its join keeps it, the
+    # chosen depth at least (Operand.fifos): moved by DMA, its pool and its
+    # walk's descriptors are its own, once however many pieces it sends.
+    own = (
+        [
+            max(source.join.depths[k % len(source.join.depths)], deep)
+            for k in range(len(lanes[0]))
+        ]
+        if joined
+        else [deep] * len(lanes[0])
+    )
+    sends: set[int] = set()
     for k, j, at, to, size in pieces:
         # In place at best: the leading piece of a distribute a sink lane
         # reads whole, or a whole source lane leading a join.
         whole = cut[k] == 1
-        if (not whole and at == 0 and taking[j] == 1) or (whole and to == 0):
+        moved = k in walked or (k, j) in staging.placed
+        if not moved and (
+            (not whole and at == 0 and taking[j] == 1) or (whole and to == 0)
+        ):
             continue
         sent[k] += 1
         taken[core[j]] += 1
         if taking[j] > 1 and (whole or len(sink.obj_shape) != 1):
             shares[core[j]] = False
-        bds[k] += deep
-        bds[core[j]] += deep
-        if whole:
-            held[k] += deep * produce * item
-            locks[k] += 2
-        elif taking[j] == 1:
+        bds[core[j]] += deep * staging.walk_bds.get((k, j), 1)
+        if k in walked:
+            if k not in sends:
+                sends.add(k)
+                bds[k] += own[k] * staging.walk_bds.get(None, 1)
+                held[k] += own[k] * produce * item
+                locks[k] += 2
+            if not whole:
+                bds[k] += deep
+        else:
+            bds[k] += deep
+            if whole:
+                held[k] += deep * produce * item
+                locks[k] += 2
+        if not whole and taking[j] == 1:
             held[core[j]] += deep * size * item
+            locks[core[j]] += 2
+    # A sink lane whose objects are not of rank 1 reads its pool as its own
+    # type, by DMA on its core: a channel each way, the pool's descriptors
+    # out, and its own end in, as deep as its build reads it.
+    if len(sink.obj_shape) != 1:
+        for j in joins:
+            # The deepest of its consumer ends on the core, as built.
+            end = max(
+                h.depth
+                for w in derivation.recorded[c][1].cores
+                for h in w.owner.fifos
+                if h.object_fifo is lanes[1][j] and h.handle_type == "cons"
+            )
+            taken[core[j]] += 1
+            sent[core[j]] += 1
+            bds[core[j]] += deep + end
+            held[core[j]] += end * consume * item
             locks[core[j]] += 2
     col, row = 0, next(r for r in range(model.rows()) if model.is_core_tile(0, r))
     most_in = model.get_num_dest_switchbox_connections(col, row, WireBundle.DMA)
     most_out = model.get_num_source_switchbox_connections(col, row, WireBundle.DMA)
     waits = []
     for k in range(len(on_core)):
-        for what, n, most in (
-            ("input channels", inputs[k] + min(taken[k], 1), most_in),
-            ("output channels", outputs[k] + min(sent[k], 1), most_out),
-            ("bytes", held[k], model.get_local_memory_size()),
-            ("buffer descriptors", bds[k], model.get_num_bds(col, row)),
-            ("locks", locks[k], model.get_num_locks(col, row)),
+        for what, n, own, most in (
+            ("input channels", inputs[k] + min(taken[k], 1), inputs[k], most_in),
+            ("output channels", outputs[k] + min(sent[k], 1), outputs[k], most_out),
+            ("bytes", held[k], held[k], model.get_local_memory_size()),
+            ("buffer descriptors", bds[k], bds[k], model.get_num_bds(col, row)),
+            ("locks", locks[k], locks[k], model.get_num_locks(col, row)),
         ):
-            if n > most:
+            if own > most:
                 shared = " even with its pieces sharing one by packets" * (
                     what.endswith("channels")
                 )
@@ -3727,6 +3835,13 @@ def _restaged_on_cores(
                     f"{edge}, restaged in L1, takes {n} {what}{shared} on core {k} "
                     f"of its steps' worker, however it is placed; a core tile has "
                     f"{most}"
+                )
+            # The steps' own fifos fit: the restage's flows share one of
+            # theirs, over packets or by turns, which is not counted yet.
+            if n > most:
+                waits.append(
+                    f"its flows on core {k} sharing one of the {own} {what} its "
+                    f"steps' own fifos take, of {most}, over packets or by turns"
                 )
         if inputs[k] + taken[k] > most_in and not shares[k]:
             waits.append(f"{taken[k]} pieces joined on core {k} into one input channel")
@@ -3737,11 +3852,12 @@ def _restaged_on_cores(
             f"{edge}: a restage held in L1 on packet-shared core channels "
             f"({'; '.join(waits)}) is not built yet"
         )
-    if not sliced and (unbuilt or not planned):
+    if staging is not None and not planned:
+        raise NotImplementedError(f"{edge}: {staging.held_gap()}")
+    if not sliced and unbuilt:
         raise NotImplementedError(
-            f"{edge}: a restage held in L1 of an output read elsewhere too, "
-            f"reading a round in another order, or a slot of several objects, "
-            f"is not built yet"
+            f"{edge}: a restage held in L1 of an output read elsewhere too is "
+            f"not built yet"
         )
 
 
@@ -3887,10 +4003,11 @@ def _configuration_fit(
             key = derivation.ops[steps[0]].array_key()
             arrays[key] = max(arrays.get(key, 0), cores[steps[0]])
             continue
-        workers = part.workers if isinstance(part, Region) else ()
-        shared = {s for worker in workers for s in worker}
-        own += sum(cores[s] for k, s in enumerate(steps) if k not in shared)
-        own += sum(max(cores[steps[k]] for k in worker) for worker in workers)
+        own += (
+            part.cores(cores[steps.start : steps.stop])
+            if isinstance(part, Region)
+            else cores[steps[0]]
+        )
     needed = own + sum(arrays.values())
     width = device.cols if configuration.columns is None else configuration.columns
     wider = [
