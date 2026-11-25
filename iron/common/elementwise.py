@@ -472,14 +472,17 @@ class Elementwise(Finishing):
     def resolve(self, dev) -> Self:
         (out,) = self.outputs
         tile_size = self.default_tile if self.tile_size is None else self.tile_size
-        if self.tile_size is None and out.elements % tile_size:
-            # The widest line, in 64-element steps, that splits it whole.
+        # Each core's share where the columns are given and split it whole.
+        share = out.elements
+        if (
+            self.num_aie_columns is not None
+            and out.elements % (self.num_aie_columns * self.num_channels) == 0
+        ):
+            share = out.elements // (self.num_aie_columns * self.num_channels)
+        if self.tile_size is None and share % tile_size:
+            # The widest line, in 64-element steps, that splits the share whole.
             tile_size = next(
-                (
-                    t
-                    for t in range(tile_size, 0, -64)
-                    if t % 64 == 0 and out.elements % t == 0
-                ),
+                (t for t in range(tile_size, 0, -64) if t % 64 == 0 and share % t == 0),
                 tile_size,
             )
         if tile_size > self.tile_cap:
