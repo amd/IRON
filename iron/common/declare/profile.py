@@ -430,6 +430,14 @@ class Profile:
         """Return the persistent buffers' layouts."""
         return list(self._state_layouts)
 
+    def remove_state_layout(self, layout: StateLayout) -> None:
+        """Remove the state layout ``layout``.
+
+        Raises:
+            ValueError: ``layout`` is not one of its state layouts.
+        """
+        self._state_layouts.remove(layout)
+
     def make(self, cls: type[_Op], **kwargs: Any) -> _Op:
         """Build ``cls(**kwargs)`` with its open tunables filled from this profile.
 

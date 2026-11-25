@@ -22,10 +22,10 @@ import math
 import subprocess
 import time
 from collections import Counter
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Hashable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from fractions import Fraction
-from typing import Literal, Protocol
+from typing import Any, Literal, Protocol
 
 import numpy as np
 from aie import ir
@@ -35,6 +35,7 @@ from aie.dialects.aie import (
     get_target_model,
     object_fifo_can_take_turns,
 )
+from aie.helpers.npdtypes import np_ndarray_type_get_dtype
 from aie.helpers.taplib import Affine
 from aie.iron import Buffer, Worker
 from aie.iron.dataflow.objectfifo import ObjectFifo, ObjectFifoHandle, ObjectFifoLink
@@ -42,7 +43,7 @@ from aie.iron.device import Device
 from aie.utils import bfp, set_current_device
 from aie.utils.compile.jit.params import OperatorParam
 
-from ..common.declare import Profile, Rtp
+from ..common.declare import Operator, Profile, Rtp
 from ..common.declare.composition import (
     Binding,
     Configuration,
@@ -55,22 +56,41 @@ from ..common.declare.composition import (
     RuntimePlan,
     Schedule,
     Scope,
+    StateLayout,
     Switch,
     Variants,
     Version,
     refinement,
     streamed_flags,
 )
-from ..common.declare.operand import PastMemtile, Staging, axis_of
+from ..common.declare.operand import (
+    DescriptorRefused,
+    PastMemtile,
+    Staging,
+    axis_of,
+)
 from ..common.design import BuiltArray, OperatorDesign
 from ..common.graph.carried import CarriedLoop
 from ..common.graph.coded import CodedWeight, encode_all
-from ..common.graph.compiled import CompiledGraph, _words
+from ..common.graph.compiled import CompiledGraph, _words, packaged
 from ..common.graph.fold import apply_folds, composed_folds, fold_candidates
 from ..common.graph.fusion import NoCoreHolds, composed, in_turn, narrowed
-from ..common.graph.record import Limit, NotLegalAtCapacity, Recording, rows_apart
+from ..common.graph.record import (
+    Limit,
+    NoMemtileHolds,
+    NotLegalAtCapacity,
+    Recording,
+    kept_on_chip,
+    pinned,
+    rows_apart,
+)
 from ..common.graph.sdf import Derivation
-from ..common.image.compose import ANNEALED, DISSOLVED_PER_CALL_ON_XCLBIN, SEQUENTIAL
+from ..common.image.compose import (
+    ANNEALED,
+    DISSOLVED_PER_CALL_ON_XCLBIN,
+    SEQUENTIAL,
+    KeptLane,
+)
 from ..common.image.packaging import SCRATCHPAD_WORDS, attached_part
 from ..common.image.step import Edge, EdgeKind, FusionKind, HandOff
 from .autotune import Point, Timed, refusal, settings
@@ -371,25 +391,68 @@ class BindValue:
         touches: The steps reading the value, by index in the recording it
             was found in.
         refinement: How the edited build relates to the untuned build.
+        variants: The designs the binding needs (at compile time, a range
+            per value, each the first step whose design the value changes,
+            at that value's capacity), in place of any set the profile holds
+            over the value; None keeps the profile's.
     """
 
     binding: Binding
     touches: frozenset[int]
     refinement: Refinement = Refinement.EXACT
+    variants: Variants | None = None
 
     def apply(self, profile: Profile) -> Profile:
-        """Return a copy of ``profile`` with ``binding`` its value's one binding."""
+        """Return a copy of ``profile`` with ``binding`` its value's one binding, and ``variants`` its sets over the value where given."""
         edited = profile.copy()
         for held in profile.bindings():
             if held.value == self.binding.value:
                 edited.remove_binding(held)
         edited.add_binding(self.binding)
+        if self.variants is not None:
+            for held in profile.variants():
+                if self.binding.value in held.values:
+                    edited.remove_variants(held)
+            edited.add_variants(self.variants)
+        return edited
+
+
+@dataclass(frozen=True)
+class LayOutState:
+    """An edit choosing one persistent buffer's layout in every version (``StateLayout``), in place of the layout the profile holds for it.
+
+    Attributes:
+        layout: The layout chosen.
+        touches: The steps reading or writing the buffer, by index in the
+            recording it was found in.
+        refinement: How the edited build relates to the untuned build.
+    """
+
+    layout: StateLayout
+    touches: frozenset[int]
+    refinement: Refinement = Refinement.EXACT
+
+    def apply(self, profile: Profile) -> Profile:
+        """Return a copy of ``profile`` with ``layout`` its buffer's one layout."""
+        edited = profile.copy()
+        for held in profile.state_layouts():
+            if held.buffer == self.layout.buffer:
+                edited.remove_state_layout(held)
+        edited.add_state_layout(self.layout)
         return edited
 
 
 # A chosen depth is an edge's minimum times a power of two up to this many
 # doublings, beside its knee; past what a core or memtile holds, fit refuses.
 DEPTH_DOUBLINGS = 4
+
+# The most values a per-call value may take for candidates to bind it at
+# compile time: a design, an image, each.
+COMPILE_VALUES = 4
+
+# Each value's splits a two-value set of variants is tried at: those nearest
+# halving the call's timed weight.
+JOINT_SPLITS = 2
 
 # A runtime plan's chunks, and a schedule's calls a command or merged into one,
 # are powers of two up to this many doublings.
@@ -413,10 +476,7 @@ NO_WORSE_QUANTILE = 0.999
 
 # What candidates does not propose yet, named where it stops.
 _NOT_GENERATED = (
-    "a runtime plan's transfer sizes",
-    "a configuration's residency and switch",
-    "a value bound at compile time",
-    "state layouts",
+    "a configuration's switch overlapped with compute",
     "substitution",
 )
 
@@ -535,12 +595,14 @@ def candidates(
     changed a design at: four ranges, each entry the first step any of their
     capacities changes, as it is at its range's: only where the call's timed
     points lie on both sides of each value's split (a split no point falls
-    below serves none), each capacity recorded once.
+    below serves none), at the JOINT_SPLITS of each nearest halving the
+    call's timed weight, each capacity recorded once.
 
     Last, the edits of what ``profile`` holds beyond its regions' edges and
-    plans (its entries' scopes, its configurations' teardown, widths and
-    concurrency, its regions' member widths and burst lengths) and of its
-    values' bindings, as ``_chosen`` lists them.
+    plans (its entries' scopes, its configurations' teardown, widths,
+    concurrency and residency, its regions' member widths, transfer sizes
+    and burst lengths) and of its values' bindings and states' layouts, as
+    ``_chosen`` lists them.
 
     Before the schedules, after each call's tunables, its configurations,
     each the designs it loads together (``Configuration``): designs that
@@ -1213,7 +1275,7 @@ def candidates(
                         continue
                     # One its own sequence moves, in no declared order, waits.
                     try:
-                        taps = tuple(str(tap) for _, tap, _, _ in b.transfers())
+                        taps = tuple(str(tap) for _, tap, _, _ in b.transfers(device))
                     except ValueError:
                         continue
                     through[s] = (
@@ -1368,15 +1430,17 @@ def candidates(
         # each its capacity's design; a box at a value's top is that value's
         # split alone (or the call itself), recorded once.
         timed_at = timed.timed_points()
-        served = {
-            name: [
-                b
-                for b in at
-                if any(v.get(name, spans[name][1]) <= b for _, v in timed_at)
-                and any(v.get(name, spans[name][1]) > b for _, v in timed_at)
-            ]
-            for name, at in points.items()
-        }
+        served: dict[str, list[int]] = {}
+        for name, at in points.items():
+            weighed = [(w, v.get(name, spans[name][1])) for w, v in timed_at]
+            total = sum(w for w, _ in weighed)
+            # The splits nearest halving the call's timed weight, which a
+            # design per side serves most evenly.
+            below = {b: sum(w for w, v in weighed if v <= b) for b in at}
+            served[name] = sorted(
+                (b for b in at if 0 < below[b] < total),
+                key=lambda b: abs(2 * below[b] - total),
+            )[:JOINT_SPLITS]
         for (first, (lo_a, top_a)), (second, (lo_b, top_b)) in itertools.combinations(
             [(n, spans[n]) for n in served if served[n]], 2
         ):
@@ -1531,6 +1595,70 @@ def candidates(
     )
 
 
+def _host_lanes(
+    region: Region, match: Sequence[int], recording: Recording, device: Device
+) -> list[tuple[str, int, int]]:
+    """Return each host transfer lane of ``region``'s steps at ``match``: its operand, its bytes a call and its objects' bytes.
+
+    An operand an edge or an inflow feeds, or an output an edge carries,
+    moves on chip, not to or from the host.
+    """
+    wired, fed_by = region.wiring()
+    fed = {(c, e.input) for e, _, c in wired} | {(c, i.input) for i, c in fed_by}
+    sent = {(p, e.output) for e, p, _ in wired}
+    lanes = []
+    with set_current_device(device):
+        for k, (s, given) in enumerate(zip(match, region.step_tunables())):
+            op = recording.steps[s].op
+            op = (op._with_tunables(**given) if given else op).resolved(device)
+            for operand in op.buffers:
+                if not operand.streamed or {(k, operand.name)} & (fed | sent):
+                    continue
+                each = operand.nbytes // operand.lanes
+                obj = operand.nbytes * math.prod(operand.obj_shape) // operand.elements
+                name = f"{type(op).__name__}.{operand.name} (step {k})"
+                lanes += [(name, each, obj)] * operand.lanes
+    return lanes
+
+
+# Each laid-out design composed alone, by design key: what refuses or waits
+# (``DescriptorRefused``, ``NotImplementedError``), or None where it composes.
+_LAID_COMPOSED: dict[Hashable, tuple[bool, str] | None] = {}
+
+
+def _laid_fit(
+    recording: Recording, layout: StateLayout, device: Device
+) -> Fit | str | None:
+    """Return ``recording`` laid out so as its build composes it: a ``Fit`` refusing it, why it waits, or None.
+
+    Applied (``Recording.laid``), each design walking the state composed
+    alone, its sequence issued as the build issues it, once a process
+    (``_LAID_COMPOSED``): a walk no descriptor takes refuses it (the build's
+    ``DescriptorRefused``), one not built yet waits.
+    """
+    try:
+        with set_current_device(device):
+            laid = recording.laid([layout])
+    except NotImplementedError as e:
+        return str(e)
+    designs = {step.op.design_key(): step.op for step in laid.steps if step.op.relaid}
+    for key, op in designs.items():
+        if key not in _LAID_COMPOSED:
+            try:
+                with set_current_device(device):
+                    BuiltArray(OperatorDesign(op)).program().resolve_program()
+                _LAID_COMPOSED[key] = None
+            except NotImplementedError as e:
+                _LAID_COMPOSED[key] = (False, str(e))
+            except DescriptorRefused as e:
+                _LAID_COMPOSED[key] = (True, str(e))
+        found = _LAID_COMPOSED[key]
+        if found is not None:
+            refused, why = found
+            return Fit(False, "counts", why) if refused else why
+    return None
+
+
 def _chosen(calls: Sequence[Timed], profile: Profile, device: Device) -> Iterator[Edit]:
     """Yield the edits of what ``profile`` holds beyond its regions' edges and plans, and of its choices beside its entries, as ``candidates`` orders them last.
 
@@ -1538,24 +1666,40 @@ def _chosen(calls: Sequence[Timed], profile: Profile, device: Device) -> Iterato
     (``AddEntry`` in its place): every run, the call's version, the first
     and the last of several runs (a region or configuration of several
     steps: a shape's tunables apply to every run), and the attached part
-    (``attached_part``). A configuration's each other teardown and partial
-    width (a power of two below the device's columns, or none)
-    (``ConfigureEntries``); and with each later configuration
-    independent of it, running at once under an id neither uses. A region
+    (``attached_part``). A configuration's each other teardown, switch (by
+    its changed cores where it is torn down, else a firmware reload, or
+    none) and partial width (a power of two below the
+    device's columns, or none), and each
+    buffer its steps only read, at least twice a command (a weight once a
+    call), kept on chip where each step reading it reads it alone on its
+    lanes (``kept_on_chip``) (``ConfigureEntries``); and with each later
+    configuration independent of it, running at once under an id neither
+    uses. A region
     of several steps, each member at each other column count its domain
     holds, the others as they are, each stream edge of it staged where the
     lanes no longer meet as they are (``AddEntry`` in its place), but where
     the dataflow analysis prices both at a call, one it says runs no faster
-    there (a tie too: timed alone, it never gains). Its runtime
-    plan's each burst length the target model lists, where it fuses several
-    steps (its longest too, which names what None leaves to mlir-aie)
-    (``PlanRegion``).
+    there (a tie too: timed alone, it never gains). Its runtime plan's each
+    transfer size, a power of two from its largest object to below its
+    largest host lane, where the lanes of at most one operand fill a
+    channel's queue (none in one step's own sequence), and each burst length
+    the target model lists (its longest too, which names what None leaves to
+    mlir-aie) (``PlanRegion``).
 
     Beside the entries, each per-call value bound each other way it builds
-    (``BindValue``): at run time, and per range where the profile's
-    variants range over it.
+    (``BindValue``): at run time; per range where the profile's variants
+    range over it; and at compile time where it takes at most
+    COMPILE_VALUES values, with a design per value (its variants: each
+    value's range named by the first step whose design a value changes, as
+    it is at that value's capacity). And each
+    persistent buffer laid out each other way that reorders it, where every
+    step's walk of it builds (``Recording.laid``) (``LayOutState``): positions then
+    elements, or elements then positions, untiled or its inner axis cut in
+    runs of each object size a step reading or writing it moves, where they
+    divide it, and the runs it keeps in order are whole 4-byte words.
     """
     model = get_target_model(device.resolve())
+    queue = model.get_dma_task_queue_depth()
     part = attached_part()
     # Read once a region is priced: it asks the NPU for its power mode.
     ceiling: Ceiling | None = None
@@ -1594,6 +1738,22 @@ def _chosen(calls: Sequence[Timed], profile: Profile, device: Device) -> Iterato
             if isinstance(root, Configuration):
                 for name, values in (
                     ("teardown", (None, True, False)),
+                    # Changed cores build as the teardown alone until shared
+                    # cores are pinned to one tile, so they are not offered; a
+                    # reload resets what a teardown undoes, and control
+                    # packets load only a full ELF's configurations.
+                    (
+                        "switch",
+                        (
+                            None,
+                            *(() if root.teardown else (Switch.RELOAD,)),
+                            *(
+                                (Switch.OVERLAPPED,)
+                                if device.can_dispatch_full_elf
+                                else ()
+                            ),
+                        ),
+                    ),
                     (
                         "columns",
                         (
@@ -1612,6 +1772,56 @@ def _chosen(calls: Sequence[Timed], profile: Profile, device: Device) -> Iterato
                             continue
                         offered.append((entry, name, value))
                         yield ConfigureEntries((entry,), name, value, touches)
+                # Each buffer its steps only read, read at least twice a
+                # command (a weight once a call), kept on chip, where each
+                # step reading it reads it alone on its lanes (``kept_on_chip``).
+                per_command = max(
+                    (
+                        sc.calls_per_command
+                        for sc in profile.schedules()
+                        if sc.version == recording.version
+                    ),
+                    default=1,
+                )
+                weights = {h.name for _, h in recording.weights.values()}
+                for name in sorted(
+                    {ref.root for s in touches for ref in steps[s].refs()}
+                    - set(writers)
+                    - set(root.resident)
+                ):
+                    reading = [
+                        match
+                        for match in found
+                        if any(
+                            ref.root == name for s in match for ref in steps[s].refs()
+                        )
+                    ]
+                    reads = len(reading) * (per_command if name in weights else 1)
+                    if reads < 2 or (entry, "resident", name) in offered:
+                        continue
+                    offered.append((entry, "resident", name))
+                    kept = (*root.resident, name)
+                    try:
+                        with set_current_device(device):
+                            narrow = narrowed(
+                                dataclasses.replace(root, resident=kept),
+                                reading[0],
+                                recording,
+                            )
+                            ops = Derivation(
+                                Region(narrow.parts), recording, device, timed.values
+                            ).ops
+                            for op, s in zip(ops, reading[0], strict=True):
+                                names = {
+                                    b.name: ref.root
+                                    for ref, b in zip(steps[s].refs(), op.buffers)
+                                    if ref.root == name
+                                }
+                                if names:
+                                    kept_on_chip(op, names)
+                    except NotImplementedError:
+                        continue
+                    yield ConfigureEntries((entry,), "resident", kept, touches)
                 if root.concurrent is None:
                     ids = [
                         e.root.concurrent
@@ -1762,7 +1972,28 @@ def _chosen(calls: Sequence[Timed], profile: Profile, device: Device) -> Iterato
                             offered.append(("width", revised))
                             yield AddEntry(revised, touches, replaces=entry)
             plan = root.runtime or RuntimePlan()
-            for value in model.get_shim_burst_lengths() if len(match) > 1 else ():
+            # Transfer sizes from its largest object to below its largest lane,
+            # where the lanes of at most one operand fill a channel's queue
+            # (none in an operator's own sequence alone), which builds.
+            lanes = _host_lanes(root, match, recording, device)
+            own = len(match) == 1 and steps[match[0]].op.has_sequence_override()
+            largest = max((b for _, b, _ in lanes), default=0)
+            for value in (
+                1 << j
+                for j in range(largest.bit_length())
+                if max((o for _, _, o in lanes), default=0) <= 1 << j < largest
+            ):
+                # A lane its queue's depth of tasks may share with another task.
+                over = len({n for n, b, _ in lanes if -(-b // value) >= queue})
+                if (
+                    over > (0 if own else 1)
+                    or value == plan.transfer_bytes
+                    or (entry, "transfer_bytes", value) in offered
+                ):
+                    continue
+                offered.append((entry, "transfer_bytes", value))
+                yield PlanRegion(entry, "transfer_bytes", value, touches)
+            for value in model.get_shim_burst_lengths():
                 if value == plan.burst or (entry, "burst", value) in offered:
                     continue
                 offered.append((entry, "burst", value))
@@ -1770,15 +2001,95 @@ def _chosen(calls: Sequence[Timed], profile: Profile, device: Device) -> Iterato
         for value in recording.values:
             name = value.name
             held = held_bindings.get(name)
+            current = "runtime" if held is None else held.how
             hows: list[Literal["runtime", "per_range"]] = ["runtime"]
             if any(name in v.values for v in profile.variants()):
                 hows.append("per_range")
             for how in hows:
-                current = "runtime" if held is None else held.how
                 if how == current or ("binding", name, how) in offered:
                     continue
                 offered.append(("binding", name, how))
                 yield BindValue(Binding(name, how), frozenset(range(len(steps))))
+            # At compile time, a design a value: where the value takes few
+            # enough for an image each, the first step whose design a value
+            # changes, at its capacity (at 0, as recorded: a call at 0 idles it).
+            span = recording.value_range(name)
+            if (
+                current == "compile"
+                or ("binding", name, "compile") in offered
+                or span is None
+                or span[1] - span[0] + 1 > COMPILE_VALUES
+            ):
+                continue
+            offered.append(("binding", name, "compile"))
+            sized: list[Recording] = []
+            try:
+                with set_current_device(device):
+                    for at in range(span[0], span[1] + 1):
+                        sized.append(
+                            recording.at_capacity({name: at}) if at else recording
+                        )
+            except (NotImplementedError, NotLegalAtCapacity):
+                continue
+            changed = sorted(
+                {
+                    i
+                    for r in sized
+                    for i, (a, c) in enumerate(
+                        zip(recording.steps, r.steps, strict=True)
+                    )
+                    if a.op.design_key() != c.op.design_key()
+                }
+            )
+            if not changed:
+                continue
+            ops = [r.steps[changed[0]].op for r in sized]
+            yield BindValue(
+                Binding(name, "compile"),
+                frozenset(changed),
+                variants=Variants(
+                    values=(name,),
+                    ranges=tuple(
+                        (
+                            ((at, at),),
+                            Entry(Member(type(op), Profile.dims(type(op), vars(op)))),
+                        )
+                        for at, op in zip(range(span[0], span[1] + 1), ops, strict=True)
+                    ),
+                ),
+            )
+        held_layouts = {layout.buffer: layout for layout in profile.state_layouts()}
+        for _, h in recording.states.values():
+            touching = sorted(
+                {*readers.get(h.name, []), *writers.get(h.name, [])} - {-1}
+            )
+            with set_current_device(device):
+                tokens = {
+                    math.prod(operand.obj_shape)
+                    for s in touching
+                    for ref, operand in zip(
+                        steps[s].refs(), steps[s].op.resolved(device).buffers
+                    )
+                    if ref.root == h.name and operand.streamed
+                }
+            for order in (("position", "element"), ("element", "position")):
+                for tile in (None, *((t,) for t in sorted(tokens))):
+                    layout = StateLayout(h.name, order, tile)
+                    try:
+                        kept = layout.kept(h.shape)
+                    except ValueError:
+                        continue  # the tile does not divide the axis it cuts
+                    if (
+                        kept
+                        or (layout.run(h.shape) * bfp.itemsize(h.dtype)) % 4
+                        or layout == held_layouts.get(h.name)
+                        or ("layout", layout) in offered
+                    ):
+                        continue
+                    if _laid_fit(recording, layout, device) is not None:
+                        continue  # a step walks it as it does not build
+                    offered.append(("layout", layout))
+                    yield LayOutState(layout, frozenset(touching))
 
 
 def fit(
@@ -1827,7 +2138,8 @@ def fit(
     not divide the axis it cuts is refused by the counts, and one laying its
     buffer out other than as recorded waits. Then each entry's own choices:
     a configuration resident into
-    the next across its own teardown, or wider than the array; a runtime
+    the next across its own teardown on a device with no full-ELF dispatch
+    to carry it, or wider than the array; a runtime
     plan keeping more tasks in flight than a channel's queue holds, or
     chaining more chunks than a shim tile has buffer descriptors; chosen
     phases that put a consumer before its producer (a stream into a later
@@ -1846,7 +2158,8 @@ def fit(
     (``Recording.ordered``), nor run again a step reading what a step of the
     call writes (``Recording.recomputed``), nor
     overlap or merge calls where a step writes a buffer that outlasts the
-    call, and on an xclbin per step it takes no teardown; its calls a command (``Recording.repeated``) must write no
+    call, and on an xclbin per step it takes no teardown and no
+    residency; its calls a command (``Recording.repeated``) must write no
     more scratchpad words than a command holds, nor, where the driver's
     watchdog is readable and every step has a cached standalone time
     (``measure.Cache``), outrun the watchdog over ``WATCHDOG_HEADROOM`` as
@@ -1888,11 +2201,19 @@ def fit(
     (``NotLegalAtCapacity``) is refused by the counts, or as its own fit
     refuses it.
 
+    A region's transfer size and burst (``RuntimePlan``) are composed as the
+    build issues them (``OperatorRuntime.transfer``, ``issue_held``), so
+    what the issue order does not build yet waits: tasks that cut an
+    object, two steps' operands past their channels' queues, one past its
+    queue in an operator's own sequence run alone, or a transfer placed or
+    sized per call behind held tasks.
+
     An entry scoped to some runs of its shape that sets a shape's tunables
     (one step's region) is refused by the analysis: a shape's tunables apply
-    to every run of it. An entry scoped to a device part is fitted as any
-    other: the part decides only where a build applies it
-    (``Profile.for_part``).
+    to every run of it. Where entries are scoped to device parts, the
+    profile each part builds (``Profile.for_part``: its own entries and the
+    unscoped ones), and the one a part none names builds, are each fitted;
+    the first refusal names its part.
 
     A refusal from any stage of any entry wins over what is not fitted yet;
     only where nothing refuses is the first of those raised.
@@ -1908,26 +2229,52 @@ def fit(
         ValueError: An entry matches none of the calls' steps, a schedule
             none of their versions, a region names other than a phase per edge, a
             binding or a set of variants names a value no call gives, a
-            state layout a buffer no call holds as state, or the calls hold
-            one state at two shapes.
+            state layout a buffer no call holds as state, or one the calls
+            hold at two shapes.
         NotImplementedError: What is not fitted yet, where nothing refuses:
             a state laid out other than as recorded,
             a schedule's choices past its packaging, a range's design at a
-            capacity ``Recording.selected`` does not record, a value bound
-            at compile time, fusion or packing entries, a configuration
+            capacity ``Recording.selected`` does not record or fix (a value
+            bound at compile time read other than as an extent), fusion or
+            packing entries, a configuration
             the composer does not build, an entry rooted at a step, a split by
             fission ``Recording.fissioned`` does not build, a placer setting
             the build does not take
             (``BUILT_PLACERS``), a region the composer does not build, and
             what the analysis does not model (``Derivation``).
     """
+    parts = sorted({e.scope.device_part for e in profile.entries()} - {None}, key=str)
+    if parts:
+        # Each part builds its own entries and the unscoped ones
+        # (``Profile.for_part``): each such profile must fit, as no build
+        # applies their union. A refusal on any wins over a wait on another.
+        waits: list[str] = []
+        for part in (None, *parts):
+            applied = profile.for_part(part)
+            for entry in applied.entries():
+                if entry.scope.device_part is not None:
+                    applied.replace_entry(
+                        entry,
+                        dataclasses.replace(
+                            entry,
+                            scope=dataclasses.replace(entry.scope, device_part=None),
+                        ),
+                    )
+            try:
+                fitted = fit(applied, calls, device, placements, max_images)
+            except NotImplementedError as e:
+                waits.append(str(e))
+                continue
+            if not fitted.ok:
+                return dataclasses.replace(
+                    fitted, why=f"on {part or 'a part none names'}: {fitted.why}"
+                )
+        if waits:
+            raise NotImplementedError(waits[0])
+        return Fit(True)
     waiting = [
         f"fitting {kind} is not built yet"
         for kind, kept in (
-            (
-                "a value bound at compile time",
-                any(b.how == "compile" for b in profile.bindings()),
-            ),
             ("fusion entries", profile.fusions()),
             ("packing entries", profile.packings()),
         )
@@ -1949,29 +2296,45 @@ def fit(
             raise ValueError(
                 f"the profile binds or varies {name!r}, which no call gives"
             )
-    states: dict[str, tuple[int, ...]] = {}
+    states: dict[str, set[tuple[int, ...]]] = {}
+    item: dict[str, int] = {}
     for timed in calls:
         for _, h in timed.recording.states.values():
-            if states.setdefault(h.name, h.shape) != h.shape:
-                raise ValueError(
-                    f"the calls hold state {h.name!r} as {states[h.name]} and "
-                    f"{h.shape}; one buffer has one shape in every version"
-                )
+            states.setdefault(h.name, set()).add(h.shape)
+            item[h.name] = bfp.itemsize(h.dtype)
     for layout in profile.state_layouts():
         if layout.buffer not in states:
             raise ValueError(
                 f"the profile lays out {layout.buffer!r}, which no call holds as state"
             )
+        if len(states[layout.buffer]) > 1:
+            raise ValueError(
+                f"the profile lays out {layout.buffer!r}, which the calls hold at "
+                f"shapes {sorted(states[layout.buffer])}; a layout is one for every "
+                f"version"
+            )
+        (shape,) = states[layout.buffer]
         try:
-            kept = layout.kept(states[layout.buffer])
+            kept = layout.kept(shape)
         except ValueError as e:
             return Fit(False, "counts", str(e))
-        if not kept:
-            waiting.append(
-                f"building {layout} is not built yet: a state laid out other than "
-                f"as recorded is read and written through strided views, which "
-                f"only a copy takes"
+        if kept:
+            continue
+        run = layout.run(shape) * item[layout.buffer]
+        if run % 4:
+            return Fit(
+                False,
+                "counts",
+                f"{layout} keeps runs of {run} bytes of {layout.buffer!r} in order; "
+                f"the shim's DMA moves whole 4-byte words, so no step's walk of it "
+                f"is a pattern",
             )
+        for timed in calls:
+            found = _laid_fit(timed.recording, layout, device)
+            if isinstance(found, Fit):
+                return found
+            if found is not None:
+                waiting.append(found)
     images = 0
     versions: set[Version] = set()
     ranged: list[tuple[Timed, Variants]] = []
@@ -2128,14 +2491,6 @@ def fit(
     )
     cascade_cols = model.columns()
     cascade_rows = sum(model.is_core_tile(0, r) for r in rows)
-    held_in = {
-        EdgeKind.STREAM: ("a core tile", model.get_local_memory_size(), None),
-        EdgeKind.STAGED: (
-            "a memtile",
-            model.get_mem_tile_size(),
-            model.get_num_bds(0, mem_row),
-        ),
-    }
     core_row = next(r for r in rows if model.is_core_tile(0, r))
     core_bds = model.get_num_bds(0, core_row)
     core_channels = (
@@ -2150,12 +2505,13 @@ def fit(
     for entry in entries:
         root = entry.root
         if isinstance(root, Configuration):
-            if root.teardown and root.resident:
+            if root.teardown and root.resident and not device.can_dispatch_full_elf:
                 return Fit(
                     False,
                     "analysis",
                     f"it keeps {', '.join(root.resident)} on chip into the next "
-                    f"configuration, across its own teardown",
+                    f"configuration, across its own teardown, on "
+                    f"{device.resolve()}, which dispatches no full ELF to carry it",
                 )
             if root.columns is not None and root.columns > model.columns():
                 return Fit(
@@ -2391,7 +2747,62 @@ def fit(
             waiting.append(str(e))
         except ValueError as e:
             return Fit(False, "counts", f"{single.name} as its schedule builds it: {e}")
+        # Packaged as built: its configurations torn down and entered alike.
+        streams = False
+        try:
+            elf, torn, switch = packaged(single, profile)
+        except NotImplementedError as e:
+            waiting.append(str(e))
+        except ValueError as e:
+            return Fit(False, "analysis", str(e))
+        else:
+            if torn and switch is Switch.RELOAD:
+                return Fit(
+                    False,
+                    "analysis",
+                    "a configuration entered by a firmware reload beside one torn "
+                    "down after use: the reload resets the array the teardown "
+                    "would undo",
+                )
+            streams = switch is Switch.OVERLAPPED
+            if streams and (elf is False or not device.can_dispatch_full_elf):
+                return Fit(
+                    False,
+                    "analysis",
+                    f"a configuration entered as control packets, which load a "
+                    f"full ELF's configurations, on "
+                    f"{'an xclbin per step' if elf is False else device.resolve()}, "
+                    f"which loads none",
+                )
+        # Its states laid out as built: each region composed below walks them
+        # so, under its own runtime plan.
+        try:
+            with set_current_device(device):
+                recording = recording.laid(profile.state_layouts())
+        except NotImplementedError as e:
+            waiting.append(str(e))
         readers, writers = recording.users()
+        try:
+            pins, kept_lanes = _resident_lanes(recording, profile, device)
+        except NoMemtileHolds as e:
+            return Fit(False, "counts", f"{recording.name}: {e}")
+        # Every configuration holds each kept lane on its memtile.
+        on_memtile = Counter[int]()
+        for lane in kept_lanes:
+            on_memtile[lane.column] += lane.count * np.dtype(lane.dtype).itemsize
+        held_in = {
+            EdgeKind.STREAM: ("a core tile", model.get_local_memory_size(), None),
+            EdgeKind.STAGED: (
+                (
+                    "a memtile"
+                    if not on_memtile
+                    else "a memtile beside the lanes kept on chip"
+                ),
+                model.get_mem_tile_size()
+                - min(on_memtile[c] for c in range(device.cols)),
+                model.get_num_bds(0, mem_row),
+            ),
+        }
         applied: list[Configuration | Region | Member] = []
         together: dict[int, list[tuple[tuple[tuple[int, ...], ...], Entry]]] = {}
         # Each step's later readers of what it writes, root by root.
@@ -2461,6 +2872,13 @@ def fit(
                         "analysis",
                         "a configuration torn down after use on an xclbin per "
                         "step, which leaves no configuration to undo",
+                    )
+                if xclbin and isinstance(part, Configuration) and part.resident:
+                    return Fit(
+                        False,
+                        "analysis",
+                        "a configuration keeping buffers on chip on an xclbin per "
+                        "step, whose steps each load their own",
                     )
                 if (
                     (xclbin or not device.can_dispatch_full_elf)
@@ -2543,6 +2961,9 @@ def fit(
                     device,
                     cores_on_array // model.columns(),
                     placements,
+                    pins,
+                    kept_lanes,
+                    streams,
                 )
                 if isinstance(verdict, Fit):
                     return verdict
@@ -2552,7 +2973,7 @@ def fit(
                 ):
                     continue
                 try:
-                    region, turns = in_turn(region)
+                    region, turns = in_turn(region, recording.places(found[0]))
                 except NotImplementedError as e:
                     waiting.append(str(e))
                     continue
@@ -2855,7 +3276,7 @@ def fit(
                         if (
                             made.lanes != read.lanes
                             or math.prod(made.obj_shape) != math.prod(read.obj_shape)
-                            or read.mismatch(made) is None
+                            or read.mismatch(made, derivation.device) is None
                         ):
                             continue
                     if held:
@@ -2970,12 +3391,14 @@ def fit(
                     if b.name == edge.input
                 ]
                 read = math.prod(sink.obj_shape)
-                if all(n <= read for n in sink.moved_per_lane().values()):
+                if all(n <= read for n in sink.moved_per_lane(device).values()):
                     continue
                 written = math.prod(source.obj_shape)
-                call = max(-(-n // written) for n in source.moved_per_lane().values())
+                call = max(
+                    -(-n // written) for n in source.moved_per_lane(device).values()
+                )
                 item = bfp.itemsize(source.dtype)
-                if sink.mismatch(source) is None:
+                if sink.mismatch(source, device) is None:
                     depth = max(edge.depth or 0, call)
                     where, tile = (
                         f"its reader's end holds {depth} objects",
@@ -3129,11 +3552,26 @@ def fit(
                 placed_as = FusionKind.STREAM
             else:
                 placed_as = FusionKind.PACK if region.inflows else None
+            # Its transfers cut and burst as its plan chooses, so the
+            # composition issues them as the build does (``OperatorRuntime``).
+            plan = region.runtime or RuntimePlan()
+            access = {
+                name: value
+                for name, value in (
+                    ("transfer_bytes", plan.transfer_bytes),
+                    ("burst_length", plan.burst),
+                )
+                if value
+            }
             with set_current_device(device):
                 try:
+                    placed_ops = [
+                        op.replace(**access).resolved(device) if access else op
+                        for op in derivation.ops
+                    ]
                     for setting in tried:
                         refused = group_fit_verdict(
-                            [derivation.ops[k] for k in running],
+                            [placed_ops[k] for k in running],
                             kind=placed_as,
                             # A carry across calls is filled and drained
                             # around the call, as the composer builds it.
@@ -3185,6 +3623,8 @@ def fit(
                                 (to[e.producer], e.output, to[e.consumer], e.input)
                                 for e in derivation.bypassed
                             ],
+                            held=kept_lanes,
+                            streams=streams,
                         )
                         if refused is None:
                             break
@@ -3192,6 +3632,8 @@ def fit(
                 except NotImplementedError as e:
                     waiting.append(str(e))
                     continue
+                except DescriptorRefused as e:
+                    return Fit(False, "placer", f"composing it: {e}")
             if len(refusals) < len(tried):
                 continue
             untried = [s for s in placements if s not in BUILT_PLACERS]
@@ -3246,7 +3688,9 @@ def fit(
                         .resolved(device)
                         for s in pack.steps
                     ]
-                    refused = group_fit_verdict(ops, kind=FusionKind.PACK)
+                    refused = group_fit_verdict(
+                        ops, kind=FusionKind.PACK, held=kept_lanes, streams=streams
+                    )
                 if refused is not None and set(placements) != {"sequential"}:
                     waiting.append(
                         f"the sequential placer refuses steps {pack.steps} at once "
@@ -3254,6 +3698,35 @@ def fit(
                     )
                 elif refused is not None:
                     return Fit(False, "placer", refused)
+        # A step no entry names builds as its own configuration, holding the kept lanes.
+        if kept_lanes:
+            entered = {
+                s
+                for entry in profile.entries()
+                for match in recording.occurrences(entry)
+                for s in match
+            }
+            alone: dict[Hashable, Operator] = {}
+            with set_current_device(device):
+                for s, step in enumerate(recording.steps):
+                    if s not in entered and not step.op.reference_only:
+                        op = step.op.resolved(device)
+                        alone.setdefault(op.design_key(), op)
+                for op in alone.values():
+                    refused = group_fit_verdict([op], held=kept_lanes, streams=streams)
+                    if refused is None:
+                        continue
+                    why = (
+                        f"{type(op).__name__} beside the lanes kept on chip: {refused}"
+                    )
+                    if set(placements) != {"sequential"}:
+                        waiting.append(
+                            f"the sequential placer refuses {why}; trying "
+                            f"{', '.join(s for s in placements if s != 'sequential')} "
+                            f"is not built yet"
+                        )
+                    else:
+                        return Fit(False, "placer", why)
         # A returned output each step reads only where this call already wrote
         # it is the host's after each call, though pinned as written in parts.
         handed = recording.reads_only_written(
@@ -3310,13 +3783,8 @@ def fit(
                 for what, kept in (
                     ("calls overlapped", schedule.calls_overlapped),
                     (
-                        "several calls a command, merged calls or commands in "
-                        "flight on an xclbin per step",
-                        (
-                            schedule.commands_in_flight != 1
-                            or schedule.calls_per_command != 1
-                            or schedule.size is not None
-                        )
+                        "commands in flight on an xclbin per step",
+                        schedule.commands_in_flight != 1
                         and (
                             schedule.packaging == "xclbin"
                             or not device.can_dispatch_full_elf
@@ -3463,7 +3931,7 @@ def _balanced_at(
             for b in array.op.buffers:
                 if not b.streamed or not b.lane_handles:
                     continue
-                for _, _, length, unit in b.transfers():
+                for _, _, length, unit in b.transfers(derivation.device):
                     if length is not None and length.name in words:
                         row.append(
                             -(-words[length.name] * unit // math.prod(b.obj_shape))
@@ -3694,7 +4162,9 @@ def _restaged_on_cores(
     chosen = edge.depth
     if chosen is None:
         whole = math.prod(source.obj_shape)
-        chosen = max(-(-n // whole) for n in source.moved_per_lane().values())
+        chosen = max(
+            -(-n // whole) for n in source.moved_per_lane(derivation.device).values()
+        )
     deep = max([chosen, *rounds])
     lanes = (
         derivation.per_core.get((p, edge.output), derivation.lanes[p][edge.output]),
@@ -4112,7 +4582,7 @@ def _bds_past(
                     count = (
                         None
                         if operand is None
-                        else operand.moved_per_lane().get(
+                        else operand.moved_per_lane(derivation.device).get(
                             derivation.lanes[s][operand.name].index(fifo), 0
                         )
                     )
@@ -4243,6 +4713,62 @@ def _bds_past(
     return None
 
 
+def _resident_lanes(
+    recording: Recording, profile: Profile, device: Device
+) -> tuple[dict[str, tuple[int, ...]], tuple[KeptLane, ...]]:
+    """Return the memtile column each lane of each buffer ``profile``'s configurations keep on chip is pinned to, and those lanes.
+
+    As the build pins them (``Recording.resided``): each read by its
+    configuration's first match, its members' tunables as the configuration
+    gives them (``narrowed``). A buffer whose reader is not kept yet
+    (``kept_on_chip``) is left out, for its configuration's fit to wait on.
+    Every configuration fitted holds each lane it does not read
+    (``compose.hold``), as the build's do.
+
+    Raises:
+        NoMemtileHolds: No assignment of the lanes to memtiles holds them
+            all, as the build refuses (``pinned``).
+    """
+    nbytes: dict[str, list[int]] = {}
+    kept: dict[str, tuple[str, tuple[int, ...], Any]] = {}
+    for entry in profile.entries():
+        root = entry.root
+        found = recording.occurrences(entry)
+        if not isinstance(root, Configuration) or not root.resident or not found:
+            continue
+        try:
+            with set_current_device(device):
+                members = narrowed(root, found[0], recording).steps()
+                for s, m in zip(found[0], members, strict=True):
+                    op = recording.steps[s].op
+                    op = (
+                        op._with_tunables(**m.tunables) if m.tunables else op
+                    ).resolved(device)
+                    names = {
+                        b.name: ref.root
+                        for ref, b in zip(recording.steps[s].refs(), op.buffers)
+                        if ref.root in root.resident
+                    }
+                    if not names:
+                        continue
+                    operands = {b.name: b for b in op.buffers}
+                    for (name, symbol, each, _), buffer in zip(
+                        kept_on_chip(op, names).resident, names.values(), strict=True
+                    ):
+                        item = bfp.itemsize(operands[name].dtype)
+                        nbytes[buffer] = [n * item for n in each]
+                        dtype = np_ndarray_type_get_dtype(operands[name].obj_type)
+                        kept[buffer] = symbol, each, dtype
+        except NotImplementedError:
+            continue
+    pins = pinned(nbytes, device)
+    return pins, tuple(
+        KeptLane(symbol, k, count, dtype, pins[buffer][k])
+        for buffer, (symbol, counts, dtype) in kept.items()
+        for k, count in enumerate(counts)
+    )
+
+
 def _configuration_fit(
     configuration: Configuration,
     match: tuple[int, ...],
@@ -4252,6 +4778,9 @@ def _configuration_fit(
     device: Device,
     core_rows: int,
     placements: Sequence[str],
+    pins: Mapping[str, tuple[int, ...]],
+    held: Sequence[KeptLane],
+    streams: bool,
 ) -> Fit | list[str]:
     """Return ``configuration``'s refusal at ``match``, its steps in ``recording``, or what is not fitted of it yet.
 
@@ -4273,6 +4802,14 @@ def _configuration_fit(
         device: The device.
         core_rows: The core tiles a column holds.
         placements: The placer's settings a fit may try.
+        pins: The memtile column each lane of each buffer the profile keeps
+            on chip is pinned to, by buffer (``pinned``), its readers placed
+            on them as built.
+        held: Those lanes, a placeholder of each its steps do not read held
+            where it is placed, as every configuration of the build holds
+            them.
+        streams: Its image loads each configuration as control packets, the
+            overlay placed and routed beside it.
 
     Returns:
         A ``Fit`` refusing it, or each thing not fitted yet.
@@ -4346,27 +4883,82 @@ def _configuration_fit(
                 "counts",
                 f"it keeps {name!r} on chip, which none of its steps reads or writes",
             )
-    kept = sum(sizes[name] for name in configuration.resident)
-    model = get_target_model(device.resolve())
-    if kept > width * model.get_mem_tile_size():
-        return Fit(
-            False,
-            "counts",
-            f"it keeps {kept} bytes on chip ({', '.join(configuration.resident)}); "
-            f"the memtiles of its {width} columns hold "
-            f"{width * model.get_mem_tile_size()}",
-        )
     unbuilt = [
         f"building a configuration with {what} is not built yet"
         for what, kept in (
-            ("buffers resident into the next", configuration.resident),
             (
-                "a switch other than a reload",
-                configuration.switch not in (None, Switch.RELOAD),
+                # aiecc's control-packet path clones a run's lock ahead of
+                # its tile until the install carries this fix.
+                "control-packet loads (OVERLAPPED), which compile only with "
+                "mlir-aie 53f7a87c,",
+                configuration.switch is Switch.OVERLAPPED,
+            ),
+            (
+                "buffers resident on chip and regions among its parts",
+                configuration.resident
+                and not all(isinstance(p, Member) for p in configuration.parts),
+            ),
+            (
+                # A teardown, in place of the reset between configurations,
+                # keeps what a reset clears.
+                f"buffers resident on chip on {device.name}, whose reset clears "
+                f"data memory, untorn down",
+                configuration.resident
+                and not configuration.teardown
+                and not get_target_model(device.resolve()).reset_keeps_data_memory(),
+            ),
+            (
+                f"buffers resident on chip on {device.name}, which dispatches "
+                f"no full ELF,",
+                configuration.resident and not device.can_dispatch_full_elf,
             ),
         )
         if kept
     ]
+    # Each step reading a buffer kept on chip reads it from there, as built.
+    ops = list(derivation.ops)
+    _, writers = recording.users()
+    written = sorted(set(writers) & set(configuration.resident))
+    if written:
+        unbuilt.append(
+            f"keeping {written[0]}, which step {writers[written[0]][0]} writes, "
+            f"resident on chip across configurations is not built yet"
+        )
+    elif configuration.resident:
+        for k, s in enumerate(match):
+            names = {
+                b.name: ref.root
+                for ref, b in zip(recording.steps[s].refs(), ops[k].buffers)
+                if ref.root in configuration.resident
+            }
+            if not names:
+                continue
+            try:
+                with set_current_device(device):
+                    ops[k] = kept_on_chip(ops[k], names, pins)
+            except NotImplementedError as e:
+                unbuilt.append(str(e))
+                break
+        # Each lane holds the stream its reader is sent a call, a memtile's
+        # worth at most (a GEMV re-sends its matrix every batch).
+        lanes: dict[str, list[int]] = {}
+        for op in ops:
+            items = {b.name: bfp.itemsize(b.dtype) for b in op.buffers}
+            for name, symbol, counts, _ in op.resident:
+                lanes[symbol] = [n * items[name] for n in counts]
+        memtile = get_target_model(device.resolve()).get_mem_tile_size()
+        kept = sum(sum(each) for each in lanes.values())
+        if any(n > memtile for each in lanes.values() for n in each) or kept > (
+            width * memtile
+        ):
+            return Fit(
+                False,
+                "counts",
+                f"it keeps {kept} bytes on chip ({', '.join(configuration.resident)}), "
+                f"its lanes' streams a call, a lane of {max(map(max, lanes.values()))}; "
+                f"a memtile holds {memtile}, the memtiles of its {width} columns "
+                f"{width * memtile}",
+            )
     if (
         unbuilt
         or configuration.concurrent is not None
@@ -4376,8 +4968,8 @@ def _configuration_fit(
         # parts as the one region they run in (``in_turn``), in fit.
         return unbuilt
     with set_current_device(device):
-        designs = {OperatorDesign(op).name: op for op in derivation.ops}
-        refused = group_fit_verdict(list(designs.values()))
+        designs = {OperatorDesign(op).name: op for op in ops}
+        refused = group_fit_verdict(list(designs.values()), held=held, streams=streams)
     if refused is not None and set(placements) != {"sequential"}:
         return [
             f"the sequential placer refuses it ({refused}); trying "

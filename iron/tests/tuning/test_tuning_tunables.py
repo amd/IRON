@@ -11,6 +11,7 @@ from aie.utils.compile.jit.operator import Unresolvable
 
 from iron.common.declare import Profile
 from iron.common.declare.composition import Entry, Refinement, Region, refinement
+from iron.common.declare.operand import DescriptorRefused
 from iron.common.design import OperatorDesign
 from iron.common.graph.record import Recording
 from iron.common.image.step import BufferRef, SequenceStep
@@ -64,6 +65,8 @@ def test_declared_domains_are_resolvable_candidates(cls, case, tmp_path, device)
     """
     try:
         op = cls(**_dims_only(cls, case.kwargs)).resolved(device)
+    except DescriptorRefused:
+        raise
     except Unresolvable as e:  # a kernel this device's ISA has not
         pytest.skip(str(e))
     recording = Recording.of_step(op)
@@ -83,7 +86,7 @@ def test_declared_domains_are_resolvable_candidates(cls, case, tmp_path, device)
             moved = op._with_tunables(**dict(zip(domains, combo))).resolved(device)
             if not moved.has_sequence_override():
                 for buf in moved.buffers:
-                    buf.transfers()
+                    buf.transfers(device)
         except ValueError:
             continue
         designs.add(OperatorDesign(moved).identity)
@@ -145,6 +148,8 @@ def test_each_tunable_moved_alone_is_held_to_its_own_refinement(cls, case, devic
     """
     try:
         recorded = cls(**case.kwargs).resolved(device)
+    except DescriptorRefused:
+        raise
     except Unresolvable as e:  # a kernel this device's ISA has not
         pytest.skip(str(e))
     recording = Recording.of_step(recorded)

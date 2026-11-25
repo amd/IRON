@@ -3,10 +3,13 @@
 
 """Transformation tests for scope and variants, which design applies where and when."""
 
+import dataclasses
 import itertools
 
 import numpy as np
 import pytest
+from aie.dialects.aie import get_target_model
+from ml_dtypes import bfloat16
 
 import iron
 from iron import Carried, Precision, Scratchpad
@@ -33,8 +36,10 @@ from iron.operators.gemv import GEMV
 from iron.operators.layer_norm import LayerNorm
 from iron.operators.rms_norm import RMSNorm
 from iron.tests.support import toys_schedule
+from iron.tests.support.fusable import gemv_silu_mul, gemv_silu_mul_recording
 from iron.tests.support.toys_edges import member
 from iron.tests.support.toys_settings import (
+    BoundRows,
     RangedPair,
     coded_consumer_recording_with_weight,
     small_integer_weight,
@@ -45,6 +50,7 @@ from iron.tune.fusions import Applied
 from iron.tune.search import (
     AddEntry,
     AddVariants,
+    BindValue,
     Switches,
     candidates,
     check,
@@ -140,6 +146,39 @@ def test_two_revisions_of_one_entry_in_a_round_give_way_to_the_first(device):
         second.apply(taken)
 
 
+def test_entries_scoped_to_two_parts_are_each_fitted_on_their_part(device):
+    """Two entries composing the same window, each scoped to its own device part: each part's build is fitted apart, and a refusal names its part.
+
+    No build applies both, so their union is fitted by no part: the second,
+    its GEMV wider than the device, is refused on its own part.
+    """
+    gemv, silu, mul = gemv_silu_mul(M=256, cols=4, tile=64)
+    recording = gemv_silu_mul_recording("parts_fitted", gemv, silu, mul)
+    edges = (
+        Edge(0, "C", 1, "x", kind=EdgeKind.STREAM),
+        Edge(1, "y", 2, "a", kind=EdgeKind.STREAM),
+    )
+    wider = 2 * get_target_model(device.resolve()).columns()
+    fitting = Region(parts=(member(gemv), member(silu), member(mul)), edges=edges)
+    too_wide = Region(
+        parts=(
+            dataclasses.replace(member(gemv), tunables={"num_aie_columns": wider}),
+            member(silu),
+            member(mul),
+        ),
+        edges=edges,
+    )
+    alone = Profile()
+    alone.add_entry(Entry(root=fitting, scope=Scope(device_part="strix-halo")))
+    assert fit(alone, [Timed(recording)], device).ok
+    profile = Profile()
+    profile.add_entry(Entry(root=fitting, scope=Scope(device_part="strix-halo")))
+    profile.add_entry(Entry(root=too_wide, scope=Scope(device_part="krackan")))
+    result = fit(profile, [Timed(recording)], device)
+    assert not result.ok
+    assert "on krackan" in (result.why or "")
+
+
 @pytest.mark.supported_devices("npu1", "npu2")
 def test_an_entry_scoped_to_one_run_composes_that_run_alone(device):
     """A region scoped to the last of its four runs (``Scope.occurrences``) fuses that run alone, the others as recorded, bit-identical to the untuned build."""
@@ -153,6 +192,115 @@ def test_an_entry_scoped_to_one_run_composes_that_run_alone(device):
     assert [f.steps for f in composed(recording, profile)[1]] == [(6, 7)]
     result = check(profile, Profile(), [Timed(recording)], device, Refinement.EXACT)
     assert result.ok, result.why
+
+
+def test_a_value_bound_at_compile_time_is_fixed_in_a_design_per_value(device):
+    """``candidates`` binds a value taking three values at compile time, a design each; each fixes it, reading no word for it, but at 0, where the call idles.
+
+    ``BoundRows``'s ``n`` takes 0, 1 or 2: the design at 1 and at 2 is the add
+    over that many rows whole, and at 0 the add as recorded, ``n`` read per
+    call so the call runs none of it (``Plan.idle``).
+    """
+    recording = BoundRows().record(x=(2, 256), b=(2, 256))
+    (edit,) = itertools.islice(
+        (
+            e
+            for e in candidates([Timed(recording)], Profile(), device)
+            if isinstance(e, BindValue) and e.binding == Binding("n", "compile")
+        ),
+        1,
+    )
+    profile = edit.apply(Profile())
+    assert profile.bindings() == [Binding("n", "compile")]
+    (variants,) = profile.variants()
+    assert [box for box, _ in variants.ranges] == [((0, 0),), ((1, 1),), ((2, 2),)]
+    assert fit(profile, [Timed(recording, values={"n": 2})], device).ok
+    for n, size, read in ((0, 512, ["valid"]), (1, 256, []), (2, 512, [])):
+        design, chosen = recording.selected(profile, {"n": n})
+        (step,) = design.steps
+        assert step.op.size == size
+        assert [v.name for v in step.op.values if v.name == "valid"] == read
+        assert chosen.bindings() == []
+
+
+@pytest.mark.supported_devices("npu1", "npu2")
+def test_a_value_bound_at_compile_time_is_bit_identical_to_run_time(device):
+    """``n`` bound at compile time, a design per value, is bit-identical to the one design reading it per call, at each value (0 idling)."""
+    recording = BoundRows().record(x=(2, 256), b=(2, 256))
+    entries = [
+        Entry(root=Member(cls=ElementwiseAdd, dims={"size": size}))
+        for size in (512, 256, 512)
+    ]
+    profile = Profile()
+    profile.add_variants(
+        Variants(
+            values=("n",),
+            ranges=tuple(
+                (((n, n),), entry) for n, entry in zip(range(3), entries, strict=True)
+            ),
+        )
+    )
+    profile.add_binding(Binding("n", "compile"))
+    for n in (2, 1, 0):
+        call = Timed(recording, values={"n": n})
+        result = check(profile, Profile(), [call], device, Refinement.EXACT)
+        assert result.ok, f"n = {n}: {result.why}"
+
+
+@pytest.mark.supported_devices("npu1", "npu2")
+def test_a_compiled_graph_runs_each_call_on_its_ranges_design(device):
+    """``Graph.compile`` builds a design per range of a profile's variants and per value it binds at compile time: bit-identical to the graph compiled plain.
+
+    Each call runs on its own range's design.
+
+    ``BoundRows``' ``n`` bound at compile time (a design for 1, one for 2, and
+    0 as recorded, idling), and ``RangedPair``'s ``rows`` split at 256.
+    """
+    rng = np.random.default_rng(0)
+    entries = [
+        Entry(root=Member(cls=ElementwiseAdd, dims={"size": size}))
+        for size in (512, 256, 512)
+    ]
+    fixed = Profile()
+    fixed.add_variants(
+        Variants(
+            values=("n",),
+            ranges=tuple(
+                (((n, n),), entry) for n, entry in zip(range(3), entries, strict=True)
+            ),
+        )
+    )
+    fixed.add_binding(Binding("n", "compile"))
+    tuned, plain = BoundRows(), BoundRows()
+    tuned.profile = fixed
+    shapes = dict(x=(2, 256), b=(2, 256))
+    version, alone = tuned.compile(**shapes), plain.compile(**shapes)
+    assert len(version.ranged) == 2
+    x, b = (small_integer_weight((2, 256), k) for k in (2, 3))
+    for n in (2, 1, 0):
+        got, want = version(x, b, n=n), alone(x, b, n=n)
+        assert np.array_equal(
+            np.asarray(got)[: n * 256].view(np.uint16),
+            np.asarray(want)[: n * 256].view(np.uint16),
+        ), f"n = {n}"
+    split = Profile()
+    split.add_variants(_split_at_256())
+    tuned, plain = RangedPair(K=256, N=256), RangedPair(K=256, N=256)
+    tuned.profile = split
+    shapes = dict(x=(2048, 256), w=(256, 256), y=(2048,))
+    version, alone = tuned.compile(**shapes), plain.compile(**shapes)
+    assert len(version.ranged) == 1
+    x = rng.standard_normal((2048, 256)).astype(np.float32).astype(bfloat16)
+    w = rng.standard_normal((256, 256)).astype(np.float32).astype(bfloat16)
+    y = rng.standard_normal(2048).astype(np.float32).astype(bfloat16)
+    for rows in (128, 1024):
+        got = version(x, w, y, rows=rows, valid=256)
+        want = alone(x, w, y, rows=rows, valid=256)
+        for g, e in zip(got, want, strict=True):
+            assert np.array_equal(
+                np.asarray(g)[:rows].view(np.uint16),
+                np.asarray(e)[:rows].view(np.uint16),
+            ), f"rows = {rows}"
 
 
 @unbuilt

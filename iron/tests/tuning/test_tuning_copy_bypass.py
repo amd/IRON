@@ -71,8 +71,8 @@ def test_a_copy_read_outside_its_region_keeps_running_its_reader_reading_its_sou
     derivation = Derivation(region, recording, device)
     assert set(derivation.read_through) == set(derivation.bypassed)
     (derived,) = [b for b in derivation.recorded[1][0].op.buffers if b.name == "angles"]
-    assert [str(t) for _, t, _, _ in derived.transfers()] == [
-        str(t) for _, t, _, _ in built.transfers()
+    assert [str(t) for _, t, _, _ in derived.transfers(device)] == [
+        str(t) for _, t, _, _ in built.transfers(device)
     ]
     profile = Profile()
     profile.add_entry(Entry(region))

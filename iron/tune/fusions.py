@@ -43,8 +43,11 @@ import numpy as np
 from aie import ir
 from aie.iron import Program
 from aie.iron.device import Device
+from aie.utils.compile.jit.operator import Unresolvable
 
 from iron.common.declare import Operator, Profile
+from iron.common.declare.composition import Switch
+from iron.common.declare.operand import DescriptorRefused, PastMemtile
 from iron.common.declare.profile import Version
 from iron.common.design import BuiltArray, OperatorDesign, configuration
 from iron.common.graph.compiled import (
@@ -59,8 +62,11 @@ from iron.common.image.compose import (
     CORE_SHORT,
     SEQUENTIAL,
     SHIM_SHORT,
+    CoResidenceError,
+    KeptLane,
     Packing,
     fused_configuration,
+    hold,
     transports,
     unvalued,
 )
@@ -341,6 +347,7 @@ def _composed_module(
     filled: Sequence[tuple[int, str, int]] = (),
     inflows: Sequence[tuple[int, str, int, str]] = (),
     bypassed: Sequence[tuple[int, str, int, str]] = (),
+    held: Sequence[KeptLane] = (),
 ) -> ir.Module:
     """Return the one module ``fits`` places ``designs`` as, built the same way it does.
 
@@ -354,7 +361,9 @@ def _composed_module(
     (``Fusion.bypassed``), its host fills packet flows given ``packets`` and its
     drains joined in runs of ``drains`` (``fused_configuration``,
     which also tells a pack's or a stream's own array per member, fuse=True, from a
-    merge's shared one). Composing is cheap next to
+    merge's shared one), and a placeholder of each lane of ``held`` its
+    designs do not read, as every configuration of its image holds them
+    (``compose.hold``). Composing is cheap next to
     running the placement pipeline on the result, so a group-fit verdict's cache key is
     this module's own text: it reflects every code path composing takes
     (``configuration``, ``BuiltArray``, ...), not only ``compose.py``'s.
@@ -391,6 +400,12 @@ def _composed_module(
             ),
         )
         configured, _ = fused_configuration("fused", fusion, list(designs.values()))
+    read = {symbol for d in designs.values() for _, symbol, _, _ in d.op.resident}
+    hold(
+        configured,
+        [lane for lane in held if lane.buffer not in read],
+        next(iter(designs.values())).op.dev,
+    )
     return Program.compose([configured], entry=configured.runtimes[0]).resolve_program()
 
 
@@ -417,6 +432,8 @@ def group_fit_verdict(
     filled: Sequence[tuple[int, str, int]] = (),
     inflows: Sequence[tuple[int, str, int, str]] = (),
     bypassed: Sequence[tuple[int, str, int, str]] = (),
+    held: Sequence[KeptLane] = (),
+    streams: bool = False,
 ) -> str | None:
     """Why ``placer`` refuses ``ops``' resolved designs sharing one device configuration (plain, or as ``kind``'s fusion wires ``edges``).
 
@@ -435,6 +452,12 @@ def group_fit_verdict(
     from host memory that deep (``Fusion.filled``), each of ``inflows``
     reads another member's host fill (``Fusion.inflows``), and each of
     ``bypassed`` is read through its producer's walk (``Fusion.bypassed``).
+    The configuration holds a placeholder of each lane of ``held`` its steps
+    do not read, on its pinned memtile, as every configuration of its image
+    does (``compose.hold``). Where ``streams``, its image loads each
+    configuration as control packets: the placer reserves each shim's
+    overlay channel and the router routes the overlay beside it
+    (``compose.places``).
 
     Or None if they co-reside; kept under ``fit_cache``, keyed on the composed module's
     own text (``_composed_module``) and each design's build (``artifact_hash``, as
@@ -472,16 +495,19 @@ def group_fit_verdict(
             filled,
             inflows,
             bypassed,
+            held,
         )
         if isinstance(found, str):
             return found  # composing itself refused; no placement pass to cache
         text, record = found
         if placer != SEQUENTIAL:
             record = record.with_name(f"{record.name}-{placer}")
+        if streams:
+            record = record.with_name(f"{record.name}-streams")
         if record.exists():
             verdict = record.read_text()
         else:
-            outcome, diagnostic = place(text, placer)
+            outcome, diagnostic = place(text, placer, streams=streams)
             if outcome in ("crash", "hang"):
                 if ledger is not None:
                     dev = ops[0].dev
@@ -542,8 +568,14 @@ def _fit_record(
     filled: Sequence[tuple[int, str, int]] = (),
     inflows: Sequence[tuple[int, str, int, str]] = (),
     bypassed: Sequence[tuple[int, str, int, str]] = (),
+    held: Sequence[KeptLane] = (),
 ) -> tuple[str, Path] | str:
     """``ops`` composed into one module, its text and its verdict's file under ``fit_cache``; or why composing them refused.
+
+    A refusal is the module's own (``MLIRError``) or a typed one: a walk no
+    descriptor takes, designs that cannot share a configuration, a restage
+    past a memtile, a design that does not resolve here. Any other error is
+    a bug, and raises.
 
     Raises:
         NotImplementedError: Composing them is not built yet.
@@ -566,10 +598,15 @@ def _fit_record(
             filled,
             inflows,
             bypassed,
+            held,
         )
-    except NotImplementedError:
-        raise
-    except (ValueError, RuntimeError, ir.MLIRError) as e:
+    except (
+        ir.MLIRError,
+        DescriptorRefused,
+        CoResidenceError,
+        PastMemtile,
+        Unresolvable,
+    ) as e:
         return str(e)
     text = str(module)
     key = hashlib.sha256(
@@ -1005,6 +1042,7 @@ class Applied:
         full_elf: One full ELF, else an xclbin per step; None for the
             device's default (``packaged``).
         teardown: Whether a full ELF undoes each configuration once done.
+        switch: How a full ELF enters each configuration (``Plan.switch``).
         commands_in_flight: The commands its version's schedule keeps in
             flight from the host (``CarriedLoop``).
     """
@@ -1014,6 +1052,7 @@ class Applied:
     packing: Packing
     full_elf: bool | None = None
     teardown: bool = False
+    switch: Switch | None = None
     commands_in_flight: int = 1
 
     @classmethod
@@ -1070,6 +1109,7 @@ class Applied:
             self.packing,
             self.full_elf,
             self.teardown,
+            self.switch,
             self.commands_in_flight,
         )
 
@@ -1084,6 +1124,7 @@ class Applied:
             step_words=_step_words(self.recording),
             fusions=self.fused,
             teardown=self.teardown,
+            switch=self.switch,
         )
         out = CompiledGraph(
             self.recording, chosen, fusions=self.fused, packing=self.packing

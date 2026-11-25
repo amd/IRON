@@ -155,6 +155,8 @@ class Fusion:
     reader's, ``Operand.reader``).
     ``burst`` is the shim DMA burst length, in bytes, every host transfer of
     its members takes; None leaves it to mlir-aie (the longest).
+    ``transfer_bytes`` cuts each host transfer of its members into shim DMA
+    tasks of that many bytes; None leaves each one task.
     ``bypassed`` names each of ``edges`` out of a member that passes through
     (a Copy) whose reader reads the member's source through its walk
     (``Operator.moved_through``), the stream between them built as no
@@ -176,6 +178,7 @@ class Fusion:
     filled: tuple[tuple[int, str, int], ...] = ()
     inflows: tuple[tuple[int, str, int, str, int | None], ...] = ()
     burst: int | None = None
+    transfer_bytes: int | None = None
     bypassed: tuple[Edge, ...] = ()
 
     def __post_init__(self) -> None:
@@ -396,6 +399,8 @@ class Fusion:
         )
         if self.burst is not None:
             wiring += f"^{self.burst}"
+        if self.transfer_bytes is not None:
+            wiring += f"/{self.transfer_bytes}"
         wiring += "".join(f"<{self.steps.index(c)}:{i}={d}" for c, i, d in self.filled)
         wiring += "".join(
             f"!{self.steps.index(e.producer)}:{e.output}>{self.steps.index(e.consumer)}"
