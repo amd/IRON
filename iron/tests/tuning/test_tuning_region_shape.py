@@ -169,7 +169,6 @@ def test_a_partial_order_of_independent_regions_round_trips(tmp_path, device):
     )
 
 
-@unbuilt
 @pytest.mark.extensive
 def test_a_whole_graph_partition_drops_no_step(device):
     """Every step of a small decoder layer is in exactly one region or alone; a recomputed copy is the only duplicate."""
@@ -736,9 +735,7 @@ def test_a_step_reading_what_a_later_host_step_writes_is_not_run_again(device):
     recording = StagedAfterARead().record(x=(M,))
     with pytest.raises(ValueError, match="a host step after it writes"):
         recording.recomputed([0])
-    edits = []
-    with pytest.raises(NotImplementedError, match="does not generate yet"):
-        edits.extend(candidates([Timed(recording)], Profile(), device))
+    edits = list(candidates([Timed(recording)], Profile(), device))
     assert not any(
         isinstance(e, ScheduleVersion) and e.field == "recompute" for e in edits
     )
@@ -762,9 +759,7 @@ def test_a_schedule_running_a_part_past_a_host_step_is_refused(device):
     between = dataclasses.replace(recording, host=[HostStep(2, print, (), ())])
     with pytest.raises(ValueError, match="past a host step"):
         between.ordered(ordered)
-    edits = []
-    with pytest.raises(NotImplementedError, match="does not generate yet"):
-        edits.extend(candidates([Timed(between)], start, device))
+    edits = list(candidates([Timed(between)], start, device))
     assert not any(isinstance(e, ScheduleVersion) and e.field == "order" for e in edits)
 
 
@@ -822,9 +817,7 @@ def test_a_part_naming_fewer_bytes_than_its_operator_declares_is_refused(device)
 
 def _fissions(recording, device) -> list[Entry]:
     """Return the entries ``candidates`` proposes from an empty profile whose members name a share."""
-    edits = []
-    with pytest.raises(NotImplementedError, match="does not generate yet"):
-        edits.extend(candidates([Timed(recording)], Profile(), device))
+    edits = list(candidates([Timed(recording)], Profile(), device))
     return [
         e.entry
         for e in edits

@@ -490,9 +490,6 @@ NO_WORSE_DRAWS = 4
 # The |e| quantile a no-worse check compares beside the mean square.
 NO_WORSE_QUANTILE = 0.999
 
-# What candidates does not propose yet, named where it stops.
-_NOT_GENERATED = ("a configuration's switch overlapped with compute",)
-
 
 @dataclass(frozen=True)
 class Fit:
@@ -674,10 +671,6 @@ def candidates(
         substitutes: Whether to propose substitutions; False where a
             substitution's own regions are sought, so one graph's proposal
             never runs another's.
-
-    Raises:
-        NotImplementedError: After every edit it yields: the kinds of edit
-            it does not generate yet.
     """
     # What it yielded, each by its repr: an entry's member dims are a dict.
     proposed: set[str] = set()
@@ -1229,11 +1222,11 @@ def candidates(
                 else 0
             )
             resolves = True
-            while True:
+            while resolves:
                 together: dict[tuple, int] = {}
-                try:
-                    with set_current_device(device):
-                        for s, m in zip(at, configuration.steps()):
+                with set_current_device(device):
+                    for s, m in zip(at, configuration.steps()):
+                        try:
                             op = (
                                 steps[s]
                                 .op._with_tunables(**m.tunables)
@@ -1241,19 +1234,20 @@ def candidates(
                                 if m.tunables
                                 else resolved[s]
                             )
-                            if op.array_key() not in placed:
-                                placed[op.array_key()] = design_cores(op)
-                            together[design_of[s]] = placed[op.array_key()] + (
-                                together.get(design_of[s], 0)
-                                if design_of[s][0] == "region"
-                                else 0
-                            )
-                # A member the profile's region holds at tunables its step does
-                # not resolve at: fit refuses the region, so nothing loads it.
-                except ValueError:
-                    resolves = False
-                    break
-                if sum(together.values()) <= cores or width <= 1:
+                        # A member the profile's region holds at tunables its
+                        # step does not resolve at: fit refuses the region, so
+                        # nothing loads it.
+                        except ValueError:
+                            resolves = False
+                            break
+                        if op.array_key() not in placed:
+                            placed[op.array_key()] = design_cores(op)
+                        together[design_of[s]] = placed[op.array_key()] + (
+                            together.get(design_of[s], 0)
+                            if design_of[s][0] == "region"
+                            else 0
+                        )
+                if not resolves or sum(together.values()) <= cores or width <= 1:
                     break
                 width -= 1
                 try:
@@ -1771,9 +1765,6 @@ def candidates(
                     planned.add(repr((version, "order", value)))
                     yield ScheduleVersion(version, "order", value, every)
     yield from _chosen(calls, profile, device)
-    raise NotImplementedError(
-        "candidates does not generate yet: " + ", ".join(_NOT_GENERATED)
-    )
 
 
 def _host_lanes(

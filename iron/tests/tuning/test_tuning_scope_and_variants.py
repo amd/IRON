@@ -87,7 +87,6 @@ class _Projection(iron.Graph):
         return GEMV.step(self.w, x, num_batches=rows, repeat=rows or 1)
 
 
-@unbuilt
 def test_scope_entries_round_trip_by_version_occurrence_and_device_part(
     tmp_path, device
 ):
@@ -303,7 +302,6 @@ def test_a_compiled_graph_runs_each_call_on_its_ranges_design(device):
             ), f"rows = {rows}"
 
 
-@unbuilt
 def test_a_design_per_range_round_trips_as_variants(tmp_path, device):
     """A design per range of a per-call value (``Variants``), boundaries from a grid, round-trips and is proposed."""
     g = RangedPair(K=256, N=256)
@@ -336,7 +334,6 @@ def test_a_design_per_range_round_trips_as_variants(tmp_path, device):
     )
 
 
-@unbuilt
 def test_a_binding_names_how_a_per_call_value_reaches_the_design(tmp_path, device):
     """A per-call value's binding (compile, runtime, per_range) round-trips, and ``candidates`` proposes each."""
     g = RangedPair(K=256, N=256)
@@ -783,11 +780,11 @@ def test_candidates_split_a_bounding_value_at_powers_of_two_its_capacity_records
     """
     g = RangedPair(K=256, N=256)
     recording = g.record(x=(2048, 256), w=(256, 256), y=(2048,))
-    found = []
-    with pytest.raises(NotImplementedError, match="candidates does not generate"):
-        for edit in candidates([Timed(recording)], Profile(), device):
-            if isinstance(edit, AddVariants):
-                found.append(edit.variants)
+    found = [
+        edit.variants
+        for edit in candidates([Timed(recording)], Profile(), device)
+        if isinstance(edit, AddVariants)
+    ]
     assert {v.values for v in found} == {("rows",)}
     boundaries = [v.ranges[0][0][0][1] for v in found]
     assert 256 in boundaries
@@ -800,11 +797,10 @@ def test_candidates_split_a_bounding_value_at_powers_of_two_its_capacity_records
     assert at_256.ranges[1][0] == ((257, 2048),)
     varied = Profile()
     varied.add_variants(at_256)
-    with pytest.raises(NotImplementedError, match="candidates does not generate"):
-        assert not any(
-            isinstance(e, AddVariants)
-            for e in candidates([Timed(recording)], varied, device)
-        )
+    assert not any(
+        isinstance(e, AddVariants)
+        for e in candidates([Timed(recording)], varied, device)
+    )
 
 
 @pytest.mark.supported_devices("npu1", "npu2")
