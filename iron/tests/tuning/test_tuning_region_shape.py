@@ -1099,6 +1099,35 @@ def test_a_half_that_does_not_resolve_on_the_device_is_neither_proposed_nor_fitt
     assert "a core holds" in (verdict.why or "")
 
 
+@pytest.mark.parametrize(
+    "device", [pytest.param("npu1", id="device_npu1")], indirect=True
+)
+def test_a_projection_s_halves_of_m_are_proposed_only_where_a_half_tiles(device):
+    """flm.ProjectionGEMM at 256 rows: a half of 128 is no whole tile of its four rows' 64, so no split of M is proposed; at 512 rows one is.
+
+    On npu1, whose B is unpacked bf16, so the reference splits its rows.
+    """
+    proposed = []
+    for rows in (256, 512):
+        gemm = flm_gemm.ProjectionGEMM(
+            M=rows, K=512, N=1024, precision=Precision.MEDIUM, bfp16_b=False
+        )
+        recording = Recording.of_steps(
+            f"projection_{rows}",
+            sequences.steps((gemm, "A", "B", "C")),
+            ["A", "B"],
+            ["C"],
+        )
+        proposed.append(
+            any(
+                p.cls is flm_gemm.ProjectionGEMM and p.part[0] == "M"
+                for e in _fissions(recording, device)
+                for p in e.root.parts
+            )
+        )
+    assert proposed == [False, True]
+
+
 def test_a_half_its_operator_refuses_is_a_refusal_naming_its_steps(device):
     """A hand-written split whose halves take a GEMV's pinned 64-row tile at 32 rows: each half's GEMV refuses it.
 
