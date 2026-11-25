@@ -113,7 +113,11 @@ class Edit(Protocol):
 
     @property
     def touches(self) -> frozenset[int]:
-        """The steps the edit affects, by index in the recording, or by place in the version its schedule builds for an edit of a built region's edges or plan (``Recording.places``)."""
+        """The steps the edit affects, by index in the recording.
+
+        An edit of a built region's edges or plan names them by place in the
+        version its schedule builds (``Recording.places``).
+        """
         ...
 
     @property
