@@ -1884,8 +1884,7 @@ class Composition:
             expand_load_pdis=self.expands or None,
             # aiecc tears down control-packet loads unless told not to.
             reconfig_teardown=self.teardown if self.streams else self.teardown or None,
-            # Asked only where streamed: aie.iron before 9dd3b4a1 lacks the option.
-            **({"load_pdi_to_ctrl_pkt": True} if self.streams else {}),
+            load_pdi_to_ctrl_pkt=self.streams or None,
         ).resolve_program()
         # aiecc places the rest with its default placer; these route only so.
         # The placer takes a whole module, so they are placed apart, in one of
