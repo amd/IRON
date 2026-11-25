@@ -972,7 +972,7 @@ class BinaryElementwise(Elementwise):
                 # Not streamed while riding: no transfers() of its own, it
                 # rides ridden's instead, below.
                 continue
-            for lane, tap, word, unit in buf.transfers():
+            for lane, tap, word, unit in buf.transfers(self.dev):
                 buf.fill(
                     tap, lane=lane, group=tg, length_parameter=word, length_unit=unit
                 )
@@ -986,7 +986,7 @@ class BinaryElementwise(Elementwise):
                 for lane, part in enumerate(parts):
                     ridden.fill(part, lane=lane, source=riding_finish0, group=tg)
         for buf in self.outputs:
-            for lane, tap, word, unit in buf.transfers():
+            for lane, tap, word, unit in buf.transfers(self.dev):
                 buf.drain(
                     tap,
                     lane=lane,

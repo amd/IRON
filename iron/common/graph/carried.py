@@ -200,7 +200,8 @@ class CarriedLoop:
     calls a command takes the batch that many at a time: back to back
     (``Recording.repeated``), each call's tensors and values its own; merged
     into one (``Recording.merged``), each input the calls' stacked and each
-    output split back.
+    output split back. An xclbin per step runs ``calls`` one command at a
+    time, carrying no values: it has no Emit and keeps no run in flight.
     """
 
     def __init__(self, first: CompiledGraph, body: CompiledGraph, depth: int = 2):
@@ -211,10 +212,11 @@ class CarriedLoop:
                     f"loops; this one has no Emit step (compile one that takes a "
                     f"tensor with feeds= the version it starts)"
                 )
-            if not version.plan.full_elf:
+            if not version.plan.full_elf and (depth > 1 or version.recording.carry):
                 raise ValueError(
                     f"{version.recording.name}: an xclbin per step dispatches each "
-                    f"step; a loop's runs are a full ELF's"
+                    f"step; a loop's runs in flight, and its carried values, are a "
+                    f"full ELF's"
                 )
         if first.arena is not body.arena:
             raise ValueError("first and body are versions of one graph")
@@ -227,9 +229,6 @@ class CarriedLoop:
         # Each run holds a copy of its ELF's control code in the device heap,
         # 64 MB on older amdxdna, so the loop reuses each version's own run.
         first_call, body_call = first.callable, body.callable
-        # Only a full ELF has an Emit step.
-        assert isinstance(first_call, FullELFCallable)
-        assert isinstance(body_call, FullELFCallable)
         self._first_call, self._body_call = first_call, body_call
         # Built on the first start(): first runs once and, where it is not
         # body itself, is dead after, so the heap holds first's ctrlcode and
@@ -315,7 +314,13 @@ class CarriedLoop:
             for k in range(0, len(batch), per)
         ]
         call = self.body.callable
-        assert isinstance(call, FullELFCallable), "a loop's runs are a full ELF's"
+        results: list[dict[str, np.ndarray]] = []
+        if not isinstance(call, FullELFCallable):
+            # An xclbin per step: each command its dispatches, one at a time.
+            for tensors, values in batch:
+                self.body(*tensors, **values)
+                results.append(self.body.returned())
+            return self._per_call(results, per, stacked)
         if not self._batch_runs:
             self._batch_runs = [
                 call.new_run(owned=("input", "output")) for _ in range(self.depth)
@@ -324,7 +329,6 @@ class CarriedLoop:
         if self.body.emit is not None:
             for k, run in enumerate(runs):
                 run.bind_feedback(runs[(k + 1) % self.depth].scratchpad_alias())
-        results: list[dict[str, np.ndarray]] = []
         out: deque[tuple[int, FullELFRun]] = deque()
         try:
             for k, (tensors, values) in enumerate(batch):
@@ -346,6 +350,13 @@ class CarriedLoop:
             call.wait(*(run for _, run in out))
             for run in runs:
                 run.wired = False
+        return self._per_call(results, per, stacked)
+
+    @staticmethod
+    def _per_call(
+        results: list[dict[str, np.ndarray]], per: int, stacked: bool
+    ) -> list[dict[str, np.ndarray]]:
+        """Return each command's returned outputs as its calls': split from the stack, or by each call's own names."""
         if per == 1:
             return results
         if stacked:
@@ -370,7 +381,18 @@ class CarriedLoop:
         return self.steps(steps)
 
     def start(self, *tensors, **values) -> None:
-        """Run ``first`` on ``tensors`` and ``values``, and wait for it."""
+        """Run ``first`` on ``tensors`` and ``values``, and wait for it.
+
+        Raises:
+            ValueError: A version is an xclbin per step, which runs no loop.
+        """
+        if not isinstance(self._first_call, FullELFCallable) or not isinstance(
+            self._body_call, FullELFCallable
+        ):
+            raise ValueError(
+                f"{self.body.recording.name}: an xclbin per step runs ``calls`` "
+                f"alone; a loop's runs are a full ELF's"
+            )
         self.body.upload()
         first_run = self._first_call.run
         runs = self._runs or [self._body_call.run]
@@ -397,6 +419,7 @@ class CarriedLoop:
         Closing early waits out the steps in flight.
         """
         assert self._runs is not None, "start() builds body's runs first"
+        assert isinstance(self._body_call, FullELFCallable), "start() loops a full ELF"
         if self.body.recording.inputs:
             raise ValueError(
                 f"{self.body.recording.name}: the looped version takes no tensor, got "

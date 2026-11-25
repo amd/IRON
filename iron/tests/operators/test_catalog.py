@@ -22,6 +22,7 @@ import pytest
 
 import iron.operators as catalog
 from iron.common import Operator, Unresolvable
+from iron.common.declare.operand import DescriptorRefused
 from iron.common.testing import Case, Testing, run_test, vectors
 from iron.tests.support.declared import declared
 from iron.tests.support.tools import DEVICES
@@ -57,6 +58,8 @@ def test_operator(
     dev = aie_utils.get_current_device()
     try:
         op = cls(**case.kwargs).resolved(dev)
+    except DescriptorRefused:
+        raise
     except Unresolvable as e:
         pytest.skip(str(e))
     extra = declaration.draw(op) if declaration.draw is not None else {}

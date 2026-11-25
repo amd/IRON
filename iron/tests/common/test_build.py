@@ -77,7 +77,7 @@ N = PerCall("n", Kind.SCRATCHPAD, np.int32).affine()
 
 def test_split_takes_every_batch_and_broadcasts():
     op = MV(M=256, K=128, num_batches=100)
-    a_transfers = op.A.transfers()
+    a_transfers = op.A.transfers(op.dev)
     assert [(lane, word) for lane, _, word, _ in a_transfers] == [
         (0, None),
         (1, None),
@@ -86,7 +86,7 @@ def test_split_takes_every_batch_and_broadcasts():
     assert a_transfers[1][1] == TensorAccessPattern(
         (100, 256, 128), 128 * 128, [100, 128, 128], [256 * 128, 128, 1]
     )
-    ((b_lane, b_tap, _, _),) = op.B.transfers()
+    ((b_lane, b_tap, _, _),) = op.B.transfers(op.dev)
     assert b_lane == 0
     assert b_tap == TensorAccessPattern((100 * 128,), 0, [100 * 128], [1])
 
@@ -101,7 +101,7 @@ def test_a_bounded_operand_goes_round_robin_over_the_lanes():
     op.use_value("valid", N)
     op = op.resolved(NPU2_4COL)
     word = op.value("valid_x")
-    assert op.x.transfers() == [
+    assert op.x.transfers(op.dev) == [
         (
             0,
             TensorAccessPattern((1, 32, 2, 8), 0, [1, 32, 1, 8], [0, 16, 8, 1]),
@@ -119,7 +119,7 @@ def test_a_bounded_operand_goes_round_robin_over_the_lanes():
     batched = MV(M=256, K=128, num_batches=3)
     batched.use_value("valid", N)
     batched = batched.resolved(NPU2_4COL)
-    (_, tap, word, unit), *_ = batched.A.transfers()
+    (_, tap, word, unit), *_ = batched.A.transfers(batched.dev)
     # The 64 x 128 tile is a run past one wrap, so it takes the two inner
     # slots as 8 x 1024; the tile count sits above them.
     assert tap == TensorAccessPattern(
@@ -146,8 +146,8 @@ def test_a_bounded_rope_lane_takes_whole_positions_and_their_angles():
     op.use_value("valid_angles", PerCall("m", Kind.SCRATCHPAD, np.int32).affine())
     op = op.resolved(from_name("npu2", n_cols=8))
     lanes = op.num_aie_columns
-    x = op.x.transfers()
-    angles = op.angles.transfers()
+    x = op.x.transfers(op.dev)
+    angles = op.angles.transfers(op.dev)
     for (xs, xa, _, _), (as_, aa, _, _) in zip(x, angles, strict=True):
         assert xs == as_
         rows = xa.gather(np.arange(prod(xa.tensor_dims)))[::cols] // cols

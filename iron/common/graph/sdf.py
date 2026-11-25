@@ -894,7 +894,7 @@ class Derivation:
                     continue
                 lanes[b.name] = [h.object_fifo for h in b.lane_handles]
                 obj_elements[b.name] = math.prod(b.obj_shape)
-                for lane, _, length, unit in b.transfers() if per_call else ():
+                for lane, _, length, unit in b.transfers(device) if per_call else ():
                     if length is None:
                         continue
                     tiles = (
@@ -934,7 +934,7 @@ class Derivation:
         for i, (array, _) in enumerate(self.recorded):
             for b in array.op.buffers:
                 if (i, b.name) in self.per_core and b.join is not None:
-                    each = b.moved_per_lane()
+                    each = b.moved_per_lane(self.device)
                     for lane, fifos in enumerate(b.core_fifos):
                         for f in fifos:
                             self.objects.setdefault(
@@ -1685,7 +1685,7 @@ class Derivation:
             NotImplementedError: A lane's per-call length shortens a transfer
                 other than its last.
         """
-        transfers = operand.transfers()
+        transfers = operand.transfers(self.device)
         index = np.arange(operand.elements)
         streams = []
         for lane, handle in enumerate(operand.lane_handles):
