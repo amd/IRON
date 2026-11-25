@@ -52,3 +52,37 @@ def test_a_core_s_inputs_past_its_channels_take_turns_where_the_placer_gives_the
         fit(profile, [Timed(recording)], device)
     assert "takes 3 input channels" in str(refused.value)
     assert "too many times" in str(refused.value)
+
+
+def test_a_core_past_its_locks_is_refused_where_its_channels_wait(device):
+    """Forwarded's two memtile forwards past a period the placer reads, and four adds on its core: its channels would wait on sharing, its 23 locks are refused.
+
+    The channel count waits ("sharing a core's channel with a count only
+    the call knows"); the lock count is past a core tile's whatever its
+    channels do, so fit refuses it by the counts.
+    """
+    tile = 16
+    forwarded = Forwarded(tiles=4, burst=2100, tile=tile)
+    adds = [
+        ElementwiseAdd(size=4 * tile, tile_size=tile, num_aie_columns=1)
+        for _ in range(4)
+    ]
+    recording = Recording.of_steps(
+        "forwarded_adds",
+        sequences.steps(
+            (forwarded, "a", "b", "y0"),
+            *((add, f"y{k}", f"r{k}", f"y{k + 1}") for k, add in enumerate(adds)),
+        ),
+        ["a", "b", *(f"r{k}" for k in range(4))],
+        ["y4"],
+    )
+    region = Region(
+        (member(forwarded), *(member(add) for add in adds)),
+        tuple(Edge(k, "y", k + 1, "a") for k in range(4)),
+        workers=(tuple(range(5)),),
+    )
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    result = fit(profile, [Timed(recording)], device)
+    assert not result.ok and result.stage == "counts"
+    assert "locks" in (result.why or "")

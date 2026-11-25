@@ -2685,10 +2685,12 @@ def fit(
                     core_channels,
                     model.get_local_memory_size(),
                     (model.get_mem_tile_size(), model.get_num_bds(0, mem_row)),
-                ) or _locks_past(derivation, core_locks)
+                )
             except NotImplementedError as e:
                 why = None
                 unplaceable.append(str(e))
+            # Past a core's locks is refused whatever its channels wait on.
+            why = why or _locks_past(derivation, core_locks)
             if why is not None:
                 return Fit(False, "counts", why)
             for edge, p, c in derivation.wired:
