@@ -3517,19 +3517,31 @@ def _untiled(
 def _analysed_alike(
     recording: Recording, match: Sequence[int]
 ) -> tuple[list[int], tuple]:
-    """Return the order ``match``'s places give its steps, and what a region's analysis reads off them there.
+    """Return the order ``match``'s places give its steps, and what a region's analysis and build read off them there.
 
-    Each step in that order: its design (``Operator.design_key``), the offset
-    and size of each buffer it names, and its per-call bindings. Two matches
-    alike in both analyse alike, so one stands for the other.
+    Each step in that order: its design (``Operator.design_key``), its
+    per-call bindings, and each buffer it names: its size, its offset from
+    the match's first in that buffer (layers sliced from one stacked buffer
+    alike), the match's first buffer that is it (which steps share one), and
+    whether the host holds it or a step outside the match reads it (a drain
+    kept beside the region's own). Two matches alike in all analyse and
+    build alike, so one stands for the other.
     """
     places = recording.places(match)
     order = sorted(range(len(match)), key=places.__getitem__)
-    ops = [recording.steps[match[i]] for i in order]
+    steps = [recording.steps[match[i]] for i in order]
+    readers, _ = recording.users()
+    refs = [ref for step in steps for ref in step.refs()]
+    roots = list(dict.fromkeys(ref.root for ref in refs))
+    first = {root: min(ref.start for ref in refs if ref.root == root) for root in roots}
+    visible = {
+        root: root in recording.held
+        or any(r not in match for r in readers.get(root, []))
+        for root in roots
+    }
     return order, tuple(
         (
             step.op.design_key(),
-            tuple((ref.start, ref.nbytes) for ref in step.refs()),
             tuple(
                 sorted(
                     (b.member.name, repr(b.expression))
@@ -3537,8 +3549,17 @@ def _analysed_alike(
                     if b.op is step.op
                 )
             ),
+            tuple(
+                (
+                    ref.nbytes,
+                    ref.start - first[ref.root],
+                    roots.index(ref.root),
+                    visible[ref.root],
+                )
+                for ref in step.refs()
+            ),
         )
-        for step in ops
+        for step in steps
     )
 
 

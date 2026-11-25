@@ -62,6 +62,7 @@ from iron.tune.search import (
     HoldEdge,
     PlanRegion,
     ScheduleVersion,
+    _analysed_alike,
     candidates,
     check,
     fit,
@@ -1444,6 +1445,43 @@ def test_a_match_no_order_gathers_runs_apart(device):
     assert verdict.ok, verdict.why
     _, fused = composed(recording.ordered(profile), profile)
     assert [f.steps for f in fused] == [(3, 4)]
+
+
+def _two_windows_of(names: list[str], held: list[str]) -> Recording:
+    """Return GEMV -> SiLU twice, each GEMV's A the given buffer or part of one, the outputs ``held``."""
+    steps = []
+    for k, a in enumerate(names):
+        gemv = GEMV(M=M, K=M, tile_size_input=4, tile_size_output=32)
+        silu = SiLU(size=M, tile_size=32)
+        steps += [(gemv, a, f"B{k}", f"mid{k}"), (silu, f"mid{k}", f"out{k}")]
+    return Recording.of_steps(
+        "two_windows_of",
+        sequences.steps(*steps),
+        sorted({a.root if isinstance(a, BufferRef) else a for a in names})
+        + ["B0", "B1"],
+        held,
+        pinned={"W": 2 * M * M * 2},
+    )
+
+
+def test_a_window_whose_output_the_host_holds_is_analysed_apart(device):
+    """Two GEMV -> SiLU windows, the second's GEMV output also a graph output: neither match stands for the other.
+
+    The second's build keeps a drain of its GEMV's output the first's does not.
+    """
+    alike = _two_windows_of(["A0", "A1"], ["out0", "out1"])
+    held = _two_windows_of(["A0", "A1"], ["out0", "out1", "mid1"])
+    assert _analysed_alike(alike, (0, 1)) == _analysed_alike(alike, (2, 3))
+    assert _analysed_alike(held, (0, 1)) != _analysed_alike(held, (2, 3))
+
+
+def test_layers_sliced_from_one_stacked_buffer_are_analysed_alike(device):
+    """Two GEMV -> SiLU windows reading their A from halves of one stacked buffer: alike, one analysis for both."""
+    half = M * M * 2
+    recording = _two_windows_of(
+        [BufferRef("W", 0, half), BufferRef("W", half, half)], ["out0", "out1"]
+    )
+    assert _analysed_alike(recording, (0, 1)) == _analysed_alike(recording, (2, 3))
 
 
 def test_a_region_matching_no_step_raises_out_of_its_derivation(device):
