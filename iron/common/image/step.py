@@ -320,8 +320,25 @@ class Fusion:
         """
         return {e: e.producer for e in self.bypassed} | self.dissolved(ops)
 
+    def on_chip(self, ops: Sequence[Operator]) -> set[tuple[int, str]]:
+        """Each ``(step, buffer name)`` of its members the host does not see: an edge's ends and an inflow's reader, but a kept output.
+
+        An edge read through a member's walk (``read_through``) is no
+        hand-off on chip: its neighbour's buffer moves to and from the host.
+
+        Args:
+            ops: The members' operators, in ``steps``' order.
+        """
+        through = self.read_through(ops)
+        return (
+            {(e.producer, e.output) for e in self.edges if e not in through}
+            - set(self.kept)
+            | {(e.consumer, e.input) for e in self.edges if e not in through}
+            | {(reader, input) for _, _, reader, input, _ in self.inflows}
+        )
+
     def host_refs(self, steps: Sequence[SequenceStep]) -> tuple[BufferRef, ...]:
-        """Its members' buffers in ``steps`` the host sees, in member order: all but those an edge or an inflow feeds on-chip, a kept output included.
+        """Its members' buffers in ``steps`` the host sees, in member order (all but ``on_chip``).
 
         A member dissolved into its neighbour's DMA (``dissolved``) shows the
         host nothing: its neighbour's operand moves its other buffer instead,
@@ -329,15 +346,9 @@ class Fusion:
         """
         ops = [steps[j].op for j in self.steps]
         gone = set(self.dissolved(ops).values())
-        through = self.read_through(ops)
-        elided = (
-            {(e.producer, e.output) for e in self.edges if e not in through}
-            - set(self.kept)
-            | {(e.consumer, e.input) for e in self.edges if e not in through}
-            | {(reader, input) for _, _, reader, input, _ in self.inflows}
-        )
+        elided = self.on_chip(ops)
         moved: dict[tuple[int, str], BufferRef] = {}
-        for e, j in through.items():
+        for e, j in self.read_through(ops).items():
             near, neighbour = (
                 (e.input, (e.producer, e.output))
                 if j == e.consumer

@@ -141,11 +141,14 @@ def test_a_copy_whose_source_is_rewritten_is_not_bypassed(
     """The angles row's table rewritten between the Copy and the RoPE, or by a step of the region, waits by name.
 
     The reader would read other values than were copied, or its read is
-    not shown within the table's lifetime.
+    not shown within the table's lifetime. On an xclbin the phased region
+    reading the position waits before.
     """
     recording, region = _rewritten_angles(writer_first)
     profile = Profile()
     profile.add_entry(Entry(region))
+    if not device.can_dispatch_full_elf:
+        refusal = "an xclbin per step whose steps read per-call values"
     with pytest.raises(NotImplementedError, match=refusal):
         fit(profile, [Timed(recording, values=_POSITION)], device)
 

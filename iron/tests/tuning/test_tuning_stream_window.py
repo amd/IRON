@@ -230,6 +230,26 @@ def test_a_window_over_the_arrays_cores_is_refused_before_any_build(device):
     assert "core" in (result.why or "")
 
 
+def test_a_region_over_the_arrays_cores_is_refused_before_its_analysis(device):
+    """The small prompt's first two projections run at once, each on every core: the counts refuse them, though the analysis waits on a projection's flows.
+
+    Neither is spliced or cascaded into, so each builds as it does alone,
+    its cores counted before the analysis builds the region.
+    """
+    recording = _small_prompt()
+    first, second = [
+        step.op
+        for step in recording.steps
+        if type(step.op).__name__ == "ProjectionGEMM"
+    ][:2]
+    profile = Profile()
+    profile.add_entry(Entry(Region((member(first), member(second)))))
+    result = fit(profile, [Timed(recording)], device)
+    assert not result.ok
+    assert result.stage == "counts"
+    assert "cores;" in (result.why or "")
+
+
 def test_a_window_whose_drains_outrun_the_shim_joins_them_in_memtiles(device):
     """The norm fanned into Q, K and V at the array's full width drains more lanes than the shim receives, its fills shared by packets or not.
 

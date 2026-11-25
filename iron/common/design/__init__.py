@@ -15,6 +15,7 @@ from .design import (
     SplicedArray,
     configuration,
     identities,
+    phase_sequence,
 )
 from .runtime import OperatorRuntime
 
@@ -26,4 +27,5 @@ __all__ = [
     "SplicedArray",
     "configuration",
     "identities",
+    "phase_sequence",
 ]

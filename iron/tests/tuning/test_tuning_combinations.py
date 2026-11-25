@@ -28,10 +28,44 @@ AXES = ("shape", "role", "held", "depth", "rate", "size")
 
 # Each device's combos the composer builds bit-identical, or that fit refuses
 # below the minimum, or where the analysis finds no depth that runs, there;
-# npu1's wait on host 203.
+# npu1's those fit refuses below the minimum, its builds waiting on host 203.
 _BUILT_COMBOS = {
     "npu1": {
         (HandOff.RATIO, "fan_out", "later_phase", "min_minus_one", "same", "recorded"),
+        (
+            HandOff.BROADCAST,
+            "fan_in",
+            "memtile",
+            "min_minus_one",
+            "different",
+            "recorded",
+        ),
+        *(
+            (shape, role, held, "min_minus_one", "same", "recorded")
+            for shape, role, held in (
+                (HandOff.LAYOUT, "chain", "ddr"),
+                (HandOff.RATIO, "diamond", "ddr"),
+                (HandOff.SLICES, "skip", "ddr"),
+                (HandOff.EQUAL, "chain", "l1"),
+                (HandOff.JOIN, "chain", "l1"),
+                (HandOff.BROADCAST, "diamond", "l1"),
+                (HandOff.SLICES, "diamond", "l1"),
+                (HandOff.EQUAL, "fan_in", "l1"),
+                (HandOff.LAYOUT, "fan_in", "l1"),
+                (HandOff.SPLIT, "fan_in", "l1"),
+                (HandOff.BROADCAST, "fan_out", "l1"),
+                (HandOff.JOIN, "fan_out", "l1"),
+                (HandOff.LAYOUT, "fan_out", "l1"),
+                (HandOff.EQUAL, "feedback", "l1"),
+                (HandOff.JOIN, "feedback", "l1"),
+                (HandOff.SLICES, "feedback", "l1"),
+                (HandOff.SPLIT, "feedback", "l1"),
+                (HandOff.LAYOUT, "skip", "l1"),
+                (HandOff.SPLIT, "skip", "l1"),
+                (HandOff.RATIO, "chain", "memtile"),
+                (HandOff.EQUAL, "skip", "memtile"),
+            )
+        ),
     },
     "npu2": {
         (HandOff.RATIO, "chain", "memtile", "min_minus_one", "same", "recorded"),
