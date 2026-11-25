@@ -370,15 +370,14 @@ def test_slices_held_in_l1_sharing_a_core_s_output_channel_are_refused_by_its_de
     assert "a buffer descriptor each" in (result.why or "")
 
 
-def test_a_restage_held_in_l1_on_a_core_taking_three_inputs_shares_them_a_call_deep(
+def test_a_restage_held_in_l1_on_a_core_taking_three_inputs_waits_on_its_restage_not_its_input_channels(
     device,
 ):
-    """A ratio held in L1 whose joining core takes three inputs besides its pieces is not refused for its input channels: it waits on the restage.
+    """A ratio held in L1 whose joining core takes three inputs besides its pieces waits on the restage, before its input channels are counted.
 
-    GEMV's ``A`` and the multiply's ``b``, a call deep, share one with the
-    pieces, as the build shares them; GEMV's ``B``, read on every core,
-    keeps its own. What waits is the restage itself, a round its sink
-    reads in another order (``_restaged_on_cores``).
+    The restage itself waits first: a round its sink reads in another order
+    (``_restaged_on_cores``), so the joining core's three inputs (GEMV's
+    ``A`` and ``B`` and the multiply's ``b``) never refuse it.
     """
     recording, region = held_in_l1(*ratio_two_into_three(device))
     profile = Profile()

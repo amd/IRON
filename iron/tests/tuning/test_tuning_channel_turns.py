@@ -85,4 +85,4 @@ def test_a_core_past_its_locks_is_refused_where_its_channels_wait(device):
     profile.add_entry(Entry(region))
     result = fit(profile, [Timed(recording)], device)
     assert not result.ok and result.stage == "counts"
-    assert "locks" in (result.why or "")
+    assert "holds 23 locks" in (result.why or "")
