@@ -4422,27 +4422,31 @@ def _bds_past(
 def _reconfigures(recording: Recording, profile: Profile, device: Device) -> bool:
     """Whether ``recording``'s full ELF under ``profile`` configures the array at every call, as the composer decides (``Composition``).
 
-    Where it runs more than one design or fusion: one is configured by the
-    first dispatch alone, so its loads neither expand nor stream. Where
-    applying ``profile`` is not built yet, as fit waits on, it is taken to.
+    Where it runs more than one design or fusion, or a traced step: one is
+    configured by the first dispatch alone, so its loads neither expand nor
+    stream. Where applying ``profile`` is not built yet, as fit waits on, it
+    is not: fit places it without the overlay, a verdict no stricter than
+    the build's.
     """
-    try:
-        with set_current_device(device):
+    with set_current_device(device):
+        try:
             applied, fused, _ = apply_profile(
                 recording.ordered(profile), profile, device
             )
-    except NotImplementedError:
-        return True
-    inside = {s for fusion in fused for s in fusion.steps}
-    names = {
-        OperatorDesign(step.op).name
-        for s, step in enumerate(applied.steps)
-        if s not in inside
-    } | {
-        fusion.name([OperatorDesign(applied.steps[s].op).name for s in fusion.steps])
-        for fusion in fused
-    }
-    return len(names) > 1
+        except NotImplementedError:
+            return False
+        inside = {s for fusion in fused for s in fusion.steps}
+        names = {
+            OperatorDesign(step.op).name
+            for s, step in enumerate(applied.steps)
+            if s not in inside
+        } | {
+            fusion.name(
+                [OperatorDesign(applied.steps[s].op).name for s in fusion.steps]
+            )
+            for fusion in fused
+        }
+    return len(names) > 1 or any(step.op.trace is not None for step in applied.steps)
 
 
 def _resident_lanes(

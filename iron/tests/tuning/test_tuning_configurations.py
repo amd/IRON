@@ -19,6 +19,7 @@ import pytest
 from aie.dialects.aie import get_target_model
 from aie.iron.device import from_name
 from aie.utils import txn_trace
+from aie.utils.trace import TraceConfig
 
 import iron
 from iron.common.declare import Operator
@@ -791,21 +792,27 @@ def test_a_switch_one_entry_names_enters_every_configuration(device):
 
 @_FULL_ELF
 def test_fit_streams_loads_only_where_the_image_reconfigures(device):
-    """The control overlay is placed only where the composer streams loads: two adds' image does, one design's does not.
+    """The control overlay is placed only where the composer streams loads: two adds' image does, one design's does not, unless traced.
 
-    An image of one design is configured by its first dispatch alone.
+    An image of one design is configured by its first dispatch alone. Read
+    on the device fitted, whatever is bound (none, here).
     """
-    relu = ReLU(size=2048, tile_size=256, num_aie_columns=1)
-    alone = Recording.of_steps(
-        "config_one_design", sequences.steps((relu, "x", "y")), ["x"], ["y"]
-    )
-    profile = Profile()
-    profile.add_entry(
-        Entry(Configuration(parts=(member(relu),), switch=Switch.OVERLAPPED))
-    )
-    assert not _reconfigures(alone, profile, device)
+    for traced, reconfigures in ((None, False), (TraceConfig(8192), True)):
+        relu = ReLU(size=2048, tile_size=256, num_aie_columns=1, trace=traced)
+        alone = Recording.of_steps(
+            "config_one_design", sequences.steps((relu, "x", "y")), ["x"], ["y"]
+        )
+        profile = Profile()
+        profile.add_entry(
+            Entry(Configuration(parts=(member(relu),), switch=Switch.OVERLAPPED))
+        )
+        with aie_utils.set_current_device(None):
+            assert _reconfigures(alone, profile, device) is reconfigures
     recording, two = _two_adds(Switch.OVERLAPPED, None)
-    assert _reconfigures(recording, two, device)
+    with aie_utils.set_current_device(None):
+        assert _reconfigures(recording, two, device)
+        with pytest.raises(NotImplementedError, match="53f7a87c"):
+            fit(two, [Timed(recording)], device)
 
 
 @pytest.mark.parametrize("packaging", [None, "xclbin"])
