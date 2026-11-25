@@ -1,0 +1,161 @@
+# SPDX-FileCopyrightText: Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""A stream out of a Copy the composer builds as no lanes: its reader reads the Copy's source through the Copy's walk (``Fusion.bypassed``)."""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+from ml_dtypes import bfloat16
+
+import iron
+from iron import Scratchpad
+from iron.common.declare import Profile
+from iron.common.declare.composition import Edge, Entry, Refinement, Region
+from iron.common.design import OperatorDesign
+from iron.common.graph.fusion import composed
+from iron.common.graph.record import Recording
+from iron.common.graph.sdf import Derivation
+from iron.common.image.compose import fused_configuration
+from iron.operators.copy import Copy
+from iron.operators.rms_norm import RMSNorm
+from iron.operators.rope import RoPE
+from iron.tests.support import sequences
+from iron.tests.support.toys_edges import angles_row_into_ropes, member
+from iron.tune.autotune import Timed
+from iron.tune.search import check, fit
+
+_POSITION = {"position": 5}
+
+
+def _composed(recording, region):
+    """Return ``region``'s fusion in ``recording`` and its arrays as the composer builds them."""
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    _, (fusion,) = composed(recording, profile)
+    designs = [OperatorDesign(recording.steps[j].op.resolved()) for j in fusion.steps]
+    _, arrays = fused_configuration("bypass", fusion, designs)
+    return fusion, arrays
+
+
+def test_a_copy_read_outside_its_region_keeps_running_its_reader_reading_its_source(
+    device,
+):
+    """The q RoPE reads the angles row from its table through the Copy's walk; the Copy still runs for the k RoPE outside the region.
+
+    The Copy's angles stream into the q RoPE is no lanes the composer
+    builds, so it is bypassed: the reader's fill carries the Copy's offset
+    at the call's position.
+    The fit's analysis lands the fill as the build does. On an xclbin a
+    step that does not run its own sequence takes no per-call offset, so it
+    waits there.
+    """
+    recording, region = angles_row_into_ropes(readers=2)
+    fusion, arrays = _composed(recording, region)
+    ops = [recording.steps[j].op for j in fusion.steps]
+    assert fusion.bypassed and not fusion.dissolved(ops)
+    copied, rope = arrays
+    assert copied.workers or copied.built is not None
+    (built,) = [b for b in rope.op.buffers if b.name == "angles"]
+    assert built.through is not None and built.through[1] is not None
+    derivation = Derivation(region, recording, device)
+    assert set(derivation.read_through) == set(derivation.bypassed)
+    (derived,) = [b for b in derivation.recorded[1][0].op.buffers if b.name == "angles"]
+    assert [str(t) for _, t, _, _ in derived.transfers()] == [
+        str(t) for _, t, _, _ in built.transfers()
+    ]
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    if device.can_dispatch_full_elf:
+        result = fit(profile, [Timed(recording, values=_POSITION)], device)
+        assert result.ok, result.why
+        return
+    with pytest.raises(NotImplementedError, match="per-call offset on an xclbin"):
+        fit(profile, [Timed(recording, values=_POSITION)], device)
+
+
+def test_a_copy_read_only_by_its_region_s_reader_builds_nothing(device):
+    """The angles row read by the q RoPE alone: bypassed with no reader left, the Copy dissolves and builds nothing."""
+    recording, region = angles_row_into_ropes(readers=1)
+    fusion, arrays = _composed(recording, region)
+    ops = [recording.steps[j].op for j in fusion.steps]
+    assert set(fusion.dissolved(ops)) == set(fusion.bypassed)
+    copied, _ = arrays
+    assert not copied.workers
+
+
+def test_a_copy_into_a_norm_builds_as_lanes(device):
+    """A Copy streaming into RMSNorm, lanes the composer builds, is not bypassed: it builds as it did."""
+    copy = Copy(input_buffer_size=2048)
+    norm = RMSNorm(rows=1, tile_size=2048)
+    recording = Recording.of_steps(
+        "copy_into_norm",
+        sequences.steps((copy, "x", "c"), (norm, "c", "y")),
+        ["x"],
+        ["y"],
+    )
+    region = Region((member(copy), member(norm)), (Edge(0, "y", 1, "x"),))
+    fusion, _ = _composed(recording, region)
+    assert not fusion.bypassed
+
+
+def _rewritten_angles(writer_first: bool):
+    """Return the angles row copied from a state table at a call's position into a RoPE, the row rewritten between them or before, and the region of the steps.
+
+    The write is two Copies, the row into a buffer of its own, then into
+    the table.
+    """
+    table = iron.state((8, 64), bfloat16, name="table")
+
+    class _Between(iron.Graph):
+        def body(self, q, row, *, position: Scratchpad[np.int32]):
+            angles = Copy.step(table[position]).reshape(1, 64)
+            table[position] = Copy.step(row)
+            return RoPE.step(q, angles, rows=4, cols=64, angle_rows=1)
+
+    class _Before(iron.Graph):
+        def body(self, q, row, *, position: Scratchpad[np.int32]):
+            table[position] = Copy.step(row)
+            angles = Copy.step(table[position]).reshape(1, 64)
+            return RoPE.step(q, angles, rows=4, cols=64, angle_rows=1)
+
+    graph = _Before() if writer_first else _Between()
+    recording = graph.record(q=(4, 64), row=(64,))
+    reading, rope = (2, 3) if writer_first else (0, 3)
+    region = Region(
+        tuple(member(s.op) for s in recording.steps),
+        (Edge(reading, "y", rope, "angles"),),
+    )
+    return recording, region
+
+
+@pytest.mark.parametrize(
+    "writer_first,refusal",
+    [(False, "which a step between them writes"), (True, "a step of the region")],
+    ids=["written_between", "written_in_the_region"],
+)
+def test_a_copy_whose_source_is_rewritten_is_not_bypassed(
+    writer_first, refusal, device
+):
+    """The angles row's table rewritten between the Copy and the RoPE, or by a step of the region, waits by name.
+
+    The reader would read other values than were copied, or its read is
+    not shown within the table's lifetime.
+    """
+    recording, region = _rewritten_angles(writer_first)
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    with pytest.raises(NotImplementedError, match=refusal):
+        fit(profile, [Timed(recording, values=_POSITION)], device)
+
+
+@pytest.mark.supported_devices("npu2")
+def test_a_bypassed_angles_row_is_bit_identical_at_two_positions(device):
+    """The q RoPE reading the angles row through the Copy's walk, the k RoPE the copy, is bit-identical to the steps apart at positions 2 and 5 in one run."""
+    recording, region = angles_row_into_ropes(readers=2)
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    calls = [Timed(recording, values={"position": p}) for p in (2, 5)]
+    result = check(profile, Profile(), calls, device, Refinement.EXACT)
+    assert result.ok, result.why

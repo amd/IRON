@@ -340,6 +340,7 @@ def _composed_module(
     slices: Sequence[tuple[int, str, int]] = (),
     filled: Sequence[tuple[int, str, int]] = (),
     inflows: Sequence[tuple[int, str, int, str]] = (),
+    bypassed: Sequence[tuple[int, str, int, str]] = (),
 ) -> ir.Module:
     """Return the one module ``fits`` places ``designs`` as, built the same way it does.
 
@@ -349,7 +350,8 @@ def _composed_module(
     chosen ``phases``, each of ``slices`` read off a memtile (``Fusion.slices``),
     each of ``filled`` filled from host memory that deep (``Fusion.filled``),
     each of ``inflows`` reading another member's host fill (``Fusion.inflows``),
-    its host fills packet flows given ``packets`` and its
+    each of ``bypassed`` (among ``edges``) read through its producer's walk
+    (``Fusion.bypassed``), its host fills packet flows given ``packets`` and its
     drains joined in runs of ``drains`` (``fused_configuration``,
     which also tells a pack's or a stream's own array per member, fuse=True, from a
     merge's shared one). Composing is cheap next to
@@ -383,6 +385,10 @@ def _composed_module(
             slices=tuple(slices),
             filled=tuple(filled),
             inflows=tuple(inflows),
+            bypassed=tuple(
+                Edge(p, out, c, inp, depth=(depths or {}).get((p, out)))
+                for p, out, c, inp in bypassed
+            ),
         )
         configured, _ = fused_configuration("fused", fusion, list(designs.values()))
     return Program.compose([configured], entry=configured.runtimes[0]).resolve_program()
@@ -410,6 +416,7 @@ def group_fit_verdict(
     slices: Sequence[tuple[int, str, int]] = (),
     filled: Sequence[tuple[int, str, int]] = (),
     inflows: Sequence[tuple[int, str, int, str]] = (),
+    bypassed: Sequence[tuple[int, str, int, str]] = (),
 ) -> str | None:
     """Why ``placer`` refuses ``ops``' resolved designs sharing one device configuration (plain, or as ``kind``'s fusion wires ``edges``).
 
@@ -425,8 +432,9 @@ def group_fit_verdict(
     fills sharing a channel. ``phases`` are its members' chosen
     phases (``Fusion.phases``), each of ``slices`` reads part of an output
     off a memtile (``Fusion.slices``), each of ``filled`` fills its input
-    from host memory that deep (``Fusion.filled``), and each of ``inflows``
-    reads another member's host fill (``Fusion.inflows``).
+    from host memory that deep (``Fusion.filled``), each of ``inflows``
+    reads another member's host fill (``Fusion.inflows``), and each of
+    ``bypassed`` is read through its producer's walk (``Fusion.bypassed``).
 
     Or None if they co-reside; kept under ``fit_cache``, keyed on the composed module's
     own text (``_composed_module``) and each design's build (``artifact_hash``, as
@@ -463,6 +471,7 @@ def group_fit_verdict(
             slices,
             filled,
             inflows,
+            bypassed,
         )
         if isinstance(found, str):
             return found  # composing itself refused; no placement pass to cache
@@ -532,6 +541,7 @@ def _fit_record(
     slices: Sequence[tuple[int, str, int]] = (),
     filled: Sequence[tuple[int, str, int]] = (),
     inflows: Sequence[tuple[int, str, int, str]] = (),
+    bypassed: Sequence[tuple[int, str, int, str]] = (),
 ) -> tuple[str, Path] | str:
     """``ops`` composed into one module, its text and its verdict's file under ``fit_cache``; or why composing them refused.
 
@@ -555,6 +565,7 @@ def _fit_record(
             slices,
             filled,
             inflows,
+            bypassed,
         )
     except NotImplementedError:
         raise

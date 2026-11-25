@@ -189,7 +189,7 @@ class FusedDesign:
                 f"xclbin's one kernel cannot"
             )
         members = dict(zip(fusion.steps, ops, strict=True))
-        for e, j in fusion.dissolved(ops).items():
+        for e, j in fusion.read_through(ops).items():
             neighbour, name = (
                 (e.producer, e.output) if j == e.consumer else (e.consumer, e.input)
             )

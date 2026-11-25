@@ -279,14 +279,18 @@ def fused_configuration(
     built for, as ``configuration`` takes it. A member dissolved into its
     neighbour's DMA (``Fusion.dissolved``) builds nothing and runs no sequence:
     its neighbour's operand moves the member's other buffer, its lanes' fifos at
-    the edge's chosen depth.
+    the edge's chosen depth. A ``bypassed`` edge's reader moves its member's
+    source so too, the member still building for its other readers.
 
     Raises:
         NotImplementedError: A dissolved member's buffers another edge or the
             host also reads.
     """
     through = fusion.dissolved([d.op for d in designs])
+    read = fusion.read_through([d.op for d in designs])
     for e, j in through.items():
+        if e in fusion.bypassed:
+            continue  # its member read by none but its reader, on no other edge
         neighbour = (e.producer, e.output) if j == e.consumer else (e.consumer, e.input)
         if (e.producer, e.output) in fusion.kept or any(
             d != e
@@ -304,7 +308,14 @@ def fused_configuration(
     whole = fusion
     fusion = dataclasses.replace(
         fusion,
-        edges=tuple(e for e in fusion.edges if e not in through),
+        edges=tuple(e for e in fusion.edges if e not in read),
+        # A bypassed member's output, read on chip by none, drains as a step's.
+        kept=tuple(
+            k
+            for k in fusion.kept
+            if any((e.producer, e.output) == k for e in fusion.edges if e not in read)
+        ),
+        bypassed=(),
         workers=tuple(
             rest
             for group in fusion.workers
@@ -537,7 +548,7 @@ def fused_configuration(
                 # A dissolved read's chosen depth is its reader's fill's.
                 **{
                     e.input: e.depth
-                    for e in through
+                    for e in read
                     if e.consumer == j and e.depth is not None
                 },
                 # A delivered stream's depth counts the producer's objects;
@@ -715,8 +726,9 @@ def fused_configuration(
         )
     for send, receive in relays:
         CascadeFlow(joined[id(send)], joined[id(receive)])
-    # The neighbour's operand moves through the dissolved step's walk.
-    for e, j in through.items():
+    # The neighbour's operand moves through the dissolved or bypassed step's
+    # walk.
+    for e, j in read.items():
         neighbour, name = (
             (e.producer, e.output) if j == e.consumer else (e.consumer, e.input)
         )
@@ -1182,10 +1194,13 @@ def phases(fusion: Fusion, arrays: Mapping[int, BuiltArray]) -> dict[int, int]:
                 f"on-chip is not built yet"
             )
     # A step dissolved into its neighbour's DMA runs in its neighbour's phase,
-    # what host memory orders it by its neighbour's.
-    through = fusion.dissolved([arrays[j].op for j in fusion.steps])
+    # what host memory orders it by its neighbour's; a bypassed edge is no
+    # hand-off on chip.
+    ops = [arrays[j].op for j in fusion.steps]
+    through = fusion.read_through(ops)
     alias = {
-        j: e.producer if j == e.consumer else e.consumer for e, j in through.items()
+        j: e.producer if j == e.consumer else e.consumer
+        for e, j in fusion.dissolved(ops).items()
     }
     waits = [(alias.get(p, p), alias.get(c, c)) for p, c in fusion.waits]
     seen: set[tuple[int, str]] = set()

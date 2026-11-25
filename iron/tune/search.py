@@ -2965,7 +2965,7 @@ def fit(
                     or taken is None
                     or made == taken
                     or edge in [e for e, _, _ in on_cores]
-                    or edge in derivation.dissolved
+                    or edge in derivation.read_through
                 ):
                     continue
                 # One fifo delivers the producer's objects as the reader's
@@ -3096,6 +3096,10 @@ def fit(
                             inflows=[
                                 (to[first], into, to[i.consumer], i.input, i.depth)
                                 for first, into, i in region.shared_reads(ordered)
+                            ],
+                            bypassed=[
+                                (to[e.producer], e.output, to[e.consumer], e.input)
+                                for e in derivation.bypassed
                             ],
                         )
                         if refused is None:
@@ -3849,7 +3853,7 @@ def _bds_past(
         if (
             edge.kind is not EdgeKind.STREAM
             or edge.across_calls
-            or edge in derivation.dissolved
+            or edge in derivation.read_through
             or group.get(p, p) != group.get(c, c)
         ):
             continue
@@ -3909,7 +3913,7 @@ def _bds_past(
         if (
             edge.across_calls
             or edge.kind not in (EdgeKind.STREAM, EdgeKind.CASCADE)
-            or edge in derivation.dissolved
+            or edge in derivation.read_through
         ):
             continue
         made = derivation.lanes[p].get(edge.output, [])

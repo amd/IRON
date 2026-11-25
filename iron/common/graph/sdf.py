@@ -47,7 +47,7 @@ from ..image import compose
 from ..image.compose import Spliced, cascade_cores, splice
 from ..image.step import BufferRef, Edge, EdgeKind, HandOff
 from .clock import kernel_cycles
-from .fusion import composed, dissolves
+from .fusion import bypasses, composed, dissolves
 from .record import Recording
 
 
@@ -635,8 +635,37 @@ class Derivation:
         # that step's DMA: it has no actors, and its edge is the neighbour's
         # host stream.
         self.dissolved = dissolves(recording, self.match, region)
-        # Each dissolved edge's walk its neighbour's lanes land through, and
-        # the per-call value offsetting it.
+        # A stream out of a Copy the composer builds as no lanes: its reader
+        # reads the Copy's source through its walk, the Copy still running
+        # where another step or the host reads its output, else dissolved
+        # (``Fusion.bypassed``).
+        readers, _ = recording.users()
+        with set_current_device(device):
+            self.bypassed = bypasses(recording, self.match, region)
+        self.read_through = dict(self.dissolved)
+        for e in self.bypassed:
+            step = recording.steps[self.match[e.producer]]
+            (made,) = [
+                ref.root
+                for ref, b in zip(step.refs(), step.op.buffers)
+                if b.name == e.output
+            ]
+            kept = (
+                set(readers.get(made, [])) - set(self.match)
+                or made in recording.held
+                or any(
+                    d.kind is EdgeKind.DDR
+                    and (d.producer, d.output) == (e.producer, e.output)
+                    for d in region.edges
+                )
+            )
+            if not kept and not any(
+                d != e and e.producer in (d.producer, d.consumer) for d in region.edges
+            ):
+                self.dissolved[e] = e.producer
+            self.read_through[e] = e.producer
+        # Each edge's walk its neighbour's lanes land through, and the per-call
+        # value offsetting it.
         self.through: dict[Edge, tuple[TensorAccessPattern, Value | None]] = {}
         # A carry across calls is no splice within the call: its initial
         # objects model it.
@@ -862,11 +891,12 @@ class Derivation:
                 step = fifo_step.get(transfer.fifo, steps[0])
                 self.recorded[step][1].transfers.append(transfer)
             self.recorded[steps[0]][1].links.extend(resolved.links)
-        for e, j in self.dissolved.items():
-            recorded = self.recorded[j][1]
-            recorded.cores.clear()
-            recorded.links.clear()
-            recorded.transfers.clear()
+        for e, j in self.read_through.items():
+            if e in self.dissolved:
+                recorded = self.recorded[j][1]
+                recorded.cores.clear()
+                recorded.links.clear()
+                recorded.transfers.clear()
             # Its neighbour's lanes land through its walk as the build moves them.
             neighbour, name = (
                 (e.producer, e.output) if j == e.consumer else (e.consumer, e.input)
@@ -1968,7 +1998,7 @@ class Derivation:
                     p not in group
                     or c not in group
                     or edge in self.spliced
-                    or edge in self.dissolved
+                    or edge in self.read_through
                     or edge.across_calls
                 ):
                     continue
@@ -2100,10 +2130,10 @@ class Derivation:
         ]
         for n, (edge, p, c) in enumerate(self.wired):
             phase = grouped[c] if grouped is not None else phases[n] if phases else 0
-            if edge in self.dissolved:
+            if edge in self.read_through:
                 # The neighbour's lanes run to or from the host, at the edge's
                 # depth: a host actor at the far end of each, in its phase.
-                out = self.dissolved[edge] == c
+                out = self.read_through[edge] == c
                 near = p if out else c
                 if grouped is not None:
                     phase = grouped[near]

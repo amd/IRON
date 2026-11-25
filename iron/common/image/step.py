@@ -155,6 +155,11 @@ class Fusion:
     reader's, ``Operand.reader``).
     ``burst`` is the shim DMA burst length, in bytes, every host transfer of
     its members takes; None leaves it to mlir-aie (the longest).
+    ``bypassed`` names each of ``edges`` out of a member that passes through
+    (a Copy) whose reader reads the member's source through its walk
+    (``Operator.moved_through``), the stream between them built as no
+    lanes: the member still runs for its other readers, else builds
+    nothing (``dissolved``).
     """
 
     kind: FusionKind
@@ -171,6 +176,7 @@ class Fusion:
     filled: tuple[tuple[int, str, int], ...] = ()
     inflows: tuple[tuple[int, str, int, str, int | None], ...] = ()
     burst: int | None = None
+    bypassed: tuple[Edge, ...] = ()
 
     def __post_init__(self) -> None:
         if len(self.steps) < 2:
@@ -190,6 +196,10 @@ class Fusion:
             )
         if self.kind in (FusionKind.PACK, FusionKind.MERGE) and self.edges:
             raise ValueError(f"a {self.kind.value} fusion takes no edges")
+        if any(e not in self.edges for e in self.bypassed):
+            raise ValueError(
+                f"fusion {self.steps}: bypassed {self.bypassed} are not all its edges"
+            )
         members = set(self.steps)
         fed: set[tuple[int, str]] = set()
         for edge in self.edges:
@@ -284,20 +294,42 @@ class Fusion:
     def dissolved(self, ops: Sequence[Operator]) -> dict[Edge, int]:
         """Return each edge whose member at one end passes through, dissolved into the other's DMA, and that member (``dissolved``).
 
+        A ``bypassed`` edge's member dissolves where it has no reader left:
+        on no other edge, its output kept for none.
+
         Args:
             ops: The members' operators, in ``steps``' order.
         """
-        return dissolved(
+        found = dissolved(
             self.edges, self.workers, dict(zip(self.steps, ops, strict=True))
         )
+        for e in self.bypassed:
+            if (e.producer, e.output) not in self.kept and not any(
+                d != e and e.producer in (d.producer, d.consumer) for d in self.edges
+            ):
+                found[e] = e.producer
+        return found
+
+    def read_through(self, ops: Sequence[Operator]) -> dict[Edge, int]:
+        """Return each edge whose neighbour's operand moves its member's other buffer through that member's walk, and that member.
+
+        Those ``dissolved`` and those ``bypassed``.
+
+        Args:
+            ops: The members' operators, in ``steps``' order.
+        """
+        return {e: e.producer for e in self.bypassed} | self.dissolved(ops)
 
     def host_refs(self, steps: Sequence[SequenceStep]) -> tuple[BufferRef, ...]:
         """Its members' buffers in ``steps`` the host sees, in member order: all but those an edge or an inflow feeds on-chip, a kept output included.
 
         A member dissolved into its neighbour's DMA (``dissolved``) shows the
-        host nothing: its neighbour's operand moves its other buffer instead.
+        host nothing: its neighbour's operand moves its other buffer instead,
+        as a ``bypassed`` edge's reader does, its member still running.
         """
-        through = self.dissolved([steps[j].op for j in self.steps])
+        ops = [steps[j].op for j in self.steps]
+        gone = set(self.dissolved(ops).values())
+        through = self.read_through(ops)
         elided = (
             {(e.producer, e.output) for e in self.edges if e not in through}
             - set(self.kept)
@@ -320,7 +352,7 @@ class Fusion:
         return tuple(
             moved.get((j, b.name), ref)
             for j in self.steps
-            if j not in through.values()
+            if j not in gone
             for ref, b in zip(steps[j].buffers, steps[j].op.buffers)
             if (j, b.name) not in elided
         )
@@ -357,6 +389,11 @@ class Fusion:
         if self.burst is not None:
             wiring += f"^{self.burst}"
         wiring += "".join(f"<{self.steps.index(c)}:{i}={d}" for c, i, d in self.filled)
+        wiring += "".join(
+            f"!{self.steps.index(e.producer)}:{e.output}>{self.steps.index(e.consumer)}"
+            f":{e.input}"
+            for e in self.bypassed
+        )
         kind = f"{self.kind.value}/phased" if self.phased else self.kind.value
         digest = hashlib.sha256(
             f"{kind}[{'|'.join(designs)}]({wiring})".encode()

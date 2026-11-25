@@ -302,6 +302,71 @@ def dissolves(
     return found
 
 
+def bypasses(recording: Recording, match: Sequence[int], region: Region) -> list[Edge]:
+    """Return each of ``region``'s stream edges, at ``match``, whose reader reads its producer's source through its walk (``Fusion.bypassed``).
+
+    The stream is built as no lanes.
+
+    A stream out of a step that passes through (``Operator.moved_through``,
+    a Copy) to a reader on cores apart, which the composer builds as no
+    lanes of the two (``admits``): the reader's fill reads what the
+    producer reads, as its walk moves it, at its per-call offset. The
+    producer still runs where another step or the host reads its output;
+    else it builds nothing (``Fusion.dissolved``). The region's step
+    tunables resolve each end, with the device bound.
+
+    Raises:
+        NotImplementedError: A step between the two writes the producer's
+            source, so the reader would read other values than it copied;
+            or a step of the region writes it, whose lifetime on chip the
+            read is not shown to fall within.
+    """
+    given = region.step_tunables()
+    steps = region.steps()
+    _, writers = recording.users()
+    within = set(match)
+    found = []
+    for e in region.edges:
+        if (
+            e.kind is not EdgeKind.STREAM
+            or e.across_calls
+            or any({e.producer, e.consumer} <= set(group) for group in region.workers)
+        ):
+            continue
+        copy, reader = (
+            recording.steps[match[i]].op._with_tunables(**given[i]).resolved()
+            for i in (e.producer, e.consumer)
+        )
+        (read,) = [b for b in reader.buffers if b.name == e.input]
+        if (
+            copy.moved_through(read) is None
+            or admits(copy, e.output, reader, e.input) is FusionKind.STREAM
+        ):
+            continue
+        (source,) = [
+            ref.root
+            for ref, b in zip(recording.steps[match[e.producer]].refs(), copy.buffers)
+            if b.name != e.output
+        ]
+        first, last = match[e.producer], match[e.consumer]
+        if any(first < w < last for w in writers.get(source, [])):
+            raise NotImplementedError(
+                f"{e}: {steps[e.consumer].cls.__name__} reading {source} through "
+                f"{steps[e.producer].cls.__name__}'s walk, which a step between "
+                f"them writes, is not built yet: it would read other values than "
+                f"were copied"
+            )
+        if within & set(writers.get(source, [])):
+            raise NotImplementedError(
+                f"{e}: {steps[e.consumer].cls.__name__} reading {source} through "
+                f"{steps[e.producer].cls.__name__}'s walk, a step of the region "
+                f"writing it, is not built yet: the read is not shown to fall "
+                f"within its lifetime on chip"
+            )
+        found.append(e)
+    return found
+
+
 def _pack_runs(recording: Recording) -> list[Fusion]:
     """Every maximal run of consecutive, pairwise independent steps.
 
@@ -768,6 +833,7 @@ def composed(
                         f"the recording carries, read where it was written"
                     )
             dissolves(recording, match, root)
+            bypass = bypasses(recording, match, root)
             ordered = (
                 *recording.memory_waits(match, region.edges),
                 *((match[a], match[b]) for a, b in turns),
@@ -846,15 +912,20 @@ def composed(
                         (c, e.input, at)
                     )
                     continue
+                # A bypassed stream builds no lanes to meet.
                 if (
-                    e.kind is EdgeKind.STREAM
-                    and any(
-                        {e.producer, e.consumer} <= set(group)
-                        for group in region.workers
+                    e in bypass
+                    or (
+                        e.kind is EdgeKind.STREAM
+                        and any(
+                            {e.producer, e.consumer} <= set(group)
+                            for group in region.workers
+                        )
                     )
-                ) or (
-                    e.kind is EdgeKind.CASCADE
-                    and bool({e.producer, e.consumer} & grouped)
+                    or (
+                        e.kind is EdgeKind.CASCADE
+                        and bool({e.producer, e.consumer} & grouped)
+                    )
                 ):
                     continue
                 built = admits(p, e.output, c, e.input)
@@ -930,6 +1001,16 @@ def composed(
                         ),
                         phased=phased or bool(ordered),
                         kept=tuple(kept),
+                        bypassed=tuple(
+                            Edge(
+                                match[e.producer],
+                                e.output,
+                                match[e.consumer],
+                                e.input,
+                                depth=e.depth,
+                            )
+                            for e in bypass
+                        ),
                         waits=(
                             *(
                                 (match[e.producer], match[e.consumer])
