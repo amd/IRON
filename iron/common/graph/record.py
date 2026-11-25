@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import bisect
 import copy
 import dataclasses
 import hashlib
@@ -13,7 +14,15 @@ import itertools
 import logging
 import math
 import re
-from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import (
+    Callable,
+    Collection,
+    Hashable,
+    Iterable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -1134,26 +1143,37 @@ class Recording:
             return recording.merged(merged)
         return recording
 
-    def reads_only_written(self, root: str) -> bool:
-        """Whether each step reading buffer ``root`` reads only bytes the steps before it wrote, in step order."""
-        written: list[tuple[int, int]] = []
+    def reads_only_written(self, roots: Collection[str]) -> set[str]:
+        """Return those buffers of ``roots`` each step reading reads only bytes the steps before it wrote, in step order.
+
+        One pass over the steps, each root's written bytes kept as disjoint
+        runs in order.
+        """
+        # Per root, the starts and ends of the runs of bytes written so far.
+        written: dict[str, tuple[list[int], list[int]]] = {r: ([], []) for r in roots}
+        unwritten: set[str] = set()
         for step in self.steps:
             named = list(zip(step.refs(), step.op.buffers, strict=True))
             for ref, b in named:
-                if not b.fills or ref.root != root:
+                if not b.fills or ref.root not in written or ref.root in unwritten:
                     continue
+                starts, ends = written[ref.root]
                 start, end = ref.start, ref.start + (ref.nbytes or b.nbytes)
-                for lo, hi in sorted(written):
-                    if lo <= start < hi:
-                        start = hi
-                if start < end:
-                    return False
-            written += [
-                (ref.start, ref.start + (ref.nbytes or b.nbytes))
-                for ref, b in named
-                if b.drains and ref.root == root
-            ]
-        return True
+                at = bisect.bisect_right(starts, start) - 1
+                if start < end and (at < 0 or ends[at] < end):
+                    unwritten.add(ref.root)
+            for ref, b in named:
+                if not b.drains or ref.root not in written:
+                    continue
+                starts, ends = written[ref.root]
+                lo, hi = ref.start, ref.start + (ref.nbytes or b.nbytes)
+                # Merge the run with those it overlaps or touches.
+                first = bisect.bisect_left(ends, lo)
+                last = bisect.bisect_right(starts, hi)
+                if first < last:
+                    lo, hi = min(lo, starts[first]), max(hi, ends[last - 1])
+                starts[first:last], ends[first:last] = [lo], [hi]
+        return set(written) - unwritten
 
     def recorded_at(self, shapes: Mapping[str, tuple[int, ...]]) -> Recording:
         """Return its graph recorded again, each input at its shape in ``shapes`` and the rest at their own.

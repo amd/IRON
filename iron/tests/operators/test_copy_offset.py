@@ -107,7 +107,7 @@ def test_the_offset_moves_every_piece_of_a_split_pattern():
     net = write.compile(x=(GROUPS, BLOCKS, ROWS, KEEP))
     view = TensorAccessPattern.full((GROUPS, SLOTS, BLOCKS, ROWS, WIDE))
     dev = aie_utils.get_current_device()
-    assert not dev.dma_bd_fits(0, 0, view[:, 0, :, :, :KEEP], bfloat16)
+    assert not dev.dma_bd_fits(0, 0, view[:, 0, :, :, :KEEP], bfloat16, iteration=True)
 
     expected = np.zeros((GROUPS, SLOTS, BLOCKS, ROWS, WIDE), dtype=np.float32)
     net.write(cache, expected)

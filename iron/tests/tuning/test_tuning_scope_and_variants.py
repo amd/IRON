@@ -491,6 +491,30 @@ def test_an_output_read_where_a_call_has_not_written_it_breaks_a_merge(device, o
     assert "breaks a dependence" in (result.why or "")
 
 
+def test_outputs_read_only_where_written_are_found_together(device):
+    """Each returned output's reads are held to the bytes written before them, every output in one pass.
+
+    ``out`` is written in two touching halves and then read across both, so
+    its reads are covered; ``u`` is read before its one write.
+    """
+    add = ElementwiseAdd(size=256, tile_size=128, num_aie_columns=1)
+    whole, first, second = (
+        BufferRef("out", 256, 512),
+        BufferRef("out", 0, 512),
+        BufferRef("out", 512, 512),
+    )
+    steps = [
+        SequenceStep(add, (BufferRef("x"), BufferRef("x"), first)),
+        SequenceStep(add, (BufferRef("x"), BufferRef("u"), BufferRef("t"))),
+        SequenceStep(add, (BufferRef("x"), BufferRef("x"), second)),
+        SequenceStep(add, (whole, BufferRef("x"), BufferRef("u"))),
+    ]
+    recording = Recording.of_steps(
+        "halves_and_late", steps, ["x"], ["out", "t", "u"], pinned={"out": 1024}
+    )
+    assert recording.reads_only_written({"out", "u"}) == {"out"}
+
+
 def test_a_call_whose_points_span_more_than_one_range_is_refused_before_any_build(
     device,
 ):
