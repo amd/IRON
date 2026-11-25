@@ -1048,22 +1048,31 @@ def candidates(
                 if len(designs) > 1
                 else 0
             )
+            resolves = True
             while True:
                 together: dict[tuple, int] = {}
-                with set_current_device(device):
-                    for s, m in zip(at, configuration.steps()):
-                        op = (
-                            steps[s].op._with_tunables(**m.tunables).resolved(device)
-                            if m.tunables
-                            else resolved[s]
-                        )
-                        if op.array_key() not in placed:
-                            placed[op.array_key()] = design_cores(op)
-                        together[design_of[s]] = placed[op.array_key()] + (
-                            together.get(design_of[s], 0)
-                            if design_of[s][0] == "region"
-                            else 0
-                        )
+                try:
+                    with set_current_device(device):
+                        for s, m in zip(at, configuration.steps()):
+                            op = (
+                                steps[s]
+                                .op._with_tunables(**m.tunables)
+                                .resolved(device)
+                                if m.tunables
+                                else resolved[s]
+                            )
+                            if op.array_key() not in placed:
+                                placed[op.array_key()] = design_cores(op)
+                            together[design_of[s]] = placed[op.array_key()] + (
+                                together.get(design_of[s], 0)
+                                if design_of[s][0] == "region"
+                                else 0
+                            )
+                # A member the profile's region holds at tunables its step does
+                # not resolve at: fit refuses the region, so nothing loads it.
+                except ValueError:
+                    resolves = False
+                    break
                 if sum(together.values()) <= cores or width <= 1:
                     break
                 width -= 1
@@ -1075,6 +1084,8 @@ def candidates(
                 except NotImplementedError:
                     break  # a step declares no column count
                 configuration = dataclasses.replace(narrow, columns=None)
+            if not resolves:
+                continue
             predicted = []
             for merged in (frozenset(), designs):
                 group = {d: merged if d in merged else d for d in cores_of}
@@ -1965,7 +1976,12 @@ def _chosen(calls: Sequence[Timed], profile: Profile, device: Device) -> Iterato
             # Transfer sizes from its largest object to below its largest lane,
             # where the lanes of at most one operand fill a channel's queue
             # (none in an operator's own sequence alone), which builds.
-            lanes = _host_lanes(root, match, recording, device)
+            try:
+                lanes = _host_lanes(root, match, recording, device)
+            # A member at tunables its step does not resolve at: fit refuses
+            # the region, so no plan of it runs.
+            except ValueError:
+                continue
             own = len(match) == 1 and steps[match[0]].op.has_sequence_override()
             largest = max((b for _, b, _ in lanes), default=0)
             for value in (

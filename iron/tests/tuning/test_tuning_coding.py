@@ -323,13 +323,16 @@ def test_lossy_coding_is_never_proposed(device):
         pytest.param(
             ({"tile_size_input": 1, "feed_b": False, "coded_a": True},), id="coded"
         ),
+        pytest.param(({"num_aie_columns": 4},) * 2, id="unresolved_width"),
     ],
 )
 def test_candidates_generate_from_a_gemv_setting_a_later_round_adds(tunables, device):
     """The EQUAL fan_in toy from a profile holding its GEMVs at a setting a later round adds: candidates generates every edit it has.
 
     A coded GEMV's head copy declares its contract, as an inline kernel does,
-    so the analysis prices its call.
+    so the analysis prices its call. A region whose GEMVs do not resolve at
+    4 columns (an output tile past M over its lanes) loads no configuration
+    and plans no transfers: fit refuses it.
     """
     _, recording, _, _ = combination_toy(
         device, HandOff.EQUAL, "fan_in", "memtile", "min", "same", "recorded"
