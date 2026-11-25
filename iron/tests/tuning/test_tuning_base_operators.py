@@ -20,11 +20,12 @@ from iron.common.declare.composition import (
     Entry,
     Hold,
     Refinement,
+    Region,
 )
 from iron.common.image.step import EdgeKind
 from iron.operators import SiLU
 from iron.operators.flm.gemm.design import compute_rows
-from iron.tests.support.toys_base_operators import embedded, pair, projected
+from iron.tests.support.toys_base_operators import beside, embedded, pair, projected
 from iron.tests.support.tools import DEVICES
 from iron.tests.support.toys_edges import member
 from iron.tune.autotune import Timed
@@ -107,6 +108,25 @@ def test_an_embedding_lookup_held_in_ddr_into_its_add_fits_and_builds(device):
     assert fit(profile, calls, device).ok
     built = Applied.of(calls[0], profile, device).built(device)
     assert built.sequence.fusions
+
+
+@pytest.mark.parametrize("shape", ["pack", "concurrent"])
+def test_a_gather_beside_another_step_in_one_phase_waits(shape, device):
+    """Gather and an add reading none of its rows, in one phase (a region with no edge, or configurations run at once): fit waits.
+
+    Gather's sequence reserves its feed shims' descriptor ids for the phase,
+    and the placer puts the add's tasks on those shims, which aiecc refuses.
+    """
+    recording = beside()
+    gather, add = (member(step.op) for step in recording.steps)
+    profile = Profile()
+    if shape == "pack":
+        profile.add_entry(Entry(Region((gather, add))))
+    else:
+        profile.add_entry(Entry(Configuration((gather,), concurrent=0)))
+        profile.add_entry(Entry(Configuration((add,), concurrent=0)))
+    with pytest.raises(NotImplementedError, match="reserves its shims' buffer"):
+        fit(profile, [Timed(recording)], device)
 
 
 @pytest.mark.xfail(

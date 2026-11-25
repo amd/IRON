@@ -46,6 +46,16 @@ class Embedded(iron.Graph):
         return ElementwiseAdd.step(Copy.step(self.table[ids]), x)
 
 
+class Beside(iron.Graph):
+    """The rows a call's ids name, and an add of ``x`` and ``z`` that reads none of them."""
+
+    def __init__(self, table: np.ndarray):
+        self.table = iron.weight(table)
+
+    def body(self, ids, x, z):
+        return Copy.step(self.table[ids]), ElementwiseAdd.step(x, z)
+
+
 class Projected(iron.Graph):
     """``x`` times a weight as a checkpoint stores it, into SiLU: a prompt projection and its activation."""
 
@@ -82,6 +92,14 @@ def embedded(rows: int = 64, table_rows: int = 1024, row: int = 256) -> Recordin
     held = np.random.default_rng(0).standard_normal((table_rows, row))
     return Embedded(held.astype(bfloat16)).record(
         ids=((rows,), np.int32), x=((rows, row), bfloat16)
+    )
+
+
+def beside(rows: int = 64, table_rows: int = 1024, row: int = 256) -> Recording:
+    """Return ``Beside`` recorded for ``rows`` ids of a ``(table_rows, row)`` table."""
+    held = np.random.default_rng(0).standard_normal((table_rows, row))
+    return Beside(held.astype(bfloat16)).record(
+        ids=((rows,), np.int32), x=((rows, row), bfloat16), z=((rows, row), bfloat16)
     )
 
 
