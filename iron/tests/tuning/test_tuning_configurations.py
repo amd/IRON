@@ -642,12 +642,16 @@ def test_changed_cores_load_the_program_a_core_shares_once_a_command(device):
         )
         image.compile()
     built = Path(image.packaging.design.get_cache_entry().directory)
-    tiles: dict[str, set[tuple[int, int]]] = {}
-    for found in built.glob("elfs_*_core_*"):
-        design, tile = found.name.removeprefix("elfs_").rsplit("_core_", 1)
-        col, row = map(int, tile.split("_"))
-        tiles.setdefault(design, set()).add((col, row))
-    narrow, wide = sorted(tiles.values(), key=len)
+    lowered = (built / "input_with_addresses.mlir").read_text()
+    tiles = [
+        {
+            (int(c), int(r))
+            for c, r in re.findall(r"= aie\.core\(%tile_(\d+)_(\d+)\)", block)
+        }
+        for block in re.split(r"\n  aie\.device\(", lowered)
+        if block.startswith(f"{device.resolve()}) @GELU")
+    ]
+    narrow, wide = sorted(tiles, key=len)
     loads = _program_loads(built / "design.elf", device)
     assert {tile: loads[tile] for tile in wide} == {
         tile: 1 if tile in narrow else 2 for tile in wide
