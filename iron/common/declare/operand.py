@@ -849,21 +849,37 @@ class Operand:
         """``(extent, axis, word)`` when a bound extent sizes an axis.
 
         ``word`` is the per-call tiles per lane.
+
+        Raises:
+            ValueError: No per-call word counts its tiles (``unworded``).
         """
         op = self.op
+        unworded = self.unworded
+        if unworded is not None:
+            raise ValueError(
+                f"{type(op).__name__}.{self.name}: {unworded} bounds it, but no "
+                f"per-call word {f'{unworded}_{self.name}'!r} counts its tiles; "
+                f"its own sequence(rt) moves it"
+            )
         for name in op.bound_extents:
             extent = op.value(name)
             axis = self.extent_axis(extent)
-            if axis is None:
-                continue
-            word = f"{name}_{self.name}"
-            if word not in {v.name for v in op.values}:
-                raise ValueError(
-                    f"{type(op).__name__}.{self.name}: {name} bounds it, but no "
-                    f"per-call word {word!r} counts its tiles; its own "
-                    f"sequence(rt) moves it"
-                )
-            return extent, axis, op.value(word)
+            if axis is not None:
+                return extent, axis, op.value(f"{name}_{self.name}")
+        return None
+
+    @property
+    def unworded(self) -> str | None:
+        """The bound extent sizing one of its axes whose tiles no per-call word counts.
+
+        The word is ``{extent}_{name}``; without it, its operator's own
+        sequence moves the operand. None where there is none.
+        """
+        op = self.op
+        words = {v.name for v in op.values}
+        for name in op.bound_extents:
+            if self.extent_axis(op.value(name)) is not None:
+                return None if f"{name}_{self.name}" in words else name
         return None
 
     def transfers(
@@ -1091,16 +1107,18 @@ class Staging:
         Unstageable: The two are not one buffer, a side's lanes move a
             per-call length no bound of its operator names (a graph's slice
             of a whole output, say), the lanes of a side whose operator writes
-            its own sequence are not one transfer a lane each visiting its
-            elements once in whole objects (MHA's O, say), a bound is not
-            honored as above, or no round holds ``sink``'s elements in an
-            order one memtile walk reads. A join of more lanes
+            its own sequence (or moves along such an output's) are bounded
+            with no per-call word counting their tiles, or are not one
+            transfer a lane each visiting its elements once in whole objects
+            (MHA's O, say), a bound is not honored as above, or no round
+            holds ``sink``'s elements in an order one memtile walk reads. A join of more lanes
             than a memtile takes is a join of joins, a split to more than it
             sends a split of splits.
         PastMemtile: The most rounds the lanes' order allows leave a round
             past a memtile's memory.
         RuntimeError: A derived side's lanes are not one transfer a lane
-            each visiting its elements once in whole objects: a bug.
+            each visiting its elements once in whole objects, or a bound
+            sizes them that no per-call word counts the tiles of: a bug.
     """
 
     def __init__(
@@ -1127,6 +1145,22 @@ class Staging:
                     f"{edge}: {side.name} has no obj_shape=: its operator writes "
                     f"its own sequence, whose lanes Staging does not plan"
                 )
+            # Lanes an operator writing its own sequence declares (its own, or
+            # an output's it moves along) may be any it moves, which Staging
+            # does not plan; derived ones hold to ``transfers``, so one that
+            # does not is a bug in the derivation.
+            moved = [s for s in (side, side.along) if s is not None]
+            own = any(
+                type(s.op).has_sequence_override() or s.op.lane_transfers(s) is not None
+                for s in moved
+            )
+            unworded = [s for s in moved if s.unworded is not None]
+            if unworded:
+                why = (
+                    f"{edge}: {unworded[0].unworded} bounds {unworded[0].name}, but "
+                    f"no per-call word counts its tiles"
+                )
+                raise Unstageable(why) if own else RuntimeError(why)
             transfers = side.transfers()
             bounded = side.bounded
             if bounded is None and any(w is not None for _, _, w, _ in transfers):
@@ -1150,14 +1184,6 @@ class Staging:
                         unit,
                     )
                 )
-            # Lanes an operator writing its own sequence declares may be any it
-            # moves, which Staging does not plan; derived ones are one transfer
-            # a lane over each element once in whole objects (``transfers``),
-            # so one that is not is a bug in the derivation.
-            own = (
-                type(side.op).has_sequence_override()
-                or side.op.lane_transfers(side) is not None
-            )
             taps = {lane: tap for lane, tap, _, _ in transfers}
             if len(transfers) != side.lanes or sorted(taps) != list(range(side.lanes)):
                 why = f"{edge}: {side.name} has not one transfer a lane"
