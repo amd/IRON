@@ -1104,10 +1104,10 @@ class Staging:
     the reader taking any.
 
     Raises:
-        Unstageable: The two are not one buffer, a side's lanes move a
-            per-call length no bound of its operator names (a graph's slice
-            of a whole output, say), the lanes of a side whose operator writes
-            its own sequence (or moves along such an output's) are bounded
+        Unstageable: The two are not one buffer, the lanes of a side whose
+            operator writes its own sequence (or moves along such an
+            output's) move a per-call length no bound of its operator names
+            (a Copy of a graph's slice of a whole output, say), are bounded
             with no per-call word counting their tiles, or are not one
             transfer a lane each visiting its elements once in whole objects
             (MHA's O, say), a bound is not honored as above, or no round
@@ -1116,9 +1116,10 @@ class Staging:
             sends a split of splits.
         PastMemtile: The most rounds the lanes' order allows leave a round
             past a memtile's memory.
-        RuntimeError: A derived side's lanes are not one transfer a lane
-            each visiting its elements once in whole objects, or a bound
-            sizes them that no per-call word counts the tiles of: a bug.
+        RuntimeError: A derived side's lanes move a per-call length no bound
+            names, are not one transfer a lane each visiting its elements
+            once in whole objects, or a bound sizes them that no per-call word
+            counts the tiles of: a bug.
     """
 
     def __init__(
@@ -1164,11 +1165,13 @@ class Staging:
             transfers = side.transfers()
             bounded = side.bounded
             if bounded is None and any(w is not None for _, _, w, _ in transfers):
-                # A per-call length with no declared bound: no round count to compare.
-                raise Unstageable(
+                # A per-call length with no declared bound: no round count to
+                # compare. Derived lanes carry a length only under a bound.
+                why = (
                     f"{edge}: {side.name}'s lanes move a per-call length, but "
                     f"no bound of its operator names it"
                 )
+                raise Unstageable(why) if own else RuntimeError(why)
             if bounded is None:
                 bounds.append(None)
             else:
