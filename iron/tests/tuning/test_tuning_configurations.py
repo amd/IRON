@@ -815,8 +815,9 @@ _LOCK_AHEAD_OF_ITS_TILE = pytest.mark.xfail(
 _WAITS_ON_CONTROL_PACKETS = pytest.mark.xfail(
     strict=True,
     raises=NotImplementedError,
-    reason="fit waits on control-packet loads until the install carries mlir-aie "
-    "53f7a87c",
+    reason="fit's own wait on control-packet loads: once the compile test XPASSes "
+    "(an install carrying mlir-aie 53f7a87c), delete the wait and both markers in "
+    "one commit",
 )
 
 
