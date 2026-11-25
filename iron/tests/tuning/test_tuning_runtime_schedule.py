@@ -762,8 +762,11 @@ def test_a_first_reader_a_phase_later_holds_the_call_at_a_chosen_depth(device):
     assert min(sink.restage.rounds) > 2
 
 
-def _add_into_mul_a_phase_later(size, tile, reader_tile):
-    """Return an add's output staged into a multiply a phase later, each on two columns, and its recording."""
+def _add_into_mul_a_phase_later(size, tile, reader_tile, depth=None):
+    """Return an add's output staged into a multiply a phase later, each on two columns, and its recording.
+
+    ``depth``, where given, is the edge's chosen depth.
+    """
     add = ElementwiseAdd(size=size, num_aie_columns=2, tile_size=tile)
     mul = ElementwiseMul(size=size, num_aie_columns=2, tile_size=reader_tile)
     steps = sequences.steps((add, "a", "b", "s"), (mul, "s", "u", "out"))
@@ -772,7 +775,7 @@ def _add_into_mul_a_phase_later(size, tile, reader_tile):
     )
     region = Region(
         (member(add), member(mul)),
-        (CompositionEdge(0, "y", 1, "a", kind=EdgeKind.STAGED),),
+        (CompositionEdge(0, "y", 1, "a", kind=EdgeKind.STAGED, depth=depth),),
         phases=(1,),
     )
     return region, recording
@@ -790,6 +793,24 @@ def test_a_staged_reader_a_phase_later_whose_lanes_meet_holds_the_call_in_its_co
     profile = Profile()
     profile.add_entry(Entry(root=region))
     with pytest.raises(NotImplementedError, match="its reader's end holds 32 objects"):
+        fit(profile, [Timed(recording)], device)
+
+
+@pytest.mark.parametrize("depth,held", [(4, 32), (64, 64)])
+def test_a_staged_reader_a_phase_later_holds_the_call_whatever_depth_is_chosen(
+    depth, held, device
+):
+    """The same edge at a chosen depth: its reader's end holds the call's 32 objects, or the chosen depth where that is more.
+
+    Not the chosen depth alone: below the analysis's least depth (30) it
+    would read as a deadlock, and on a memtile past its descriptors.
+    """
+    region, recording = _add_into_mul_a_phase_later(65536, 1024, 1024, depth)
+    profile = Profile()
+    profile.add_entry(Entry(root=region))
+    with pytest.raises(
+        NotImplementedError, match=f"its reader's end holds {held} objects"
+    ):
         fit(profile, [Timed(recording)], device)
 
 

@@ -3143,9 +3143,35 @@ def fit(
                                 f"reused once a fill reports done, which it does "
                                 f"before its data leaves the shim, not a sure await",
                             )
+            # The tree as one region, as the composer builds it, its steps
+            # depth-first as the match takes them (``Region.flattened``).
+            flat = region.flattened()
+            position = {s: i for i, s in enumerate(found[0])}
+            phase = flat.step_phases(
+                (position[a], position[b])
+                for a, b in recording.memory_waits(found[0], flat.edges)
+            )
+            # A staged reader of several objects a phase after its producer
+            # holds the producer's call, whatever depth is chosen
+            # (compose.fused_configuration): counted as built, below, not at
+            # its chosen or least depth.
+            later = [
+                (edge, p, c)
+                for edge, p, c in derivation.wired
+                if phase is not None
+                and phase[c] > phase[p]
+                and edge.kind is EdgeKind.STAGED
+                and not edge.across_calls
+                for taken in derivation.recorded[c][0].op.buffers
+                if taken.name == edge.input
+                and not all(
+                    n <= math.prod(taken.obj_shape)
+                    for n in taken.moved_per_lane(device).values()
+                )
+            ]
             unplaceable = []
             for edge, p, c in derivation.wired:
-                if edge.depth is None:
+                if edge.depth is None or (edge, p, c) in later:
                     continue
                 why = _held_past(derivation, edge, (p, c), edge.depth, held_in, locks)
                 if why is not None:
@@ -3188,32 +3214,6 @@ def fit(
                 except ValueError:
                     # Staging's other refusals are the composer's, at the placer.
                     continue
-            # The tree as one region, as the composer builds it, its steps
-            # depth-first as the match takes them (``Region.flattened``).
-            flat = region.flattened()
-            position = {s: i for i, s in enumerate(found[0])}
-            phase = flat.step_phases(
-                (position[a], position[b])
-                for a, b in recording.memory_waits(found[0], flat.edges)
-            )
-            # A staged reader of several objects a phase after its producer
-            # holds the producer's call, whatever depth is chosen
-            # (compose.fused_configuration): counted below as built, not at
-            # the analysis's least depth.
-            later = [
-                (edge, p, c)
-                for edge, p, c in derivation.wired
-                if phase is not None
-                and phase[c] > phase[p]
-                and edge.kind is EdgeKind.STAGED
-                and not edge.across_calls
-                for taken in derivation.recorded[c][0].op.buffers
-                if taken.name == edge.input
-                and not all(
-                    n <= math.prod(taken.obj_shape)
-                    for n in taken.moved_per_lane(device).values()
-                )
-            ]
             # Restages held in L1, on the cores their two steps share.
             on_cores: list[tuple[Edge, int, int]] = []
             # A region with no edge or inflow hands nothing on-chip: nothing to
@@ -3321,7 +3321,9 @@ def fit(
                         *(e for e, _, _ in derivation.wired),
                         *(i for i, _ in derivation.fed),
                     ]
-                    if e.depth is not None and e in analysis.channels
+                    if e.depth is not None
+                    and e in analysis.channels
+                    and e not in [edge for edge, _, _ in later]
                 }
                 below = [
                     f"{e} is held {depth} deep, below its least depth, "
