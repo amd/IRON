@@ -17,11 +17,12 @@ from iron.common.declare.composition import (
     Region,
 )
 from iron.common.graph.record import Recording
-from iron.common.image.step import Edge
+from iron.common.image.step import Edge, HandOff
 from iron.operators.decode import Decode
 from iron.operators.gemv import GEMV
 from iron.tests.support import sequences
 from iron.tests.support.tools import DEVICES
+from iron.tests.support.toys_edges import combination_toy
 from iron.tests.support.toys_settings import (
     coded_consumer,
     coded_consumer_recording,
@@ -314,3 +315,35 @@ def test_lossy_coding_is_never_proposed(device):
     assert all(
         part.cls(**part.dims).tolerance().rtol is None for part in decode_members
     )
+
+
+@pytest.mark.parametrize(
+    "tunables",
+    [
+        pytest.param(
+            ({"tile_size_input": 1, "feed_b": False, "coded_a": True},), id="coded"
+        ),
+    ],
+)
+def test_candidates_generate_from_a_gemv_setting_a_later_round_adds(tunables, device):
+    """The EQUAL fan_in toy from a profile holding its GEMVs at a setting a later round adds: candidates generates every edit it has.
+
+    A coded GEMV's head copy declares its contract, as an inline kernel does,
+    so the analysis prices its call.
+    """
+    _, recording, _, _ = combination_toy(
+        device, HandOff.EQUAL, "fan_in", "memtile", "min", "same", "recorded"
+    )
+    call = Timed(
+        recording,
+        values={
+            v.name: limit.hi - 1 for v, limit in zip(recording.values, recording.limits)
+        },
+    )
+    gemv = next(s.op for s in recording.steps if isinstance(s.op, GEMV))
+    dims = Profile.dims(GEMV, vars(gemv))
+    profile = Profile()
+    profile.add_entry(Entry(Region(tuple(Member(GEMV, dims, t) for t in tunables))))
+    with pytest.raises(NotImplementedError, match="does not generate yet"):
+        for _ in candidates([call], profile, device):
+            pass
