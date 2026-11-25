@@ -73,6 +73,7 @@ from ..common.graph.fold import apply_folds, composed_folds, fold_candidates
 from ..common.graph.fusion import composed, in_turn, narrowed
 from ..common.graph.record import (
     Limit,
+    NoMemtileHolds,
     NotLegalAtCapacity,
     Recording,
     kept_on_chip,
@@ -2715,7 +2716,10 @@ def fit(
         except NotImplementedError as e:
             waiting.append(str(e))
         readers, writers = recording.users()
-        pins, held = _resident_lanes(recording, profile, device)
+        try:
+            pins, held = _resident_lanes(recording, profile, device)
+        except NoMemtileHolds as e:
+            return Fit(False, "counts", f"{recording.name}: {e}")
         # Every configuration holds each kept lane on its memtile.
         on_memtile = Counter[int]()
         for lane in held:
@@ -4284,10 +4288,13 @@ def _resident_lanes(
     As the build pins them (``Recording.resided``): each read by its
     configuration's first match, its members' tunables as the configuration
     gives them (``narrowed``). A buffer whose reader is not kept yet
-    (``kept_on_chip``) is left out, for its configuration's fit to wait on,
-    and lanes no memtile holds pin nothing, for the counts to refuse. Every
-    configuration fitted holds each lane it does not read (``compose.hold``),
-    as the build's do.
+    (``kept_on_chip``) is left out, for its configuration's fit to wait on.
+    Every configuration fitted holds each lane it does not read
+    (``compose.hold``), as the build's do.
+
+    Raises:
+        NoMemtileHolds: No assignment of the lanes to memtiles holds them
+            all, as the build refuses (``pinned``).
     """
     nbytes: dict[str, list[int]] = {}
     kept: dict[str, tuple[str, tuple[int, ...], Any]] = {}
@@ -4321,10 +4328,7 @@ def _resident_lanes(
                         kept[buffer] = symbol, each, dtype
         except NotImplementedError:
             continue
-    try:
-        pins = pinned(nbytes, device)
-    except ValueError:
-        return {}, ()
+    pins = pinned(nbytes, device)
     return pins, tuple(
         KeptLane(symbol, k, count, dtype, pins[buffer][k])
         for buffer, (symbol, counts, dtype) in kept.items()

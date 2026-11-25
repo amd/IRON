@@ -17,7 +17,7 @@ from collections.abc import Callable, Hashable, Iterable, Iterator, Mapping, Seq
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
-from aie.dialects.aie import get_target_model
+from aie.dialects.aie import WireBundle, get_target_model
 from aie.helpers.taplib import Affine, PerCall, TensorAccessPattern
 from aie.iron import In, InOut, Out
 from aie.iron.device import Device
@@ -754,35 +754,70 @@ def kept_on_chip(
     return op.replace(resident=tuple(resident)).resolved()
 
 
+class NoMemtileHolds(ValueError):
+    """No assignment of the lanes kept on chip to memtiles holds them all."""
+
+
 def pinned(
     lanes: Mapping[str, Sequence[int]], device: Device
 ) -> dict[str, tuple[int, ...]]:
     """Return the memtile column each lane of each kept buffer is pinned to, by buffer.
 
-    ``lanes`` gives each buffer's lanes' bytes. The buffers in name order,
-    each lane on the column whose memtile holds the most bytes still free
-    (the lowest of a tie), so lanes spread over memtiles before any shares
-    one.
+    ``lanes`` gives each buffer's lanes' bytes. Every memtile holds its
+    bytes, and as many lanes as it has DMA channels each way: the fill
+    streams every lane into its memtile at once. An exact search: the
+    lanes largest first, each on the fullest memtile that still holds it
+    (the lowest column of a tie), backtracking where the rest do not fit,
+    so the lanes share memtiles and leave the others whole.
 
     Raises:
-        ValueError: A lane is past the bytes every memtile still holds.
+        NoMemtileHolds: No assignment holds every lane.
     """
-    held = get_target_model(device.resolve()).get_mem_tile_size()
-    free = [held] * device.cols
-    pins: dict[str, tuple[int, ...]] = {}
-    for root in sorted(lanes):
-        columns = []
-        for n in lanes[root]:
-            column = max(range(len(free)), key=lambda c: (free[c], -c))
-            if free[column] < n:
-                raise ValueError(
-                    f"keeping {root} on chip: a lane of {n} bytes is past what any "
-                    f"memtile still holds, {free[column]} at most"
-                )
-            free[column] -= n
-            columns.append(column)
-        pins[root] = tuple(columns)
-    return pins
+    model = get_target_model(device.resolve())
+    row = next(r for r in range(model.rows()) if model.is_mem_tile(0, r))
+    capacity = model.get_mem_tile_size()
+    channels = min(
+        model.get_num_dest_switchbox_connections(0, row, WireBundle.DMA),
+        model.get_num_source_switchbox_connections(0, row, WireBundle.DMA),
+    )
+    order = sorted(
+        ((n, root, k) for root in lanes for k, n in enumerate(lanes[root])),
+        key=lambda lane: (-lane[0], lane[1], lane[2]),
+    )
+    free = [capacity] * device.cols
+    held = [0] * device.cols
+    column: dict[tuple[str, int], int] = {}
+
+    def place(i: int) -> bool:
+        if i == len(order):
+            return True
+        if sum(n for n, _, _ in order[i:]) > sum(free):
+            return False
+        n, root, k = order[i]
+        tried = set()
+        for c in sorted(range(len(free)), key=lambda c: (free[c], c)):
+            if free[c] < n or held[c] == channels or (free[c], held[c]) in tried:
+                continue
+            tried.add((free[c], held[c]))
+            free[c] -= n
+            held[c] += 1
+            column[root, k] = c
+            if place(i + 1):
+                return True
+            free[c] += n
+            held[c] -= 1
+        return False
+
+    if not place(0):
+        raise NoMemtileHolds(
+            f"keeping {', '.join(sorted(lanes))} on chip: no memtile assignment "
+            f"holds their {len(order)} lanes ({sum(n for n, _, _ in order)} bytes, "
+            f"the largest {order[0][0] if order else 0}) on {device.cols} memtiles "
+            f"of {capacity} bytes and {channels} channels each way"
+        )
+    return {
+        root: tuple(column[root, k] for k in range(len(lanes[root]))) for root in lanes
+    }
 
 
 @dataclasses.dataclass
@@ -1680,6 +1715,8 @@ class Recording:
             NotImplementedError: A step writes a buffer kept on chip, two
                 designs reading it take other lanes, or ``kept_on_chip``
                 refuses a step reading it.
+            NoMemtileHolds: No assignment of the lanes to memtiles holds
+                them all (``pinned``).
         """
         kept: dict[int, set[str]] = {}
         for entry in profile.entries():
@@ -1724,8 +1761,7 @@ class Recording:
                         f"elements) is not built yet"
                     )
                 nbytes[root] = [n * items[name] for n in each]
-        # Each buffer's lanes on memtiles of their own where they fit, for
-        # every design reading it and the fill alike.
+        # One memtile for each lane, for every design reading it and the fill alike.
         pins = pinned(nbytes, steps[min(reading)].op.dev) if reading else {}
         rebuilt: dict[int, list[Operator]] = {}
         for s, (names, unpinned) in reading.items():

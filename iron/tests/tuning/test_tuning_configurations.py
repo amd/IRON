@@ -34,7 +34,12 @@ from iron.common.declare.composition import (
 from iron.common.declare.profile import Profile
 from iron.common.graph.compiled import apply_profile, packaged, unbuilt_image
 from iron.common.graph.fusion import composed, in_turn
-from iron.common.graph.record import Recording, kept_on_chip, pinned
+from iron.common.graph.record import (
+    NoMemtileHolds,
+    Recording,
+    kept_on_chip,
+    pinned,
+)
 from iron.common.image.compose import Composition
 from iron.common.image.link import FullELF
 from iron.common.image.packaging import Plan
@@ -1144,8 +1149,8 @@ def test_a_buffer_kept_on_chip_is_filled_before_its_reader_each_command(device):
     assert reader.feed_b
     ((name, symbol, counts, columns),) = reader.resident
     assert (name, counts) == ("A", (16384,) * 4) and symbol.startswith("kept_A_")
-    # Each 32 KiB lane on a memtile of its own.
-    assert columns == (0, 1, 2, 3)
+    # The four 32 KiB lanes share a memtile, leaving the others whole.
+    assert columns == (0, 0, 0, 0)
     configured = re.findall(r"aiex\.configure @(\w+)", text)
     assert configured[:2] == [Composition.kept_device, composition.steps[0][0]]
     assert f"@{symbol}_3" in text and "@A_0" not in text
@@ -1244,17 +1249,53 @@ def test_a_staged_edge_is_held_in_what_a_kept_lane_leaves_of_its_memtile():
     assert "a memtile beside the lanes kept on chip holds 131072" in (result.why or "")
 
 
-def test_kept_lanes_spread_over_memtiles_before_any_shares_one():
-    """``pinned`` puts each lane on the memtile with the most bytes still free.
+def test_kept_lanes_share_memtiles_wherever_an_assignment_holds_them():
+    """``pinned`` finds an assignment wherever one exists, filling memtiles so others stay whole.
 
-    Two 256 KiB lanes and a 64 KiB one each on a memtile of its own, a
-    384 KiB lane on the fourth; five 384 KiB lanes on four are refused.
+    Eight 256 KiB lanes and four of 300 KiB on npu2's eight memtiles: two
+    of 256 on four, one of 300 on each other. Five of 300 leave room for
+    only six of 256; seven lanes on one memtile need more channels than it
+    has each way.
     """
-    npu2 = from_name("npu2", n_cols=4)
-    pins = pinned({"v": [256 << 10, 256 << 10, 64 << 10], "w": [384 << 10]}, npu2)
-    assert pins == {"v": (0, 1, 2), "w": (3,)}
-    with pytest.raises(ValueError, match="past what any memtile still holds"):
-        pinned({"w": [384 << 10] * 5}, npu2)
+    npu2 = from_name("npu2", n_cols=8)
+    model = get_target_model(npu2.resolve())
+    lanes = {"a": [256 << 10] * 8, "b": [300 << 10] * 4}
+    pins = pinned(lanes, npu2)
+    held = Counter()
+    for root, columns in pins.items():
+        for k, column in enumerate(columns):
+            held[column] += lanes[root][k]
+    assert len(held) == 8 and max(held.values()) <= model.get_mem_tile_size()
+    pins = pinned(
+        {"v": [256 << 10, 256 << 10, 64 << 10], "w": [384 << 10]},
+        from_name("npu2", n_cols=4),
+    )
+    assert {c for columns in pins.values() for c in columns} == {0, 1}
+    for refused in ({"a": [256 << 10] * 8, "b": [300 << 10] * 5}, {"c": [1024] * 7}):
+        with pytest.raises(NoMemtileHolds, match="no memtile assignment holds"):
+            pinned(refused, from_name("npu2", n_cols=8 if "a" in refused else 1))
+
+
+def test_lanes_no_memtile_assignment_holds_are_refused_by_fit_and_the_build():
+    """Two GEMVs each keep their own 384 KiB ``A`` on npu2's one memtile: fit refuses at the counts, and the build raises, alike."""
+    npu2 = from_name("npu2", n_cols=1)
+    tall = GEMV(M=768, K=256, tile_size_input=4, tile_size_output=64, num_aie_columns=1)
+    wide = GEMV(M=256, K=768, tile_size_input=4, tile_size_output=64, num_aie_columns=1)
+    recording = Recording.of_steps(
+        "config_kept_unpinned",
+        sequences.steps((tall, "A", "B", "C"), (wide, "D", "E", "F")),
+        ["A", "B", "D", "E"],
+        ["C", "F"],
+    )
+    profile = Profile()
+    for op, kept in ((tall, "A"), (wide, "D")):
+        profile.add_entry(Entry(Configuration(parts=(member(op),), resident=(kept,))))
+    result = fit(profile, [Timed(recording)], npu2)
+    assert not result.ok and result.stage == "counts"
+    assert "no memtile assignment holds" in (result.why or "")
+    with aie_utils.set_current_device(npu2):
+        with pytest.raises(NoMemtileHolds, match="no memtile assignment holds"):
+            apply_profile(recording, profile, npu2)
 
 
 @_FULL_ELF
@@ -1279,7 +1320,8 @@ def test_a_kept_lane_past_a_memtile_counts_its_stream_and_is_refused(device):
     profile.add_entry(Entry(Configuration(parts=(member(gemv),), resident=("A",))))
     result = fit(profile, [Timed(recording)], device)
     assert not result.ok and result.stage == "counts"
-    assert "its lanes' streams a call" in (result.why or "")
+    assert "no memtile assignment holds" in (result.why or "")
+    assert "the largest 1048576" in (result.why or "")
 
 
 @_FULL_ELF
