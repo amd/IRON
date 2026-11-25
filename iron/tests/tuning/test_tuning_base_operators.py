@@ -218,6 +218,31 @@ def test_an_embedding_lookup_held_in_ddr_into_its_add_fits_and_builds(device):
     assert built.sequence.fusions
 
 
+@pytest.mark.parametrize(
+    "rows, table_rows, row",
+    [
+        pytest.param(64, 1024, 256, id="four_pairs"),
+        pytest.param(2048, 2048, 2048, id="prompt_chunk"),
+    ],
+)
+def test_an_embedding_lookup_and_its_add_as_one_configuration_fit_and_build(
+    rows, table_rows, row, device
+):
+    """Gather's pinned sends and its add's fills as one configuration: past the shims' output channels as circuits, the add's fills ride packet flows, and fit and aiecc's build both take it.
+
+    A pack short of the shims' channels shares its members' host fills
+    over packet flows, as a fusion's transports do.
+    """
+    recording = embedded(rows, table_rows, row)
+    gather, add = (member(step.op) for step in recording.steps)
+    profile = Profile()
+    profile.add_entry(Entry(Configuration((gather, add))))
+    calls = [Timed(recording)]
+    result = fit(profile, calls, device)
+    assert result.ok, result.why
+    Applied.of(calls[0], profile, device).built(device)
+
+
 @pytest.mark.parametrize("shape", ["pack", "concurrent"])
 def test_a_gather_beside_another_step_in_one_phase_waits(shape, device):
     """Gather and an add reading none of its rows, in one phase (a region with no edge, or configurations run at once): fit waits.
