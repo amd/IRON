@@ -24,7 +24,7 @@ from iron.common.design import OperatorDesign
 from iron.common.graph.compiled import CompiledGraph, _step_words, apply_profile
 from iron.common.graph.fusion import candidates
 from iron.common.graph.record import Recording
-from iron.common.image.compose import SHIM_SHORT
+from iron.common.image.compose import PLACERS, SHIM_SHORT
 from iron.common.image.packaging import plan
 from iron.common.image.step import Edge, Fusion, FusionKind
 from iron.lm.generation import Sampler
@@ -59,6 +59,7 @@ from iron.tune.fusions import (
     narrow_group,
     narrowings,
     price_fusions,
+    refuse_group,
     select_rewrites,
 )
 from iron.tune.measure import (
@@ -439,6 +440,24 @@ def test_group_fit_verdict_caches_a_different_record_for_a_different_kind(tmp_pa
     group_fit_verdict([a, b], tmp_path, kind=FusionKind.PACK)
     group_fit_verdict([a, b], tmp_path, kind=FusionKind.MERGE)
     assert len(list(tmp_path.iterdir())) == 2
+
+
+def test_a_group_refused_past_placement_stays_refused_under_every_placer(tmp_path):
+    """Two SiLUs that place together, then refused by a build that failed: every placer answers the build's refusal.
+
+    The refusal is kept apart from the placement verdicts, so the annealing
+    placer, tried after the sequential one, does not place the group again.
+    """
+    dev = aie_utils.ensure_current_device()
+    ops = [
+        SiLU(size=2048, tile_size=2048, num_aie_columns=1).resolved(dev)
+        for _ in range(2)
+    ]
+    assert group_fit_verdict(ops, tmp_path) is None
+    refuse_group(ops, "build: the group's xclbin did not link", tmp_path)
+    verdict = group_fit_verdict(ops, tmp_path)
+    assert verdict is not None
+    assert verdict.count("the group's xclbin did not link") == len(PLACERS), verdict
 
 
 def test_narrowings_searches_down_from_the_widest_to_what_is_feasible():

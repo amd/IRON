@@ -52,6 +52,13 @@ class Kind(Enum):
     TIMING = "timing refused"
 
 
+def aie_opt_identity() -> str:
+    """Return the ``aie-opt`` a placement runs as ``path:mtime:size``, cheap enough for every fit verdict's key."""
+    opt = Path(aie_config.aiecc_path()).with_name("aie-opt")
+    found = opt.stat()
+    return f"{opt}:{found.st_mtime_ns}:{found.st_size}"
+
+
 @functools.cache
 def toolchain() -> str:
     """Return the toolchain a failure is seen with: the aie-opt binary, by hash."""

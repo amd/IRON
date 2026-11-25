@@ -56,6 +56,7 @@ from iron.common.graph.compiled import (
 from iron.common.graph.fusion import admits, candidates
 from iron.common.graph.record import Recording
 from iron.common.image.compose import (
+    _FIT_PIPELINE,
     PLACERS,
     SEQUENTIAL,
     Packing,
@@ -79,7 +80,14 @@ from .autotune import (
     line,
     settings,
 )
-from .failures import Kind, Ledger, device_timeout, first_error, place
+from .failures import (
+    Kind,
+    Ledger,
+    aie_opt_identity,
+    device_timeout,
+    first_error,
+    place,
+)
 from .measure import (
     Budget,
     Cache,
@@ -460,10 +468,12 @@ def group_fit_verdict(
         )
         if isinstance(found, str):
             return found  # composing itself refused; no placement pass to cache
-        text, record = found
+        text, record, refused = found
         if placer != SEQUENTIAL:
             record = record.with_name(f"{record.name}-{placer}")
-        if record.exists():
+        if refused.exists():
+            verdict = refused.read_text()
+        elif record.exists():
             verdict = record.read_text()
         else:
             outcome, diagnostic = place(text, placer)
@@ -485,7 +495,9 @@ def group_fit_verdict(
                     else f"the compiler crashed: {first_error(diagnostic or '')}"
                 )
             verdict = "fits" if outcome == "fits" else f"refused: {diagnostic}"
-            write(record, verdict)
+            # A hang may be the host's load rather than the module's: not kept.
+            if outcome != "hang":
+                write(record, verdict)
         return None if verdict == "fits" else verdict.removeprefix("refused: ")
 
     dev = ops[0].dev
@@ -514,16 +526,19 @@ def refuse_group(
 ) -> None:
     """Record ``ops`` as refused to share one device for ``reason`` (a build, a run or a comparison that failed past placement).
 
-    So ``group_fit_verdict`` answers it so until the toolchain changes.
+    So ``group_fit_verdict`` answers it so, under every placer and
+    transport, until the toolchain or a design changes: kept apart from the
+    placement verdicts, whose rules (``FIT_RULES``) and pipeline do not judge
+    it.
     """
     found = _fit_record(ops, fit_cache, kind, edges)
     if not isinstance(found, str):
-        write(found[1], f"refused: {reason}")
+        write(found[2], f"refused: {reason}")
 
 
-# The rules a cached fit verdict was reached and read under: bumped when they
-# change (a refusal's notes kept, e92ed07d), so a verdict cached under older
-# ones misses rather than keep their judgement.
+# The rules a cached placement verdict was reached and read under: bumped
+# when they change, so a verdict cached under older ones misses rather than
+# keep their judgement.
 FIT_RULES = 2
 
 
@@ -543,8 +558,15 @@ def _fit_record(
     slices: Sequence[tuple[int, str, int]] = (),
     filled: Sequence[tuple[int, str, int]] = (),
     inflows: Sequence[tuple[int, str, int, str]] = (),
-) -> tuple[str, Path] | str:
-    """``ops`` composed into one module, its text and its verdict's file under ``fit_cache``; or why composing them refused.
+) -> tuple[str, Path, Path] | str:
+    """``ops`` composed into one module, its text and its verdicts' files under ``fit_cache``; or why composing them refused.
+
+    The files are its placement verdict's and a refusal's past placement
+    (``refuse_group``). The placement verdict is keyed on the module's text,
+    the designs' builds, the ``aie-opt`` that places it
+    (``aie_opt_identity``), the fit pipeline and ``FIT_RULES``; a refusal
+    past placement on the designs' builds, the ``aie-opt``, ``kind`` and
+    ``edges`` alone.
 
     Raises:
         NotImplementedError: Composing them is not built yet.
@@ -572,16 +594,15 @@ def _fit_record(
     except (ValueError, RuntimeError, ir.MLIRError) as e:
         return str(e)
     text = str(module)
+    builds = sorted(d.compilable().artifact_hash for d in designs.values())
+    opt = aie_opt_identity()
     key = hashlib.sha256(
-        repr(
-            (
-                FIT_RULES,
-                text,
-                sorted(d.compilable().artifact_hash for d in designs.values()),
-            )
-        ).encode()
+        repr((FIT_RULES, _FIT_PIPELINE, opt, text, builds)).encode()
     ).hexdigest()[:24]
-    return text, fit_cache / key
+    refused = hashlib.sha256(
+        repr((opt, kind, tuple(edges), builds)).encode()
+    ).hexdigest()[:24]
+    return text, fit_cache / key, fit_cache / f"refused-{refused}"
 
 
 def _group_key(group: FusionGroup) -> str:
