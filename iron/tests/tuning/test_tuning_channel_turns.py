@@ -56,15 +56,17 @@ def test_a_core_s_inputs_past_its_channels_take_turns_where_the_placer_gives_the
     assert "too many times" in str(refused.value)
 
 
-def test_a_core_within_its_locks_but_for_its_lanes_between_steps_waits(device):
-    """Forwarded's two memtile forwards past a period the placer reads, and four adds on its core: its channels wait on sharing, and so do its locks.
+def test_a_core_within_its_locks_but_for_its_lanes_between_steps_waits_on_its_channels(
+    device,
+):
+    """Forwarded's two memtile forwards past a period the placer reads, and four adds on its core: its channels wait on sharing, and its locks are not refused.
 
     The channel count waits ("sharing a core's channel with a count only
     the call knows"). The pools the core's DMAs fill or drain and its
     barrier hold 15 locks, within a core tile's 16; the four lanes between
     its steps, filled and drained by the core alone, take 8 more, which the
-    lock allocator places only on core tiles the module declares
-    (COMPILER-FAILURES #24): 23 on the region's one, a wait, not a refusal.
+    placer homes on a free core tile (COMPILER-FAILURES #24), so they are
+    no refusal.
     """
     tile = 16
     forwarded = Forwarded(tiles=4, burst=2100, tile=tile)
@@ -93,5 +95,4 @@ def test_a_core_within_its_locks_but_for_its_lanes_between_steps_waits(device):
     derivation = Derivation(region, recording, device, Timed(recording).values)
     model = get_target_model(device.resolve())
     row = next(r for r in range(model.rows()) if model.is_core_tile(0, r))
-    with pytest.raises(NotImplementedError, match="hold 23 locks"):
-        _locks_past(derivation, model.get_num_locks(0, row))
+    assert _locks_past(derivation, model.get_num_locks(0, row)) is None

@@ -632,22 +632,32 @@ def test_three_ropes_on_one_core_fit_behind_one_barrier(device):
     assert verdict.ok, verdict.why
 
 
-def test_four_ropes_on_one_core_wait_on_a_neighbouring_core_tile_for_their_locks(
-    device,
-):
-    """Four RoPEs on one core wait on a core tile beside theirs to hold the lock pairs only the core touches.
+@pytest.mark.xfail(
+    strict=True,
+    raises=AssertionError,
+    reason="batch-3's placers hold the core-only lock pairs only on declared tiles: "
+    "could not place locks within tile lock capacity (COMPILER-FAILURES #24); "
+    "mlir-aie e0ef3af0 and 3cfdc8ca (batch-4) home them on a free tile they declare",
+)
+def test_four_ropes_on_one_core_place_their_core_only_locks_on_a_free_tile(device):
+    """Four RoPEs on one core fit, the lock pairs only the core touches homed on a free core tile beside it.
 
     The pools their DMAs fill or drain hold 12 locks and the barrier one,
-    within a core tile's 16. The three lanes between the steps, filled and
-    drained by the core alone, take 6 more, which the lock allocator places
-    only on core tiles the module declares: 19 on the region's one
-    (COMPILER-FAILURES #24).
+    within a core tile's 16; the three lanes between the steps, filled and
+    drained by the core alone, take 6 more, which the placer homes on a
+    core tile it declares (COMPILER-FAILURES #24).
     """
     recording, region = _ropes_on_one_core(4)
     profile = Profile()
     profile.add_entry(Entry(region))
-    with pytest.raises(NotImplementedError, match="COMPILER-FAILURES #24"):
-        fit(profile, [Timed(recording)], device, placements=("sequential", "sa:1"))
+    verdict = fit(
+        profile, [Timed(recording)], device, placements=("sequential", "sa:1")
+    )
+    if not verdict.ok and "could not place locks within tile lock capacity" not in (
+        verdict.why or ""
+    ):
+        pytest.fail(f"refused for another reason: {verdict.why}")
+    assert verdict.ok, verdict.why
 
 
 @pytest.mark.supported_devices("npu2")
