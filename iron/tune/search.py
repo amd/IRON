@@ -2645,13 +2645,15 @@ def fit(
             # A step no other is spliced or cascaded into builds as it does
             # alone (``Derivation``), so its cores count before the analysis.
             alone = None
-            if not region.workers and not links:
-                with set_current_device(device):
-                    alone = [len(BuiltArray(OperatorDesign(op)).workers) for op in ops]
-            if alone is None or region.cores(alone) <= cores_on_array:
-                if not looked:
-                    ceiling, looked = Ceiling.stored(device.name), True
-                try:
+            try:
+                if not region.workers and not links:
+                    with set_current_device(device):
+                        alone = [
+                            len(BuiltArray(OperatorDesign(op)).workers) for op in ops
+                        ]
+                if alone is None or region.cores(alone) <= cores_on_array:
+                    if not looked:
+                        ceiling, looked = Ceiling.stored(device.name), True
                     derivation = Derivation(
                         region,
                         recording,
@@ -2659,10 +2661,10 @@ def fit(
                         timed.values,
                         None if ceiling is None else ceiling.mixed,
                     )
-                except NotImplementedError as e:
-                    waiting.append(str(e))
-                    continue
-                alone = [len(recorded.cores) for _, recorded in derivation.recorded]
+                    alone = [len(recorded.cores) for _, recorded in derivation.recorded]
+            except NotImplementedError as e:
+                waiting.append(str(e))
+                continue
             needed = region.cores(alone)
             if needed > cores_on_array:
                 return Fit(
