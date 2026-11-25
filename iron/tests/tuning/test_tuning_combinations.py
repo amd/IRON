@@ -473,6 +473,7 @@ _LOCKS = {
             "broadcast_skip",
             marks=pytest.mark.xfail(
                 strict=True,
+                raises=ir.MLIRError,
                 reason="its distribute's pool is read in place by other readers too, "
                 "which the allocate takes only with mlir-aie 3ea509ee "
                 "(fifo-depth's batch-4 in-place distribute)",
@@ -506,9 +507,17 @@ def test_fit_s_lock_count_agrees_with_the_allocation(toy, device):
     designs = [OperatorDesign(recording.steps[s].op.resolved()) for s in fusion.steps]
     _, chosen, _ = placer_and_transport(fusion, designs)
     configured, _ = fused_configuration("locks", chosen, designs)
-    text = str(
-        Program.compose([configured], entry=configured.runtimes[0]).resolve_program()
-    )
+    try:
+        text = str(
+            Program.compose(
+                [configured], entry=configured.runtimes[0]
+            ).resolve_program()
+        )
+    except ir.MLIRError as e:
+        # Batch-3's allocate verifier, which batch-4's in-place distribute
+        # passes; any other error fails the test.
+        assert "can only be used in 1-to-1 object FIFOs" in str(e), e
+        raise
     allocated = places(ir.Module.parse(text, ir.Context()), ANNEALED)
     if refused is None:
         assert not locks, locks

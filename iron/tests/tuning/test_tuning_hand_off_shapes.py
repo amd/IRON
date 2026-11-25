@@ -530,6 +530,17 @@ def test_a_restage_held_in_l1_counts_no_channel_for_edges_on_chip(device):
     assert result.ok, result.why
 
 
+# The read-elsewhere split's dialect is batch-4's: an allocate on a fifo its
+# distribute fills in place beside its other readers (fifo-depth's
+# inplace-distribute-b4, d83f2a65 and before), and a core reading its own end
+# beside its distribute (packets' core-sharing-b4, 9b2c39c4).
+_READ_ELSEWHERE = (
+    "needs mlir-aie batch-4's in-place distribute (d83f2a65) and core end beside "
+    "it (9b2c39c4)"
+)
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=_READ_ELSEWHERE)
 def test_a_split_held_in_l1_of_an_output_read_elsewhere_too_is_its_lanes_pool(
     device,
 ):
@@ -562,6 +573,7 @@ def _read_elsewhere_all_held() -> tuple[Recording, Region]:
     )
 
 
+@pytest.mark.xfail(strict=True, raises=NotImplementedError, reason=_READ_ELSEWHERE)
 def test_a_split_read_elsewhere_on_one_worker_with_its_reader_builds(device):
     """Every edge of the read-elsewhere split held in L1 puts the reading SiLU on the split's core.
 
