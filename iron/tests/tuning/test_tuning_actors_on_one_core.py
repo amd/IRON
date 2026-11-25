@@ -350,14 +350,13 @@ def test_a_fan_in_consumer_on_its_producer_s_core_rides_its_input_and_is_bit_ide
     assert result.ok, result.why
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="fit has no rule for repeat's channel state yet; it refuses this "
-    "pair only because GEMV's batch-major lanes need a restage into Add's",
-)
 @pytest.mark.supported_devices("npu1", "npu2")
-def test_gemv_refuses_under_repeat(device):
-    """GEMV's ``repeat`` keeps its own channel state across calls, which a fold cannot share."""
+def test_a_consumer_on_a_repeating_gemv_s_cores_is_bit_identical(device):
+    """A consumer on a GEMV's cores under ``repeat`` is bit-identical to the two steps apart.
+
+    ``repeat`` re-reads one matrix of A for each batch it serves, in batch
+    order, so GEMV's lanes write C as a batched GEMV's do.
+    """
     region = _joined_region(
         Member(GEMV, dict(M=2048, K=2048, repeat=2)),
         Member(ElementwiseAdd, dict(size=2 * 2048)),
@@ -366,10 +365,11 @@ def test_gemv_refuses_under_repeat(device):
     )
     profile = Profile()
     profile.add_entry(Entry(root=region))
-    recording = toys.gemv_add_recording("repeat_refused", M=2048, K=2048, repeat=2)
-    verdict = fit(profile, [Timed(recording)], device)
-    assert not verdict.ok and verdict.stage == "analysis"
-    assert "repeat" in (verdict.why or "")
+    recording = toys.gemv_add_recording("repeat_folded", M=2048, K=2048, repeat=2)
+    calls = [Timed(recording)]
+    assert fit(profile, calls, device).ok
+    result = check(profile, Profile(), calls, device, Refinement.EXACT)
+    assert result.ok, result.why
 
 
 @pytest.mark.supported_devices("npu2")
