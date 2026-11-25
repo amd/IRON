@@ -270,7 +270,8 @@ class Region:
 
         Args:
             role: Only moves holding this role's edges (an ``EdgeWaits``'
-                role); None for every move.
+                role), its class a member's or a subclass, as an entry's
+                occurrences match; None for every move.
         """
         wired, _ = self.wiring()
         steps = self.steps()
@@ -297,7 +298,16 @@ class Region:
             {index: place for index in range(len(wired))}
             for place in (Hold.DDR, Hold.MEMORY, Hold.LATER_PHASE)
         ]
-        touched = None if role is None else set(roles.get(role, ()))
+        touched = (
+            None
+            if role is None
+            else {
+                index
+                for (cls, name), edges in roles.items()
+                if name == role[1] and issubclass(role[0], cls)
+                for index in edges
+            }
+        )
         forms: list[Region] = []
         for move in moves:
             if touched is not None and not touched & move.keys():
@@ -460,7 +470,8 @@ class Region:
         """Return this region with edge ``index`` held at ``place``.
 
         ``L1`` makes the edge a stream and puts its two steps on one worker,
-        with any each already shares one with. ``MEMTILE`` and
+        with any each already shares one with; any other place splits their
+        worker where no other ``L1`` edge still joins them. ``MEMTILE`` and
         ``LATER_PHASE`` make it staged, ``DDR`` a DDR edge, ``CASCADE`` a
         cascade edge. ``LATER_PHASE``
         runs its consumer a phase after its producer, and every step
@@ -476,28 +487,21 @@ class Region:
         """
         if index >= len(self.edges):
             return self._in_part(index - len(self.edges), False, Region.held, place)
-        if place is Hold.MEMORY:
-            return replace(
-                self,
-                edges=self.edges[:index] + self.edges[index + 1 :],
-                phases=(
-                    None
-                    if self.phases is None
-                    else self.phases[:index] + self.phases[index + 1 :]
-                ),
-            )
-        kinds = {
-            Hold.L1: EdgeKind.STREAM,
-            Hold.MEMTILE: EdgeKind.STAGED,
-            Hold.DDR: EdgeKind.DDR,
-            Hold.LATER_PHASE: EdgeKind.STAGED,
-            Hold.CASCADE: EdgeKind.CASCADE,
-        }
         edge = self.edges[index]
-        edges = tuple(
-            replace(e, kind=kinds[place]) if i == index else e
-            for i, e in enumerate(self.edges)
-        )
+        if place is Hold.MEMORY:
+            edges = self.edges[:index] + self.edges[index + 1 :]
+        else:
+            kinds = {
+                Hold.L1: EdgeKind.STREAM,
+                Hold.MEMTILE: EdgeKind.STAGED,
+                Hold.DDR: EdgeKind.DDR,
+                Hold.LATER_PHASE: EdgeKind.STAGED,
+                Hold.CASCADE: EdgeKind.CASCADE,
+            }
+            edges = tuple(
+                replace(e, kind=kinds[place]) if i == index else e
+                for i, e in enumerate(self.edges)
+            )
         workers = self.workers
         if place is Hold.L1 and edge.producer != edge.consumer:
             joined = {edge.producer, edge.consumer}
@@ -508,6 +512,38 @@ class Region:
                 else:
                     apart.append(group)
             workers = tuple(sorted([*apart, tuple(sorted(joined))]))
+        elif place is not Hold.L1:
+            # Off L1, a worker keeps the steps its other L1 edges still join.
+            regrouped = []
+            for group in self.workers:
+                if not {edge.producer, edge.consumer} <= set(group):
+                    regrouped.append(group)
+                    continue
+                reach = {s: {s} for s in group}
+                for e in edges:
+                    if (
+                        e.kind is EdgeKind.STREAM
+                        and e.producer in reach
+                        and e.consumer in reach
+                    ):
+                        merged = reach[e.producer] | reach[e.consumer]
+                        for s in merged:
+                            reach[s] = merged
+                regrouped += sorted(
+                    {tuple(sorted(r)) for r in reach.values() if len(r) > 1}
+                )
+            workers = tuple(sorted(regrouped))
+        if place is Hold.MEMORY:
+            return replace(
+                self,
+                edges=edges,
+                workers=workers,
+                phases=(
+                    None
+                    if self.phases is None
+                    else self.phases[:index] + self.phases[index + 1 :]
+                ),
+            )
         phases = self.phases
         if place is Hold.LATER_PHASE or phases is not None:
             old = {e.consumer: p for e, p in zip(self.edges, self.phases or ())}

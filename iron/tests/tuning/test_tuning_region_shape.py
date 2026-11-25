@@ -25,7 +25,7 @@ from iron.common.declare.composition import (
     Schedule,
 )
 from iron.common.declare.profile import Profile
-from iron.common.elementwise import FinishStep
+from iron.common.elementwise import BinaryElementwise, FinishStep
 from iron.common.graph.compiled import apply_profile
 from iron.common.graph.fusion import composed
 from iron.common.graph.record import HostStep, Recording, rows_apart
@@ -37,6 +37,7 @@ from iron.operators import (
     MHA,
     DepthwiseConv1d,
     ElementwiseAdd,
+    ElementwiseMul,
     ReLU,
     RoPE,
     SiLU,
@@ -45,7 +46,7 @@ from iron.operators import (
 from iron.tests.support import sequences, toys_dataflow, toys_settings
 from iron.tests.support import toys_composition as toys
 from iron.tests.support.llama_model import small
-from iron.tests.support.toys_edges import member
+from iron.tests.support.toys_edges import chain, member
 from iron.tests.support.tuning import unbuilt
 from iron.tune.autotune import Timed
 from iron.tune.fusions import drawn_inputs
@@ -170,16 +171,8 @@ def test_a_partial_order_of_independent_regions_round_trips(tmp_path, device):
     )
 
 
-def test_a_wait_naming_its_edge_is_held_only_at_that_edge_s_role(device):
-    """The small decode's projection -> RoPE -> split MHA waits on its ``Q`` edge: held at that role alone, it fits in host memory.
-
-    ``Q`` rides ``KV``'s lanes.
-
-    ``EdgeWaits`` names the edge, so ``Region.held_forms`` keeps only the
-    moves holding MHA's ``Q`` edges.
-    """
-    if device.resolve().name != "npu2":
-        pytest.skip("the small model's profile splits MHA on npu2 only")
+def _projection_rope_mha() -> tuple[Recording, Region]:
+    """Return the small decode and its projection -> RoPE -> split MHA, staged."""
     model = small()
     decode, _ = model.shapes()
     recording = model.record(**decode)
@@ -203,6 +196,20 @@ def test_a_wait_naming_its_edge_is_held_only_at_that_edge_s_role(device):
             Edge(1, "y", 2, "Q", kind=EdgeKind.STAGED),
         ),
     )
+    return recording, plain
+
+
+def test_a_wait_naming_its_edge_is_held_only_at_that_edge_s_role(device):
+    """The small decode's projection -> RoPE -> split MHA waits on its ``Q`` edge: held at that role alone, it fits in host memory.
+
+    ``Q`` rides ``KV``'s lanes.
+
+    ``EdgeWaits`` names the edge, so ``Region.held_forms`` keeps only the
+    moves holding MHA's ``Q`` edges.
+    """
+    if device.resolve().name != "npu2":
+        pytest.skip("the small model's profile splits MHA on npu2 only")
+    recording, plain = _projection_rope_mha()
     profile = Profile()
     profile.add_entry(Entry(root=plain))
     with pytest.raises(EdgeWaits, match="streams on no fifo of its own") as waits:
@@ -218,6 +225,55 @@ def test_a_wait_naming_its_edge_is_held_only_at_that_edge_s_role(device):
     profile.add_entry(Entry(root=held))
     result = fit(profile, [Timed(recording)], device)
     assert result.ok, result.why
+
+
+def test_an_l1_edge_held_elsewhere_leaves_the_worker_no_other_l1_edge_keeps():
+    """Held anywhere but ``L1``, an edge's steps leave the worker it put them on, but where another ``L1`` edge still joins them."""
+    _, region = chain()
+    both = region.held(0, Hold.L1).held(1, Hold.L1)
+    assert both.workers == ((0, 1, 2),)
+    assert both.held(1, Hold.MEMTILE).workers == ((0, 1),)
+    assert both.held(0, Hold.DDR).workers == ((1, 2),)
+    assert both.held(0, Hold.MEMORY).workers == ((1, 2),)
+    for place in Hold:
+        if place is not Hold.L1:
+            held = region.held(1, Hold.L1).held(1, place)
+            assert held.workers == ()
+            assert held == region.held(1, place)
+
+
+def test_a_wait_s_role_holds_the_edges_of_a_member_naming_its_class_or_a_base():
+    """A member naming ``BinaryElementwise``, which the multiply's step is: a wait at the multiply's ``a`` holds that member's edge, as its occurrences match."""
+    _, region = chain()
+    norm, mul = region.parts[1:]
+    based = dataclasses.replace(
+        region,
+        parts=(
+            region.parts[0],
+            norm,
+            Member(BinaryElementwise, mul.dims, mul.tunables),
+        ),
+    )
+    held = based.held_forms((ElementwiseMul, "a"))
+    assert held
+    assert held == based.held_forms((BinaryElementwise, "a"))
+    assert based.held_forms((SiLU, "a")) == ()
+
+
+def test_a_form_moving_an_l1_role_off_it_fits_as_the_region_held_there_alone(device):
+    """The small decode's projection -> RoPE -> split MHA, ``Q`` held in ``L1``: its forms holding ``Q`` in host memory are the plain region's, no stale worker, and fit."""
+    if device.resolve().name != "npu2":
+        pytest.skip("the small model's profile splits MHA on npu2 only")
+    recording, plain = _projection_rope_mha()
+    on_one = plain.held(1, Hold.L1)
+    assert on_one.workers == ((1, 2),)
+    for form in (on_one.held(1, Hold.DDR), on_one.held(1, Hold.DDR).held(0, Hold.DDR)):
+        assert form.workers == ()
+        profile = Profile()
+        profile.add_entry(Entry(root=form))
+        result = fit(profile, [Timed(recording)], device)
+        assert result.ok, result.why
+    assert on_one.held(1, Hold.DDR) == plain.held(1, Hold.DDR)
 
 
 @unbuilt
