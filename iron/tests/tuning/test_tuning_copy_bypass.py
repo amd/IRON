@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
+from aie.utils import set_current_device
+from aie.utils.verify import Tolerance, compare
 from ml_dtypes import bfloat16
 
 import iron
@@ -24,6 +26,7 @@ from iron.operators.rope import RoPE
 from iron.tests.support import sequences
 from iron.tests.support.toys_edges import angles_row_into_ropes, member
 from iron.tune.autotune import Timed
+from iron.tune.fusions import Applied
 from iron.tune.search import check, fit
 
 _POSITION = {"position": 5}
@@ -154,11 +157,35 @@ def test_a_copy_whose_source_is_rewritten_is_not_bypassed(
 
 
 @pytest.mark.supported_devices("npu2")
-def test_a_bypassed_angles_row_is_bit_identical_at_two_positions(device):
-    """The q RoPE reading the angles row through the Copy's walk, the k RoPE the copy, is bit-identical to the steps apart at positions 2 and 5 in one run."""
+def test_a_bypassed_angles_row_turns_each_call_by_its_position_s_row(device):
+    """The q RoPE reading the angles row through the Copy's walk, the k RoPE the copy, at positions 2 and 5 in one run.
+
+    Each call's outputs match numpy's, and the steps' run apart bit for bit.
+    """
     recording, region = angles_row_into_ropes(readers=2)
     profile = Profile()
     profile.add_entry(Entry(region))
     calls = [Timed(recording, values={"position": p}) for p in (2, 5)]
     result = check(profile, Profile(), calls, device, Refinement.EXACT)
     assert result.ok, result.why
+    rng = np.random.default_rng(1)
+    tensors = {
+        h.name: rng.standard_normal(h.shape).astype(bfloat16) for h in recording.inputs
+    }
+    with set_current_device(device):
+        applied = Applied.of(calls[0], profile, device)
+        assert any(fusion.bypassed for fusion in applied.fused)
+        graph = applied.built(device)
+        try:
+            for position in (2, 5):
+                values = {"position": position}
+                graph(*(tensors[h.name] for h in recording.inputs), **values)
+                want, _ = recording.reference(tensors, values)
+                for h, expected in zip(recording.returned, want, strict=True):
+                    got = np.asarray(graph.read(h)[h.valid_index(values)], np.float32)
+                    verdict = compare(
+                        got, np.asarray(expected, np.float32), Tolerance.relative(0.05)
+                    )
+                    assert verdict, f"{h.name} at {position}: {verdict.detail}"
+        finally:
+            graph.release()
