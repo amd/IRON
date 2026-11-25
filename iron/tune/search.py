@@ -597,32 +597,29 @@ def candidates(
     looked = False
     for timed in calls:
         recording = timed.recording
-        # As fit and the composer build them: a region at each match no entry
-        # before it took a step of.
+        # The entries as fit reads them: on the version the schedule builds
+        # (``Recording.scheduled``), at the matches the composer builds
+        # (``_built_matches``). A schedule no build runs proposes no edit of
+        # them; fit refuses it.
+        try:
+            with set_current_device(device):
+                built: Recording | None = recording.scheduled(profile)
+        except (NotImplementedError, Unresolvable, Unschedulable):
+            built = None
         gathered: set[int] = set()
-        for entry in profile.entries():
+        for entry in profile.entries() if built is not None else ():
             root = entry.root
             if isinstance(root, Member):
                 continue
-            found = recording.occurrences(entry)
-            if isinstance(root, Region) or not all(
-                isinstance(p, Member) for p in root.parts
-            ):
-                free = []
-                for match in found:
-                    # A region's match no order gathers runs apart.
-                    if gathered & set(match) or (
-                        isinstance(root, Region)
-                        and len(match) > 1
-                        and not recording.gatherable(sorted(match))
-                    ):
-                        continue
-                    free.append(match)
-                    gathered.update(match if len(match) > 1 else ())
-                found = tuple(free)
-            if not isinstance(root, Region) or not found:
+            try:
+                made, _, found = _built_matches(built, entry, gathered)
+            except (NotImplementedError, Unschedulable):
                 continue
-            touches = frozenset(s for match in found for s in match)
+            # A carry across calls is built as another region, which its
+            # entry's edits do not name.
+            if not isinstance(root, Region) or made is not root or not found:
+                continue
+            touches = frozenset(s for match in found for s in built.places(match))
             # Every edge and inflow of the tree, nested regions' too, in
             # ``wiring``'s order, each as the one region of its steps names it.
             wired, fed = root.wiring()
@@ -660,16 +657,16 @@ def candidates(
             alike: list[tuple[list[int], tuple]] = []
             analysed = True
             for each in found:
-                places = recording.places(each)
+                places = built.places(each)
                 rank = [sorted(places).index(place) for place in places]
-                signature = _analysed_alike(recording, each)
+                signature = _analysed_alike(built, each)
                 if signature in alike:
                     continue
                 alike.append(signature)
                 try:
                     analysis = Derivation(
                         root.flattened(places),
-                        recording,
+                        built,
                         device,
                         timed.values,
                         None if ceiling is None else ceiling.mixed,
@@ -2432,22 +2429,20 @@ def fit(
         # The steps the composer builds regions over, entry by entry.
         gathered: set[int] = set()
         for index, entry in enumerate(profile.entries()):
-            region = entry.root
             turns: tuple[tuple[int, int], ...] = ()
-            # A carry across a command's calls is fitted as the one region
-            # over them the composer builds (``Recording.spanned``).
+            # Fitted at the matches the composer builds it at, a carry across
+            # a command's calls as the one region over them.
             try:
-                spanned = recording.spanned(entry)
+                region, found, free = _built_matches(recording, entry, gathered)
             except NotImplementedError as e:
                 matched.add(index)
                 waiting.append(str(e))
                 continue
             except Unschedulable as e:
                 return Fit(False, "analysis", str(e))
-            if spanned is not None:
-                region, found = spanned[0], (spanned[1],)
-            else:
-                found = recording.occurrences(entry)
+            # Spanned over a command's calls, it is another region than the
+            # entry's (``Region.repeated``), at the one match.
+            across = region is not entry.root
             if not found:
                 # Named whole where another entry splits its steps by fission:
                 # it gives way.
@@ -2462,27 +2457,10 @@ def fit(
                     matched.add(index)
                 continue
             matched.add(index)
-            # A region is built at each match no entry before it took a step
-            # of and an order gathers (the composer runs the others apart):
-            # one each of whose matches another's region took gives way.
-            if isinstance(region, Region) or (
-                isinstance(region, Configuration)
-                and not all(isinstance(p, Member) for p in region.parts)
-            ):
-                free = []
-                for match in found:
-                    if gathered & set(match) or (
-                        isinstance(region, Region)
-                        and spanned is None
-                        and len(match) > 1
-                        and not recording.gatherable(sorted(match))
-                    ):
-                        continue
-                    free.append(match)
-                    gathered.update(match if len(match) > 1 else ())
-                if not free:
-                    continue
-                found = tuple(free)
+            # One each of whose matches another's region took gives way.
+            if not free:
+                continue
+            found = free
             match = found[0]
             inside = set(match)
             applied.append(region)
@@ -3165,7 +3143,7 @@ def fit(
                 filled: tuple[tuple[int, str, int], ...] = ()
                 if not unplaceable:
                     alone = Profile()
-                    if spanned is None:
+                    if not across:
                         # Composed at the match fit chose, not at those another
                         # entry takes.
                         every = recording.occurrences(
@@ -3512,6 +3490,49 @@ def _untiled(
     if held != whole:
         return f"they hold {held} of the {whole} values within {tuple(space)}"
     return None
+
+
+def _built_matches(recording: Recording, entry: Entry, gathered: set[int]) -> tuple[
+    Configuration | Region | Member,
+    tuple[tuple[int, ...], ...],
+    tuple[tuple[int, ...], ...],
+]:
+    """Return what ``entry`` is built as in ``recording`` (as its schedule runs it, ``Recording.scheduled``), its matches, and those the composer builds it at.
+
+    A carry across a command's calls is built as the one region over its
+    calls (``Recording.spanned``). Otherwise a region, or a configuration
+    holding regions, is built at each match no entry before it took a step
+    of (``gathered``, which this adds to) and, a region's, an order gathers:
+    the composer runs the others apart. ``fit`` and ``candidates`` read the
+    same matches through this.
+
+    Raises:
+        NotImplementedError: ``spanned`` does not build the carry yet.
+        Unschedulable: ``spanned`` refuses it.
+    """
+    root = entry.root
+    spanned = recording.spanned(entry)
+    if spanned is not None:
+        root, every = spanned[0], (spanned[1],)
+    else:
+        every = recording.occurrences(entry)
+    if not isinstance(root, Region) and (
+        not isinstance(root, Configuration)
+        or all(isinstance(p, Member) for p in root.parts)
+    ):
+        return root, every, every
+    free = []
+    for match in every:
+        if gathered & set(match) or (
+            isinstance(root, Region)
+            and spanned is None
+            and len(match) > 1
+            and not recording.gatherable(sorted(match))
+        ):
+            continue
+        free.append(match)
+        gathered.update(match if len(match) > 1 else ())
+    return root, every, tuple(free)
 
 
 def _analysed_alike(

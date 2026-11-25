@@ -1484,6 +1484,28 @@ def test_layers_sliced_from_one_stacked_buffer_are_analysed_alike(device):
     assert _analysed_alike(recording, (0, 1)) == _analysed_alike(recording, (2, 3))
 
 
+def test_an_entry_over_a_recomputed_copy_is_proposed_deeper(device):
+    """A SiLU read by a Tanh and a ReLU, run again before the ReLU: SiLU -> Tanh, then SiLU -> ReLU, which is built over the copy.
+
+    Matched on the recording as recorded, the second's one match shares the
+    first's SiLU and gave way, so no depth was proposed; built, it runs at
+    the copy, as fit fits it.
+    """
+    recording = toys.shared_read_recording("recomputed_depths")
+    silu, tanh, relu = (step.op for step in recording.steps)
+    first = Entry(Region((member(silu), member(tanh)), (Edge(0, "y", 1, "x"),)))
+    second = Entry(Region((member(silu), member(relu)), (Edge(0, "y", 1, "x"),)))
+    profile = Profile()
+    profile.add_entry(first)
+    profile.add_entry(second)
+    profile.add_schedule(Schedule(version=recording.version, recompute=(0,)))
+    assert fit(profile, [Timed(recording)], device).ok
+    assert any(
+        isinstance(edit, DepthEdge) and edit.entry == second
+        for edit in candidates([Timed(recording)], profile, device)
+    )
+
+
 def test_a_region_matching_no_step_raises_out_of_its_derivation(device):
     """A region of another recording's steps matches none of this one's: an error in the analysis, which raises rather than reading as a refusal."""
     recording = toys.independent_regions_recording("matches_none")
