@@ -26,7 +26,6 @@ from iron.common.image.step import EdgeKind
 from iron.operators import SiLU
 from iron.operators.flm.gemm.design import compute_rows
 from iron.tests.support.toys_base_operators import beside, embedded, pair, projected
-from iron.tests.support.tools import DEVICES
 from iron.tests.support.toys_edges import member
 from iron.tune.autotune import Timed
 from iron.tune.fusions import Applied
@@ -87,27 +86,6 @@ def test_a_projection_as_wide_as_the_device_leaves_its_activation_no_core(device
     assert f"take {cores + 1} cores" in (result.why or ""), result.why
 
 
-@pytest.mark.parametrize(
-    "device",
-    [
-        pytest.param(
-            name,
-            id=f"device_{name}",
-            marks=(
-                ()
-                if name == "npu2"
-                else pytest.mark.xfail(
-                    strict=True,
-                    raises=ValueError,
-                    reason="npu1 builds a phased fusion as an xclbin per step on "
-                    "tuning-tests (47ae6eb7), not merged here",
-                )
-            ),
-        )
-        for name in sorted(DEVICES)
-    ],
-    indirect=True,
-)
 def test_an_embedding_lookup_held_in_ddr_into_its_add_fits_and_builds(device):
     """The embedding lookup's rows held in DDR into the residual add, one configuration: fit admits it and aiecc builds its full ELF.
 
