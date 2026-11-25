@@ -23,14 +23,24 @@ from iron.common.graph.compiled import apply_profile
 from iron.common.graph.fusion import candidates
 from iron.common.graph.packing import HOST_BUFFERS, merges
 from iron.common.graph.record import Recording
-from iron.common.image.compose import Composition, fits, places
+from iron.common.image.compose import (
+    ANNEALED,
+    DEVICE_BUDGET,
+    SEQUENTIAL,
+    Composition,
+    fits,
+    placer_and_transport,
+    places,
+)
 from iron.common.image.link import FullELF, PerStep
 from iron.common.image.sequence import Image
 from iron.common.image.step import BufferRef, Edge, Fusion, FusionKind
 from iron.common.testing import vectors
 from iron.operators.elementwise_add import ElementwiseAdd
 from iron.operators.gemv import GEMV
+from iron.operators.relu import ReLU
 from iron.operators.rms_norm import RMSNorm
+from iron.operators.tanh import Tanh
 from iron.tests.support import fusable, hang, llama_model, sequences
 from iron.tests.support.llama_model import llama_1b
 from iron.tune.measure import Timing, time_interleaved
@@ -223,6 +233,38 @@ def test_pack_draining_more_outputs_than_the_shim_receives_does_not_place():
 # ---------------------------------------------------------------------------
 # Device-free: the composed module.
 # ---------------------------------------------------------------------------
+
+
+def test_a_pack_past_the_device_s_budget_is_refused_without_annealing():
+    """A ReLU and a Tanh packed at their own width ask the shims for twice their channels: past the device's whole budget, which no placer helps.
+
+    The sequential placer names the budget under each transport the build
+    tries, so the annealing placer, which would search it for many minutes,
+    is not run: its refusal is the sequential placer's.
+    """
+    dev = aie_utils.ensure_current_device()
+    designs = [
+        OperatorDesign(cls(size=2**16, num_aie_columns=8, num_channels=2).resolved(dev))
+        for cls in (ReLU, Tanh)
+    ]
+    _, _, refused = placer_and_transport(Fusion(FusionKind.PACK, (0, 1)), designs)
+    assert refused is not None
+    sequential, annealed = refused.split(f"{ANNEALED}: ")
+    assert any(mark in annealed for mark in DEVICE_BUDGET), refused
+    assert annealed.strip() == sequential.split(f"{SEQUENTIAL}: ")[1].strip()
+
+
+def test_a_placement_past_its_bound_is_a_refusal():
+    """A placer still running past its bound is ended and refuses the design, naming the hang: a build waits on no placer unbounded."""
+    recording, _ = _qkv_gate("pack_bound")
+    image = Image(
+        recording, FullELF(), fusions=(Fusion(FusionKind.PACK, (0, 1, 2, 3)),)
+    )
+    image._prepare()
+    text = Composition(image).text()
+    with ir.Context(), ir.Location.unknown():
+        refused = places(ir.Module.parse(text), ANNEALED, seconds=0.001)
+    assert refused is not None and "the compiler hung" in refused, refused
 
 
 def test_pack_of_independent_gemvs_is_one_device_configuration():

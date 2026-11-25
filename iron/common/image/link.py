@@ -18,7 +18,6 @@ from pathlib import Path
 import aie.utils as aie_utils
 from aie import ir
 from aie.iron import CompileTime, DispatchTime, Program
-from aie.passmanager import PassManager
 from aie.utils.compile.jit.compilabledesign import CompilableDesign
 from aie.utils.npukernel import NPUKernel
 
@@ -34,6 +33,7 @@ from .compose import (
     fused_configuration,
     phases,
     placer_and_transport,
+    run_placement,
 )
 from .packaging import require_device
 from .step import Fusion
@@ -258,9 +258,15 @@ class FusedDesign:
         ).resolve_program()
         # aiecc places with its default placer, which keeps a placed tile.
         if placer == ANNEALED:
-            PassManager.parse(
-                f"builtin.module(aie-place-tiles{{placer={ANNEALED}}})", module.context
-            ).run(module.operation)
+            outcome, left = run_placement(
+                str(module), f"builtin.module(aie-place-tiles{{placer={ANNEALED}}})"
+            )
+            if outcome != "fits":
+                raise RuntimeError(
+                    f"{self.name}: the annealing placer, which placed it before, "
+                    f"does not now ({outcome}): {left}"
+                )
+            module = ir.Module.parse(left, module.context)
         return module
 
     def entries(self) -> tuple[str, ...]:

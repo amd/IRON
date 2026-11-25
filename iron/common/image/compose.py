@@ -16,6 +16,9 @@ import itertools
 import logging
 import math
 import re
+import signal
+import subprocess
+import tempfile
 from collections import Counter
 from collections.abc import (
     Callable,
@@ -26,8 +29,10 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
+from pathlib import Path
 from typing import Any
 
+import aie.utils.config as aie_config
 import numpy as np
 from aie import ir
 from aie.dialects import aie as aie_d
@@ -47,7 +52,6 @@ from aie.iron import (
 from aie.iron.controlflow import range_
 from aie.iron.dataflow.objectfifo import ObjectFifoHandle, ObjectFifoLink
 from aie.iron.device import Device
-from aie.passmanager import PassManager
 from aie.utils import bfp
 from aie.utils.compile.jit.compilabledesign import compile_context
 
@@ -79,6 +83,11 @@ _FIT_PIPELINE = "builtin.module(aie-resource-stages{{placer={placer}}})"
 
 
 SEQUENTIAL, ANNEALED = "sequential_placer", "sa_placer"
+
+# Placements here take seconds; the sequential placer has run 19 min on one
+# composed module (a pre-norm MLP's configuration), and the annealing one 26
+# on a pack no placement fits.
+PLACE_SECONDS = 300.0
 # The placers every build tries in turn, whatever its packaging, and fit with
 # it (``placement``): aiecc places with its default, so a device only the
 # annealing placer places is placed before it (an xclbin's module, a full
@@ -87,6 +96,10 @@ PLACERS = (SEQUENTIAL, ANNEALED)
 
 # The sequential placer's diagnostic where no shim tile has a channel left.
 SHIM_SHORT = "DMA channel(s) free"
+
+# Refusals of a design past the device's whole budget, which no placement
+# changes: every shim's channels taken, every packet id taken.
+DEVICE_BUDGET = ("not a placement choice", "max number of packet IDs reached")
 
 
 # An xclbin's per-call values are its sequences' scalars; a dissolved step has none.
@@ -192,39 +205,68 @@ def unvalued(designs: Mapping[str, OperatorDesign]) -> None:
 
 # aie.ir re-exports MLIR's compiled bindings with a wildcard import, which
 # pyright's stub does not see through: every ir.<X> below is suppressed for it.
-def places(
-    module: ir.Module,
-    placer: str = SEQUENTIAL,
-) -> str | None:
-    """Return ``None`` if ``module``'s devices place, allocate and route under ``placer``, else the diagnostic."""
-    diagnostics: list[str] = []
+def run_placement(
+    module: str, pipeline: str, seconds: float = PLACE_SECONDS
+) -> tuple[str, str]:
+    """Run ``pipeline``, a placer's passes among it, on ``module`` in an ``aie-opt`` of its own, so a crash or hang ends that process, not the caller.
 
-    def collect(
-        d: ir.Diagnostic,
-    ) -> bool:
-        severity = ir.DiagnosticSeverity
-        # The notes name what the error is on: the allocator's, the tile.
-        if d.severity == severity.ERROR:
-            diagnostics.extend(
+    Every placement a build or fit runs comes here, bounded by ``seconds``.
+
+    Args:
+        module: A module's text.
+        pipeline: The pass pipeline.
+        seconds: How long ``aie-opt`` may run before it counts as hung.
+
+    Returns:
+        ``("fits", the module as the pipeline leaves it)``, or
+        ``("refused", diagnostic)``, ``("crash", diagnostic)``, ``("hang",
+        diagnostic)`` or ``("killed", diagnostic)``: ended by SIGKILL (the
+        out-of-memory killer, or a stuck process cleared on a shared host),
+        as transient as a hang.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        given, left = Path(tmp) / "given.mlir", Path(tmp) / "left.mlir"
+        given.write_text(module)
+        try:
+            done = subprocess.run(
                 [
-                    f"{d.location}: {d.message}",
-                    *(f"{n.location}: note: {n.message}" for n in d.notes),
-                ]
+                    str(Path(aie_config.aiecc_path()).with_name("aie-opt")),
+                    f"--pass-pipeline={pipeline}",
+                    str(given),
+                    "-o",
+                    str(left),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=seconds,
             )
-        return True
+        except subprocess.TimeoutExpired:
+            return "hang", f"aie-opt ran past {seconds:g} s running {pipeline}"
+        if done.returncode == 0:
+            return "fits", left.read_text()
+    if done.returncode == -signal.SIGKILL:
+        return "killed", f"aie-opt was killed running {pipeline}"
+    if done.returncode < 0 or "Stack dump" in done.stderr:
+        return "crash", done.stderr[-4000:]
+    # A refusal's error leads its diagnostic; the op dump after it can run long.
+    lines = done.stderr.splitlines()
+    first = next((i for i, line in enumerate(lines) if "error" in line), 0)
+    return "refused", "\n".join(lines[first:])[:4000]
 
-    handler = module.context.attach_diagnostic_handler(collect)
-    # MLIR's generated ir.pyi types the handler as object.
-    assert isinstance(handler, ir.DiagnosticHandler)
-    try:
-        PassManager.parse(_FIT_PIPELINE.format(placer=placer), module.context).run(
-            module.operation
-        )
-    except ir.MLIRError as e:
-        return "\n".join(diagnostics) or str(e)
-    finally:
-        handler.detach()
-    return "\n".join(diagnostics) if diagnostics else None
+
+def places(
+    module: ir.Module, placer: str = SEQUENTIAL, seconds: float = PLACE_SECONDS
+) -> str | None:
+    """Return ``None`` if ``module``'s devices place, allocate and route under ``placer`` within ``seconds``, else why not (``run_placement``)."""
+    outcome, found = run_placement(
+        str(module), _FIT_PIPELINE.format(placer=placer), seconds
+    )
+    if outcome == "fits":
+        return None
+    if outcome == "refused":
+        return found
+    ended = {"crash": "crashed", "hang": "hung", "killed": "was killed"}[outcome]
+    return f"the compiler {ended}: {found}"
 
 
 def transports(
@@ -294,7 +336,9 @@ def placement(
     in turn, ``refusal`` returning why the placer refuses that transport,
     or None: the next try is taken only where the refusal is the channels
     (a shim's, ``SHIM_SHORT``, or a core tile's, ``core_short``); any other
-    moves to the next placer. Fit (``fusions.group_fit_verdict``) and the
+    moves to the next placer. A transport refused for the device's whole
+    budget (``DEVICE_BUDGET``) is refused so under every later placer,
+    which is not run on it. Fit (``fusions.group_fit_verdict``) and the
     build (``placer_and_transport``) both choose so, so neither takes a placement the
     other does not. Refused by several, each placer's refusal is named whole:
     the sequential placer's names the annealing one as a way out, which was
@@ -302,12 +346,15 @@ def placement(
     """
     tried = list(tries)
     refusals: list[tuple[str, str]] = []
+    beyond: dict[tuple[bool, int], str] = {}
     for placer in placers:
         refused = None
         for packets, drains in tried:
-            refused = refusal(placer, packets, drains)
+            refused = beyond.get((packets, drains)) or refusal(placer, packets, drains)
             if refused is None:
                 return placer, packets, drains
+            if any(mark in refused for mark in DEVICE_BUDGET):
+                beyond[(packets, drains)] = refused
             if SHIM_SHORT not in refused and not core_short(refused, dev):
                 break
         assert refused is not None, "every placer tries at least one transport"
@@ -2117,15 +2164,20 @@ class Composition:
         if annealed:
             with module.context, ir.Location.unknown():
                 apart = ir.Module.create()
-                placed = [
+                for op in annealed:
                     op.operation.clone(ip=ir.InsertionPoint(apart.body))
-                    for op in annealed
-                ]
-                PassManager.parse(
-                    f"builtin.module(aie-place-tiles{{placer={ANNEALED}}})"
-                ).run(apart.operation)
+                outcome, left = run_placement(
+                    str(apart), f"builtin.module(aie-place-tiles{{placer={ANNEALED}}})"
+                )
+                if outcome != "fits":
+                    raise RuntimeError(
+                        f"the annealing placer, which placed these devices before, "
+                        f"does not now ({outcome}): {left}"
+                    )
+                kept = ir.Module.parse(left)
+                placed = list(kept.body.operations)
                 for op, done in zip(annealed, placed, strict=True):
-                    done.move_before(op.operation)
+                    done.operation.move_before(op.operation)
                     op.operation.erase()
         return str(module)
 

@@ -62,6 +62,7 @@ from iron.common.image.compose import (
     Packing,
     fused_configuration,
     placement,
+    run_placement,
     transports,
     unvalued,
 )
@@ -86,7 +87,6 @@ from .failures import (
     aie_opt_identity,
     device_timeout,
     first_error,
-    place,
 )
 from .measure import (
     Budget,
@@ -441,7 +441,7 @@ def group_fit_verdict(
     own text (``_composed_module``) and each design's build (``artifact_hash``, as
     ``autotune.refusal`` keeps a single design's): a change to any code path composing
     takes invalidates it by construction, not only one to ``compose.py``'s own source.
-    The placer runs in a process of its own (``failures.place``): a compiler crash
+    The placer runs in a process of its own (``compose.run_placement``): a compiler crash
     refuses the group, recorded in ``ledger`` where one is given.
 
     Raises:
@@ -476,14 +476,16 @@ def group_fit_verdict(
         elif record.exists():
             verdict = record.read_text()
         else:
-            outcome, diagnostic = place(text, placer)
+            outcome, diagnostic = run_placement(
+                text, _FIT_PIPELINE.format(placer=placer)
+            )
             if outcome in ("crash", "hang"):
                 if ledger is not None:
                     dev = ops[0].dev
                     ledger.record(
                         Kind.CRASH,
                         "?" if dev is None else dev.name,
-                        diagnostic or "",
+                        diagnostic,
                         "placing "
                         + ", ".join(type(op).__name__ for op in ops)
                         + " in one device",
@@ -492,11 +494,14 @@ def group_fit_verdict(
                 diagnostic = (
                     f"the compiler hung: {diagnostic}"
                     if outcome == "hang"
-                    else f"the compiler crashed: {first_error(diagnostic or '')}"
+                    else f"the compiler crashed: {first_error(diagnostic)}"
                 )
+            elif outcome == "killed":
+                diagnostic = f"the compiler was killed: {diagnostic}"
             verdict = "fits" if outcome == "fits" else f"refused: {diagnostic}"
-            # A hang may be the host's load rather than the module's: not kept.
-            if outcome != "hang":
+            # A hang or a kill may be the host's load rather than the module's:
+            # not kept.
+            if outcome not in ("hang", "killed"):
                 write(record, verdict)
         return None if verdict == "fits" else verdict.removeprefix("refused: ")
 
