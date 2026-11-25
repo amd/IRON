@@ -471,10 +471,10 @@ class Region:
 
         ``L1`` makes the edge a stream and puts its two steps on one worker,
         with any each already shares one with; any other place splits their
-        worker where no other ``L1`` edge still joins them. ``MEMTILE`` and
-        ``LATER_PHASE`` make it staged, ``DDR`` a DDR edge, ``CASCADE`` a
-        cascade edge. ``LATER_PHASE``
-        runs its consumer a phase after its producer, and every step
+        worker into the steps its other ``L1`` edges still join, so a step a
+        hand-written worker holds that no ``L1`` edge joins leaves it too.
+        ``MEMTILE`` and ``LATER_PHASE`` make it staged, ``DDR`` a DDR edge,
+        ``CASCADE`` a cascade edge. ``LATER_PHASE`` runs its consumer a phase after its producer, and every step
         downstream of it later with it: a step's phase is the largest of its
         producers', one more across each edge held a phase later or through
         host memory, whose reader waits on its writer's whole call; a carry
