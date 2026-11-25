@@ -33,6 +33,7 @@ from iron.common.design import OperatorDesign
 from iron.common.design.design import BuiltArray
 from iron.common.graph.fusion import composed
 from iron.common.graph.record import Recording
+from iron.common.graph.sdf import Derivation
 from iron.common.image.compose import (
     ANNEALED,
     SEQUENTIAL,
@@ -768,7 +769,7 @@ def test_a_consumer_spliced_into_a_gemms_cores_is_bit_identical(device):
     "size,depth,refused",
     [
         (4096, None, None),
-        (4096, 6, "moves 19 objects by DMA"),
+        (4096, 6, "moves 20 objects by DMA"),
         (24576, None, "a buffer descriptor each"),
         (40960, None, "81920 bytes at the least"),
     ],
@@ -783,7 +784,8 @@ def test_a_chain_s_kept_outputs_on_one_core_wait_or_are_refused_before_placement
     none (``compose.call_ends``), so only the host fill may share: too few,
     it waits where the pools a share holds fit, and past a core's
     descriptors or memory the core is refused. A reader beside its writer
-    holds the edge's depth, as its build reads it.
+    holds the edge's depth, or its fifo's own where it chooses none, as its
+    build binds it.
     """
     recording, region = toys.kept_outputs_on_one_core("kept_chain", size, False)
     if depth is not None:
@@ -797,6 +799,42 @@ def test_a_chain_s_kept_outputs_on_one_core_wait_or_are_refused_before_placement
     verdict = fit(profile, [Timed(recording)], device)
     assert not verdict.ok and verdict.stage == "counts"
     assert refused in (verdict.why or "")
+
+
+@pytest.mark.parametrize(
+    "columns,paired",
+    [((2, 2), [(0, 0), (1, 1)]), ((1, 4), [(0, 0)]), ((2, 4), [(0, 0), (1, 2)])],
+    ids=["two_into_two", "one_into_four", "two_into_four"],
+)
+def test_a_reader_s_lanes_beside_their_writer_are_those_its_cores_join(
+    columns, paired, device
+):
+    """A SiLU and an add on one worker: each SiLU lane's core joins the add lane starting where it starts; the others run on cores of their own.
+
+    Only the joined lanes are read beside their writer: fit keeps their ends
+    alone (``compose.call_ends``) and lets the rest share, as the composer
+    marks the lanes read on their writer's tile.
+    """
+    silu = SiLU(size=8192, tile_size=256, num_aie_columns=columns[0])
+    add = ElementwiseAdd(size=8192, tile_size=256, num_aie_columns=columns[1])
+    recording = Recording.of_steps(
+        "pairs",
+        sequences.steps((silu, "x", "y"), (add, "y", "r", "z")),
+        ["x", "r"],
+        ["z"],
+    )
+    region = Region(
+        (member(silu), member(add)),
+        (CompositionEdge(0, "y", 1, "a"),),
+        workers=((0, 1),),
+    )
+    derivation = Derivation(region, recording, device)
+    ((edge, p, c),) = derivation.wired
+    outs, ins = derivation.lanes[p][edge.output], derivation.lanes[c][edge.input]
+    assert [
+        (outs.index(made), ins.index(read))
+        for made, read in derivation.pairs(edge, p, c)
+    ] == paired
 
 
 def test_a_lane_read_beside_its_writer_still_shares_its_other_reader_s_end(device):

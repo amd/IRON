@@ -3774,8 +3774,10 @@ def _restaged_on_cores(
         for h in w.owner.fifos
         if isinstance(h, ObjectFifoHandle)
     )
-    # Each step's reads beside their writer: an input an edge feeds from a
-    # step on its worker, the step built alone reading it as a fill of its own.
+    # Each step's reads beside their writer: a lane an edge feeds from a step
+    # on its worker, read on the core its writer's joins (``Derivation.pairs``)
+    # and not another producer lane's, as the composer marks it; a lane on a
+    # core of its own is no reader beside its writer.
     worked = {s: min(w) for w in region.workers for s in w}
     beside: dict[int, set[int]] = {}
     for e, q, r in derivation.wired:
@@ -3784,8 +3786,12 @@ def _restaged_on_cores(
             and not e.across_calls
             and worked.get(q, q) == worked.get(r, r)
         ):
+            matched = derivation.pairs(e, q, r)
+            writes = {id(made) for made, _ in matched}
             beside.setdefault(r, set()).update(
-                id(f) for f in derivation.lanes[r].get(e.input, [])
+                id(read)
+                for made, read in matched
+                if read is made or id(read) not in writes
             )
     calls = {
         (id(fifo), side)
@@ -4178,7 +4184,7 @@ def _bds_past(
             # built alone stands in.
             if edge.kind is EdgeKind.STREAM and group.get(p, p) == group.get(c, c):
                 kept.update(taken)
-                beside_pools.update(dict.fromkeys(taken, depths[edge]))
+                beside_pools.update({f: max(depths[edge], f.depth) for f in taken})
         on_chip.update(made)
         if (
             edge.kind is EdgeKind.CASCADE
@@ -4198,8 +4204,10 @@ def _bds_past(
         for h in w.fifos
         if isinstance(h, ObjectFifoHandle)
     )
-    # Each step's reads beside their writer: an input an edge feeds from a
-    # step on its worker, the step built alone reading it as a fill of its own.
+    # Each step's reads beside their writer: a lane an edge feeds from a step
+    # on its worker, read on the core its writer's joins (``Derivation.pairs``)
+    # and not another producer lane's, as the composer marks it; a lane on a
+    # core of its own is no reader beside its writer.
     beside: dict[int, set[int]] = {}
     for e, p, c in derivation.wired:
         if (
@@ -4207,8 +4215,12 @@ def _bds_past(
             and not e.across_calls
             and group.get(p, p) == group.get(c, c)
         ):
+            matched = derivation.pairs(e, p, c)
+            writes = {id(made) for made, _ in matched}
             beside.setdefault(c, set()).update(
-                id(f) for f in derivation.lanes[c].get(e.input, [])
+                id(read)
+                for made, read in matched
+                if read is made or id(read) not in writes
             )
     calls = {
         (id(fifo), side): size
