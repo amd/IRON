@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import functools
 import math
 from typing import Any, ClassVar, Self
 
@@ -8,10 +9,18 @@ import aie.dialects.index as index
 import numpy as np
 from aie.dialects.aie import AIETileType, T
 from aie.helpers.taplib import TensorAccessPattern
-from aie.iron import Buffer, ExternalFunction, In, Out, Worker, ceildiv
+from aie.iron import Buffer, ExternalFunction, In, InOut, Out, Worker, ceildiv
 from aie.iron.controlflow import range_
 from aie.iron.device import Device
-from aie.iron.kernels import datamovement, eltwise, linalg
+from aie.iron.kernels import (
+    KernelContract,
+    Param,
+    Trace,
+    datamovement,
+    eltwise,
+    linalg,
+    zero,
+)
 from aie.utils.compile.jit.params import (
     Select,
     divisors,
@@ -49,6 +58,21 @@ extern "C" void coded_head_copy(const uint8_t *__restrict head,
     aie::store_v(b + at + i, aie::load_v<64>(head + i));
 }
 """
+
+
+def coded_head_copy_ref(head, at, n, *, elements: int):
+    """Return ``coded_head_copy``'s B each call: ``elements`` zeroed bf16 values, bytes ``[at, at + n)`` the head tile's first ``n``.
+
+    Args:
+        head: Each call's head tile, ``(calls, ...)`` bytes.
+        at: Where in B's bytes the copy lands.
+        n: The bytes copied.
+        elements: B's length.
+    """
+    head = np.asarray(head, np.uint8).reshape(len(head), -1)
+    b = np.zeros((len(head), 2 * elements), np.uint8)
+    b[:, at : at + n] = head[:, :n]
+    return b.view(bfloat16)
 
 
 def _cases(cls, dev: Device):
@@ -615,6 +639,14 @@ class GEMV(Finishing):
                     source_string=CODED_HEAD_COPY,
                     arg_types=[self.A.obj_type, vector, np.int32, np.int32],
                     symbol_prefix="coded_head_" + "x".join(map(str, self.A.obj_shape)),
+                    contract=KernelContract(
+                        roles=(In, InOut, Param, Param),
+                        reference=functools.partial(coded_head_copy_ref, elements=K),
+                        initializers=((1, lambda fn: zero(K, bfloat16)),),
+                        tolerance=Tolerance.exact(note="a byte copy"),
+                        trace=Trace.whole_call(),
+                        ops_per_call=0,
+                    ),
                 )
                 tile, total = math.prod(self.A.obj_shape), 2 * K
                 head_copies = [
