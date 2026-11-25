@@ -659,41 +659,37 @@ def test_a_consumer_spliced_into_a_gemms_cores_is_bit_identical(device):
     assert result.ok, result.why
 
 
-@pytest.mark.parametrize(
-    "size,refused",
-    [(24576, None), (40960, "81920 bytes at the least")],
-    ids=["one_call_held", "one_call_past"],
-)
-def test_three_outputs_past_a_core_s_two_channels_hold_one_call_at_the_least(
-    size, refused, device
+@pytest.mark.parametrize("size", [24576, 40960], ids=["24k", "40k"])
+def test_three_outputs_past_a_core_s_two_channels_share_one_past_its_descriptors(
+    size, device
 ):
-    """A chain on one core drains three outputs where it has two channels: two share one, only one of them holding its call.
+    """A chain on one core drains three outputs where it has two channels: two share one, a call deep, and their pools pass its descriptors.
 
-    Two of the outputs are read on chip and kept. That one call within the
-    core's memory, sharing them waits (not built yet); past it, the core is
-    refused, naming that one call.
+    Two of the outputs are read on chip and kept; the build shares outputs
+    a core releases a call deep (``compose.call_ends``), each object of a
+    shared pool a buffer descriptor, so the core is refused by the counts.
     """
     recording, region = toys.kept_outputs_on_one_core("kept_chain", size, False)
     profile = Profile()
     profile.add_entry(Entry(root=region))
-    if refused is None:
-        with pytest.raises(NotImplementedError, match="an output read on chip or kept"):
-            fit(profile, [Timed(recording)], device)
-        return
     verdict = fit(profile, [Timed(recording)], device)
     assert not verdict.ok and verdict.stage == "counts"
-    assert refused in (verdict.why or "")
+    assert "a buffer descriptor each" in (verdict.why or "")
 
 
 def test_a_consumer_of_two_producers_on_one_worker_counts_all_three_on_its_core(
     device,
 ):
-    """An add reading a SiLU and a ReLU, the three on one worker, runs on one core: its ends are counted there, past its channels, and sharing them waits."""
+    """An add reading a SiLU and a ReLU, the three on one worker, runs on one core: its ends are counted there, past its descriptors.
+
+    The ends it shares hold a call each, as the build shares them.
+    """
     recording, region = toys.kept_outputs_on_one_core("kept_fan_in", 24576, True)
     profile = Profile()
     profile.add_entry(Entry(root=region))
-    with pytest.raises(NotImplementedError, match=r"2 \(ElementwiseAdd\)'s core"):
-        fit(profile, [Timed(recording)], device)
+    verdict = fit(profile, [Timed(recording)], device)
+    assert not verdict.ok and verdict.stage == "counts"
+    assert "2 (ElementwiseAdd)'s core" in (verdict.why or "")
 
 
 @pytest.mark.supported_devices("npu2")
