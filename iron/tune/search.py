@@ -1229,11 +1229,11 @@ def candidates(
                 else 0
             )
             resolves = True
-            while True:
+            while resolves:
                 together: dict[tuple, int] = {}
-                try:
-                    with set_current_device(device):
-                        for s, m in zip(at, configuration.steps()):
+                with set_current_device(device):
+                    for s, m in zip(at, configuration.steps()):
+                        try:
                             op = (
                                 steps[s]
                                 .op._with_tunables(**m.tunables)
@@ -1241,19 +1241,20 @@ def candidates(
                                 if m.tunables
                                 else resolved[s]
                             )
-                            if op.array_key() not in placed:
-                                placed[op.array_key()] = design_cores(op)
-                            together[design_of[s]] = placed[op.array_key()] + (
-                                together.get(design_of[s], 0)
-                                if design_of[s][0] == "region"
-                                else 0
-                            )
-                # A member the profile's region holds at tunables its step does
-                # not resolve at: fit refuses the region, so nothing loads it.
-                except ValueError:
-                    resolves = False
-                    break
-                if sum(together.values()) <= cores or width <= 1:
+                        # A member the profile's region holds at tunables its
+                        # step does not resolve at: fit refuses the region, so
+                        # nothing loads it.
+                        except ValueError:
+                            resolves = False
+                            break
+                        if op.array_key() not in placed:
+                            placed[op.array_key()] = design_cores(op)
+                        together[design_of[s]] = placed[op.array_key()] + (
+                            together.get(design_of[s], 0)
+                            if design_of[s][0] == "region"
+                            else 0
+                        )
+                if not resolves or sum(together.values()) <= cores or width <= 1:
                     break
                 width -= 1
                 try:

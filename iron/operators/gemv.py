@@ -15,6 +15,7 @@ from aie.iron.device import Device
 from aie.iron.kernels import (
     KernelContract,
     Param,
+    TensorLayout,
     Trace,
     datamovement,
     eltwise,
@@ -61,18 +62,19 @@ extern "C" void coded_head_copy(const uint8_t *__restrict head,
 
 
 def coded_head_copy_ref(head, at, n, *, elements: int):
-    """Return ``coded_head_copy``'s B each call: ``elements`` zeroed bf16 values, bytes ``[at, at + n)`` the head tile's first ``n``.
+    """Return ``coded_head_copy``'s B each call as bf16 bits: zeroed, from byte ``at`` the head tile's first ``n`` bytes in whole 64-byte vectors.
 
     Args:
         head: Each call's head tile, ``(calls, ...)`` bytes.
         at: Where in B's bytes the copy lands.
-        n: The bytes copied.
+        n: The bytes copied, rounded up to whole vectors as the kernel stores them.
         elements: B's length.
     """
     head = np.asarray(head, np.uint8).reshape(len(head), -1)
     b = np.zeros((len(head), 2 * elements), np.uint8)
-    b[:, at : at + n] = head[:, :n]
-    return b.view(bfloat16)
+    whole = -(-n // 64) * 64
+    b[:, at : at + whole] = head[:, :whole]
+    return b.view(np.int16)
 
 
 def _cases(cls, dev: Device):
@@ -643,9 +645,21 @@ class GEMV(Finishing):
                         roles=(In, InOut, Param, Param),
                         reference=functools.partial(coded_head_copy_ref, elements=K),
                         initializers=((1, lambda fn: zero(K, bfloat16)),),
-                        tolerance=Tolerance.exact(note="a byte copy"),
+                        tolerance=Tolerance.exact(note="a byte copy, B by its bits"),
                         trace=Trace.whole_call(),
                         ops_per_call=0,
+                        # B's bits, so exact is equal bits, NaN payloads and -0 too.
+                        layouts=(
+                            None,
+                            TensorLayout(
+                                (K,),
+                                pack=lambda b: np.asarray(b, np.int16).view(bfloat16),
+                                unpack=lambda b: np.asarray(b, bfloat16).view(np.int16),
+                            ),
+                            None,
+                            None,
+                        ),
+                        alignments=((0, 64), (1, 64)),
                     ),
                 )
                 tile, total = math.prod(self.A.obj_shape), 2 * K
