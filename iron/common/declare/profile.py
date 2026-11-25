@@ -457,6 +457,14 @@ class Profile:
         """Return the steps run as equivalent graphs."""
         return list(self._substitutions)
 
+    def remove_state_layout(self, layout: StateLayout) -> None:
+        """Remove the state layout ``layout``.
+
+        Raises:
+            ValueError: ``layout`` is not one of its state layouts.
+        """
+        self._state_layouts.remove(layout)
+
     def make(self, cls: type[_Op], **kwargs: Any) -> _Op:
         """Build ``cls(**kwargs)`` with its open tunables filled from this profile.
 

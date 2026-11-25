@@ -22,6 +22,7 @@ from iron.common.declare.composition import (
     Substitution,
     refinement,
 )
+from iron.common.declare.operand import DescriptorRefused
 from iron.common.design import OperatorDesign
 from iron.common.graph.record import Recording
 from iron.common.image.step import BufferRef, EdgeKind, SequenceStep
@@ -80,6 +81,8 @@ def test_declared_domains_are_resolvable_candidates(cls, case, tmp_path, device)
     """
     try:
         op = cls(**_dims_only(cls, case.kwargs)).resolved(device)
+    except DescriptorRefused:
+        raise
     except Unresolvable as e:  # a kernel this device's ISA has not
         pytest.skip(str(e))
     recording = alone(op)
@@ -361,6 +364,8 @@ def test_each_tunable_moved_alone_is_held_to_its_own_refinement(cls, case, devic
     """
     try:
         recorded = cls(**case.kwargs).resolved(device)
+    except DescriptorRefused:
+        raise
     except Unresolvable as e:  # a kernel this device's ISA has not
         pytest.skip(str(e))
     recording = alone(recorded)

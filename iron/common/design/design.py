@@ -242,6 +242,10 @@ class BuiltArray:
             else:
                 value.param = dispatch[value.symbol]
         view = op.layout()
+        resident = {
+            name: (symbol, counts, columns)
+            for name, symbol, counts, columns in op.resident
+        }
         # feed() reads host shapes, which the layout view does not carry.
         operands = {b.name: b for b in op.buffers}
         for name, source in fed.items():
@@ -264,6 +268,7 @@ class BuiltArray:
             mine.delivers = built.delivers = (delivers or {}).get(mine.name)
             mine.walked = built.walked = (walked or {}).get(mine.name)
             mine.pass_objects = built.pass_objects = (passes or {}).get(mine.name)
+            mine.resident = built.resident = resident.get(mine.name)
         self.built = view.build()
         for mine, built in zip(op.buffers, view.buffers):
             chosen = built.chosen_depth
@@ -484,6 +489,7 @@ def configuration(
     fuse: bool = False,
     phases: Sequence[Sequence[str]] = (),
     burst: int | None = None,
+    transfer_bytes: int | None = None,
     device: Device | None = None,
 ) -> DeviceConfiguration:
     """Build ``arrays`` as one device configuration ``name``.
@@ -499,8 +505,9 @@ def configuration(
     takes every step's host buffers, running its own steps (``OtherPhase``). A key of
     ``arrays`` outside ``steps`` takes its own sequence beside them, named for its key,
     identity-shared with another such key the same way as when no ``steps`` are given.
-    ``burst`` is the shim DMA burst length, in bytes, the fused steps' host
-    transfers take; None leaves it to mlir-aie (the longest).
+    ``burst`` is the shim DMA burst length, in bytes, the steps' host
+    transfers take, fused or merged, and ``transfer_bytes`` the bytes each of
+    their shim tasks moves; None leaves each operator's own.
 
     Raises:
         ValueError: The arrays are built for different devices, traced with
@@ -511,8 +518,6 @@ def configuration(
         raise ValueError("fuse needs steps to fuse")
     if phases and (not fuse or [k for phase in phases for k in phase] != list(steps)):
         raise ValueError(f"phases {phases} are not the fused steps {steps} in order")
-    if burst is not None and not fuse:
-        raise ValueError("a burst length is chosen for fused steps")
     independent = [key for key in arrays if key not in steps]
     # Fused steps issue at once, so each keeps its own array: on one, a later
     # step's preamble would rewrite words an earlier step's core has not read yet.
@@ -553,30 +558,33 @@ def configuration(
             MergedRuntime.fuse,
             await_fills=bool(phases),
             burst_length=0 if burst is None else burst,
+            transfer_bytes=0 if transfer_bytes is None else transfer_bytes,
         )
         if fuse
         else MergedRuntime.merge
     )
     # A phase's sequence takes the other phases' steps' buffers too: the phases
     # take one argument list, as an xclbin's entries do.
-    runtimes = (
-        [
-            merge(
-                [
-                    (
-                        owners[of[k]].runtime(arrays[k], None)
-                        if k in phase
-                        else OtherPhase(arrays[k].op)
-                    )
-                    for k in steps
-                ],
-                phase_sequence(p),
+    runtimes: list[OperatorRuntime | MergedRuntime] = []
+    for p, phase in enumerate(phases or ((steps,) if steps else ())):
+        members = [
+            (
+                owners[of[k]].runtime(arrays[k], None)
+                if k in phase
+                else OtherPhase(arrays[k].op)
             )
-            for p, phase in enumerate(phases or (steps,))
+            for k in steps
         ]
-        if steps
-        else []
-    )
+        if not fuse:
+            # A merge runs its members' own sequences back to back.
+            for runtime in members:
+                if not isinstance(runtime, OperatorRuntime):
+                    continue
+                if burst is not None:
+                    runtime.burst_length = burst
+                if transfer_bytes is not None:
+                    runtime.transfer_bytes = transfer_bytes
+        runtimes.append(merge(members, phase_sequence(p)))
     runtimes += [
         owners[of[key]].runtime(
             arrays[key], "sequence" if not steps and len(arrays) == 1 else key

@@ -27,6 +27,7 @@ from typing import Any, get_origin
 import numpy as np
 from aie import ir
 from aie.dialects._aie_enum_gen import ObjectFifoLinkMode, ObjectFifoPort
+from aie.dialects.aiex import shim_dims
 from aie.iron import DmaEndpoint, Program, Worker
 from aie.iron.dataflow.objectfifo import ObjectFifo, ObjectFifoHandle, ObjectFifoLink
 from aie.iron.device import Device
@@ -38,7 +39,7 @@ from aie.utils import bfp, set_current_device
 
 from ..declare import Operator, Value
 from ..declare.composition import Entry, Inflow, Region
-from ..declare.operand import sized_transfers
+from ..declare.operand import concrete, sized_transfers
 from ..declare.profile import Profile
 from ..design import BuiltArray, OperatorDesign, configuration
 from ..elementwise import Elementwise
@@ -574,12 +575,13 @@ class Derivation:
     it), carried through the links to the fifos the cores touch. A region edge joins the producer's output lanes to the
     consumer's input lanes as searched channels; a step's own fifos keep the
     depth its build chose; a lane fed from or drained to outside the region
-    is unbounded, unless the device's DDR rates are given: then a host
-    stream fills or drains it, an actor that takes time. A buffer the
-    region's inflows read once is one host stream a lane, an actor whatever
-    the rates, broadcast to its first reader's lanes and each other's (as
-    they are, or restaged where they differ), so a lagging reader holds the
-    rest back.
+    is unbounded, unless the device's DDR rates are given or the composer
+    groups the region into several phases: then a host stream fills or
+    drains it, an actor (taking time at the rates), whose phase ends only
+    once it does. A buffer the region's inflows read once is one host stream
+    a lane, an actor whatever the rates, broadcast to its first reader's
+    lanes and each other's (as they are, or restaged where they differ), so
+    a lagging reader holds the rest back.
 
     A buffer the recording carries from one call to the next (its feedback,
     or a state the graph holds) arrives whole, so its edge starts the call
@@ -605,7 +607,9 @@ class Derivation:
         values: The call's per-call values, by name (``Timed.values``).
         rates: The device's measured DDR rates (``Analysis.rates``); where
             given and not empty, each host transfer is an actor that takes
-            time.
+            time. Where the composer groups the region into several phases,
+            each is an actor rates or none: a phase ends only once its
+            transfers do.
 
     Raises:
         NotImplementedError: What the analysis does not model yet: a
@@ -925,7 +929,7 @@ class Derivation:
                     described = b.transfers(device) if per_call else []
                 except ValueError:
                     described = []
-                for lane, _, length, unit in described:
+                for lane, tap, length, unit in described:
                     if length is None:
                         continue
                     tiles = (
@@ -933,13 +937,20 @@ class Derivation:
                         if length.name in bound
                         else op.derived_at(length.name, **extents)
                     )
-                    sized.setdefault(lanes[b.name][lane], []).append(tiles * unit)
+                    # The length is each of the descriptor's iterations'.
+                    _, sizes, _ = shim_dims(tap)
+                    iterations, *_ = concrete(sizes, tap)
+                    sized.setdefault(lanes[b.name][lane], []).append(
+                        tiles * unit * iterations
+                    )
             # A sequence of its own sizes its transfers by values it names.
             declared = set(sized)
             own = {f for fifos in lanes.values() for f in fifos}
             for fifo, value, unit in issued:
                 if fifo in own and fifo not in declared and value.symbol in words:
                     sized.setdefault(fifo, []).append(words[value.symbol] * unit)
+            # A lane's transfers stream into its objects in turn, one transfer
+            # finishing the object the one before began.
             moved: dict[ObjectFifo, int] = {}
             for transfer in recorded.transfers:
                 fifo = transfer.fifo
@@ -955,8 +966,10 @@ class Derivation:
                         + " other than by a lane's length; analysing it is not "
                         "modelled yet"
                     )
-                moved[fifo] = moved.get(fifo, 0) + -(-elements // math.prod(fifo.shape))
-            self.objects.update(moved)
+                moved[fifo] = moved.get(fifo, 0) + elements
+            self.objects.update(
+                {f: -(-elements // math.prod(f.shape)) for f, elements in moved.items()}
+            )
             self.lanes.append(lanes)
             self.obj_elements.append(obj_elements)
             self._through_links(recorded.links)
@@ -2632,8 +2645,9 @@ class Derivation:
                         reads[(inp, reader)] = e
                         edge_channels.setdefault(inflow, []).append(e)
         # Where the composer does not group the phases, a host stream's phase
-        # is not known: its lanes stay unbounded, and the period waits.
-        if self.rates is not None and grouped is not None:
+        # is not known: its lanes stay unbounded, and the period waits. Rates
+        # or none, a phase ends only once its host streams do.
+        if grouped is not None and (self.rates is not None or any(grouped)):
             # The region's own host transfers: a fill into a fifo no edge
             # feeds, a drain from one no edge reads.
             for _, recorded in self.recorded:

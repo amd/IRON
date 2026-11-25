@@ -16,6 +16,7 @@ import pytest
 from aie.helpers.taplib import PerCall, TensorAccessPattern
 
 from iron.common import Precision, Unresolvable
+from iron.common.declare.operand import DescriptorRefused
 from iron.common.image.packaging import Kind
 from iron.common.testing import Case
 from iron.operators.copy import Copy, Gather
@@ -149,6 +150,8 @@ def test_mha_lanes_are_faithful(dev, case):
     with aie_utils.set_current_device(dev):
         try:
             op = MHA(**case.kwargs).resolved(dev)
+        except DescriptorRefused:
+            raise
         except Unresolvable as e:
             pytest.skip(str(e))
         # Split decode's Q rides KV's lanes: no stream of its own.

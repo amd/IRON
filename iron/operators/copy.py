@@ -30,7 +30,7 @@ from aie.utils.verify import Tolerance
 from ml_dtypes import bfloat16
 
 from iron.common import Built, Operand, Operator, Rtp, Unresolvable
-from iron.common.declare.operand import concrete
+from iron.common.declare.operand import DescriptorRefused, concrete
 from iron.common.testing import Case, Testing
 
 # kDDRAIEAddrOffset (TxnEncoding.h)
@@ -854,6 +854,10 @@ class Copy(Operator):
 
         Of the dimension a bound patches. A bounded share is one descriptor,
         its bounded axis on D2 where it fits: D2 has no wrap.
+
+        Raises:
+            ValueError: The bound is on a channel-split innermost axis.
+            DescriptorRefused: A bounded share fits no one descriptor.
         """
         shares = self._shares(tap)
         if bound is None:
@@ -910,7 +914,7 @@ class Copy(Operator):
                 if not operand.fits(placed, dev) and operand.fits(halves, dev):
                     placed = halves
             if not operand.fits(placed, dev):
-                raise ValueError(
+                raise DescriptorRefused(
                     f"Copy: {tap} does not fit one descriptor per channel, which a "
                     f"bounded axis needs (its size is patched in place)"
                 )

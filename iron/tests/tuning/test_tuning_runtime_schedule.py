@@ -6,9 +6,13 @@
 from __future__ import annotations
 
 import dataclasses
+import re
 
+import aie.utils as aie_utils
 import pytest
 from aie.dialects.aie import get_target_model
+from aie.helpers.taplib import TensorAccessPattern
+from aie.iron.device import from_name
 
 from iron.common.declare.composition import (
     Edge as CompositionEdge,
@@ -23,19 +27,30 @@ from iron.common.declare.composition import (
 )
 from iron.common.declare.profile import Profile
 from iron.common.design import OperatorDesign
+from iron.common.design.runtime import chunked
+from iron.common.graph.compiled import apply_profile, unbuilt_image
 from iron.common.graph.fusion import composed
 from iron.common.graph.record import Recording
-from iron.common.image.compose import fused_configuration
+from iron.common.image.compose import Composition, fused_configuration
+from iron.common.image.packaging import Plan
 from iron.common.image.step import EdgeKind
 from iron.operators.elementwise_add import ElementwiseAdd
 from iron.operators.elementwise_mul import ElementwiseMul
 from iron.operators.gemv import GEMV
 from iron.operators.rms_norm import RMSNorm
+from iron.operators.silu import SiLU
 from iron.tests.support import sequences, toys_dataflow, toys_schedule
-from iron.tests.support.fusable import gemv_silu_mul, gemv_silu_mul_recording
+from iron.tests.support.fusable import (
+    gemv_silu_mul,
+    gemv_silu_mul_recording,
+    silu_mul,
+    silu_mul_recording,
+)
 from iron.tests.support.toys_edges import member
-from iron.tests.support.tuning import planned_by_candidates, unbuilt
+from iron.tests.support.toys_settings import kv_rows
+from iron.tests.support.tuning import planned_by_candidates
 from iron.tune.autotune import Timed
+from iron.tune.fusions import Applied
 from iron.tune.search import check, fit, search
 
 
@@ -150,7 +165,6 @@ def test_chained_axis_round_trips_and_is_proposed(tmp_path, device):
         ]
 
 
-@unbuilt
 def test_burst_and_transfer_bytes_round_trip_and_are_proposed(tmp_path, device):
     """``RuntimePlan.burst`` and ``transfer_bytes`` (DDR access shape) round-trip and are candidates, each burst one the device's shim DMA has."""
     lengths = get_target_model(device.resolve()).get_shim_burst_lengths()
@@ -264,6 +278,319 @@ def test_each_burst_length_is_bit_identical_with_no_hang(device):
             profile, base_profile, [Timed(recording)], device, Refinement.EXACT
         )
         assert result.ok, f"burst {burst}: {result.why}"
+
+
+@pytest.mark.supported_devices("npu1", "npu2")
+def test_each_burst_length_on_one_step_is_bit_identical_with_no_hang(device):
+    """One step's host transfers at each burst length its device's shim DMA has (a one-step region's plan): bit-identical to mlir-aie's own, no hang."""
+    gemv, silu, mul = gemv_silu_mul(M=256, cols=4, tile=64)
+    recording = gemv_silu_mul_recording("runtime_one_step_burst", gemv, silu, mul)
+    for burst in get_target_model(device.resolve()).get_shim_burst_lengths():
+        profile = Profile()
+        profile.add_entry(
+            Entry(root=Region(parts=(member(gemv),), runtime=RuntimePlan(burst=burst)))
+        )
+        result = check(profile, Profile(), [Timed(recording)], device, Refinement.EXACT)
+        assert result.ok, f"burst {burst}: {result.why}"
+
+
+def test_a_burst_on_one_step_is_its_operators_own(device):
+    """A one-step region's burst length becomes its step's operator's (``Operator.burst_length``), a design of its own; the other steps keep mlir-aie's."""
+    gemv, silu, mul = gemv_silu_mul(M=256, cols=4, tile=64)
+    recording = gemv_silu_mul_recording("one_step_burst_op", gemv, silu, mul)
+    shortest = get_target_model(device.resolve()).get_shim_burst_lengths()[0]
+    profile = Profile()
+    profile.add_entry(
+        Entry(root=Region(parts=(member(gemv),), runtime=RuntimePlan(burst=shortest)))
+    )
+    built, _, _ = apply_profile(recording, profile, device)
+    assert built.steps[0].op.burst_length == shortest
+    assert [s.op.burst_length for s in built.steps[1:]] == [0, 0]
+    plain, _, _ = apply_profile(recording, Profile(), device)
+    assert built.steps[0].op.design_key() != plain.steps[0].op.design_key()
+
+
+def _one_column_window(transfer_bytes=None):
+    """Return GEMV, SiLU and the multiply on one column each, GEMV's A one lane of 128 KiB, and its recording."""
+    gemv = GEMV(
+        M=256, K=256, tile_size_input=4, tile_size_output=256, num_aie_columns=1
+    )
+    silu, mul = silu_mul(256, 256, num_aie_columns=1)
+    region = Region(
+        parts=(member(gemv), member(silu), member(mul)),
+        edges=(
+            CompositionEdge(0, "C", 1, "x", kind=EdgeKind.STREAM),
+            CompositionEdge(1, "y", 2, "a", kind=EdgeKind.STREAM),
+        ),
+        runtime=(
+            None
+            if transfer_bytes is None
+            else RuntimePlan(transfer_bytes=transfer_bytes)
+        ),
+    )
+    recording = gemv_silu_mul_recording("one_column_window", gemv, silu, mul)
+    return region, recording
+
+
+@pytest.mark.supported_devices("npu1", "npu2")
+def test_transfer_sizes_are_bit_identical_with_no_hang(device):
+    """The window's host transfers in tasks of 4, 8 and 16 KiB (``RuntimePlan.transfer_bytes``): bit-identical to one task a transfer, no hang.
+
+    GEMV's A moves 32 KiB on each of four lanes, beside the vector riding
+    its first: at 4 and 8 KiB each lane's tasks pass its channel's queue, the
+    lanes' rest issued in turn once every other transfer is.
+    """
+    base_region, recording = _window_region()
+    base = Profile()
+    base.add_entry(Entry(root=base_region))
+    for transfer_bytes in (4096, 8192, 16384):
+        profile = Profile()
+        profile.add_entry(
+            Entry(
+                root=dataclasses.replace(
+                    base_region, runtime=RuntimePlan(transfer_bytes=transfer_bytes)
+                )
+            )
+        )
+        result = check(profile, base, [Timed(recording)], device, Refinement.EXACT)
+        assert result.ok, f"{transfer_bytes} bytes: {result.why}"
+
+
+@pytest.mark.supported_devices("npu1", "npu2")
+def test_one_lane_past_its_channels_queue_issues_last_with_no_hang(device):
+    """GEMV's one lane of A in 16 tasks of 8 KiB, past a channel's queue, issues its rest last: bit-identical, no hang.
+
+    Its tasks past the queue are issued once the multiply's are, each after
+    its channel's oldest completes. Issued in order, A's fifth task would wait on a queue slot that frees only
+    as GEMV, SiLU and the multiply consume, which the multiply cannot without
+    its ``up``, behind A in the sequence.
+    """
+    region, recording = _one_column_window(8192)
+    assert get_target_model(device.resolve()).get_dma_task_queue_depth() < 16
+    plain, _ = _one_column_window()
+    base = Profile()
+    base.add_entry(Entry(root=plain))
+    profile = Profile()
+    profile.add_entry(Entry(root=region))
+    assert fit(profile, [Timed(recording)], device).ok
+    result = check(profile, base, [Timed(recording)], device, Refinement.EXACT)
+    assert result.ok, result.why
+
+
+def test_two_operands_past_their_channels_queues_wait(device):
+    """SiLU's ``x`` and the multiply's ``up``, 64 KiB each in tasks of 4 KiB, both past a channel's queue, wait.
+
+    Awaiting one's task before the other's are issued could wait on data not
+    yet issued: the multiply consumes SiLU's output only beside ``up``.
+    """
+    silu, mul = silu_mul(32768, 1024, num_aie_columns=1)
+    recording = silu_mul_recording("two_operands_cut", silu, mul)
+    region = Region(
+        parts=(member(silu), member(mul)),
+        edges=(CompositionEdge(0, "y", 1, "a", kind=EdgeKind.STREAM),),
+        runtime=RuntimePlan(transfer_bytes=4096),
+    )
+    profile = Profile()
+    profile.add_entry(Entry(root=region))
+    with pytest.raises(NotImplementedError, match="more tasks than a channel's queue"):
+        fit(profile, [Timed(recording)], device)
+
+
+def _batched_projection(transfer_bytes=None):
+    """Return a batched GEMV (two vectors, its matrix read for each) feeding SiLU, one column each, and its recording.
+
+    Each batch fills A's one lane with its vector's head, then the matrix:
+    in tasks of 8 KiB the first batch's matrix passes the lane's queue, and
+    the second batch's head and matrix follow it on that lane.
+    """
+    gemv = GEMV(
+        M=256,
+        K=256,
+        tile_size_input=4,
+        tile_size_output=256,
+        num_aie_columns=1,
+        num_batches=2,
+        repeat=2,
+    )
+    silu = SiLU(size=512, tile_size=256, num_aie_columns=1)
+    region = Region(
+        parts=(member(gemv), member(silu)),
+        edges=(CompositionEdge(0, "C", 1, "x", kind=EdgeKind.STREAM),),
+        runtime=(
+            None
+            if transfer_bytes is None
+            else RuntimePlan(transfer_bytes=transfer_bytes)
+        ),
+    )
+    recording = Recording.of_steps(
+        "batched_projection",
+        sequences.steps((gemv, "A", "B", "mid"), (silu, "mid", "out")),
+        ["A", "B"],
+        ["out"],
+    )
+    return region, recording
+
+
+def test_a_lanes_later_transfers_follow_its_held_ones(device):
+    """On a lane whose transfer is held past its channel's queue, every later transfer is held behind it, in order.
+
+    The lane moves each batch's head of B, then the matrix in 8 KiB tasks, as
+    one task a transfer moves them; it never holds more than its queue's
+    depth of tasks unawaited.
+    """
+    region, recording = _batched_projection(8192)
+    profile = Profile()
+    profile.add_entry(Entry(root=region))
+    assert fit(profile, [Timed(recording)], device).ok
+    applied = Applied.of(Timed(recording), profile, device)
+    image = unbuilt_image(
+        applied.recording,
+        Plan(full_elf=True, reasons=[], values=[]),
+        fusions=applied.fused,
+    )
+    text = Composition(image).text()
+    tasks: dict[str, tuple[str, str, int]] = {}
+    events: list[tuple[str, str]] = []
+    configured = None
+    for line in text[text.index("aie.runtime_sequence") :].splitlines():
+        found = re.search(r"(%\w+) = aiex\.dma_configure_task_for @(\w+)", line)
+        if found:
+            configured = found.groups()
+        found = re.search(r"aie\.dma_bd\(%\w+ : memref<(\d+)x\w+> offset = (\d+)", line)
+        if found and configured is not None:
+            ssa, symbol = configured
+            tasks[ssa] = (symbol, found.group(1), int(found.group(2)))
+            configured = None
+        found = re.search(r"aiex\.dma_(start|await)_task\((%\w+)\)", line)
+        if found:
+            events.append(found.groups())
+    lane = tasks[events[0][1]][0]
+    # B's 512 elements (two batches' heads), A's 65536 (one matrix, read twice).
+    moved = [(size, at) for symbol, size, at in tasks.values() if symbol == lane]
+    assert moved == [
+        entry
+        for b in range(2)
+        for entry in [("512", 256 * b), *(("65536", 4096 * k) for k in range(16))]
+    ]
+    depth = get_target_model(device.resolve()).get_dma_task_queue_depth()
+    held, most = 0, 0
+    for kind, ssa in events:
+        if tasks[ssa][0] == lane:
+            held += 1 if kind == "start" else -1
+            most = max(most, held)
+    assert most == depth and held == 0
+
+
+@pytest.mark.supported_devices("npu1", "npu2")
+def test_a_batched_projection_cut_past_its_queue_is_bit_identical(device):
+    """The batched projection in tasks of 8 KiB, its lane's later transfers held behind the first batch's matrix: bit-identical, no hang.
+
+    Against one task a transfer.
+    """
+    region, recording = _batched_projection(8192)
+    plain, _ = _batched_projection()
+    base = Profile()
+    base.add_entry(Entry(root=plain))
+    profile = Profile()
+    profile.add_entry(Entry(root=region))
+    result = check(profile, base, [Timed(recording)], device, Refinement.EXACT)
+    assert result.ok, result.why
+
+
+def test_two_steps_of_one_class_past_their_queues_wait(device):
+    """Two chained GEMVs, each's one lane of A past its channel's queue, wait: two steps' operands, though of one class and name."""
+    first, second = (
+        GEMV(M=256, K=256, tile_size_input=4, tile_size_output=256, num_aie_columns=1)
+        for _ in range(2)
+    )
+    recording = Recording.of_steps(
+        "chained_projections",
+        sequences.steps((first, "A1", "x", "h"), (second, "A2", "h", "y")),
+        ["A1", "A2", "x"],
+        ["y"],
+    )
+    profile = Profile()
+    profile.add_entry(
+        Entry(
+            root=Region(
+                parts=(member(first), member(second)),
+                edges=(CompositionEdge(0, "C", 1, "B", kind=EdgeKind.STREAM),),
+                runtime=RuntimePlan(transfer_bytes=8192),
+            )
+        )
+    )
+    with pytest.raises(NotImplementedError, match="step 0 .* and GEMV.A .step 1"):
+        fit(profile, [Timed(recording)], device)
+
+
+@pytest.mark.parametrize(
+    ("kind", "verdict"), [(EdgeKind.DDR, None), (EdgeKind.STREAM, "1 objects written")]
+)
+def test_a_region_of_reads_sized_per_call_is_analysed_on_its_device(
+    kind, verdict, device
+):
+    """A row written per call and the rows read back sized per call, as one region, are analysed with the fitted device bound.
+
+    A DDR edge fits where a full ELF dispatches, and waits on an xclbin per
+    step, whose entries (its phases) take no per-call values; a stream edge,
+    one row written and four read, is refused. Copy's lanes read the device's
+    descriptor limits as the analysis derives what each call moves.
+    """
+    recording = kv_rows().record(x=(64,))
+    write, read = (s.op for s in recording.steps)
+    profile = Profile()
+    profile.add_entry(
+        Entry(
+            Region(
+                parts=(member(write), member(read)),
+                edges=(CompositionEdge(0, "y", 1, "x", kind=kind),),
+            )
+        )
+    )
+    # None bound, as a search fitting another device than the attached one:
+    # the analysis reads the fitted device's limits, not the bound one's.
+    calls = [Timed(recording, values={"pos": 3, "n": 4})]
+    with aie_utils.set_current_device(None):
+        if verdict is None and not device.can_dispatch_full_elf:
+            with pytest.raises(
+                NotImplementedError, match="a phased region on an xclbin"
+            ):
+                fit(profile, calls, device)
+            return
+        result = fit(profile, calls, device)
+    if verdict is None:
+        assert result.ok, result.why
+    else:
+        assert not result.ok and verdict in (result.why or "")
+
+
+@pytest.mark.parametrize("bound", [None, "npu2"], ids=["none_bound", "npu2_bound"])
+def test_a_sized_reads_lanes_are_read_on_the_device_given(bound, device):
+    """kv_rows' read, sized per call, moves per lane what the device given takes, whatever device is bound, none included.
+
+    Copy's lanes read the shim descriptors' limits (``Operand.fits``) of the
+    device a caller passes, as fit passes the one it fits.
+    """
+    recording = kv_rows().record(x=(64,))
+    with aie_utils.set_current_device(device):
+        (read,) = [s.op.resolved(device) for s in recording.steps[1:]]
+        want = read.x.moved_per_lane(device), read.x.transfers(device)
+    other = None if bound is None else from_name(bound, n_cols=8)
+    with aie_utils.set_current_device(other):
+        assert (read.x.moved_per_lane(device), read.x.transfers(device)) == want
+
+
+def test_a_transfer_is_cut_along_one_dimension_into_whole_objects(device):
+    """``chunked`` cuts a 4096-element walk into 8 walks of 512 bf16 (1 KiB tasks), in order; a size cutting an object is not built."""
+    op = ElementwiseAdd(size=4096, tile_size=512, num_aie_columns=1).resolved(device)
+    a = op.buffers[0]
+    tap = TensorAccessPattern((4096,), 0, [4096], [1])
+    walks = chunked(tap, a, a, 1024)
+    assert [(w.offset, list(w.sizes)) for w in walks] == [
+        (512 * k, [512]) for k in range(8)
+    ]
+    with pytest.raises(NotImplementedError, match="whole objects"):
+        chunked(tap, a, a, 512)
 
 
 def test_a_burst_length_the_shim_dma_does_not_have_is_refused(device):

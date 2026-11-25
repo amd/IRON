@@ -224,8 +224,8 @@ def test_depth_below_minimum_is_refused_before_any_build(role, shape, rate, devi
     assert "deadlock" in (result.why or "")
 
 
-# A device's measured DDR rates (``Ceiling.mixed``), any: given them, the
-# analysis runs each host stream as an actor.
+# A device's measured DDR rates (``Ceiling.mixed``), any: they time the host
+# streams the analysis runs as actors.
 _MEASURED = {2: 4.0, 4: 4.0, 8: 4.0, 16: 3.0}
 
 
@@ -235,6 +235,9 @@ _RATES_EVERY_CHANGE = {
     (HandOff.EQUAL, role, held, rate, "recorded")
     for role in ("fan_in", "skip", "diamond")
     for held in ("memtile", "ddr", "later_phase")
+    for rate in toys_edges.RATES
+} | {
+    (HandOff.LAYOUT, "through_memory", "ddr", rate, "smaller")
     for rate in toys_edges.RATES
 }
 
@@ -261,7 +264,8 @@ def test_least_depths_do_not_depend_on_measured_ddr_rates(
 ):
     """Every combination toy: one verdict and least depths, or one wait or refusal, with DDR rates or none.
 
-    With them each host stream is an actor in its step's phase. A memtile's
+    Either way each host stream is an actor in its step's phase, its phase
+    ending once its transfers do; the rates only time it. A memtile's
     links run from the start, no phase's sequence issuing them, so it takes
     what its producer writes in the producer's phase. Held a phase later, a
     core runs steps of two phases, and each step's own streams keep their

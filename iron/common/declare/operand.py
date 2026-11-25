@@ -18,11 +18,23 @@ from typing import TYPE_CHECKING, Any, get_args
 
 import numpy as np
 from aie.dialects.aie import DMAChannelDir, WireBundle, get_target_model
-from aie.helpers.npdtypes import np_ndarray_type_get_shape
+from aie.helpers.npdtypes import (
+    np_ndarray_type_get_dtype,
+    np_ndarray_type_get_shape,
+)
 from aie.helpers.taplib import TensorAccessPattern
-from aie.iron import DmaEndpoint, ObjectFifo, Packet, Port, TaskGroup, Transport
+from aie.iron import (
+    DmaEndpoint,
+    ObjectFifo,
+    Packet,
+    Port,
+    Resident,
+    TaskGroup,
+    Transport,
+)
+from aie.iron.dataflow.endpoint import ObjectFifoEndpoint
 from aie.iron.dataflow.objectfifo import ObjectFifoLink
-from aie.iron.device import AnyMemTile, Device
+from aie.iron.device import AnyMemTile, Device, Tile
 from aie.utils import bfp, coded
 from aie.utils.compile.jit.operator import Unresolvable
 from aie.utils.compile.jit.params import OperatorParam, PerCallMember, Select, resolve
@@ -44,6 +56,13 @@ active_runtime: ContextVar[OperatorRuntime | None] = ContextVar(
 sized_transfers: ContextVar[list[tuple[Any, Value, int]] | None] = ContextVar(
     "sized_transfers", default=None
 )
+# Where a build keeps what a sequence sends on each named operand's lanes, in
+# issue order: the lane, the buffer it reads, its walk, and whether a per-call
+# value places, sizes or repeats it (``OperatorRuntime.transfer``); None
+# where none listens.
+lane_streams: ContextVar[
+    dict[str, list[tuple[int, str, TensorAccessPattern, bool]]] | None
+] = ContextVar("lane_streams", default=None)
 
 
 @dataclasses.dataclass
@@ -184,6 +203,11 @@ class Operand:
     their objects (a stage joined at a ``Join``'s ``from_streams``) is
     ``walked`` that way. A spliced output's ``pass_objects`` are the objects a
     lane moves in a call, which each core fifo holds its share of.
+    asymmetric fifo). An input ``resident`` on chip (``Operator.resident``)
+    holds the symbol its lanes' data is kept by, each lane's elements a
+    call and the column of the memtile each lane is pinned to (none: the
+    placer's choice): each lane is a memtile sending what an earlier
+    configuration left there, again each call, rather than a host fill.
     """
 
     def __init__(self, member: Any, op: Operator) -> None:
@@ -213,6 +237,7 @@ class Operand:
         self.delivers: type[np.ndarray] | None = None
         self.walked: Any = None
         self.pass_objects: int | None = None
+        self.resident: tuple[str, tuple[int, ...], tuple[int, ...]] | None = None
         self._decl = member.of(op)
 
     def __getattr__(self, name: str) -> Any:
@@ -445,6 +470,40 @@ class Operand:
         depth = self.l1_depth if depth is None else depth
         obj_type = self.obj_type if obj_type is None else obj_type
         types = obj_type if isinstance(obj_type, list) else [obj_type] * self.lanes
+        if self.resident is not None:
+            symbol, counts, columns = self.resident
+            made = []
+            for lane, (count, lane_type) in enumerate(zip(counts, types, strict=True)):
+                kept = np.ndarray[
+                    (count,), np.dtype[np_ndarray_type_get_dtype(lane_type)]
+                ]
+                made.append(
+                    ObjectFifo(
+                        kept,
+                        depth=1,
+                        consumer_obj_type=lane_type,
+                        resident=Resident(kept, f"{symbol}_{lane}"),
+                        **objectfifo_kwargs,
+                    )
+                )
+            ends = [f.prod() for f in made]
+            dev = self.op.dev
+            row = next(
+                r
+                for r in range(dev.rows)
+                if get_target_model(dev.resolve()).is_mem_tile(0, r)
+            )
+            for lane, end in enumerate(ends):
+                end.endpoint = ObjectFifoEndpoint(
+                    Tile(columns[lane], row, tile_type=AnyMemTile.tile_type)
+                    if columns
+                    else Tile(tile_type=AnyMemTile.tile_type)
+                )
+            self.lane_fifos = made
+            self.bind(ends)
+            if readers is None:
+                return [f.cons(depth) for f in made]
+            return [[f.cons(depth) for _ in range(readers)] for f in made]
         lane_tiles = [None] * self.lanes if tiles is None else tiles
         if len(lane_tiles) != self.lanes:
             raise ValueError(
@@ -818,13 +877,13 @@ class Operand:
                 f"no fifo to add another reader to"
             )
         fifo = self.lane_fifos[lane]
+        moved = self.moved_per_lane(self.op.dev).get(lane, 0)
+        whole = -(-moved // math.prod(self.obj_shape))
         if exact:
             return fifo.cons(depth)
         own = fifo.depth if depth is None else depth
         if least is not None:
             return fifo.cons(max(least, own or 1))
-        moved = self.moved_per_lane(self.op.dev).get(lane, 0)
-        whole = -(-moved // math.prod(self.obj_shape))
         return fifo.cons(max(whole, own or 1))
 
     @property
@@ -1061,8 +1120,11 @@ class Operand:
         per lane; under a bound, round-robin by tile instead.
 
         Raises:
-            ValueError: ``along`` moves another count of elements, no ``obj_shape=``, or the split does not divide, cannot
-                bound that axis, or does not fit a descriptor.
+            ValueError: ``along`` moves another count of elements, no
+                ``obj_shape=``, or the split does not divide or cannot bound
+                that axis.
+            DescriptorRefused: The split, or a drain join's run, fits no
+                one descriptor.
         """
         name = f"{type(self.op).__name__}.{self.name}"
         along = self.along
@@ -1104,8 +1166,9 @@ class Operand:
 
         Raises:
             ValueError: A lane moves a per-call count or more than one
-                transfer, the run's walk is no one-descriptor pattern, or it
-                is not the lanes' elements in that order.
+                transfer.
+            DescriptorRefused: No one-descriptor pattern walks the lanes'
+                elements in that order.
         """
         taps = dict.fromkeys(range(self.lanes))
         for lane, tap, word, _ in lanes:
@@ -1132,7 +1195,7 @@ class Operand:
                 or not np.array_equal(joined.gather(index), want)
                 or not self.fits(joined, dev)
             ):
-                raise ValueError(
+                raise DescriptorRefused(
                     f"{self.name}'s lanes {run}, joined an object of each a round, "
                     f"have no one-descriptor host pattern"
                 )
@@ -1142,7 +1205,14 @@ class Operand:
     def _lane_transfers(
         self, dev: Device
     ) -> list[tuple[int, TensorAccessPattern, Value | None, int | None]]:
-        """Return each lane's transfers as its cores move them (``transfers``, before any drain join)."""
+        """Return each lane's transfers as its cores move them (``transfers``, before any drain join).
+
+        Raises:
+            ValueError: Its lanes do not divide its shape, or a bound is not
+                derived here.
+            DescriptorRefused: A bounded tile, a lane's round-robin walk, or
+                the dimensions bounding its axis needs, fits no one descriptor.
+        """
         name = f"{type(self.op).__name__}.{self.name}"
         described = self.op.lane_transfers(self, dev)
         if described is not None:
@@ -1215,7 +1285,7 @@ class Operand:
                 f"{tile_rows}-row tiles over {lanes} lanes"
             )
         if axis > 1:
-            raise ValueError(
+            raise DescriptorRefused(
                 f"{self.name} {shape}: bounding axis {axis} needs {axis + 3} "
                 f"descriptor dimensions; a descriptor has four"
             )
@@ -1223,7 +1293,7 @@ class Operand:
         run = tile_rows * inner
         halves = self.split(run, dev)
         if halves is None:
-            raise ValueError(
+            raise DescriptorRefused(
                 f"{self.name}: a {run}-element tile does not fit one descriptor"
             )
         # A unit D1 is stripped, which would drop the tile count into D1's
@@ -1238,7 +1308,7 @@ class Operand:
         for lane in range(lanes):
             tap = tiled[:, :, lane].split(2, halves[1])
             if not self.fits(tap, dev):
-                raise ValueError(
+                raise DescriptorRefused(
                     f"{self.name} {shape}: the round-robin split over {lanes} "
                     f"lanes does not fit one descriptor per lane"
                 )
@@ -1259,6 +1329,10 @@ class Operand:
 
 class PastMemtile(ValueError):
     """A round ``Staging`` plans is past a memtile's memory."""
+
+
+class DescriptorRefused(Unresolvable):
+    """A transfer's walk no shim buffer descriptor takes as the transfer needs it."""
 
 
 class Staging:

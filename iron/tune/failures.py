@@ -103,7 +103,10 @@ PLACE_SECONDS = 300.0
 
 
 def place(
-    module: str, placer: str = SEQUENTIAL, seconds: float = PLACE_SECONDS
+    module: str,
+    placer: str = SEQUENTIAL,
+    seconds: float = PLACE_SECONDS,
+    streams: bool = False,
 ) -> tuple[str, str | None]:
     """Run the fit pipeline on ``module`` under ``placer`` in an ``aie-opt`` of its own, so a compiler crash or hang ends that process, not the caller.
 
@@ -111,6 +114,8 @@ def place(
         module: The composed module's text.
         placer: The placer the pipeline runs.
         seconds: How long ``aie-opt`` may run before it counts as hung.
+        streams: Each configuration is loaded as control packets, the
+            overlay placed and routed beside it (``compose.places``).
 
     Returns:
         ``("fits", None)``, ``("refused", diagnostic)``, ``("crash", diagnostic)``
@@ -123,7 +128,8 @@ def place(
             done = subprocess.run(
                 [
                     str(Path(aie_config.aiecc_path()).with_name("aie-opt")),
-                    f"--pass-pipeline={_FIT_PIPELINE.format(placer=placer)}",
+                    "--pass-pipeline="
+                    + _FIT_PIPELINE.format(placer=placer, streams=str(streams).lower()),
                     f.name,
                     "-o",
                     "/dev/null",

@@ -160,6 +160,8 @@ class Fusion:
     edge with no chosen depth is read that deep at least, and no deeper
     than the composer's own depths ask, in place of a call's objects
     (``Operand.least_depth``); empty where the fusion was not analysed.
+    ``transfer_bytes`` cuts each host transfer of its members into shim DMA
+    tasks of that many bytes; None leaves each one task.
     """
 
     kind: FusionKind
@@ -177,6 +179,7 @@ class Fusion:
     inflows: tuple[tuple[int, str, int, str, int | None], ...] = ()
     burst: int | None = None
     least: tuple[int | None, ...] = ()
+    transfer_bytes: int | None = None
 
     def __post_init__(self) -> None:
         if len(self.steps) < 2:
@@ -342,6 +345,8 @@ class Fusion:
         )
         if self.burst is not None:
             wiring += f"^{self.burst}"
+        if self.transfer_bytes is not None:
+            wiring += f"/{self.transfer_bytes}"
         wiring += "".join(f"<{self.steps.index(c)}:{i}={d}" for c, i, d in self.filled)
         kind = f"{self.kind.value}/phased" if self.phased else self.kind.value
         digest = hashlib.sha256(
