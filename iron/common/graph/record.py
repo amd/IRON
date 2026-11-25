@@ -178,12 +178,18 @@ class Limit:
 def _take_views(cls, operands, kwargs, values):
     """Hand each view operand's pattern to the operator (``cls.accept_views``).
 
-    Stand its parent in; a bound on one view bounds the others alike, and
-    a source with a per-call repeat or length (``Handle.at``) takes them
-    itself.
+    Stand its parent in. Where the operator copies views
+    (``cls.copies_views``), every leading operand is a pattern, a bound on
+    one view bounds the others alike, and a source with a per-call repeat
+    or length (``Handle.at``) takes them itself; else an operand that is no
+    view stays as given.
+
+    Raises:
+        NotImplementedError: A view the operator does not copy is bounded,
+            repeated or moved per call.
     """
     given = operands[: len(cls.accept_views)]
-    held = next((h for h in given if h.valid), None)
+    held = next((h for h in given if h.valid), None) if cls.copies_views else None
     if held is not None and len(held.valid) == 1:
         ((axis, count),) = held.valid.items()
         for i, (param, _) in enumerate(cls.accept_views):
@@ -210,6 +216,25 @@ def _take_views(cls, operands, kwargs, values):
             out.append(h)
             continue
         param, offset_member = cls.accept_views[i]
+        if not cls.copies_views:
+            # The view stays the operand, its pattern the operator's to walk
+            # its buffer by (``Operand.view``).
+            if view is not None:
+                if (
+                    h.valid
+                    or not isinstance(view.tap, TensorAccessPattern)
+                    or view.repeat is not None
+                    or view.length is not None
+                    or view.offset is not None
+                ):
+                    raise NotImplementedError(
+                        f"{cls.__name__} reading {h!r}, a view bounded, repeated, "
+                        f"of several walks or moved per call, is not built yet: "
+                        f"only a copy takes one"
+                    )
+                kwargs.setdefault(param, view.tap)
+            out.append(h)
+            continue
         tap = TensorAccessPattern.full(h.shape or (1,)) if view is None else view.tap
         offset = None if view is None else view.offset
         if (
@@ -2778,14 +2803,31 @@ class Recording:
         steps = []
         for step in self.steps:
             if id(step.op) not in ops:
-                ops[id(step.op)] = step.op.merged(calls)
+                kept = frozenset(
+                    b.name
+                    for b, h in zip(step.op.buffers, step.slots)
+                    if h.buffer.name in weights
+                )
+                ops[id(step.op)] = step.op.merged(calls, kept)
+            op = ops[id(step.op)]
+            # Each stacked buffer in the merged operator's own shape.
+            shaped = {
+                id(h): (
+                    stacking.handle(h).reshape(tuple(b.shape))
+                    if h.buffer.name in buffers and tuple(b.shape) != h.shape
+                    else stacking.handle(h)
+                )
+                for b, h in zip(op.buffers, step.slots)
+            }
             steps.append(
                 dataclasses.replace(
                     step,
-                    op=ops[id(step.op)],
-                    slots=[stacking.handle(h) for h in step.slots],
-                    inputs=[stacking.handle(h) for h in step.inputs],
-                    outputs=[stacking.handle(h) for h in step.outputs],
+                    op=op,
+                    slots=[shaped[id(h)] for h in step.slots],
+                    inputs=[shaped.get(id(h), stacking.handle(h)) for h in step.inputs],
+                    outputs=[
+                        shaped.get(id(h), stacking.handle(h)) for h in step.outputs
+                    ],
                 )
             )
         return dataclasses.replace(
@@ -2802,6 +2844,132 @@ class Recording:
             calls=calls,
             derived_from=self.version,
             stacked=True,
+        )
+
+    def substituted(
+        self, profile: Profile, among: Collection[int] | None = None
+    ) -> Recording:
+        """Return this recording with each step ``profile`` substitutes run as its graph, in its place (``Operator.equivalent``).
+
+        A step is substituted where its class is a ``Substitution``'s
+        member's and its dims are named there, by the first such. The graph
+        is recorded on the step's own handles and writes its results into the
+        step's outputs, so every buffer but the graph's own intermediates is
+        as recorded; its weights join the recording's, its operators take
+        the per-call bounds its handles carry, and its steps the step's place
+        in recorded order (``places``), in their own order there. Where no
+        step is substituted, this recording.
+
+        Args:
+            profile: The profile whose substitutions run.
+            among: The steps, by index, that may be substituted: those a
+                recording a profile substituted already kept as recorded;
+                None for every one.
+
+        Raises:
+            ValueError: A step's operator declares no such graph, or refuses
+                to record it on the step's handles.
+            NotImplementedError: A substituted step reads a per-call value
+                its graph does not take, or the graph records it other than
+                through its operators' bounds.
+        """
+        chosen = profile.substitutions()
+        if not chosen:
+            return self
+        taken = {h.ref().root for step in self.steps for h in step.slots}
+        taken |= {h.name for h in (*self.inputs, *self.outputs, *self.returned)}
+        taken |= set(self.residents)
+        recorder = Recorder(self.name, inputs=taken)
+        steps: list[Step] = []
+        at: list[int] = []
+        # Each step's place in recorded order: a graph's steps the place of
+        # the step they replace, in their own order there.
+        places: list[tuple[int, int]] = []
+        running: dict[int, list[Operator]] = {}
+        pinned = dict(self.pinned)
+        with recorder:
+            for k, (place, step) in enumerate(
+                zip(self.places(range(len(self.steps))), self.steps)
+            ):
+                at.append(len(steps))
+                op = step.op
+                dims = Profile.dims(type(op), vars(op))
+                by = next(
+                    (
+                        s.by
+                        for s in chosen
+                        if isinstance(op, s.member.cls)
+                        and Profile.matches(s.member.dims, dims)
+                    ),
+                    None,
+                )
+                if among is not None and k not in among:
+                    by = None
+                if by is None:
+                    steps.append(step)
+                    places.append((place, 0))
+                    continue
+                first = len(recorder.steps)
+                try:
+                    op.equivalent(
+                        by, {b.name: h for b, h in zip(op.buffers, step.slots)}
+                    )
+                except TypeError as e:
+                    raise NotImplementedError(
+                        f"{self.name}: {type(op).__name__} as {by!r} on its "
+                        f"handles is not built yet: {e}"
+                    ) from e
+                made = recorder.steps[first:]
+                steps += made
+                places += [(place, k) for k in range(len(made))]
+                running.setdefault(id(op), []).extend(s.op for s in made)
+                # A buffer the step named whole that its graph names only in
+                # part (a window of it) takes its size from here.
+                whole = {
+                    h.ref().root
+                    for s in made
+                    for h in s.slots
+                    if h.ref().nbytes is None
+                }
+                for h in step.slots:
+                    if h.buffer.name not in whole:
+                        pinned.setdefault(h.buffer.name, h.buffer.nbytes)
+        kept = [b for b in self.bindings if id(b.op) not in running]
+        for b in self.bindings:
+            taking = [
+                c
+                for c in recorder.bindings
+                if any(c.op is new for new in running.get(id(b.op), ()))
+            ]
+            if id(b.op) in running and not any(
+                c.expression == b.expression for c in taking
+            ):
+                raise NotImplementedError(
+                    f"{self.name}: {type(b.op).__name__} reads {b.member.name} = "
+                    f"{b.expression}, which the graph it runs as does not take: "
+                    f"substituting it is not built yet"
+                )
+        if recorder.states or recorder.encoders or recorder.addresses or recorder.host:
+            raise NotImplementedError(
+                f"{self.name}: a graph substituted for a step holding state, "
+                f"gathering by ids or running on the host is not built yet"
+            )
+        rank = {p: k for k, p in enumerate(sorted(places))}
+        return dataclasses.replace(
+            self,
+            steps=steps,
+            weights={**self.weights, **recorder.weights},
+            bindings=kept + recorder.bindings,
+            limits=self.limits + recorder.limits,
+            pinned=pinned,
+            host=[
+                dataclasses.replace(h, at=at[h.at] if h.at < len(at) else len(steps))
+                for h in self.host
+            ],
+            recorded_order=(
+                tuple(rank[p] for p in places) if self.recorded_order else ()
+            ),
+            graph=None,
         )
 
     def occurrences(self, entry: Entry) -> tuple[tuple[int, ...], ...]:
@@ -3207,6 +3375,11 @@ class Recording:
             ref = h.ref()
             if ref.root not in buffers:
                 buffers[ref.root] = np.zeros(h.buffer.nbytes, np.uint8)
+            if isinstance(h.layout, Strided):
+                # A view a step reads (``Operand.view``): its walk of the buffer.
+                whole = buffers[ref.root].view(h.dtype)
+                walked = h.layout.tap.gather(np.arange(whole.size))
+                return whole[walked].reshape(h.shape)
             raw = buffers[ref.root][ref.start : ref.start + h.nbytes]
             return raw if bfp.is_bfp(h.dtype) else raw.view(h.dtype).reshape(h.shape)
 
@@ -3260,6 +3433,11 @@ class Recording:
                 # Each extent reads as this call's in the reference.
                 op = op._at_extents(**extents)
             declared = list(zip(op.buffers, step.slots))
+            if any(isinstance(h.layout, Strided) for b, h in declared if b.drains):
+                raise NotImplementedError(
+                    f"{self.name}: step {type(op).__name__} writes a view, which "
+                    f"only a copy's walk does"
+                )
             inputs = {
                 b.name: logical[h.name] if h.name in logical else view(h)
                 for b, h in declared
@@ -3863,7 +4041,7 @@ class Recorder:
                     like = called[[i.name for i in ins].index(b.like.name)]
                     shape, bounds = like.shape, dict(like.valid)
                 # A copy of a view has the view's; like= gives the buffer's dims.
-                elif type(op).accept_views and called[0].elements == b.elements:
+                elif type(op).copies_views and called[0].elements == b.elements:
                     shape, bounds = called[0].shape, dict(called[0].valid)
                 if not bounds:
                     bounds = self._output_bounds(op, b, len(shape))

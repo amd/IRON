@@ -34,11 +34,16 @@ from aie.utils.compile.utils import resolve_target_arch
 from aie.utils.verify import Tolerance
 from ml_dtypes import bfloat16
 
-from iron.common import Built, Operator, Rtp, Unresolvable
+from iron.common import Built, Operator, Precision, Rtp, Unresolvable
 from iron.common.declare import Operand, Value
 from iron.common.declare.operand import concrete
 from iron.common.declare.operator import LaneTransfers
 from iron.common.testing import Case, Testing
+from iron.operators.elementwise_add import ElementwiseAdd
+from iron.operators.elementwise_mul import ElementwiseMul
+from iron.operators.gemm import GEMM
+from iron.operators.gemv import GEMV
+from iron.operators.softmax import Softmax
 
 
 @dataclasses.dataclass(frozen=True)
@@ -2075,6 +2080,75 @@ class MHA(Operator):
         lo = np.maximum(position - self.window, 0) if self.window else 0
         hi = np.minimum(position + ahead, keys - 1)
         return 4 * self.num_heads * self.d * int((hi - lo + 1).sum())
+
+    def equivalents(self) -> dict[str, bool]:
+        """Attention as a graph of IRON's operators, where one KV head serves every query head: Q pre-scaled, ``Q K^T``, the causal mask, ``Softmax``, ``P V``.
+
+        Decode's one query, its heads interleaved, or a prompt's one head
+        unpadded. Its scores keep float32 whatever this MHA's keep (bf16
+        scores into the mask and softmax measure worse on npu2), and both
+        matmuls sum in float32, so it is held no worse. Pre-scaling Q in bf16
+        is exact only for a power-of-two scale. A call whose own bounds cut
+        its queries or keys (``valid``, ``kv_valid``) has none: the graph's
+        mask and ``Softmax`` span every key.
+        """
+        mantissa, _ = np.frexp(self.scale)
+        if (
+            self.bound_extents
+            or self.num_KV_heads != 1
+            or self.kv_paired
+            or self.kv_interleaved
+            or self.window is not None
+            or self.soft_cap is not None
+            or self.relative_band
+            or self.seq_len != self.seq_pad
+            or mantissa != 0.5
+        ):
+            return {}
+        decode = self.seq_len == 1 and self.heads_interleaved
+        prefill = self.num_heads == 1 and not self.heads_interleaved
+        return {"graph": False} if decode or prefill else {}
+
+    def equivalent(self, name, operands) -> None:
+        if name not in self.equivalents():
+            super().equivalent(name, operands)
+        rows, keys, d = self.num_heads * self.seq_len, self.kv_len, self.d
+        scale = np.full(rows * d, self.scale, dtype=bfloat16)
+        q = ElementwiseMul.step(operands["Q"].reshape(rows * d), scale)
+        if self.seq_len == 1:
+            scores = GEMV.step(
+                operands["K"],
+                q.reshape(rows, d),
+                num_batches=rows,
+                repeat=rows,
+                tile_size_input=4,
+                tile_size_output=32,
+                output_dtype=np.float32,
+            )
+        else:
+            scores = GEMM.step(
+                q.reshape(rows, d),
+                operands["K"].reshape(keys, d),
+                b_col_maj=True,
+                precision=Precision.HIGHEST,
+                output_dtype=np.float32,
+            )
+            if self.causal:
+                # The queries are the keys' last rows.
+                position = keys - rows + np.arange(rows)[:, None]
+                mask = np.where(np.arange(keys) > position, -np.inf, 0)
+                scores = ElementwiseAdd.step(
+                    scores.reshape(rows * keys),
+                    mask.astype(np.float32).reshape(-1),
+                    tile_size=keys,
+                    dtype=np.float32,
+                ).reshape(rows, keys)
+        GEMM.step(
+            Softmax.step(scores, input_dtype=np.float32),
+            operands["V"].reshape(keys, d),
+            operands["O"].reshape(rows, d),
+            precision=Precision.HIGHEST,
+        )
 
     def reference(self, Q, *kv, s_q=None, s_kv=None):
         """Attention per head of ``Q`` over K and V (``kv``, or ``KV``'s halves), the queries the keys' last rows.
