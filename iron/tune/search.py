@@ -2679,7 +2679,12 @@ def fit(
                                 )
                             )
                     except ValueError as e:  # unresolvable or incompatible here
-                        return Fit(False, "counts", f"{m.cls.__name__} at {given}: {e}")
+                        return Fit(
+                            False,
+                            "counts",
+                            f"step {s} of its region over steps {list(found[0])}: "
+                            f"{m.cls.__name__} at {given}: {e}",
+                        )
                 core = {s: min(worker) for worker in region.workers for s in worker}
                 links = [
                     (core.get(e.producer, e.producer), core.get(e.consumer, e.consumer))
