@@ -662,6 +662,13 @@ def composed(
                 e for e in region.edges if not e.across_calls and e.kind is EdgeKind.DDR
             ]
             given = region.step_tunables()
+            # Each step as the build makes it: its shape's entries, then the region's.
+            tuned = [
+                recording.steps[s].op._with_tunables(
+                    **{**profile.moved(recording.steps[s].op), **given[k]}
+                )
+                for k, s in enumerate(match)
+            ]
             # Its steps as they run, which an order may have moved from recorded.
             running = tuple(sorted(match))
             if running != tuple(range(running[0], running[-1] + 1)):
@@ -735,10 +742,7 @@ def composed(
                 ) and (match[e.producer], e.output) not in kept:
                     kept.append((match[e.producer], e.output))
                 # Each as the region builds it, its tunables there.
-                p, c = (
-                    recording.steps[match[i]].op._with_tunables(**given[i]).resolved()
-                    for i in (e.producer, e.consumer)
-                )
+                p, c = (tuned[i].resolved() for i in (e.producer, e.consumer))
                 # Steps on one core meet lane by lane, or the consumer runs
                 # spliced into the producer's cores, and a cascade into or out
                 # of such a core runs core to core: the composer's to say.
@@ -791,7 +795,7 @@ def composed(
                         + ("neither way" if built is None else f"only {built.value}")
                     )
             for (i, output, held), group in sliced.items():
-                made = recording.steps[match[i]].op._with_tunables(**given[i])
+                made = tuned[i]
                 try:
                     (source,) = [
                         b

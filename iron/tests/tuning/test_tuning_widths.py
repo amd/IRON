@@ -109,6 +109,37 @@ def test_a_width_a_member_does_not_resolve_at_is_not_proposed(device):
     assert widths <= {1}
 
 
+def test_a_shape_entry_and_a_region_width_build_as_fit_takes_them(device):
+    """GEMV -> SiLU -> multiply at the array's width, 96 elements a core: only the elementwise shapes' entries, 96-element lines, resolve it.
+
+    No line in 64-element steps splits a core's 96. ``fit`` takes the region
+    with the entries applied, and the build composes each step so too
+    (``Profile.moved``).
+    """
+    size = 96 * device.cols
+    gemv = GEMV(M=size, K=1024, num_aie_columns=1)
+    silu = SiLU(size=size, num_aie_columns=1)
+    mul = ElementwiseMul(size=size, num_aie_columns=1)
+    recording = gemv_silu_mul_recording(f"entry_width_{size}", gemv, silu, mul)
+    region = Region(
+        tuple(
+            dataclasses.replace(member(op), tunables={"num_aie_columns": device.cols})
+            for op in (gemv, silu, mul)
+        ),
+        (CompositionEdge(0, "C", 1, "x"), CompositionEdge(1, "y", 2, "a")),
+    )
+    bare, entries = Profile(), Profile()
+    entries.add(SiLU, size=size, tile_size=96)
+    entries.add(ElementwiseMul, size=size, tile_size=96)
+    for profile in (bare, entries):
+        profile.add_entry(Entry(region))
+    refused = fit(bare, [Timed(recording)], device)
+    assert not refused.ok and "do not divide" in (refused.why or "")
+    result = fit(entries, [Timed(recording)], device)
+    assert result.ok, result.why
+    Applied.of(Timed(recording), entries, device)
+
+
 @pytest.mark.supported_devices("npu1", "npu2")
 def test_narrowed_window_is_bit_identical_to_full_width(device):
     """A window narrowed to fit the array is bit-identical to the same window at full width."""

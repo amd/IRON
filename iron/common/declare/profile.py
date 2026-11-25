@@ -689,6 +689,15 @@ class Profile:
                     )
         return {name: value for name, (_, value) in chosen.items()}
 
+    def moved(self, op: Operator) -> dict[str, Any]:
+        """Return the tunables this profile's entries move ``op`` to: those its shape takes (``tunables_for``) that it neither pins nor already holds."""
+        given = {n: vars(op)[n] for n in op.given}
+        return {
+            n: v
+            for n, v in self.tunables_for(type(op), given).items()
+            if n not in op.pinned and vars(op)[n] != v
+        }
+
     @staticmethod
     def dims(kind: type, given: Mapping[str, Any]) -> dict[str, Any]:
         """Collect every dimension (``param()``) a ``kind`` call with ``given`` makes.

@@ -830,13 +830,7 @@ def apply_profile(
         recording = apply_folds(recording, folds)
     entries: dict[int, dict[str, Any]] = {}
     for i, step in enumerate(recording.steps):
-        op = step.op
-        given = {n: vars(op)[n] for n in op.given}
-        moved = {
-            n: v
-            for n, v in profile.tunables_for(type(op), given).items()
-            if n not in op.pinned and vars(op)[n] != v
-        }
+        moved = profile.moved(step.op)
         if moved:
             entries[i] = moved
     tunables, regions = composed(recording, profile)

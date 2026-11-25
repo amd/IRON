@@ -2262,12 +2262,7 @@ def fit(
         retuned: dict[int, list] = {}
         for i, step in enumerate(steps):
             op = step.op
-            given = {n: vars(op)[n] for n in op.given}
-            tunables = {
-                n: v
-                for n, v in profile.tunables_for(type(op), given).items()
-                if n not in op.pinned and vars(op)[n] != v
-            }
+            tunables = profile.moved(op)
             if not tunables:
                 continue
             try:
