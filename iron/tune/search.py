@@ -3080,7 +3080,9 @@ def fit(
             waiting.append(str(e))
             pins, kept_lanes = {}, ()
         try:
-            streams = streams and _reconfigures(timed, profile, device)
+            streams = streams and _reconfigures(
+                dataclasses.replace(timed, recording=raw), profile, device
+            )
         except NotImplementedError as e:
             waiting.append(str(e))
             streams = False
@@ -4710,14 +4712,13 @@ def _reconfigures(call: Timed, profile: Profile, device: Device) -> bool:
 
     Raises:
         NotImplementedError: Its build waits on applying ``profile``
-            (``Recording.selected``, ``Recording.scheduled``,
-            ``apply_profile``).
+            (``Recording.selected``, ``apply_profile``).
     """
     with set_current_device(device):
         selected, chosen = call.recording.selected(
             profile, call.values, [values for _, values in call.timed_points()]
         )
-        applied, fused, _ = apply_profile(selected.scheduled(chosen), chosen, device)
+        applied, fused, _ = apply_profile(selected, chosen, device, batched=True)
         inside = {s for fusion in fused for s in fusion.steps}
         names = {
             OperatorDesign(step.op).name

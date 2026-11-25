@@ -835,7 +835,7 @@ def test_whether_an_image_streams_is_read_on_the_design_its_build_selects(device
     )
     with aie_utils.set_current_device(device):
         with pytest.raises(NotImplementedError, match="variants"):
-            apply_profile(recording.ordered(profile), profile, device)
+            apply_profile(recording, profile, device)
     assert _reconfigures(Timed(recording), profile, device)
 
 
