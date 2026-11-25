@@ -341,8 +341,9 @@ def bypasses(recording: Recording, match: Sequence[int], region: Region) -> list
     The stream is built as no lanes.
 
     A stream out of a step that passes through (``Operator.moved_through``,
-    a Copy) to a reader on cores apart, which the composer builds as no
-    lanes of the two (``admits``): the reader's fill reads what the producer reads, as its
+    a Copy) to a reader on cores apart, reading the whole of its output on
+    lanes of its own, which the composer builds as no lanes of the two
+    (``admits``): the reader's fill reads what the producer reads, as its
     walk moves it, at its per-call offset. The producer still runs where
     another step or the host reads its output; else it builds nothing
     (``Fusion.dissolved``, ``step.unread``). The region's step tunables
@@ -366,13 +367,27 @@ def bypasses(recording: Recording, match: Sequence[int], region: Region) -> list
             or any({e.producer, e.consumer} <= set(group) for group in region.workers)
         ):
             continue
+        made, taken = (
+            {
+                b.name: (ref.start, ref.nbytes)
+                for ref, b in zip(step.refs(), step.op.buffers)
+            }[name]
+            for step, name in (
+                (recording.steps[match[e.producer]], e.output),
+                (recording.steps[match[e.consumer]], e.input),
+            )
+        )
+        if made != taken:
+            continue
         copy, reader = (
             recording.steps[match[i]].op._with_tunables(**given[i]).resolved()
             for i in (e.producer, e.consumer)
         )
         (read,) = [b for b in reader.buffers if b.name == e.input]
+        # An operand riding another's lanes has no fill of its own to land.
         if (
-            copy.moved_through(read) is None
+            not read.streamed
+            or copy.moved_through(read) is None
             or admits(copy, e.output, reader, e.input) is FusionKind.STREAM
         ):
             continue

@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import re
 
 import numpy as np
@@ -19,11 +20,13 @@ from iron import Scratchpad
 from iron.common.declare import Profile
 from iron.common.declare.composition import Edge, Entry, Refinement, Region
 from iron.common.design import OperatorDesign
-from iron.common.graph.fusion import composed
+from iron.common.graph.fusion import bypasses, composed
 from iron.common.graph.record import Recording
 from iron.common.graph.sdf import Derivation
 from iron.common.image.compose import fused_configuration
+from iron.common.image.step import EdgeKind
 from iron.operators.copy import Copy
+from iron.operators.gemv import GEMV
 from iron.operators.rms_norm import RMSNorm
 from iron.operators.rope import RoPE
 from iron.tests.support import sequences
@@ -139,6 +142,64 @@ def test_a_copy_whose_readers_are_all_bypassed_builds_nothing(device):
         assert result.ok, result.why
         return
     with pytest.raises(NotImplementedError, match="per-call offset on an xclbin"):
+        fit(profile, [Timed(recording, values=_POSITION)], device)
+
+
+def test_a_reader_of_part_of_a_copy_is_not_bypassed(device):
+    """A RoPE reading the first of two copied angle rows reads part of the Copy's output: not bypassed, its slice waits as a stream's does.
+
+    Bypassed, the reader would fill the Copy's whole walk into an operand
+    half its size.
+    """
+    table = np.random.default_rng(0).uniform(-1, 1, (8, 64)).astype(bfloat16)
+
+    class _TwoRows(iron.Graph):
+        def __init__(self):
+            self.table = iron.weight(table)
+
+        def body(self, q, *, position: Scratchpad[np.int32]):
+            rows = Copy.step(self.table[position : position + 2])
+            return RoPE.step(q, rows[0:1].reshape(1, 64), rows=4, cols=64, angle_rows=1)
+
+    recording = _TwoRows().record(q=(4, 64))
+    region = Region(
+        tuple(member(s.op) for s in recording.steps), (Edge(0, "y", 1, "angles"),)
+    )
+    assert bypasses(recording, (0, 1), region) == []
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    with pytest.raises(NotImplementedError, match="reads part of what its producer"):
+        composed(recording, profile)
+
+
+@pytest.mark.parametrize("kind", [EdgeKind.STREAM, EdgeKind.STAGED])
+def test_a_reader_riding_another_s_lanes_is_not_bypassed(kind, device):
+    """A GEMV whose B rides its A lanes (``feed_b`` named off) is not bypassed: B has no fill of its own to read the copied row through.
+
+    Either kind of edge waits by name: the composer builds neither, and fit
+    models no edge into B.
+    """
+    weight = np.random.default_rng(0).standard_normal((256, 256)).astype(bfloat16)
+
+    class _RowIntoGemv(iron.Graph):
+        def __init__(self):
+            self.w = iron.param(weight)
+
+        def body(self, x, *, position: Scratchpad[np.int32]):
+            return GEMV.step(self.w, Copy.step(x[position]))
+
+    recording = _RowIntoGemv().record(x=(8, 256))
+    copied, projected = (member(s.op) for s in recording.steps)
+    region = Region(
+        (copied, dataclasses.replace(projected, tunables={"feed_b": False})),
+        (Edge(0, "y", 1, "B", kind=kind),),
+    )
+    assert bypasses(recording, (0, 1), region) == []
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    with pytest.raises(NotImplementedError, match="the composer builds it neither way"):
+        composed(recording, profile)
+    with pytest.raises(NotImplementedError, match="streams on no fifo of its own"):
         fit(profile, [Timed(recording, values=_POSITION)], device)
 
 
