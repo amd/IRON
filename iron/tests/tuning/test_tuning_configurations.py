@@ -474,13 +474,14 @@ def test_a_reload_is_offered_where_not_torn_down_and_control_packets_either_way(
             pass  # raised after every edit: the kinds it does not generate yet
         assert switches == offered
         for switch in switches:
-            assert fit(
-                ConfigureEntries(
-                    tuple(profile.entries()), "switch", switch, frozenset()
-                ).apply(profile),
-                calls,
-                device,
-            ).ok
+            edited = ConfigureEntries(
+                tuple(profile.entries()), "switch", switch, frozenset()
+            ).apply(profile)
+            if switch is Switch.OVERLAPPED:
+                with pytest.raises(NotImplementedError, match="53f7a87c"):
+                    fit(edited, calls, device)
+            else:
+                assert fit(edited, calls, device).ok
 
 
 def _two_adds(
@@ -697,7 +698,6 @@ def test_an_overlapped_switch_streams_each_configuration_as_control_packets(
     torn down says so.
     """
     recording, profile = _two_adds(Switch.OVERLAPPED, teardown)
-    assert fit(profile, [Timed(recording)], device).ok
     with aie_utils.set_current_device(device):
         applied, fused, packing = apply_profile(recording, profile, device)
         _, torn, entered = packaged(applied, profile)
@@ -723,22 +723,34 @@ def test_an_overlapped_switch_streams_each_configuration_as_control_packets(
 
 @pytest.mark.parametrize("packaging", [None, "xclbin"])
 def test_an_overlapped_switch_without_a_full_elf_is_refused(packaging, device):
-    """Control packets load a full ELF's configurations: refused before any build where none is built (npu1, or an xclbin per step)."""
+    """Control packets load a full ELF's configurations: refused before any build where none is built (npu1, or an xclbin per step).
+
+    Where one is, fit waits until the install carries mlir-aie's 53f7a87c.
+    """
     recording, profile = _two_adds(Switch.OVERLAPPED, None)
     profile.add_schedule(Schedule(version=recording.version, packaging=packaging))
-    result = fit(profile, [Timed(recording)], device)
     if device.can_dispatch_full_elf and packaging is None:
-        assert result.ok, result.why
+        with pytest.raises(NotImplementedError, match="53f7a87c"):
+            fit(profile, [Timed(recording)], device)
         return
+    result = fit(profile, [Timed(recording)], device)
     assert not result.ok and result.stage == "analysis"
     assert "which loads none" in (result.why or "")
 
 
 _LOCK_AHEAD_OF_ITS_TILE = pytest.mark.xfail(
     strict=True,
+    raises=RuntimeError,
     reason="mlir-aie: aie-materialize-runtime-sequences clones a run's lock ahead "
     "of the tile the control overlay's import declares in the caller (operand #0 "
     "does not dominate this use)",
+)
+
+_WAITS_ON_CONTROL_PACKETS = pytest.mark.xfail(
+    strict=True,
+    raises=NotImplementedError,
+    reason="fit waits on control-packet loads until the install carries mlir-aie "
+    "53f7a87c",
 )
 
 
@@ -762,17 +774,27 @@ def test_an_overlapped_switch_compiles(device):
             fusions=fused,
             packing=packing,
         )
-        image.compile()
+        try:
+            image.compile()
+        except RuntimeError as e:
+            if "does not dominate this use" not in str(e):
+                pytest.fail(str(e))
+            raise
 
 
 @_FULL_ELF
-@_LOCK_AHEAD_OF_ITS_TILE
+@_WAITS_ON_CONTROL_PACKETS
 @pytest.mark.supported_devices("npu2")
 def test_an_overlapped_switch_is_bit_identical_to_a_reload(device):
     """Two configurations entered as control packets are bit-identical to each reloaded whole."""
     recording, profile = _two_adds(Switch.OVERLAPPED, None)
     _, base = _two_adds(Switch.RELOAD, None)
-    result = check(profile, base, [Timed(recording)], device, Refinement.EXACT)
+    try:
+        result = check(profile, base, [Timed(recording)], device, Refinement.EXACT)
+    except NotImplementedError as e:
+        if "53f7a87c" not in str(e):
+            pytest.fail(str(e))
+        raise
     assert result.ok, result.why
 
 
