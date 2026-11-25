@@ -1089,8 +1089,8 @@ def test_a_half_that_does_not_resolve_on_the_device_is_neither_proposed_nor_fitt
         for p in e.root.parts
     )
     verdict = fit(_halves(gemm, "K", gemm.K), [Timed(recording)], device)
-    assert not verdict.ok and verdict.stage == "analysis"
-    assert "does not resolve" in (verdict.why or "")
+    assert not verdict.ok and verdict.stage == "counts"
+    assert "of its region over steps" in (verdict.why or "")
     assert "a core holds" in (verdict.why or "")
 
 
@@ -1111,7 +1111,7 @@ def test_a_half_its_operator_refuses_is_a_refusal_naming_its_steps(device):
         "pinned_tile", sequences.steps((gemv, "A", "B", "C")), ["A", "B"], ["C"]
     )
     verdict = fit(_halves(gemv, "M", M), [Timed(recording)], device)
-    assert not verdict.ok and verdict.stage == "analysis"
+    assert not verdict.ok and verdict.stage == "counts"
     assert "over steps [0, 1]" in (verdict.why or "")
     assert "exceeds M/lanes" in (verdict.why or "")
 

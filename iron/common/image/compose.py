@@ -40,6 +40,7 @@ from aie.passmanager import PassManager
 from aie.utils import bfp
 from aie.utils.compile.jit.compilabledesign import compile_context
 
+from ..declare import Operator
 from ..declare.composition import Unschedulable
 from ..declare.operand import Operand, Slicing, in_place
 from ..design import (
@@ -392,6 +393,7 @@ def fused_configuration(
             e
             for e in incoming.get(j, ())
             if e in joined_in
+            and spliceable(design.op)
             and next(
                 b for b in arrays[e.producer].op.buffers if b.name == e.output
             ).join
@@ -451,10 +453,12 @@ def fused_configuration(
                 )
                 slicings |= {(d.consumer, d.input): slicing for d in group}
             (sink,) = [b for b in design.op.buffers if b.name == e.input]
+            # Its producer's cores joined in a memtile, a reader not spliced
+            # into them restages the cores' own fifos.
             if (
                 e in joined_in
                 and (j, e.input) not in slice_at
-                and sink.mismatch(source) is not None
+                and (sink.mismatch(source) is not None or source.join is not None)
             ):
                 if (
                     (e.producer, e.output) in kept
@@ -518,6 +522,17 @@ def fused_configuration(
                 else ()
             ),
             splices=[e.output for e in [*joined_in, *cascades] if e.producer == j],
+            restaged_by={
+                e.output: next(
+                    b
+                    for b in designs[fusion.steps.index(e.consumer)].op.buffers
+                    if b.name == e.input
+                )
+                for e in joined_in
+                if e.producer == j
+                and not spliceable(designs[fusion.steps.index(e.consumer)].op)
+                and (e.consumer, e.input) not in slice_at
+            },
             joined_drains=(
                 {
                     b.name: fusion.drains
@@ -656,14 +671,14 @@ def fused_configuration(
                     ).tile
                     for f in fifos
                 ]
-                for fifos in (source.lane_fifos, sink.staged)
+                for fifos in (restage.source_fifos, sink.staged)
             )
         )
     for send, receive in relays:
         CascadeFlow(joined[id(send)], joined[id(receive)])
     grouped: dict[int, list[str]] = {}
     if fusion.phased:
-        for j, p in phases(fusion, arrays).items():
+        for j, p in phases(fusion, {j: arrays[j].op for j in fusion.steps}).items():
             grouped.setdefault(p, []).append(str(j))
     configured = configuration(
         name,
@@ -677,6 +692,20 @@ def fused_configuration(
         device=device,
     )
     return configured, [arrays[j] for j in fusion.steps]
+
+
+def spliceable(op: Operator) -> bool:
+    """Return whether ``op`` splices into a producer's cores (``splice``): an elementwise operator over tiles, with one output and no per-call value.
+
+    Another reads a joined output on its cores restaged instead
+    (``Staging``'s cores).
+    """
+    return (
+        isinstance(op, Elementwise)
+        and not isinstance(op, Rowwise)
+        and len(op.outputs) == 1
+        and not op.values
+    )
 
 
 @dataclasses.dataclass
@@ -740,12 +769,7 @@ def splice(
     (source,) = [b for b in producer.op.buffers if b.name == edge.output]
     join = source.join
     assert join is not None, "splice() takes an output its build joined"
-    if (
-        not isinstance(op, Elementwise)
-        or isinstance(op, Rowwise)
-        or len(op.outputs) != 1
-        or op.values
-    ):
+    if not spliceable(op):
         raise NotImplementedError(
             f"splicing {type(op).__name__} into {type(producer.op).__name__}'s "
             f"cores is not built yet: a step spliced into a producer's cores is "
@@ -967,7 +991,10 @@ def share(
         pairs = (
             list(zip(made.lane_fifos, made.lane_fifos))
             if taken.restage is None
-            else [(made.lane_fifos[k], taken.staged[j]) for k, j in taken.restage.pairs]
+            else [
+                (taken.restage.source_fifos[k], taken.staged[j])
+                for k, j in taken.restage.pairs
+            ]
         )
         for lane, (fifo, read) in enumerate(pairs):
             ends = [
@@ -1073,10 +1100,12 @@ def cascade_relay(end: ObjectFifoHandle, objects: int, send: bool) -> Worker:
     return Worker(relay, [end])
 
 
-def phases(fusion: Fusion, arrays: Mapping[int, BuiltArray]) -> dict[int, int]:
-    """Return each member's phase, the sequence of a phased fusion that runs it.
+def phases(fusion: Fusion, ops: Mapping[int, Operator]) -> dict[int, int]:
+    """Return each member's phase, the sequence of a phased fusion that runs it, given each member's resolved operator (``ops``, by step).
 
-    A phase must finish without the next phase's transfers, as a dispatch does: its
+    Read from the fusion and its operators alone, so a build knows its phases
+    without generating its module. A phase must finish without the next phase's
+    transfers, as a dispatch does: its
     sequence awaits its fills, and the next takes the shim's channels after it. So a
     member's producer finishes into the member's fifo only where that fifo holds
     the producer's whole call: an input whose lanes each move one object a call
@@ -1122,7 +1151,7 @@ def phases(fusion: Fusion, arrays: Mapping[int, BuiltArray]) -> dict[int, int]:
     starts, holds, joins = [], [], []
     for j in fusion.steps:
         for e in incoming.get(j, ()):
-            (sink,) = [b for b in arrays[j].op.buffers if b.name == e.input]
+            (sink,) = [b for b in ops[j].buffers if b.name == e.input]
             per_object = math.prod(sink.obj_shape)
             whole = all(n <= per_object for n in sink.moved_per_lane().values())
             later = (e.producer, e.output) in seen
@@ -1189,13 +1218,14 @@ def phases(fusion: Fusion, arrays: Mapping[int, BuiltArray]) -> dict[int, int]:
         raise Unschedulable(
             f"fusion {fusion.steps}: its phases {order} do not follow step order"
         )
-    # A phase with no host transfer holds no shim channel, and its own sequence would
-    # take no arguments: it runs in the latest hosted phase before it, else the first.
+    # A phase with no host transfer (each buffer ``Fusion.on_chip``) holds no shim
+    # channel: it runs in the latest hosted phase before it, else the first.
+    on_chip = fusion.on_chip
     hosted = sorted(
         {
             phase[j]
             for j in fusion.steps
-            if any(not b.on_chip for b in arrays[j].op.buffers)
+            if any((j, b.name) not in on_chip for b in ops[j].buffers)
         }
     ) or [order[0]]
     merged = {
@@ -1477,9 +1507,9 @@ class Composition:
         configurations: dict[str, DeviceConfiguration] = {}
         runtimes: dict[str, Runtime] = {}
         types: dict[str, list] = {}
-        # A phased fusion's sequences, each with the span of the fusion's buffers its
-        # members take, run in turn where the fusion's step runs.
-        phased: dict[str, list[tuple[Runtime, int, int]]] = {}
+        # A phased fusion's sequences, each taking all of the fusion's buffers, run
+        # in turn where the fusion's step runs.
+        phased: dict[str, list[Runtime]] = {}
         packed: set[str] = set()
         for symbol, members in packing.devices(self.designs).items():
             windows = [m for m in members if m in self.fusions]
@@ -1519,24 +1549,13 @@ class Composition:
                     types[m] = [
                         b.flat_type for b in arrays[m].op.buffers if not b.on_chip
                     ]
-                taken = [
-                    [b.flat_type for b in array.op.buffers if not b.on_chip]
+                types[window] = [
+                    b.flat_type
                     for array in fused_members
+                    for b in array.op.buffers
+                    if not b.on_chip
                 ]
-                types[window] = [t for each in taken for t in each]
-                if n_phases > 1:
-                    ends = list(itertools.accumulate(len(each) for each in taken))
-                    per = phases(fusion, dict(zip(fusion.steps, fused_members)))
-                    last = {per[j]: k for k, j in enumerate(fusion.steps)}
-                    firsts = [0, *(ends[last[p]] for p in sorted(last))]
-                    phased[window] = list(
-                        zip(
-                            configured.runtimes[:n_phases],
-                            firsts[:-1],
-                            firsts[1:],
-                            strict=True,
-                        )
-                    )
+                phased[window] = configured.runtimes[:n_phases]
                 packed.add(window)
             else:
                 configured = configuration(
@@ -1561,19 +1580,13 @@ class Composition:
             )
             configurations[symbol] = configured
             runtimes[symbol] = configured.runtimes[0]
-            taken = [
-                [b.flat_type for b in array.op.buffers if not b.on_chip]
+            phased[symbol] = configured.runtimes
+            types[symbol] = [
+                b.flat_type
                 for array in members
+                for b in array.op.buffers
+                if not b.on_chip
             ]
-            types[symbol] = [t for each in taken for t in each]
-            if len(configured.runtimes) > 1:
-                ends = list(itertools.accumulate(len(each) for each in taken))
-                per = phases(fusion, dict(zip(fusion.steps, members)))
-                last = {per[j]: k for k, j in enumerate(fusion.steps)}
-                firsts = [0, *(ends[last[p]] for p in sorted(last))]
-                phased[symbol] = list(
-                    zip(configured.runtimes, firsts[:-1], firsts[1:], strict=True)
-                )
 
         calls = [
             (
@@ -1605,10 +1618,8 @@ class Composition:
                                 )
                                 for kind, offset, view_type in views
                             ]
-                            for sequence, a, b in phased.get(
-                                name, [(runtime, 0, len(args))]
-                            ):
-                                sequence.call(*args[a:b])
+                            for sequence in phased.get(name, [runtime]):
+                                sequence.call(*args)
 
             return sequence
 

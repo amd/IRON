@@ -58,6 +58,16 @@ from .verify import Phases, entries, verify, write_report
 # Where amdxdna keeps its parameters, its command timeout among them.
 WATCHDOG = Path("/sys/module/amdxdna/parameters")
 
+# Where modprobe reads the options it loads a module with, in its own order of
+# precedence (modprobe.d(5)).
+MODPROBE = (
+    Path("/etc/modprobe.d"),
+    Path("/run/modprobe.d"),
+    Path("/usr/local/lib/modprobe.d"),
+    Path("/usr/lib/modprobe.d"),
+    Path("/lib/modprobe.d"),
+)
+
 # The watchdog must allow this many times the longest command a tune times at
 # the starting profile: a narrowed setting runs slower.
 WATCHDOG_HEADROOM = 2.0
@@ -378,16 +388,47 @@ def tune(
     return path
 
 
-def watchdog_s(directory: Path = WATCHDOG) -> float | None:
-    """Return the driver's command timeout in ``directory``, seconds; None where it is not readable.
+def watchdog_s(
+    directory: Path = WATCHDOG, options: Sequence[Path] = MODPROBE
+) -> float | None:
+    """Return the driver's command timeout, seconds; None where it is neither readable nor set, or 0 (no timeout).
 
-    amdxdna's ``tdr_timeout_ms`` on newer drivers, ``timeout_in_sec`` on older.
+    amdxdna's ``tdr_timeout_ms`` on newer drivers, ``timeout_in_sec`` on older,
+    read from the module's parameters in ``directory``. Where those are
+    root's alone (``-r--------``, as amdxdna 2.25 makes them), the value an
+    ``options amdxdna`` line in a modprobe configuration under ``options``
+    loads the module with, the first directory's that sets it.
+
+    Args:
+        directory: The module's parameters.
+        options: Modprobe's configuration directories, by precedence.
     """
-    for name, seconds in (("tdr_timeout_ms", 1e-3), ("timeout_in_sec", 1.0)):
+    timeouts = (("tdr_timeout_ms", 1e-3), ("timeout_in_sec", 1.0))
+    for name, seconds in timeouts:
         try:
-            return int((directory / name).read_text()) * seconds
+            limit = int((directory / name).read_text())
         except (OSError, ValueError):
             continue
+        return limit * seconds or None
+    for folder in options:
+        try:
+            conf = sorted(folder.glob("*.conf"))
+        except OSError:
+            continue
+        for path in conf:
+            try:
+                lines = path.read_text().splitlines()
+            except OSError:
+                continue
+            for line in lines:
+                words = line.split("#", 1)[0].split()
+                if words[:2] != ["options", "amdxdna"]:
+                    continue
+                for word in words[2:]:
+                    name, _, value = word.partition("=")
+                    for timeout, seconds in timeouts:
+                        if name == timeout and value.isdigit():
+                            return int(value) * seconds or None
     return None
 
 
