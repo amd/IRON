@@ -3996,13 +3996,15 @@ def _restaged_on_cores(
             ("locks", locks[k], locks[k], model.get_num_locks(col, row)),
         ):
             if bare > most:
-                shared = " even with its pieces sharing one by packets" * (
-                    what.endswith("channels")
+                takes = (
+                    f"its steps' own fifos take {bare} {what}, their ends a call "
+                    f"deep sharing one,"
+                    if what.endswith("channels")
+                    else f"takes {n} {what}"
                 )
                 return what, (
-                    f"{edge}, restaged in L1, takes {n} {what}{shared} on core {k} "
-                    f"of its steps' worker, however it is placed; a core tile has "
-                    f"{most}"
+                    f"{edge}, restaged in L1: {takes} on core {k} of its steps' "
+                    f"worker, however it is placed; a core tile has {most}"
                 )
             # The steps' own fifos fit: the restage's flows share one of
             # theirs, over packets or by turns, which is not counted yet.
