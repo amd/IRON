@@ -426,6 +426,7 @@ def group_fit_verdict(
     filled: Sequence[tuple[int, str, int]] = (),
     inflows: Sequence[tuple[int, str, int, str]] = (),
     held: Sequence[KeptLane] = (),
+    streams: bool = False,
 ) -> str | None:
     """Why ``placer`` refuses ``ops``' resolved designs sharing one device configuration (plain, or as ``kind``'s fusion wires ``edges``).
 
@@ -445,7 +446,9 @@ def group_fit_verdict(
     reads another member's host fill (``Fusion.inflows``). The configuration
     holds a placeholder of each lane of ``held`` its steps do not read, on
     its pinned memtile, as every configuration of its image does
-    (``compose.hold``).
+    (``compose.hold``). Where ``streams``, its image loads each configuration
+    as control packets: the placer reserves each shim's overlay channel and
+    the router routes the overlay beside it (``compose.places``).
 
     Or None if they co-reside; kept under ``fit_cache``, keyed on the composed module's
     own text (``_composed_module``) and each design's build (``artifact_hash``, as
@@ -489,10 +492,12 @@ def group_fit_verdict(
         text, record = found
         if placer != SEQUENTIAL:
             record = record.with_name(f"{record.name}-{placer}")
+        if streams:
+            record = record.with_name(f"{record.name}-streams")
         if record.exists():
             verdict = record.read_text()
         else:
-            outcome, diagnostic = place(text, placer)
+            outcome, diagnostic = place(text, placer, streams=streams)
             if outcome in ("crash", "hang"):
                 if ledger is not None:
                     dev = ops[0].dev

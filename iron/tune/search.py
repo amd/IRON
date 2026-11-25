@@ -2683,6 +2683,7 @@ def fit(
         except ValueError as e:
             return Fit(False, "counts", f"{single.name} as its schedule builds it: {e}")
         # Packaged as built: its configurations torn down and entered alike.
+        streams = False
         try:
             elf, torn, switch = packaged(single, profile)
         except NotImplementedError as e:
@@ -2698,9 +2699,8 @@ def fit(
                     "down after use: the reload resets the array the teardown "
                     "would undo",
                 )
-            if switch is Switch.OVERLAPPED and (
-                elf is False or not device.can_dispatch_full_elf
-            ):
+            streams = switch is Switch.OVERLAPPED
+            if streams and (elf is False or not device.can_dispatch_full_elf):
                 return Fit(
                     False,
                     "analysis",
@@ -2898,6 +2898,7 @@ def fit(
                     placements,
                     pins,
                     held,
+                    streams,
                 )
                 if isinstance(verdict, Fit):
                     return verdict
@@ -3531,6 +3532,7 @@ def fit(
                                 for first, into, i in region.shared_reads(ordered)
                             ],
                             held=held,
+                            streams=streams,
                         )
                         if refused is None:
                             break
@@ -3582,7 +3584,9 @@ def fit(
                         .resolved(device)
                         for s in pack.steps
                     ]
-                    refused = group_fit_verdict(ops, kind=FusionKind.PACK, held=held)
+                    refused = group_fit_verdict(
+                        ops, kind=FusionKind.PACK, held=held, streams=streams
+                    )
                 if refused is not None and set(placements) != {"sequential"}:
                     waiting.append(
                         f"the sequential placer refuses steps {pack.steps} at once "
@@ -3605,7 +3609,7 @@ def fit(
                         op = step.op.resolved(device)
                         alone.setdefault(op.design_key(), op)
                 for op in alone.values():
-                    refused = group_fit_verdict([op], held=held)
+                    refused = group_fit_verdict([op], held=held, streams=streams)
                     if refused is None:
                         continue
                     why = (
@@ -4348,6 +4352,7 @@ def _configuration_fit(
     placements: Sequence[str],
     pins: Mapping[str, tuple[int, ...]],
     held: Sequence[KeptLane],
+    streams: bool,
 ) -> Fit | list[str]:
     """Return ``configuration``'s refusal at ``match``, its steps in ``recording``, or what is not fitted of it yet.
 
@@ -4375,6 +4380,8 @@ def _configuration_fit(
         held: Those lanes, a placeholder of each its steps do not read held
             where it is placed, as every configuration of the build holds
             them.
+        streams: Its image loads each configuration as control packets, the
+            overlay placed and routed beside it.
 
     Returns:
         A ``Fit`` refusing it, or each thing not fitted yet.
@@ -4533,7 +4540,7 @@ def _configuration_fit(
         return unbuilt
     with set_current_device(device):
         designs = {OperatorDesign(op).name: op for op in ops}
-        refused = group_fit_verdict(list(designs.values()), held=held)
+        refused = group_fit_verdict(list(designs.values()), held=held, streams=streams)
     if refused is not None and set(placements) != {"sequential"}:
         return [
             f"the sequential placer refuses it ({refused}); trying "

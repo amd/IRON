@@ -25,7 +25,7 @@ from iron.common.design import OperatorDesign
 from iron.common.graph.compiled import CompiledGraph, _step_words, apply_profile
 from iron.common.graph.fusion import candidates
 from iron.common.graph.record import Recording
-from iron.common.image.compose import SHIM_SHORT
+from iron.common.image.compose import SHIM_SHORT, fits
 from iron.common.image.packaging import plan
 from iron.common.image.step import Edge, Fusion, FusionKind
 from iron.lm.generation import Sampler
@@ -1263,3 +1263,37 @@ def test_a_drain_join_no_descriptor_takes_is_refused(tmp_path):
         ]
         refused = group_fit_verdict(ops, kind=FusionKind.PACK, fit_cache=tmp_path)
     assert refused is not None and "no one-descriptor host pattern" in refused
+
+
+def test_a_group_loaded_as_control_packets_counts_the_overlays_shim_channel(tmp_path):
+    """An add and a 2-lane ReLU packed on a one-column npu2 need three of its shim's two sending channels; control packets take one more.
+
+    fit's verdict (``group_fit_verdict``) and the build's (``compose.fits``)
+    count it alike, as aiecc's placer does.
+    """
+    npu2 = from_name("npu2", n_cols=1)
+    with aie_utils.set_current_device(npu2):
+        ops = [
+            ElementwiseAdd(size=4096, tile_size=256, num_aie_columns=1).resolved(npu2),
+            ReLU(size=4096, tile_size=256, num_aie_columns=1, num_channels=2).resolved(
+                npu2
+            ),
+        ]
+        verdicts = [
+            group_fit_verdict(
+                ops,
+                kind=FusionKind.PACK,
+                fit_cache=tmp_path,
+                packet_fills=False,
+                streams=streams,
+            )
+            for streams in (False, True)
+        ]
+        designs = {str(k): OperatorDesign(op) for k, op in enumerate(ops)}
+        built = [
+            fits(designs, fusion=Fusion(FusionKind.PACK, (0, 1)), streams=streams)
+            for streams in (False, True)
+        ]
+    for plain, streamed in (verdicts, built):
+        assert plain is not None and "2/2 output channels used" in plain
+        assert streamed is not None and "3/2 output channels used" in streamed

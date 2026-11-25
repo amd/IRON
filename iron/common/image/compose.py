@@ -67,7 +67,12 @@ SHIM_ADDRESS_ALIGNMENT = 4
 CASCADE_BYTES = 64
 
 # aiecc's own placement, lowering, buffer address and routing stages.
-_FIT_PIPELINE = "builtin.module(aie-resource-stages{{placer={placer}}})"
+# Loaded as control packets, the placer also reserves each shim's overlay
+# channel and the router routes the overlay, as aiecc's stages do.
+_FIT_PIPELINE = (
+    "builtin.module(aie-resource-stages{{placer={placer} "
+    "load-pdi-to-ctrl-pkt={streams}}})"
+)
 
 
 SEQUENTIAL, ANNEALED = "sequential_placer", "sa_placer"
@@ -218,8 +223,13 @@ def unvalued(designs: Mapping[str, OperatorDesign]) -> None:
 def places(
     module: ir.Module,
     placer: str = SEQUENTIAL,
+    streams: bool = False,
 ) -> str | None:
-    """Return ``None`` if ``module``'s devices place, allocate and route under ``placer``, else the diagnostic."""
+    """Return ``None`` if ``module``'s devices place, allocate and route under ``placer``, else the diagnostic.
+
+    Where ``streams``, each configuration is loaded as control packets
+    beside them (``Composition.streams``).
+    """
     diagnostics: list[str] = []
 
     def collect(
@@ -234,9 +244,10 @@ def places(
     # MLIR's generated ir.pyi types the handler as object.
     assert isinstance(handler, ir.DiagnosticHandler)
     try:
-        PassManager.parse(_FIT_PIPELINE.format(placer=placer), module.context).run(
-            module.operation
-        )
+        PassManager.parse(
+            _FIT_PIPELINE.format(placer=placer, streams=str(streams).lower()),
+            module.context,
+        ).run(module.operation)
     except ir.MLIRError as e:
         return "\n".join(diagnostics) or str(e)
     finally:
@@ -273,13 +284,14 @@ def transported(
     designs: Sequence[OperatorDesign],
     words: Mapping[str, str] | None = None,
     beside: Mapping[str, OperatorDesign] | None = None,
+    streams: bool = False,
 ) -> Fusion:
     """Return ``fusion`` under the first of its ``transports`` the sequential placer places, where circuits run the shim's or a core's DMA channels short.
 
     Decided by the sequential placer (``fits``), with ``beside``'s designs
-    packed in the same configuration. Where none places, or the first
-    refusal is not the channels, ``fusion`` is returned as given, for the
-    build to report.
+    packed in the same configuration, and the control overlay beside them
+    where ``streams``. Where none places, or the first refusal is not the
+    channels, ``fusion`` is returned as given, for the build to report.
     """
     members = dict(zip((str(j) for j in fusion.steps), designs, strict=True))
     members.update(beside or {})
@@ -287,7 +299,7 @@ def transported(
         transports(designs, fusion.packets, fusion.drains)
     ):
         tried = dataclasses.replace(fusion, packets=packets, drains=drains)
-        refused = fits(members, words, fusion=tried)
+        refused = fits(members, words, fusion=tried, streams=streams)
         if refused is None:
             return fusion if k == 0 else tried
         if SHIM_SHORT not in refused and CORE_SHORT not in refused:
@@ -1266,13 +1278,15 @@ def fits(
     words: Mapping[str, str] | None = None,
     fusion: Fusion | None = None,
     placer: str = SEQUENTIAL,
+    streams: bool = False,
 ) -> str | None:
     """Return ``None`` if ``designs``, by device name, place, allocate and route under ``placer``, else the diagnostic.
 
     ``words`` maps a design symbol to the scratchpad word it shares. Given ``fusion``,
     its members are ``designs`` keyed by their step index (``str``), built fused
     (``fused_configuration``); any other key of ``designs`` packs beside it, its own
-    sequence in the same configuration.
+    sequence in the same configuration. Where ``streams``, the control
+    overlay is placed and routed beside them (``places``).
     """
     exported = [n for n, d in designs.items() if d.op.exported_design() is not None]
     try:
@@ -1308,7 +1322,7 @@ def fits(
         ir.MLIRError,
     ) as e:
         return str(e)
-    return places(module, placer)
+    return places(module, placer, streams)
 
 
 class Composition:
@@ -1412,16 +1426,19 @@ class Composition:
                 designs = plain | dict(
                     zip((str(j) for j in fusion.steps), member_designs)
                 )
-                key = (*(d.identity for d in plain.values()), window)
+                key = (*(d.identity for d in plain.values()), window, self.streams)
             else:
                 fusion = None
                 designs = plain
-                key = tuple(d.identity for d in plain.values())
+                key = (*(d.identity for d in plain.values()), self.streams)
             if key not in _placed:
-                refused = fits(designs, fusion=fusion)
+                refused = fits(designs, fusion=fusion, streams=self.streams)
                 if refused is None:
                     _placed[key] = (SEQUENTIAL, None)
-                elif fits(designs, fusion=fusion, placer=ANNEALED) is None:
+                elif (
+                    fits(designs, fusion=fusion, placer=ANNEALED, streams=self.streams)
+                    is None
+                ):
                     _placed[key] = (ANNEALED, None)
                 else:
                     _placed[key] = (SEQUENTIAL, refused)
@@ -1445,17 +1462,25 @@ class Composition:
             if window in packed:
                 continue
             # A fusion's symbol does not spell its edges' kinds or transport.
-            key = (window, tuple(e.kind for e in fusion.edges), fusion.packets)
+            key = (
+                window,
+                tuple(e.kind for e in fusion.edges),
+                fusion.packets,
+                self.streams,
+            )
             if key not in _placed:
                 designs = dict(zip((str(j) for j in fusion.steps), member_designs))
-                refused = fits(designs, fusion=fusion)
+                refused = fits(designs, fusion=fusion, streams=self.streams)
                 if refused is None:
                     _placed[key] = (SEQUENTIAL, None)
                 # Short of channels, the transport is the build's to choose
                 # (``transported``); annealing adds none.
                 elif (
                     SHIM_SHORT not in refused
-                    and fits(designs, fusion=fusion, placer=ANNEALED) is None
+                    and fits(
+                        designs, fusion=fusion, placer=ANNEALED, streams=self.streams
+                    )
+                    is None
                 ):
                     _placed[key] = (ANNEALED, None)
                 else:
@@ -1567,6 +1592,7 @@ class Composition:
                         member_designs,
                         words,
                         beside={m: self.designs[m] for m in plain},
+                        streams=self.streams,
                     ),
                     member_designs,
                     words,
@@ -1616,7 +1642,7 @@ class Composition:
                 continue
             configured, members = fused_configuration(
                 symbol,
-                transported(fusion, designs, words),
+                transported(fusion, designs, words, streams=self.streams),
                 designs,
                 words,
                 device=device,
