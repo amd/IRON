@@ -14,6 +14,7 @@ from ml_dtypes import bfloat16
 import iron
 from iron.common.declare.composition import (
     Edge,
+    EdgeWaits,
     Entry,
     Hold,
     Inflow,
@@ -30,7 +31,7 @@ from iron.common.graph.fusion import composed
 from iron.common.graph.record import HostStep, Recording, rows_apart
 from iron.common.image.link import FullELF
 from iron.common.image.sequence import Image
-from iron.common.image.step import BufferRef, SequenceStep
+from iron.common.image.step import BufferRef, EdgeKind, SequenceStep
 from iron.operators import (
     GEMV,
     MHA,
@@ -167,6 +168,56 @@ def test_a_partial_order_of_independent_regions_round_trips(tmp_path, device):
         entry in edit.apply(Profile()).entries()
         for edit in candidates(calls, Profile(), device)
     )
+
+
+def test_a_wait_naming_its_edge_is_held_only_at_that_edge_s_role(device):
+    """The small decode's projection -> RoPE -> split MHA waits on its ``Q`` edge: held at that role alone, it fits in host memory.
+
+    ``Q`` rides ``KV``'s lanes.
+
+    ``EdgeWaits`` names the edge, so ``Region.held_forms`` keeps only the
+    moves holding MHA's ``Q`` edges.
+    """
+    if device.resolve().name != "npu2":
+        pytest.skip("the small model's profile splits MHA on npu2 only")
+    model = small()
+    decode, _ = model.shapes()
+    recording = model.record(**decode)
+    mha = next(s for s in recording.steps if isinstance(s.op, MHA))
+    (q,) = [r.root for b, r in zip(mha.op.buffers, mha.refs()) if b.name == "Q"]
+    rope = next(
+        s
+        for s in recording.steps
+        if s is not mha and any(r.root == q for r in s.refs())
+    )
+    (x,) = [r.root for b, r in zip(rope.op.buffers, rope.refs()) if b.name == "x"]
+    projection = next(
+        s
+        for s in recording.steps
+        if s is not rope and any(r.root == x for r in s.refs())
+    )
+    plain = Region(
+        tuple(member(s.op) for s in (projection, rope, mha)),
+        (
+            Edge(0, "C", 1, "x", kind=EdgeKind.STAGED),
+            Edge(1, "y", 2, "Q", kind=EdgeKind.STAGED),
+        ),
+    )
+    profile = Profile()
+    profile.add_entry(Entry(root=plain))
+    with pytest.raises(EdgeWaits, match="streams on no fifo of its own") as waits:
+        fit(profile, [Timed(recording)], device)
+    assert waits.value.role == (MHA, "Q")
+    every = [repr(form) for form in plain.held_forms()]
+    scoped = [repr(form) for form in plain.held_forms(waits.value.role)]
+    assert set(scoped) < set(every)
+    held = plain.held(1, Hold.DDR)
+    assert repr(held) in scoped
+    assert repr(plain.held(0, Hold.DDR)) not in scoped
+    profile = Profile()
+    profile.add_entry(Entry(root=held))
+    result = fit(profile, [Timed(recording)], device)
+    assert result.ok, result.why
 
 
 @unbuilt
@@ -651,7 +702,10 @@ def test_search_keeps_the_reordering_that_pays(device):
 
 @pytest.mark.supported_devices("npu1", "npu2")
 def test_a_non_convex_set_is_refused(device):
-    """``{gemv_q, consumer}`` is not convex: ``rope_q``, the only path between them, is outside the set."""
+    """``{gemv_q, consumer}`` is not convex: ``rope_q``, the only path between them, is outside the set.
+
+    No hold of its edges changes that, so it is no stepping stone (``Fit.held``).
+    """
     region = Region(
         parts=(Member(GEMV, dict(M=M, K=M)), Member(ElementwiseAdd, dict(size=M)))
     )
@@ -660,6 +714,7 @@ def test_a_non_convex_set_is_refused(device):
     recording = toys.qkv_among_rope_recording("non_convex")
     verdict = fit(profile, [Timed(recording)], device)
     assert not verdict.ok and verdict.stage == "analysis"
+    assert not verdict.held
 
 
 def test_two_regions_each_depending_on_the_other_are_refused(device):

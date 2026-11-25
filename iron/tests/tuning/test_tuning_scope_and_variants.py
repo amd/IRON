@@ -686,6 +686,8 @@ def test_a_ranges_design_takes_an_entry_another_call_names_where_its_capacity_ma
     assert not result.ok
     assert "its range ((0, 256),)" in (result.why or "")
     assert "which a pack does not carry" in (result.why or "")
+    # Its steps alone are refused: no hold of its edges is a stepping stone.
+    assert not result.held
 
 
 def _packed(recording) -> Entry:

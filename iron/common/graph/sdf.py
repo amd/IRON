@@ -38,7 +38,7 @@ from aie.iron.trace import Recording as Recorded
 from aie.utils import bfp, set_current_device
 
 from ..declare import Operator, Value
-from ..declare.composition import Entry, Inflow, Region
+from ..declare.composition import EdgeWaits, Entry, Inflow, Region
 from ..declare.operand import concrete, sized_transfers
 from ..declare.profile import Profile
 from ..design import BuiltArray, OperatorDesign, configuration
@@ -2025,10 +2025,12 @@ class Derivation:
                 if b.name == name and not b.streamed
             ]
             if unstreamed:
-                raise NotImplementedError(
+                raise EdgeWaits(
                     f"{edge}: {unstreamed[0]} streams on no fifo of its own (it "
                     f"rides another's or is held whole); an edge with it is not "
-                    f"modelled yet"
+                    f"modelled yet",
+                    edge,
+                    type(self.ops[c]),
                 )
         lead: dict[int, int] = {}
         # A step spliced into its producer's cores: each core and its stage.
@@ -2058,9 +2060,11 @@ class Derivation:
                     or any(actor_step[writer[f]] is None for f in outs)
                     or any(actor_step[readers[f][0]] is None for f in ins)
                 ):
-                    raise NotImplementedError(
+                    raise EdgeWaits(
                         f"{edge}: steps on one core whose lanes do not pair one "
-                        f"core to one core are not modelled yet"
+                        f"core to one core are not modelled yet",
+                        edge,
+                        type(self.ops[c]),
                     )
                 pairs = list(zip(outs, ins))
                 if len(outs) != len(ins):
@@ -2187,17 +2191,21 @@ class Derivation:
                     sends = self.per_core.get((p, edge.output))
                     arrives = self.per_core.get((c, edge.input))
                     if sends is None or arrives is None or len(sends) != len(arrives):
-                        raise NotImplementedError(
+                        raise EdgeWaits(
                             f"{edge}: a cascade between a step's lanes and another's "
                             f"cores, or between cores that do not pair one to one, is "
-                            f"not built yet"
+                            f"not built yet",
+                            edge,
+                            type(self.ops[c]),
                         )
                     pairs = list(zip(sends, arrives))
                     for sent, arriving in pairs:
                         if sent.obj_type != arriving.obj_type:
-                            raise NotImplementedError(
+                            raise EdgeWaits(
                                 f"{edge}: a cascade from a core's {sent.obj_type} into "
-                                f"a core's {arriving.obj_type} is not built yet"
+                                f"a core's {arriving.obj_type} is not built yet",
+                                edge,
+                                type(self.ops[c]),
                             )
                 for sent, arriving in pairs:
                     for actor in readers.get(arriving, []):
@@ -2213,17 +2221,21 @@ class Derivation:
                 edge.kind is EdgeKind.STREAM
                 and any({p, c} <= set(g) for g in self.region.workers)
             ):
-                raise NotImplementedError(
+                raise EdgeWaits(
                     f"{edge}: an output its build joins from its cores' own fifos, "
-                    f"read on its lanes, is not built yet"
+                    f"read on its lanes, is not built yet",
+                    edge,
+                    type(self.ops[c]),
                 )
             if edge.kind is EdgeKind.DDR:
                 for inp in self.lanes[c].get(edge.input, []):
                     if inp not in self.objects or not readers.get(inp):
-                        raise NotImplementedError(
+                        raise EdgeWaits(
                             f"{edge}: a DDR edge into {inp.name}, whose objects a "
                             f"call moves or whose reader the build does not settle, "
-                            f"is not modelled yet"
+                            f"is not modelled yet",
+                            edge,
+                            type(self.ops[c]),
                         )
                     source = len(programs)
                     programs.append(
@@ -2276,14 +2288,18 @@ class Derivation:
                 and all(f in self.objects for f in ins)
                 and sum(self.objects[f] for f in ins) > sink.elements // sizes[1]
             ):
-                raise NotImplementedError(
+                raise EdgeWaits(
                     f"{edge}: {sink.name}'s fifos carry another buffer's objects "
-                    f"too (it rides them); an edge into it is not modelled yet"
+                    f"too (it rides them); an edge into it is not modelled yet",
+                    edge,
+                    type(self.ops[c]),
                 )
             if any(not readers.get(f) for f in ins):
-                raise NotImplementedError(
+                raise EdgeWaits(
                     f"{edge}: no core of {type(self.ops[c]).__name__} reads "
-                    f"{sink.name}'s lanes; an edge into it is not modelled yet"
+                    f"{sink.name}'s lanes; an edge into it is not modelled yet",
+                    edge,
+                    type(self.ops[c]),
                 )
             outs, produced = self._made(p, edge.output)
             consumed = self._streams(sink)

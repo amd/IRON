@@ -214,6 +214,35 @@ def test_the_gemm_cascade_reducer_is_one_move_of_holds_from_its_plain_region(
     assert toys.cascade_reducer_region(recording) in plain.held_forms()
 
 
+@pytest.mark.parametrize(
+    ("device", "splits"),
+    [
+        pytest.param("npu1", 4, id="device_npu1-splits_4"),
+        pytest.param("npu2", 8, id="device_npu2-splits_8"),
+    ],
+    indirect=["device"],
+)
+def test_every_held_form_of_the_gemm_reducer_s_plain_region_is_fitted(splits, device):
+    """Each form one move of holds takes the partials and adds to is fitted, refused or waited on, as search's stepping stones are; none raises out of fit.
+
+    Running sums left in memory beside partials held in L1 run the adds a
+    phase after their partials, phases the composer cannot order: refused.
+    """
+    recording = toys.reduction_recording(
+        f"gemm_every_form_{splits}",
+        toys.gemm_k_split_partials(GEMM_M, GEMM_K, GEMM_N, splits),
+    )
+    verdicts = []
+    for form in toys.fan_in_reducer_region(recording).held_forms():
+        profile = Profile()
+        profile.add_entry(Entry(root=form))
+        try:
+            verdicts.append(fit(profile, [Timed(recording)], device).ok)
+        except NotImplementedError:
+            verdicts.append(None)
+    assert verdicts
+
+
 @pytest.mark.extensive
 @pytest.mark.supported_devices("npu1", "npu2")
 @pytest.mark.parametrize(

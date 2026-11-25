@@ -17,6 +17,7 @@ from aie.utils import bfp
 from ..declare import Operator, Unresolvable
 from ..declare.composition import (
     Configuration,
+    EdgeWaits,
     Member,
     Region,
     RuntimePlan,
@@ -754,11 +755,13 @@ def composed(
                         for group in region.workers
                     )
                     if e.kind is not EdgeKind.STAGED and not held:
-                        raise NotImplementedError(
+                        raise EdgeWaits(
                             f"building {e}, whose consumer reads part of what its "
                             f"producer makes, as a {e.kind.value} edge is not "
                             f"built yet: a slice is restaged through a memtile, "
-                            f"or read in place on its producer's core"
+                            f"or read in place on its producer's core",
+                            e,
+                            type(recording.steps[match[e.consumer]].op),
                         )
                     slices.append((match[e.consumer], e.input, at))
                     sliced.setdefault((e.producer, e.output, held), []).append(
@@ -781,11 +784,13 @@ def composed(
                     e.kind in (EdgeKind.STREAM, EdgeKind.CASCADE)
                     and built is not FusionKind.STREAM
                 ):
-                    raise NotImplementedError(
+                    raise EdgeWaits(
                         f"building {type(p).__name__}.{e.output} -> "
                         f"{type(c).__name__}.{e.input} as a {e.kind.value} edge is "
                         f"not built yet: the composer builds it "
-                        + ("neither way" if built is None else f"only {built.value}")
+                        + ("neither way" if built is None else f"only {built.value}"),
+                        e,
+                        type(c),
                     )
             for (i, output, held), group in sliced.items():
                 made = tuned[i]

@@ -17,6 +17,7 @@ never tiles or channels.
 
 from __future__ import annotations
 
+import itertools
 import math
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field, replace
@@ -30,6 +31,21 @@ from aie.utils.compile.jit.params import Select
 from ..image.step import Edge, EdgeKind
 
 Version = tuple[tuple[str, tuple[int, ...], str], ...]
+
+
+class EdgeWaits(NotImplementedError):
+    """What is not built or modelled yet of one edge of a region: holding that edge elsewhere may build it.
+
+    Attributes:
+        edge: The edge.
+        role: Its consumer's operator class and input: the edges a held
+            form moves together (``Region.held_forms``).
+    """
+
+    def __init__(self, message: str, edge: Edge, consumer: type) -> None:
+        super().__init__(message)
+        self.edge = edge
+        self.role = (consumer, edge.input)
 
 
 class Hold(Enum):
@@ -239,17 +255,22 @@ class Region:
                 tunables[consumer].setdefault(flag, streams)
         return tuple(tunables)
 
-    def held_forms(self) -> tuple[Region, ...]:
+    def held_forms(self, role: tuple[type, str] | None = None) -> tuple[Region, ...]:
         """Return the regions one move of holds takes this one to, a whole role's edges held at once.
 
         A role is one input of one operator class: the edges into it, in
-        ``wiring``'s order. Each role's edges held in ``L1``, on the cascade,
-        in host memory, or left in memory (no edge); for an operator class
-        reading two or more roles on chip, one role's edges in ``L1`` and the
-        others' on the cascade (a reader on one producer's cores taking the
-        rest from its neighbours, as a running sum does); and every edge in
-        host memory, or left in memory. None is this region, and none is
-        repeated.
+        ``wiring``'s order. A move holds each role's edges at each place; for
+        an operator class reading two or more roles on chip, one role's edges
+        in ``L1`` and another's on the cascade (a reader on one producer's
+        cores taking the rest from its neighbours, as a running sum does),
+        the rest as they are; one role in ``L1`` and another in host memory,
+        or left in memory; and every edge in host memory, left in memory, or
+        a phase later. A form needing two moves (a role broken at one of its
+        edges) is not among them. None is this region, and none is repeated.
+
+        Args:
+            role: Only moves holding this role's edges (an ``EdgeWaits``'
+                role); None for every move.
         """
         wired, _ = self.wiring()
         steps = self.steps()
@@ -259,24 +280,28 @@ class Region:
         moves = [
             {index: place for index in edges}
             for edges in roles.values()
-            for place in (Hold.L1, Hold.CASCADE, Hold.DDR, Hold.MEMORY)
+            for place in Hold
         ]
-        for cls in dict.fromkeys(cls for cls, _ in roles):
-            read = [edges for (c, _), edges in roles.items() if c is cls]
-            for spliced in read if len(read) > 1 else ():
-                moves.append(
-                    {
-                        index: Hold.L1 if edges is spliced else Hold.CASCADE
-                        for edges in read
-                        for index in edges
-                    }
-                )
+        for spliced, other in itertools.permutations(roles, 2):
+            places = [Hold.DDR, Hold.MEMORY]
+            if spliced[0] is other[0]:
+                places.append(Hold.CASCADE)
+            moves += [
+                {
+                    **{index: place for index in roles[other]},
+                    **{index: Hold.L1 for index in roles[spliced]},
+                }
+                for place in places
+            ]
         moves += [
             {index: place for index in range(len(wired))}
-            for place in (Hold.DDR, Hold.MEMORY)
+            for place in (Hold.DDR, Hold.MEMORY, Hold.LATER_PHASE)
         ]
+        touched = None if role is None else set(roles.get(role, ()))
         forms: list[Region] = []
         for move in moves:
+            if touched is not None and not touched & move.keys():
+                continue
             form = self
             # Highest first: a MEMORY hold drops its edge, moving those after it.
             for index in sorted(move, reverse=True):
