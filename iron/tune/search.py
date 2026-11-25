@@ -1705,7 +1705,9 @@ def _chosen(calls: Sequence[Timed], profile: Profile, device: Device) -> Iterato
     entries = profile.entries()
     offered: list[tuple] = []
     for timed in calls:
-        recording = timed.recording
+        # Each step as the profile's shape entries tune it, as fit and the
+        # build take it.
+        recording = profile.tuned(timed.recording)
         steps = recording.steps
         readers, writers = recording.users()
         # Each step's later readers of what it writes, root by root.
@@ -2418,6 +2420,8 @@ def fit(
             f"its calls hold {images} images at once, a design apiece; the host "
             f"holds {max_images}",
         )
+    matched: set[int] = set()
+    scheduled: set[int] = set()
     for timed, variants in ranged:
         recording = timed.recording
         top = {
@@ -2432,9 +2436,11 @@ def fit(
         for other in profile.variants():
             if other != variants:
                 alone.remove_variants(other)
-        for schedule in profile.schedules():
+        for number, schedule in enumerate(profile.schedules()):
             if schedule.version != recording.version:
                 alone.remove_schedule(schedule)
+            else:
+                scheduled.add(number)
         try:
             for _, values in timed.timed_points():
                 recording.ranges_at(alone, values)
@@ -2447,6 +2453,10 @@ def fit(
                     variant, chosen = recording.selected(alone, at)
                 # As its build applies the profile: the entries its capacity
                 # matches, and bindings of the values it takes.
+                # An entry a range's design runs is matched, as in the build.
+                for index, entry in enumerate(chosen.entries()):
+                    if variant.occurrences(entry):
+                        matched.add(index)
                 for entry in chosen.entries():
                     if not variant.occurrences(entry):
                         chosen.remove_entry(entry)
@@ -2601,9 +2611,11 @@ def fit(
                 f"its schedule packages a full ELF; {device.resolve()} has no "
                 f"full-ELF dispatch",
             )
-    matched: set[int] = set()
-    scheduled: set[int] = set()
     for timed in calls:
+        # A call its variants range over runs only its ranges' designs, each
+        # fitted above as its build applies the profile.
+        if any(t is timed for t, _ in ranged):
+            continue
         recording = timed.recording
         coded = {
             weight: recording.declared_coded(h)
@@ -2617,19 +2629,19 @@ def fit(
                 f"{recording.name}: {type(coded[weight][0]).__name__} reads "
                 f"{weight.name} coded by declaration, and {why}",
             )
-        # Each step at its shape's entries, unresolved, as the build takes it
-        # before a region's own tunables (``Profile.as_built``).
-        tuned = profile.tuned(recording)
-        for step, was in zip(tuned.steps, recording.steps, strict=True):
-            if step.op is was.op:
+        # Each step at its shape's entries resolves and places alone; then
+        # each, unresolved, as the build takes it before a region's own
+        # tunables (``Profile.as_built``).
+        for step in recording.steps:
+            tunables = profile.moved(step.op)
+            if not tunables:
                 continue
-            tunables = profile.moved(was.op)
             try:
                 with set_current_device(device):
-                    resolved = step.op.resolved(device)
+                    resolved = step.op._with_tunables(**tunables).resolved(device)
             except ValueError as e:  # unresolvable or incompatible here
                 return Fit(
-                    False, "counts", f"{type(was.op).__name__} at {tunables}: {e}"
+                    False, "counts", f"{type(step.op).__name__} at {tunables}: {e}"
                 )
             with set_current_device(device):
                 refused = refusal(resolved)
@@ -2637,9 +2649,9 @@ def fit(
                 return Fit(
                     False,
                     "placer",
-                    f"{type(was.op).__name__} at {tunables}: {refused}",
+                    f"{type(step.op).__name__} at {tunables}: {refused}",
                 )
-        recording = tuned
+        recorded, recording = recording, profile.tuned(recording)
         steps = list(recording.steps)
         # Each step that reads its weight coded: under its own flag, or fed
         # on chip by a step reading coded by declaration (Decode).
@@ -2723,15 +2735,16 @@ def fit(
                     f"1/{WATCHDOG_HEADROOM:g} of it",
                 )
         # The rest is fitted as built: its version as its schedule runs it,
-        # its regions' steps gathered (``Recording.ordered``).
-        single = recording
+        # its regions' steps gathered (``Recording.ordered``), each step then
+        # at its shape's entries (a part fission splits off at its own).
+        single = recorded
         try:
             single.ordered(profile)
         except ValueError as e:
             return Fit(False, "analysis", str(e))
         try:
             with set_current_device(device):
-                recording = single.scheduled(profile)
+                recording = profile.tuned(single.scheduled(profile))
         except NotImplementedError as e:
             waiting.append(e)
         except ValueError as e:

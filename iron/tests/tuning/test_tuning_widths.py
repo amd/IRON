@@ -11,8 +11,8 @@ import pytest
 from aie.dialects.aie import get_target_model
 from aie.utils import set_current_device
 
-from iron.common.declare.composition import Edge as CompositionEdge
 from iron.common.declare.composition import (
+    Configuration,
     Entry,
     Member,
     Refinement,
@@ -20,6 +20,7 @@ from iron.common.declare.composition import (
     Schedule,
     Scope,
 )
+from iron.common.declare.composition import Edge as CompositionEdge
 from iron.common.declare.profile import Profile
 from iron.common.design import OperatorDesign
 from iron.common.graph.record import Recording
@@ -178,6 +179,79 @@ def test_a_region_width_resolves_its_steps_again_over_their_shape_entry(device):
     result = fit(profile, [Timed(recording)], device)
     assert result.ok, result.why
     Applied.of(Timed(recording), profile, device)
+
+
+def test_a_fission_s_parts_take_their_own_shape_s_entries(device):
+    """A SiLU split in halves by fission, the whole shape's entry at the array's width: fit takes the parts as the build makes them.
+
+    The build splits the step first, then each part takes its own shape's
+    entries (none here); at the whole shape's width a half's 512-element
+    lines do not split, which fit refused before splitting.
+    """
+    size = 512 * device.cols
+    silu = SiLU(size=size, tile_size=512)
+    recording = Recording.of_steps(
+        f"fission_entry_{size}", sequences.steps((silu, "x", "y")), ["x"], ["y"]
+    )
+    profile = Profile()
+    profile.add(SiLU, size=size, num_aie_columns=device.cols)
+    half = size // 2
+    profile.add_entry(
+        Entry(
+            Region(
+                parts=(
+                    dataclasses.replace(member(silu), part=("size", 0, half)),
+                    dataclasses.replace(member(silu), part=("size", half, size)),
+                )
+            )
+        )
+    )
+    result = fit(profile, [Timed(recording)], device)
+    assert result.ok, result.why
+    with set_current_device(device):
+        built = Applied.of(Timed(recording), profile, device).recording
+        widths = [
+            s.op.resolved(device).num_aie_columns
+            for s in built.steps
+            if isinstance(s.op, SiLU)
+        ]
+    assert widths == [device.cols // 2] * 2
+
+
+def test_a_shape_entry_its_step_does_not_resolve_at_is_refused(device):
+    """SiLU's shape entry at three columns, which its 1024 elements in 256-element lines do not split: the counts refuse it, as its build would.
+
+    Its line given, the step at the entry is whole and incompatible as made.
+    """
+    silu = SiLU(size=1024, tile_size=256)
+    recording = Recording.of_steps(
+        "entry_unresolved", sequences.steps((silu, "x", "y")), ["x"], ["y"]
+    )
+    profile = Profile()
+    profile.add(SiLU, size=1024, num_aie_columns=3)
+    result = fit(profile, [Timed(recording)], device)
+    assert not result.ok and result.stage == "counts"
+    assert "do not divide" in (result.why or "")
+
+
+def test_a_configuration_narrows_a_step_at_its_shape_s_entry(device):
+    """SiLU at its shape's entry of two columns, in a configuration of four: the build keeps the entry's two, as fit takes it.
+
+    Recorded with no width it resolves to the array's; the configuration
+    narrows a step only past its own width, which is the entry's.
+    """
+    silu = SiLU(size=8192, tile_size=256)
+    recording = Recording.of_steps(
+        "narrowed_entry", sequences.steps((silu, "x", "y")), ["x"], ["y"]
+    )
+    profile = Profile()
+    profile.add(SiLU, size=8192, num_aie_columns=2)
+    profile.add_entry(Entry(Configuration(parts=(member(silu),), columns=4)))
+    result = fit(profile, [Timed(recording)], device)
+    assert result.ok, result.why
+    with set_current_device(device):
+        built = Applied.of(Timed(recording), profile, device).recording
+        assert built.steps[0].op.resolved(device).num_aie_columns == 2
 
 
 @pytest.mark.supported_devices("npu1", "npu2")

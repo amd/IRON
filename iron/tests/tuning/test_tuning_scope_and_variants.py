@@ -628,6 +628,36 @@ def _norms_split_at(top: int) -> tuple[Recording, Profile]:
     return recording, profile
 
 
+def test_a_shape_entry_every_range_overrides_is_fitted_as_the_ranges_designs(device):
+    """The second norm's shape entry at three columns, which its rows do not split, under each range's pick: fit takes each range's design, as the build does.
+
+    Each range picks one or two columns. A call its variants range over runs
+    only its ranges' designs, each at its pick; the entry alone is never
+    built.
+    """
+    recording = _NormThenNorm().record(x=(8, 256))
+    below, full = (
+        Profile.dims(LayerNorm, vars(r.steps[1].op))
+        for r in (recording.at_capacity({"n": 3}), recording)
+    )
+    profile = Profile()
+    profile.add(LayerNorm, num_aie_columns=3)
+    profile.add_variants(
+        Variants(
+            values=("n",),
+            ranges=(
+                (((0, 3),), Entry(Member(LayerNorm, below, {"num_aie_columns": 1}))),
+                (((4, 8),), Entry(Member(LayerNorm, full, {"num_aie_columns": 2}))),
+            ),
+        )
+    )
+    for n, widths in ((3, [1, 1]), (8, [1, 2])):
+        result = fit(profile, [Timed(recording, {"n": n})], device)
+        assert result.ok, result.why
+        built = Applied.of(Timed(recording, {"n": n}), profile, device).recording
+        assert [s.op.resolved(device).num_aie_columns for s in built.steps] == widths
+
+
 def test_a_ranges_design_balances_only_at_its_own_values(device):
     """Split at 8 rows: the top design's second norm on two lanes balances only at an even ``n``, and runs at 8 alone.
 

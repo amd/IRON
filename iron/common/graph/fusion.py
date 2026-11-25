@@ -549,11 +549,13 @@ def composed(
     readers, _ = recording.users()
     # The steps of the configurations concurrent under each id, run as one pack.
     at_once: dict[int, set[int]] = {}
+    # Each step at its shape's entries, which a configuration narrows from.
+    at_entries = profile.tuned(recording)
     for entry in profile.entries():
         root = entry.root
         if isinstance(root, Configuration):
             for match in recording.occurrences(entry):
-                for s, m in zip(match, narrowed(root, match, recording).steps()):
+                for s, m in zip(match, narrowed(root, match, at_entries).steps()):
                     for name, value in (m.tunables or {}).items():
                         tunables.setdefault(s, {}).setdefault(name, value)
                 if root.concurrent is not None:
