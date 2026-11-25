@@ -2000,6 +2000,23 @@ class Derivation:
         # element its own first is (``Staging.pairs``); the rest run alone,
         # restaged as a memtile would. A lane several cores read joins its
         # producer's core to the first of them; the rest read it apart.
+        # An end streaming on no fifo of its own meets no lane, on one worker
+        # or apart.
+        for edge, p, c in self.wired:
+            if edge in self.spliced or edge.kind is EdgeKind.DDR:
+                continue
+            unstreamed = [
+                b.name
+                for s, name in ((p, edge.output), (c, edge.input))
+                for b in self.recorded[s][0].op.buffers
+                if b.name == name and not b.streamed
+            ]
+            if unstreamed:
+                raise NotImplementedError(
+                    f"{edge}: {unstreamed[0]} streams on no fifo of its own (it "
+                    f"rides another's or is held whole); an edge with it is not "
+                    f"modelled yet"
+                )
         lead: dict[int, int] = {}
         # A step spliced into its producer's cores: each core and its stage.
         for cores in self.spliced.values():
@@ -2238,13 +2255,6 @@ class Derivation:
                     f"{sink.elements} of {np.dtype(sink.dtype).name}"
                     + (f" from its element {at}" if sliced else "")
                     + " are not one buffer"
-                )
-            unstreamed = [b.name for b in (source, sink) if not b.streamed]
-            if unstreamed:
-                raise NotImplementedError(
-                    f"{edge}: {unstreamed[0]} streams on no fifo of its own (it "
-                    f"rides another's or is held whole); an edge with it is not "
-                    f"modelled yet"
                 )
             # More objects than its own buffer holds; a call bounded short of
             # it moves fewer.
