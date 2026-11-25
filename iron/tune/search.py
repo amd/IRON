@@ -3137,7 +3137,16 @@ def fit(
             except NotImplementedError as e:
                 waiting.append(str(e))
                 continue
+            tried = [s for s in placements if s in BUILT_PLACERS]
+            untried = [s for s in placements if s not in BUILT_PLACERS]
             for pack in packs:
+                if not tried:
+                    waiting.append(
+                        f"placing steps {pack.steps} at once under "
+                        f"{', '.join(untried)} is not built yet: the build places "
+                        f"only as {', '.join(BUILT_PLACERS)} do"
+                    )
+                    continue
                 with set_current_device(device):
                     ops = [
                         recording.steps[s]
@@ -3145,11 +3154,16 @@ def fit(
                         .resolved(device)
                         for s in pack.steps
                     ]
-                    refused = group_fit_verdict(ops, kind=FusionKind.PACK)
-                if refused is not None and set(placements) != {"sequential"}:
+                    refused = group_fit_verdict(
+                        ops,
+                        kind=FusionKind.PACK,
+                        placers=tuple(BUILT_PLACERS[s] for s in tried),
+                    )
+                if refused is not None and untried:
                     waiting.append(
-                        f"the sequential placer refuses steps {pack.steps} at once "
-                        f"({refused}); trying the others is not built yet"
+                        f"the placer refuses steps {pack.steps} at once under "
+                        f"{', '.join(tried)} ({refused}); trying "
+                        f"{', '.join(untried)} is not built yet"
                     )
                 elif refused is not None:
                     return Fit(False, "placer", refused)
