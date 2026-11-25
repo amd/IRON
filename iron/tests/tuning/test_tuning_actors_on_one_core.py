@@ -45,6 +45,7 @@ from iron.common.image.compose import (
 )
 from iron.operators import (
     GEMV,
+    Copy,
     ElementwiseAdd,
     ElementwiseMul,
     RoPE,
@@ -366,6 +367,92 @@ def test_more_than_a_core_s_two_input_channels_share_one_by_packets(device):
         and h.object_fifo.transport.out_of_order
     ]
     assert len(shared) == 2
+
+
+def _copy_into_rope_pair() -> tuple[Recording, Region]:
+    """Return a Copy into a RoPE into a second RoPE, the three on one worker.
+
+    The Copy dissolves into the first RoPE's fill, and the core's three
+    inputs share a channel by packets.
+    """
+    copy = Copy(input_buffer_size=M)
+    first = RoPE(rows=1, cols=M, angle_rows=1)
+    second = RoPE(rows=1, cols=M, angle_rows=1)
+    recording = Recording.of_steps(
+        "copy_into_rope_pair",
+        sequences.steps(
+            (copy, "x", "c"),
+            (first, "c", "angles", "r"),
+            (second, "r", "angles2", "out"),
+        ),
+        ["x", "angles", "angles2"],
+        ["out"],
+    )
+    region = Region(
+        parts=(member(copy), member(first), member(second)),
+        edges=(CompositionEdge(0, "y", 1, "x"), CompositionEdge(1, "y", 2, "x")),
+        workers=((0, 1, 2),),
+    )
+    return recording, region
+
+
+def test_a_copy_dissolved_beside_a_core_sharing_its_channel_stays_dissolved(device):
+    """A Copy dissolved into the first of two RoPEs on one core whose three inputs share a channel by packets builds with the share, the Copy still dissolved.
+
+    The build retries with the inputs shared (``short_channels``) on the
+    whole fusion, so the Copy builds nothing and the first RoPE's ``x``
+    lands through its walk. The bytes a call the share counts for that end
+    (``call_ends``, on the circuits it starts from) are those its landed
+    transfers move: the Copy's whole buffer.
+    """
+    recording, region = _copy_into_rope_pair()
+    profile = Profile()
+    profile.add_entry(Entry(root=region))
+    assert fit(profile, [Timed(recording)], device, placements=tuple(BUILT_PLACERS)).ok
+    _, (fusion,) = composed(recording, profile)
+    designs = [OperatorDesign(recording.steps[s].op.resolved()) for s in fusion.steps]
+    by_circuit, by_packet = (
+        fused_configuration(
+            "dissolved_shared", dataclasses.replace(fusion, packets=packets), designs
+        )[1]
+        for packets in (False, True)
+    )
+    copied, first, _ = by_packet
+    assert not copied.workers
+    (core,) = [w for array in by_packet for w in array.workers]
+    shared = [
+        h
+        for h in core.fifos
+        if isinstance(h, ObjectFifoHandle)
+        and h.handle_type == "cons"
+        and h.object_fifo.transport is not None
+        and h.object_fifo.transport.out_of_order
+    ]
+    assert len(shared) == 2
+    (landed,) = [b for b in first.op.buffers if b.name == "x"]
+    assert landed.through is not None
+    (circuit,) = [w for array in by_circuit for w in array.workers]
+    on_cores = Counter(
+        id(h.object_fifo) for h in circuit.fifos if isinstance(h, ObjectFifoHandle)
+    )
+    (counted,) = [
+        size
+        for b, _, side, size in call_ends(by_circuit[1], on_cores)
+        if (b.name, side) == ("x", "cons")
+    ]
+    (moved,) = [b for b in by_circuit[1].op.buffers if b.name == "x"]
+    item = np.dtype(bfloat16).itemsize
+    assert counted == sum(moved.moved_per_lane().values()) * item == M * item
+
+
+@pytest.mark.supported_devices("npu2")
+def test_a_copy_dissolved_beside_a_core_sharing_its_channel_is_bit_identical(device):
+    """The Copy dissolved beside the RoPE pair sharing a channel by packets runs bit-identical to the three steps apart."""
+    recording, region = _copy_into_rope_pair()
+    profile = Profile()
+    profile.add_entry(Entry(root=region))
+    result = check(profile, Profile(), [Timed(recording)], device, Refinement.EXACT)
+    assert result.ok, result.why
 
 
 def test_a_core_past_its_channels_is_a_core_s_shortfall_under_either_placer(device):

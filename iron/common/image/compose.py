@@ -831,7 +831,7 @@ def fused_configuration(
         if short:
             return fused_configuration(
                 name,
-                fusion,
+                whole,
                 designs,
                 words,
                 dispatch,
