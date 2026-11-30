@@ -95,7 +95,7 @@ from ..common.graph.record import (
     pinned,
     rows_apart,
 )
-from ..common.graph.sdf import BALANCED_POINTS, Analysis, Derivation, PinnedLane
+from ..common.graph.sdf import BALANCED_POINTS, Analysis, Derivation, Designs, PinnedLane
 from ..common.image.compose import (
     ANNEALED,
     DISSOLVED_PER_CALL_ON_XCLBIN,
@@ -580,6 +580,7 @@ def candidates(
     profile: Profile,
     device: Device,
     substitutes: bool = True,
+    designed: Designs | None = None,
 ) -> Iterator[Edit]:
     """Yield every edit of ``profile`` that ``calls`` admit on ``device``.
 
@@ -700,7 +701,11 @@ def candidates(
         substitutes: Whether to propose substitutions; False where a
             substitution's own regions are sought, so one graph's proposal
             never runs another's.
+        designed: The member designs its analyses build alone, shared with
+            the search's (``Designs``); None builds them for this call.
     """
+    if designed is None:
+        designed = Designs()
     # What it yielded, each by its repr: an entry's member dims are a dict.
     proposed: set[str] = set()
     holds: set[str] = set()
@@ -750,6 +755,7 @@ def candidates(
                             recording,
                             device,
                             timed.values,
+                            designs=designed,
                         )
                     except PinnedLane:
                         pinned = True
@@ -800,6 +806,7 @@ def candidates(
                         timed.values,
                         None if ceiling is None else ceiling.mixed,
                         tuple(s for _, s in sorted(zip(places, each))),
+                        designs=designed,
                     ).analysis()
                 except (NotImplementedError, Unresolvable, Unschedulable):
                     analysed = False  # depths wait on the analysis modelling it
@@ -927,6 +934,7 @@ def candidates(
                                     recording,
                                     device,
                                     timed.values,
+                                    designs=designed,
                                 )
                                 shape = pair_of.analysis().hand_off[edge]
                             except PinnedLane:
@@ -1198,6 +1206,7 @@ def candidates(
                     with_graph,
                     device,
                     substitutes=False,
+                    designed=designed,
                 )
                 for edit in inner:
                     if not isinstance(edit, AddEntry) or not isinstance(
@@ -1845,7 +1854,7 @@ def candidates(
                 if repr((version, "order", value)) not in planned:
                     planned.add(repr((version, "order", value)))
                     yield ScheduleVersion(version, "order", value, every)
-    yield from _chosen(calls, profile, device)
+    yield from _chosen(calls, profile, device, designed)
 
 
 def _host_lanes(
@@ -1912,7 +1921,12 @@ def _laid_fit(
     return None
 
 
-def _chosen(calls: Sequence[Timed], profile: Profile, device: Device) -> Iterator[Edit]:
+def _chosen(
+    calls: Sequence[Timed],
+    profile: Profile,
+    device: Device,
+    designed: Designs | None = None,
+) -> Iterator[Edit]:
     """Yield the edits of what ``profile`` holds beyond its regions' edges and plans, and of its choices beside its entries, as ``candidates`` orders them last.
 
     For each entry a call's recording runs: its root at each other scope
@@ -1951,6 +1965,8 @@ def _chosen(calls: Sequence[Timed], profile: Profile, device: Device) -> Iterato
     runs of each object size a step reading or writing it moves, where they
     divide it, and the runs it keeps in order are whole 4-byte words.
     """
+    if designed is None:
+        designed = Designs()
     model = get_target_model(device.resolve())
     queue = model.get_dma_task_queue_depth()
     part = attached_part()
@@ -2062,7 +2078,11 @@ def _chosen(calls: Sequence[Timed], profile: Profile, device: Device) -> Iterato
                                 recording,
                             )
                             ops = Derivation(
-                                Region(narrow.parts), recording, device, timed.values
+                                Region(narrow.parts),
+                                recording,
+                                device,
+                                timed.values,
+                                designs=designed,
                             ).ops
                             for op, s in zip(ops, reading[0], strict=True):
                                 names = {
@@ -2115,7 +2135,13 @@ def _chosen(calls: Sequence[Timed], profile: Profile, device: Device) -> Iterato
                 # no faster never pays alone.
                 try:
                     held = Derivation(
-                        root, recording, device, timed.values, mixed, match
+                        root,
+                        recording,
+                        device,
+                        timed.values,
+                        mixed,
+                        match,
+                        designs=designed,
                     ).analysis()
                     period: Fraction | None = held.period
                 except (NotImplementedError, Unresolvable, Unschedulable):
@@ -2170,6 +2196,7 @@ def _chosen(calls: Sequence[Timed], profile: Profile, device: Device) -> Iterato
                                         recording,
                                         device,
                                         timed.values,
+                                        designs=designed,
                                     )
                                     shape = pair_of.analysis().hand_off[pair]
                                 except NotImplementedError:
@@ -2210,6 +2237,7 @@ def _chosen(calls: Sequence[Timed], profile: Profile, device: Device) -> Iterato
                                             timed.values,
                                             mixed,
                                             match,
+                                            designs=designed,
                                         )
                                         .analysis()
                                         .period
@@ -2357,6 +2385,7 @@ def fit(
     device: Device,
     placements: Sequence[str] = PLACEMENTS,
     max_images: int | None = None,
+    designed: Designs | None = None,
 ) -> Fit:
     """Decide whether ``profile``'s compositions fit ``device``, before any build.
 
@@ -2484,6 +2513,8 @@ def fit(
         device: The device.
         placements: The placer's settings a fit may try.
         max_images: The images the host may hold loaded at once; None for no limit.
+        designed: The member designs its analyses build alone, shared with
+            the search's (``Designs``); None builds them for this fit.
 
     Raises:
         ValueError: An entry or a substitution matches none of the calls'
@@ -2503,6 +2534,8 @@ def fit(
             (``BUILT_PLACERS``), a region the composer does not build, and
             what the analysis does not model (``Derivation``).
     """
+    if designed is None:
+        designed = Designs()
     parts = sorted({e.scope.device_part for e in profile.entries()} - {None}, key=str)
     if parts:
         # Each part builds its own entries and the unscoped ones
@@ -2521,7 +2554,7 @@ def fit(
                         ),
                     )
             try:
-                fitted = fit(applied, calls, device, placements, max_images)
+                fitted = fit(applied, calls, device, placements, max_images, designed)
             except NotImplementedError as e:
                 waits.append(str(e))
                 continue
@@ -2555,7 +2588,7 @@ def fit(
                 and not any(t.recording.occurrences(entry) for t in calls)
             ):
                 alone.remove_entry(entry)
-        unbatched = fit(alone, calls, device, placements, max_images)
+        unbatched = fit(alone, calls, device, placements, max_images, designed)
         if not unbatched.ok:
             return dataclasses.replace(
                 unbatched,
@@ -2762,6 +2795,7 @@ def fit(
                     [dataclasses.replace(timed, recording=within, values=at)],
                     device,
                     placements,
+                    designed=designed,
                 )
             except NotImplementedError as e:
                 waiting.append(str(e))
@@ -3344,6 +3378,7 @@ def fit(
                     pins,
                     kept_lanes,
                     streams,
+                    designed,
                 )
                 if isinstance(verdict, Fit):
                     return verdict
@@ -3453,9 +3488,7 @@ def fit(
                 alone = None
                 if not region.workers and not links:
                     with set_current_device(device):
-                        alone = [
-                            len(BuiltArray(OperatorDesign(op)).workers) for op in ops
-                        ]
+                        alone = [designed.cores(op, device) for op in ops]
                 if alone is None or region.cores(alone) <= cores_on_array:
                     if not looked:
                         ceiling, looked = Ceiling.stored(device.name), True
@@ -3467,6 +3500,7 @@ def fit(
                             values,
                             None if ceiling is None else ceiling.mixed,
                             found[0],
+                            designs=designed,
                         )
                     except NoCoreHolds as e:
                         return Fit(False, "analysis", str(e))
@@ -3676,6 +3710,7 @@ def fit(
                                         {**values, name: at},
                                         derivation.rates,
                                         derivation.match,
+                                        designs=designed,
                                     )
                                     .analysis()
                                     .why
@@ -5270,6 +5305,7 @@ def _configuration_fit(
     pins: Mapping[str, tuple[int, ...]],
     held: Sequence[KeptLane],
     streams: bool,
+    designed: Designs | None = None,
 ) -> Fit | list[str]:
     """Return ``configuration``'s refusal at ``match``, its steps in ``recording``, or what is not fitted of it yet.
 
@@ -5299,10 +5335,13 @@ def _configuration_fit(
             them.
         streams: Its image loads each configuration as control packets, the
             overlay placed and routed beside it.
+        designed: The member designs its analysis builds alone (``Designs``).
 
     Returns:
         A ``Fit`` refusing it, or each thing not fitted yet.
     """
+    if designed is None:
+        designed = Designs()
     spans = []
     at = 0
     for part in configuration.parts:
@@ -5315,7 +5354,9 @@ def _configuration_fit(
     try:
         with set_current_device(device):
             configuration = narrowed(configuration, match, recording)
-        derivation = Derivation(Region(configuration.parts), recording, device, values)
+        derivation = Derivation(
+            Region(configuration.parts), recording, device, values, designs=designed
+        )
     except NotImplementedError as e:
         return [str(e)]
     cores = [len(recorded.cores) for _, recorded in derivation.recorded]
@@ -6553,6 +6594,8 @@ def search(
         )
     begun = time.perf_counter()
     incumbent = start
+    # Every round's analyses build each member design alone once.
+    designed = Designs()
     # What exact takes match bit for bit: start, until a NO_WORSE take moves
     # the outputs off it.
     moved = start
@@ -6560,7 +6603,7 @@ def search(
     while budget_s is None or time.perf_counter() - begun < budget_s:
         base = incumbent
         priced: list[tuple[float, Edit]] = []
-        edits = candidates(calls, base, device)
+        edits = candidates(calls, base, device, designed=designed)
         while budget_s is None or time.perf_counter() - begun < budget_s:
             try:
                 edit = next(edits)
@@ -6575,7 +6618,7 @@ def search(
             tried.add(repr(edit))
             edited = edit.apply(base)
             try:
-                fitted = fit(edited, calls, device)
+                fitted = fit(edited, calls, device, designed=designed)
             except NotImplementedError as e:
                 logger.info("search: %s waits: %s", edit, e)
                 continue
@@ -6625,7 +6668,7 @@ def search(
             # Priced against the round's base, it joins what the takes before
             # it left, which may not fit with it.
             try:
-                fitted = fit(edited, calls, device)
+                fitted = fit(edited, calls, device, designed=designed)
             except NotImplementedError as e:
                 logger.info("search: %s waits on what it joins: %s", edit, e)
                 continue
