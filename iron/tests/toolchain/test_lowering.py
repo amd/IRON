@@ -20,6 +20,7 @@ decision that one does not reach.
 """
 
 import importlib
+import re
 
 import numpy as np
 import pytest
@@ -32,8 +33,10 @@ from iron.common import Unresolvable
 from iron.common.declare.operand import DescriptorRefused
 from iron.common.image.packaging import Kind
 from iron.lm import Conv2d, ImagePatches, LogMel
+from iron.operators import MHA
 from iron.operators.copy import Copy
 from iron.tests.support.declared import declared
+from iron.tests.support.llama_model import small
 from iron.tests.support.lowering import lower, lower_all
 from iron.tests.support.tools import DEVICES, requires
 
@@ -196,3 +199,25 @@ def test_image_patches_called_in_a_graph_lower(device, tmp_path):
     rgb = graph.processor.resample.image_chunks, graph.processor.chunk
     recording = graph.record(rgb=(rgb, np.uint8))
     lower_all(recording, tmp_path, device)
+
+
+def test_a_split_mha_s_fed_q_is_read_in_place_and_lowers(npu2, tmp_path):
+    """The small decode's split MHA, Q fed on a fifo of its own: each lane reads Q's object in place, flat as it is filled, and the design lowers.
+
+    Unfed, Q rides each KV lane's first object, tiled as a key block, which
+    ``keep_q`` untiles. Q's own fifo moves it flat, untiled, so no lane calls
+    ``keep_q`` on it: ``take_q`` reads each query head out of Q's object.
+    """
+    model = small()
+    decode, _ = model.shapes()
+    recording = model.record(**decode)
+    mha = next(s.op for s in recording.steps if isinstance(s.op, MHA))
+    fed = mha.replace(feed_q=True).resolved(npu2)
+    assert fed.split and fed.feed_q
+    src, _ = lower(fed, tmp_path)
+    text = src.read_text()
+    q = re.escape(f"memref<{fed.num_heads}x{fed.d}xbf16>")
+    assert not re.search(r"call @\w*keep_q\(", text)
+    assert re.search(rf"call @\w*take_q\([^)]*\) : \({q},", text)
+    fifos = [line for line in text.splitlines() if re.search(rf"objectfifo<{q}>", line)]
+    assert fifos and not any("dimensionsToStream" in line for line in fifos)

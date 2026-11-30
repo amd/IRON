@@ -6913,9 +6913,9 @@ def search(
                 )
             if same:
                 continue  # an earlier take decides what it names
-            held = moved if edit.refinement is Refinement.EXACT else start
+            against = moved if edit.refinement is Refinement.EXACT else start
             try:
-                checked = check(edited, held, calls, device, edit.refinement)
+                checked = check(edited, against, calls, device, edit.refinement)
             except NotImplementedError as e:
                 logger.info("search: %s waits on its check: %s", edit, e)
                 continue
