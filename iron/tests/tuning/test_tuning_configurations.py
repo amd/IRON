@@ -1789,6 +1789,39 @@ def test_a_narrowed_configuration_member_s_coding_tunable_is_left_at_its_recorde
     assert built[0] == built[1] == [(2, False), (2, None)]
 
 
+def test_a_concurrent_configuration_member_s_coding_tunable_is_left_at_its_recorded_value():
+    """Two GEMVs (``K`` 224) as configurations running at once, one member setting ``coded_a`` illegal for its ``K``: fitted and built as at its recorded plain value."""
+    npu2 = from_name("npu2", n_cols=4)
+    with aie_utils.set_current_device(npu2):
+        gemvs = [
+            GEMV(
+                M=256, K=224, tile_size_input=4, tile_size_output=64, num_aie_columns=2
+            )
+            for _ in range(2)
+        ]
+        recording = Recording.of_steps(
+            "concurrent_coded",
+            sequences.steps((gemvs[0], "A0", "B0", "C0"), (gemvs[1], "A1", "B1", "C1")),
+            ["A0", "B0", "A1", "B1"],
+            ["C0", "C1"],
+        )
+        verdicts, built = [], []
+        for tunables in ({"coded_a": True}, None):
+            first = dataclasses.replace(member(gemvs[0]), tunables=tunables)
+            profile = Profile()
+            profile.add_entry(Entry(Configuration(parts=(first,), concurrent=1)))
+            profile.add_entry(
+                Entry(Configuration(parts=(member(gemvs[1]),), concurrent=1))
+            )
+            verdicts.append(
+                fit(profile, [Timed(recording)], npu2, placements=("sequential",)).ok
+            )
+            graph, _, _ = apply_profile(recording, profile, npu2)
+            built.append([vars(s.op).get("coded_a") for s in graph.steps])
+    assert verdicts == [True, True]
+    assert built[0] == built[1] == [False, False]
+
+
 @_FULL_ELF
 def test_buffers_whose_names_spell_one_symbol_are_kept_apart(device):
     """``a.b`` and ``a_b``, spelled alike as symbols, keep each its own resident data."""

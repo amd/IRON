@@ -762,7 +762,7 @@ def composed(
         if isinstance(root, Configuration):
             for match in recording.occurrences(entry):
                 for s, m in zip(match, narrowed(root, match, at_entries).steps()):
-                    for name, value in (m.tunables or {}).items():
+                    for name, value in m.uncoded_tunables().items():
                         tunables.setdefault(s, {}).setdefault(name, value)
                 if root.concurrent is not None:
                     at_once.setdefault(root.concurrent, set()).update(match)
