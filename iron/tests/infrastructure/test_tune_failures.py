@@ -131,6 +131,38 @@ def test_recheck_marks_a_crash_the_current_toolchain_no_longer_hits_fixed(
     assert entry.status == "fixed" and entry.fixed_by is not None
 
 
+def test_a_repro_placed_with_control_packets_is_rechecked_so(npu2, tmp_path):
+    """An entry placed loading its configurations as control packets keeps that, and its recheck places it so.
+
+    An older line without it loads as placed plainly.
+    """
+    ledger = Ledger(tmp_path)
+    ledger.record(
+        Kind.CRASH,
+        "npu2",
+        "aie-opt: an assertion placing beside the control overlay",
+        "placing a ReLU loaded as control packets",
+        module=_module(ReLU(size=2048, num_aie_columns=1).resolved(npu2)),
+        streams=True,
+    )
+    assert [e.streams for e in ledger.entries()] == [True]
+    [(entry, verdict)] = ledger.recheck()
+    assert entry.streams and verdict == "fits"
+    # The same failure placed plainly is an entry of its own.
+    ledger.record(
+        Kind.CRASH,
+        "npu2",
+        "aie-opt: an assertion placing beside the control overlay",
+        "placing a ReLU loaded plainly",
+        module=_module(ReLU(size=2048, num_aie_columns=1).resolved(npu2)),
+    )
+    assert sorted(e.streams for e in ledger.entries()) == [False, True]
+    ledger.path.write_text(ledger.path.read_text().splitlines(keepends=True)[0])
+    line = ledger.path.read_text().replace(', "streams": true', "")
+    ledger.path.write_text(line)
+    assert [e.streams for e in ledger.entries()] == [False]
+
+
 def test_processes_recording_at_once_lose_no_entry(tmp_path):
     """Eight tunes on one machine each record failures of their own into its ledger at once."""
     script = (

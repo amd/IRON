@@ -1783,6 +1783,9 @@ class Composition:
         fills: dict[str, Runtime] = {}
         model = get_target_model(device.resolve())
         row = next(r for r in range(device.rows) if model.is_mem_tile(0, r))
+        # One flow into each pinned memtile, its lanes filled over it in turn:
+        # one receiving channel a memtile, however many lanes it keeps.
+        into_memtile: dict[int, tuple[Flow, Tile]] = {}
         for symbol, (view_type, walks, obj_type, counts, columns) in kept.items():
             dtype = np_ndarray_type_get_dtype(obj_type)
             lanes = []
@@ -1790,14 +1793,20 @@ class Composition:
                 lane_type = np.ndarray[(count,), np.dtype[dtype]]
                 # The memtile each reader's lane is pinned to, so the fill
                 # writes where the reader sends from.
-                memtile = (
-                    Tile(columns[k], row, tile_type=AIETileType.MemTile)
-                    if columns
-                    else Tile(tile_type=AIETileType.MemTile)
-                )
+                if columns:
+                    if columns[k] not in into_memtile:
+                        memtile = Tile(columns[k], row, tile_type=AIETileType.MemTile)
+                        into_memtile[columns[k]] = (
+                            Flow(Tile(tile_type=AIETileType.ShimNOCTile), memtile),
+                            memtile,
+                        )
+                    into, memtile = into_memtile[columns[k]]
+                else:
+                    memtile = Tile(tile_type=AIETileType.MemTile)
+                    into = Flow(Tile(tile_type=AIETileType.ShimNOCTile), memtile)
                 lanes.append(
                     (
-                        Flow(Tile(tile_type=AIETileType.ShimNOCTile), memtile),
+                        into,
                         memtile,
                         Buffer(
                             lane_type,

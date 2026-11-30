@@ -62,7 +62,7 @@ class Hold(Enum):
 
 
 class Switch(Enum):
-    """How a call enters a configuration: a full ``RELOAD``, only the ``CHANGED_CORES``, or ``OVERLAPPED`` with compute."""
+    """How a call enters a configuration: a full ``RELOAD``, only the ``CHANGED_CORES``, or ``OVERLAPPED``, streamed as control packets once the configuration before has run."""
 
     RELOAD = "reload"
     CHANGED_CORES = "changed_cores"

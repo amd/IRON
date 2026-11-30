@@ -504,7 +504,7 @@ def composed(
             a design per value; one bound at run time or per range builds as
             recorded, the variants choosing the design per range),
             steps run at once that are not consecutive, a
-            configuration switched overlapped with compute, holding regions
+            configuration holding regions
             or at a partial width over a step that declares no column count
             (``narrowed``), a runtime plan other than one task
             group, chosen phases a fusion's demands do not meet

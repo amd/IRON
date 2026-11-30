@@ -70,11 +70,18 @@ from ..common.declare.operand import (
 from ..common.design import BuiltArray, OperatorDesign
 from ..common.graph.carried import CarriedLoop
 from ..common.graph.coded import CodedWeight, encode_all
-from ..common.graph.compiled import CompiledGraph, _words, image_recording, packaged
+from ..common.graph.compiled import (
+    CompiledGraph,
+    _words,
+    apply_profile,
+    image_recording,
+    packaged,
+)
 from ..common.graph.fold import apply_folds, composed_folds, fold_candidates
 from ..common.graph.fusion import composed, in_turn, narrowed
 from ..common.graph.record import (
     CALL_SUFFIX,
+    RESIDENT_ALIGN,
     Limit,
     NoMemtileHolds,
     NotLegalAtCapacity,
@@ -3133,10 +3140,21 @@ def fit(
             pins, kept_lanes = _resident_lanes(recording, profile, device)
         except NoMemtileHolds as e:
             return Fit(False, "counts", f"{recording.name}: {e}")
+        except NotImplementedError as e:
+            waiting.append(str(e))
+            pins, kept_lanes = {}, ()
+        try:
+            streams = streams and _reconfigures(
+                dataclasses.replace(timed, recording=raw), profile, device
+            )
+        except NotImplementedError as e:
+            waiting.append(str(e))
+            streams = False
         # Every configuration holds each kept lane on its memtile.
         on_memtile = Counter[int]()
         for lane in kept_lanes:
-            on_memtile[lane.column] += lane.count * np.dtype(lane.dtype).itemsize
+            nbytes = lane.count * np.dtype(lane.dtype).itemsize
+            on_memtile[lane.column] += -(-nbytes // RESIDENT_ALIGN) * RESIDENT_ALIGN
         held_in = {
             EdgeKind.STREAM: ("a core tile", model.get_local_memory_size(), None),
             EdgeKind.STAGED: (
@@ -4831,6 +4849,36 @@ def _bds_past(
     return None
 
 
+def _reconfigures(call: Timed, profile: Profile, device: Device) -> bool:
+    """Whether ``call``'s full ELF under ``profile`` configures the array at every call, as the composer decides (``Composition``).
+
+    Applied as its build applies it (``Applied.of``). Where it runs more than
+    one design or fusion, or a traced step: one is configured by the first
+    dispatch alone, so its loads neither expand nor stream.
+
+    Raises:
+        NotImplementedError: Its build waits on applying ``profile``
+            (``Recording.selected``, ``apply_profile``).
+    """
+    with set_current_device(device):
+        selected, chosen = call.recording.selected(
+            profile, call.values, [values for _, values in call.timed_points()]
+        )
+        applied, fused, _ = apply_profile(selected, chosen, device, batched=True)
+        inside = {s for fusion in fused for s in fusion.steps}
+        names = {
+            OperatorDesign(step.op).name
+            for s, step in enumerate(applied.steps)
+            if s not in inside
+        } | {
+            fusion.name(
+                [OperatorDesign(applied.steps[s].op).name for s in fusion.steps]
+            )
+            for fusion in fused
+        }
+    return len(names) > 1 or any(step.op.trace is not None for step in applied.steps)
+
+
 def _resident_lanes(
     recording: Recording, profile: Profile, device: Device
 ) -> tuple[dict[str, tuple[int, ...]], tuple[KeptLane, ...]]:
@@ -4846,14 +4894,17 @@ def _resident_lanes(
     Raises:
         NoMemtileHolds: No assignment of the lanes to memtiles holds them
             all, as the build refuses (``pinned``).
+        NotImplementedError: Pinning them runs past the search's steps.
     """
     nbytes: dict[str, list[int]] = {}
     kept: dict[str, tuple[str, tuple[int, ...], Any]] = {}
+    together: list[set[str]] = []
     for entry in profile.entries():
         root = entry.root
         found = recording.occurrences(entry)
         if not isinstance(root, Configuration) or not root.resident or not found:
             continue
+        together.append(set(root.resident))
         try:
             with set_current_device(device):
                 members = narrowed(root, found[0], recording).steps()
@@ -4879,7 +4930,7 @@ def _resident_lanes(
                         kept[buffer] = symbol, each, dtype
         except NotImplementedError:
             continue
-    pins = pinned(nbytes, device)
+    pins = pinned(nbytes, device, together)
     return pins, tuple(
         KeptLane(symbol, k, count, dtype, pins[buffer][k])
         for buffer, (symbol, counts, dtype) in kept.items()

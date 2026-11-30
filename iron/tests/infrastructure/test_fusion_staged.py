@@ -775,7 +775,11 @@ def test_a_phased_fusion_on_an_xclbin_is_an_entry_a_phase():
     with pytest.raises(ValueError, match="no phases to run apart"):
         Fusion(FusionKind.PACK, (0, 1), phased=True)
     mul, down = _mul_down()
-    design = FusedDesign(_mul_down_fusion(True), [mul.resolved(), down.resolved()])
+    design = FusedDesign(
+        _mul_down_fusion(True),
+        [mul.resolved(), down.resolved()],
+        aie_utils.ensure_current_device(),
+    )
     assert design.entries() == ("sequence", "sequence_1")
     text = str(design.module())
     assert "iron.entries" in text
@@ -790,7 +794,9 @@ def test_a_phased_fusion_reading_a_per_call_value_on_an_xclbin_is_not_built_yet(
     )
     phased = Fusion(FusionKind.STREAM, (0, 1), (Edge(0, "y", 1, "a"),), phased=True)
     with pytest.raises(NotImplementedError, match="reads per-call values is not built"):
-        FusedDesign(phased, [silu.resolved(), mul.resolved()])
+        FusedDesign(
+            phased, [silu.resolved(), mul.resolved()], aie_utils.ensure_current_device()
+        )
 
 
 def test_a_phased_fusion_is_its_own_build():
@@ -826,7 +832,9 @@ def test_staged_fusion_builds_one_per_step_module():
         fusions=(_staged(Edge(0, "y", 1, "x")),),
     )
     image._prepare()
-    design = FusedDesign(image.fusions[0], [s.op for s in image.steps])
+    design = FusedDesign(
+        image.fusions[0], [s.op for s in image.steps], aie_utils.ensure_current_device()
+    )
     dispatch = {v.symbol: 1 for d in design.designs for v in d.op.values}
     text = str(design.module(**dispatch))
     assert text.count("aie.objectfifo.link") == 4
