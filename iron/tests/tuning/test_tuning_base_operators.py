@@ -208,9 +208,7 @@ def test_prefill_s_lookup_beside_the_rotary_table_s_copy_waits_on_the_phase_s_re
 
     COMPILER-FAILURES #23 (mlir-fixes): within the phase Gather's sequence
     reserves its feed shims' ids, the placer puts the copy's tasks on those
-    shims. This flips to fitting when the placer keeps them off. On npu1,
-    whose phases are an xclbin's entries, the phased region with its norm
-    waits first on the per-call values the xclbin's entries cannot take.
+    shims. This flips to fitting when the placer keeps them off.
     """
     model = small()
     model.profile = Profile()
@@ -225,12 +223,7 @@ def test_prefill_s_lookup_beside_the_rotary_table_s_copy_waits_on_the_phase_s_re
     else:
         region = Region((gather, copy))
     profile.add_entry(Entry(region))
-    waits = (
-        "phased region on an xclbin per step"
-        if norm and not device.can_dispatch_full_elf
-        else "Gather beside Copy in one phase"
-    )
-    with pytest.raises(NotImplementedError, match=waits):
+    with pytest.raises(NotImplementedError, match="Gather beside Copy in one phase"):
         fit(profile, [Timed(recording)], device)
 
 
