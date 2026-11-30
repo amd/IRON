@@ -666,7 +666,7 @@ class Graph:
             elf, torn, switch = full_elf, teardown, None
             if not check and design_profile is not None:
                 design, fused, packing = apply_profile(
-                    design.ordered(design_profile), design_profile, require_device()
+                    design, design_profile, require_device()
                 )
                 chosen_elf, chosen_teardown, switch = packaged(design, design_profile)
                 elf = chosen_elf if elf is None else elf
@@ -860,36 +860,29 @@ class Graph:
         return profile
 
 
-def apply_profile(
-    recording: Recording, profile: Profile, dev
-) -> tuple[Recording, tuple[Fusion, ...], Packing]:
-    """Return ``recording`` as ``profile`` compiles it on ``dev``.
+def image_recording(
+    recording: Recording, profile: Profile, dev, batched: bool = False
+) -> tuple[Recording, Recording, dict[int, dict[str, Any]]]:
+    """Return the recording ``profile``'s image of ``recording`` is composed from: what ``fit`` analyses and every build composes.
 
-    Its folds applied, its tunable entries' settings (``Profile.tunables_for``,
-    each one its step's caller did not pin and that moves it), its
-    composition entries' tunables and regions (``composed``), which win over
-    a tunable entry's, its fusions and their steps' tunables, and its
-    packings and configurations (``configured``). A fusion entry's fusion
-    overlapping a composed region gives way to it. A region of one step whose
-    runtime plan chooses a burst length or a transfer size gives them to its
-    step's operator (``Operator.burst_length``, ``Operator.transfer_bytes``).
-    A buffer a configuration keeps on chip is read from there by its steps
-    (``Recording.resided``). An entry scoped to a device part applies only
-    on that part (``attached_part``); where no runtime reads the part, none
-    applies, and the log says which.
+    Its steps run as the graphs ``profile`` substitutes
+    (``Recording.substituted``), its version as its schedule builds it
+    (``Recording.scheduled``) where ``batched``, else a call at a time in
+    the order its regions take (``Recording.ordered``), and its folds
+    applied. Returned with the same steps at its tunable entries' settings
+    (``Profile.tunables_for``, each one its step's caller did not pin and
+    that moves it), over which its regions are composed (``composed``), and
+    those settings by step.
+
+    Raises:
+        NotImplementedError: Substituting, scheduling or ordering does not
+            build it yet.
+        ValueError: A substitution, its schedule, its order or a fold
+            refuses it, or a step does not resolve at its settings.
     """
-    part = attached_part()
-    if part is None:
-        scoped = [e for e in profile.entries() if e.scope.device_part is not None]
-        if scoped:
-            logger.warning(
-                "%s: no NPU runtime reads this host's part, so the profile's %d "
-                "entries scoped to parts %s do not apply",
-                recording.name,
-                len(scoped),
-                sorted({str(e.scope.device_part) for e in scoped}),
-            )
-    profile = profile.for_part(part)
+    profile = profile.for_part(attached_part())
+    recording = recording.substituted(profile)
+    recording = recording.scheduled(profile) if batched else recording.ordered(profile)
     folds = chosen_folds(recording, profile)
     folded = {s for f in folds for s in f.steps}
     folds += tuple(
@@ -908,7 +901,45 @@ def apply_profile(
         }
         if moved:
             entries[i] = moved
-    tunables, regions = composed(recording, profile)
+    tuned = rebuild(recording, entries, dev) if entries else recording
+    return recording, tuned, entries
+
+
+def apply_profile(
+    recording: Recording, profile: Profile, dev, batched: bool = False
+) -> tuple[Recording, tuple[Fusion, ...], Packing]:
+    """Return ``recording`` as ``profile`` compiles it on ``dev``.
+
+    The recording its image is composed from (``image_recording``, its calls
+    batched where ``batched``), its composition entries' tunables and
+    regions (``composed``, over its steps as the tunable entries set them),
+    which win over a tunable entry's, its fusions and their steps'
+    tunables, and its packings and configurations (``configured``). A
+    fusion entry's fusion overlapping a composed region gives way to it. A
+    region of one step whose runtime plan chooses a burst length or a
+    transfer size gives them to its step's operator
+    (``Operator.burst_length``, ``Operator.transfer_bytes``). A buffer a
+    configuration keeps on chip is read from there by its steps
+    (``Recording.resided``). An entry scoped to a device part applies only
+    on that part (``attached_part``); where no runtime reads the part, none
+    applies, and the log says which.
+    """
+    part = attached_part()
+    if part is None:
+        scoped = [e for e in profile.entries() if e.scope.device_part is not None]
+        if scoped:
+            logger.warning(
+                "%s: no NPU runtime reads this host's part, so the profile's %d "
+                "entries scoped to parts %s do not apply",
+                recording.name,
+                len(scoped),
+                sorted({str(e.scope.device_part) for e in scoped}),
+            )
+    profile = profile.for_part(part)
+    recording, tuned, entries = image_recording(recording, profile, dev, batched)
+    tunables, regions = composed(tuned, profile, dev)
+    # From the folded steps as recorded, each at its entries' and its
+    # region's settings at once (``rebuild``).
     recording = rebuild(
         recording,
         {
@@ -973,7 +1004,7 @@ def packaged(
     every configuration of an image alike, so an entry naming no switch, and
     a configuration no entry names, take the one another names. A full reload
     (``Switch.RELOAD``) leaves each configuration's PDI to the firmware, and
-    an overlapped one (``Switch.OVERLAPPED``) streams it as control packets.
+    one entered as control packets (``Switch.CONTROL_PACKETS``) streams it.
     One entered by its changed cores (``Switch.CHANGED_CORES``) is its
     teardown's: each configuration a teardown precedes keeps the core
     programs it shares with the one before (mlir-aie writes it ``after``

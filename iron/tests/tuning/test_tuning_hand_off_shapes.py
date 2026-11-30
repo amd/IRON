@@ -26,6 +26,7 @@ from iron.common.declare.composition import Entry, Hold, Refinement, Region
 from iron.common.declare.operand import Staging
 from iron.common.design import BuiltArray, OperatorDesign
 from iron.common.graph.fusion import composed
+from iron.common.graph.record import Recording
 from iron.common.graph.sdf import analyze
 from iron.common.image.compose import (
     Composition,
@@ -36,7 +37,9 @@ from iron.common.image.compose import (
 from iron.common.image.link import FullELF
 from iron.common.image.sequence import Image
 from iron.common.image.step import Edge, EdgeKind, Fusion, FusionKind, HandOff
-from iron.tests.support import toys_dataflow
+from iron.operators.relu import ReLU
+from iron.operators.silu import SiLU
+from iron.tests.support import sequences, toys_dataflow
 from iron.tests.support.tools import DEVICES
 from iron.tests.support.toys_edges import (
     broadcast_weight_to_columns,
@@ -51,6 +54,7 @@ from iron.tests.support.toys_edges import (
     join_rows_into_one,
     kept_split_beside_a_deep_join,
     layout_transpose,
+    member,
     ratio_three_into_two,
     ratio_two_into_three,
     ratio_two_into_three_rows,
@@ -299,14 +303,13 @@ def test_feed_refuses_a_held_input_broadcast_flips_it(device):
 # Hand-off shapes held in L1, restaged on the cores their two steps share,
 # each step taking one input, so each restage fits a core. GEMM's tiles join
 # their cores in a memtile, so its layout held in L1 is RMSNorm spliced into
-# GEMM's cores; QKV's slices held in L1 are views of one core's buffer.
+# GEMM's cores; slices held in L1 are views of one core's buffer.
 HELD_IN_L1 = {
     "halves_in_one_object": halves_in_one_object,
     "join_rows_into_one": join_rows_into_one,
     "split_into_rows": split_into_rows,
     "ratio_two_into_three_rows": ratio_two_into_three_rows,
     "layout_transpose": layout_transpose,
-    "slices_qkv": slices_qkv,
 }
 
 # Each device's L1-held shapes the composer builds bit-identical there.
@@ -357,6 +360,23 @@ def _refused_in_l1(recording, region, device, past):
     assert result.stage == "counts"
     assert "restaged in L1" in (result.why or "")
     assert past in (result.why or "")
+
+
+def test_slices_held_in_l1_sharing_a_core_s_output_channel_are_refused_by_its_descriptors(
+    device,
+):
+    """GEMV's ``[q|k|v]`` held in L1 drains q, k and v from one core: refused by its buffer descriptors.
+
+    Two of the drains share its output channel, each holding a call, past a
+    core tile's descriptors.
+    """
+    recording, region = held_in_l1(*slices_qkv())
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    result = fit(profile, [Timed(recording)], device)
+    assert not result.ok
+    assert result.stage == "counts"
+    assert "a buffer descriptor each" in (result.why or "")
 
 
 def test_a_restage_held_in_l1_past_a_cores_input_channels_is_refused_before_any_build(
@@ -599,7 +619,6 @@ def _core_bytes(recording, region, device) -> dict[tuple[int, int], int]:
     return held
 
 
-@pytest.mark.parametrize("device", WIDE, indirect=True)
 def _restage_bds(text: str) -> list[int]:
     """Return each memtile's descriptors moving a restage's own fifos (the ones a composition names ``fifo_*``) in lowered module ``text``, sorted."""
     memtiles = set(re.findall(r"(%\w+) = aie\.tile\(\d+, 1\)", text))
@@ -616,6 +635,7 @@ def _restage_bds(text: str) -> list[int]:
     return sorted(counts.values())
 
 
+@pytest.mark.parametrize("device", WIDE, indirect=True)
 def test_a_staged_round_whose_memtile_walk_needs_a_chain_fits_and_builds_it(device):
     """GEMM's two column lanes into RMSNorm's 128 rows through memtiles: each round is joined on one and read off another by a chain of two descriptors.
 
@@ -707,6 +727,45 @@ def test_a_ratio_pool_takes_a_descriptor_for_each_end_in_and_out_a_round(device)
     # One round deep is a pool of the two a round fits.
     assert staging.descriptors([1]) == 2 * 6
     assert staging.descriptors([4]) == 4 * 6
+
+
+@pytest.mark.parametrize("depth", [1, 2, 3])
+def test_a_direct_split_counts_the_rounds_its_lane_end_holds(depth, device):
+    """SiLU's one object a call split into ReLU's two lanes: the split's pool is the lane's end on the memtile, as deep as the edge chose.
+
+    Each round takes a descriptor for each slot in and each end out, four,
+    the lowered module's own: at depth 1, one round, not two rounds' eight.
+    """
+    silu = SiLU(size=4096, tile_size=4096, num_aie_columns=1)
+    relu = ReLU(size=4096, tile_size=64, num_aie_columns=2)
+    recording = Recording.of_steps(
+        "direct_split",
+        sequences.steps((silu, "x", "y"), (relu, "y", "z")),
+        ["x"],
+        ["z"],
+    )
+    region = Region(
+        (member(silu), member(relu)),
+        (Edge(0, "y", 1, "x", kind=EdgeKind.STAGED, depth=depth),),
+    )
+    made, read = (step.op.resolved(device) for step in recording.steps)
+    (source,) = [b for b in made.buffers if b.name == "y"]
+    (sink,) = [b for b in read.buffers if b.name == "x"]
+    staging = Staging(source, sink)
+    assert staging.direct(0)
+    text = _lowered(recording, region)
+    memtiles = set(re.findall(r"(%\w+) = aie\.tile\(\d+, 1\)", text))
+    lowered = 0
+    tile = None
+    for line in text.splitlines():
+        opened = re.search(r"aie\.memtile_dma\((%\w+)\)", line)
+        if opened:
+            tile = opened.group(1) if opened.group(1) in memtiles else None
+        elif tile is not None and "aie.dma_bd(" in line:
+            lowered += 1
+        elif line.startswith("    }"):
+            tile = None
+    assert staging.descriptors(staging.pooled(depth)) == lowered == 4 * depth
 
 
 def test_a_restage_past_a_core_is_refused_though_an_earlier_one_waits(device):

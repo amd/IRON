@@ -43,6 +43,7 @@ from ..declare.composition import (
     Region,
     Scope,
     StateLayout,
+    Unschedulable,
 )
 from ..declare.operand import axis_of, concrete, lane_streams
 from ..declare.operator import graph_recorder
@@ -178,12 +179,18 @@ class Limit:
 def _take_views(cls, operands, kwargs, values):
     """Hand each view operand's pattern to the operator (``cls.accept_views``).
 
-    Stand its parent in; a bound on one view bounds the others alike, and
-    a source with a per-call repeat or length (``Handle.at``) takes them
-    itself.
+    Stand its parent in. Where the operator copies views
+    (``cls.copies_views``), every leading operand is a pattern, a bound on
+    one view bounds the others alike, and a source with a per-call repeat
+    or length (``Handle.at``) takes them itself; else an operand that is no
+    view stays as given.
+
+    Raises:
+        NotImplementedError: A view the operator does not copy is bounded,
+            repeated or moved per call.
     """
     given = operands[: len(cls.accept_views)]
-    held = next((h for h in given if h.valid), None)
+    held = next((h for h in given if h.valid), None) if cls.copies_views else None
     if held is not None and len(held.valid) == 1:
         ((axis, count),) = held.valid.items()
         for i, (param, _) in enumerate(cls.accept_views):
@@ -210,6 +217,25 @@ def _take_views(cls, operands, kwargs, values):
             out.append(h)
             continue
         param, offset_member = cls.accept_views[i]
+        if not cls.copies_views:
+            # The view stays the operand, its pattern the operator's to walk
+            # its buffer by (``Operand.view``).
+            if view is not None:
+                if (
+                    h.valid
+                    or not isinstance(view.tap, TensorAccessPattern)
+                    or view.repeat is not None
+                    or view.length is not None
+                    or view.offset is not None
+                ):
+                    raise NotImplementedError(
+                        f"{cls.__name__} reading {h!r}, a view bounded, repeated, "
+                        f"of several walks or moved per call, is not built yet: "
+                        f"only a copy takes one"
+                    )
+                kwargs.setdefault(param, view.tap)
+            out.append(h)
+            continue
         tap = TensorAccessPattern.full(h.shape or (1,)) if view is None else view.tap
         offset = None if view is None else view.offset
         if (
@@ -698,8 +724,11 @@ class _Matcher:
         return self._by_root[key]
 
 
-class NotLegalAtCapacity(ValueError):
-    """A variant's entry matches no step of the call recorded at its range's capacity (``Recording.selected``)."""
+class NotLegalAtCapacity(Unschedulable):
+    """The graph recorded at another capacity refuses it, or a variant's entry matches none of its steps there.
+
+    Raised by ``Recording.recorded_at`` and ``Recording.selected``.
+    """
 
 
 def version_key(inputs: Mapping[str, tuple[tuple[int, ...], Any]]) -> Version:
@@ -1222,6 +1251,7 @@ class Recording:
         (``split``).
 
         Raises:
+            Unschedulable: ``ordered`` or ``split`` refuses it.
             NotImplementedError: A schedule names a derived version other than
                 calls merged into one or split, both merges or splits calls
                 and runs several a command, or merges or splits calls under
@@ -1305,16 +1335,17 @@ class Recording:
         contents for one its body makes) and the same states.
 
         Raises:
-            ValueError: It was built of steps rather than recorded from a
-                graph, is a derived version, or its graph has changed since
-                (its profile, a param, a coded weight).
+            Unschedulable: It was built of steps rather than recorded from a
+                graph, or is a derived version: nothing records it again.
+            ValueError: Its graph has changed since (its profile, a param, a
+                coded weight).
             NotLegalAtCapacity: The graph refuses ``shapes`` as it records
                 them (a body or an operator refusing the size).
             NotImplementedError: It reads a coded weight, or one coding
                 refused, which coding rewrites the recording for.
         """
         if self.graph is None or self.derived_from is not None:
-            raise ValueError(
+            raise Unschedulable(
                 f"{self.name}: only a graph's own recording is recorded again at "
                 f"other shapes; this one is "
                 + ("built of steps" if self.graph is None else "a derived version")
@@ -1451,12 +1482,13 @@ class Recording:
         split bit-identical to its base.
 
         Raises:
-            ValueError: An input's leading rows do not divide into ``calls``.
+            Unschedulable: An input's leading rows do not divide into
+                ``calls``, or ``recorded_at`` refuses the part.
             NotImplementedError: ``_over`` does not build it.
         """
         uneven = [h.name for h in self.inputs if not h.shape or h.shape[0] % calls]
         if uneven:
-            raise ValueError(
+            raise Unschedulable(
                 f"{self.name}: {uneven[0]}'s leading rows do not divide into "
                 f"{calls} calls"
             )
@@ -1996,7 +2028,7 @@ class Recording:
         before.
 
         Raises:
-            ValueError: A step of ``again`` is not one of its steps, reads a
+            Unschedulable: A step of ``again`` is not one of its steps, reads a
                 buffer a step of the call or a host step after it writes,
                 writes one in part, or is read in part.
         """
@@ -2007,7 +2039,7 @@ class Recording:
         dropped: set[int] = set()
         for s in sorted(set(again)):
             if not 0 <= s < len(steps):
-                raise ValueError(
+                raise Unschedulable(
                     f"{self.name}: it runs step {s} again; it has {len(steps)} steps"
                 )
             step = self.steps[s]
@@ -2016,13 +2048,13 @@ class Recording:
             after = {w.ref().root for h in self.host if h.at > s for w in h.writes}
             written = [r for r in reads if set(writers.get(r, [])) - {-1} or r in after]
             if written:
-                raise ValueError(
+                raise Unschedulable(
                     f"{self.name}: step {s} ({type(step.op).__name__}) reads "
                     f"{written[0]}, which a step of the call or a host step after "
                     f"it writes, so run again it may compute something else"
                 )
             if any(h.ref().nbytes is not None for h in step.outputs):
-                raise ValueError(
+                raise Unschedulable(
                     f"{self.name}: step {s} ({type(step.op).__name__}) writes "
                     f"part of a buffer; a step run again writes whole buffers "
                     f"of its own"
@@ -2044,7 +2076,7 @@ class Recording:
                     h.ref().root in own and h.ref().nbytes is not None
                     for h in reader.slots
                 ):
-                    raise ValueError(
+                    raise Unschedulable(
                         f"{self.name}: step {r} ({type(reader.op).__name__}) "
                         f"reads part of what step {s} writes; a step run again "
                         f"is read whole"
@@ -2128,7 +2160,7 @@ class Recording:
         a sum of its bounded output adds the valid rows alone.
 
         Raises:
-            ValueError: A run's parts do not reach its dimension's extent,
+            Unschedulable: A run's parts do not reach its dimension's extent,
                 its operator has no such dimension or it sizes none of its
                 buffers, a part makes no operator or takes another share of a
                 buffer than its operator declares, one output takes a share of
@@ -2170,25 +2202,25 @@ class Recording:
             if dimension not in op.declaration.params or (
                 op.declaration.params[dimension].tunable
             ):
-                raise ValueError(
+                raise Unschedulable(
                     f"{self.name}: step {s} ({name}) has no dimension "
                     f"{dimension!r} to split"
                 )
             shares = [m.part[1:] for m in split[s]]
             extent = vars(op)[dimension]
             if shares[0][0] != 0 or shares[-1][1] != extent:
-                raise ValueError(
+                raise Unschedulable(
                     f"{self.name}: step {s} ({name})'s parts cover {dimension} "
                     f"{shares[0][0]} to {shares[-1][1]} of its {extent}; fission "
                     f"splits all of it"
                 )
             if step.gather is not None:
-                raise ValueError(
+                raise Unschedulable(
                     f"{self.name}: step {s} ({name}) gathers, all DMA, which its "
                     f"feeds already spread over shim pairs: split, it gains nothing"
                 )
             if all(axis_of(b.dims, dimension, op) is None for b in op.buffers):
-                raise ValueError(
+                raise Unschedulable(
                     f"{self.name}: step {s} ({name})'s {dimension} sizes none of its "
                     f"buffers: no part takes a share of its work"
                 )
@@ -2198,14 +2230,14 @@ class Recording:
                 b.name for b in outputs if axis_of(b.dims, dimension, op) is None
             ]
             if unsized and len(unsized) < len(outputs):
-                raise ValueError(
+                raise Unschedulable(
                     f"{self.name}: step {s} ({name})'s {unsized[0]} takes no share of "
                     f"{dimension}, which its other outputs do: each part would write "
                     f"all of it"
                 )
             summed = bool(unsized)
             if summed and "finish" in op.declaration.params and vars(op)["finish"]:
-                raise ValueError(
+                raise Unschedulable(
                     f"{self.name}: step {s} ({name}) finishes each output it writes; "
                     f"a sum of its parts, each finished, is not it finished"
                 )
@@ -2222,7 +2254,7 @@ class Recording:
                 )
             apart = None if summed else rows_apart(op, dimension, shares)
             if apart is not None:
-                raise ValueError(f"{self.name}: step {s} ({name})'s {apart}")
+                raise Unschedulable(f"{self.name}: step {s} ({name})'s {apart}")
             partial = (
                 {"output_dtype": np.float32}
                 if summed and "output_dtype" in op.declaration.params
@@ -2233,7 +2265,7 @@ class Recording:
                 try:
                     part = op.replace(**{dimension: hi - lo}, **partial)
                 except ValueError as e:
-                    raise ValueError(
+                    raise Unschedulable(
                         f"{self.name}: step {s}'s part {dimension}[{lo}:{hi}] makes "
                         f"no {name}: {e}"
                     ) from e
@@ -2295,7 +2327,7 @@ class Recording:
                         whole[(slice(None),) * axis + (slice(lo, hi),)], valid=valid
                     )
                     if view.elements != made.elements:
-                        raise ValueError(
+                        raise Unschedulable(
                             f"{self.name}: step {s}'s part {dimension}[{lo}:{hi}] "
                             f"takes {view.elements} elements of {b.name}; its "
                             f"{type(part).__name__} declares {made.elements}"
@@ -2452,7 +2484,7 @@ class Recording:
         here.
 
         Raises:
-            ValueError: Two regions each depend on the other through their
+            Unschedulable: Two regions each depend on the other through their
                 steps, so their contraction is cyclic and no order runs each
                 one's steps together; or so do two parts of a region (a
                 region's parts, contracted, are a partial order); the
@@ -2474,12 +2506,12 @@ class Recording:
         """Return this recording reordered as ``ordered`` says, ``before`` the pairs of parts its schedule orders.
 
         Raises:
-            ValueError: As ``ordered`` says.
+            Unschedulable: As ``ordered`` says.
         """
         parts = [steps for _, steps in self.parts(profile)] if before else []
         for a, b in before:
             if not 0 <= min(a, b) <= max(a, b) < len(parts):
-                raise ValueError(
+                raise Unschedulable(
                     f"{self.name}: its schedule orders part {max(a, b)}; its "
                     f"entries name {len(parts)} parts"
                 )
@@ -2496,7 +2528,7 @@ class Recording:
                             frontier.append(j)
                 reads = sorted(reached & set(parts[a]))
                 if reads:
-                    raise ValueError(
+                    raise Unschedulable(
                         f"{self.name}: its schedule runs part {a} (step "
                         f"{reads[0]}, {type(self.steps[reads[0]].op).__name__}) "
                         f"before part {b}, whose output it reads"
@@ -2548,7 +2580,7 @@ class Recording:
                             tuple(sorted(s for s, k in part_of.items() if k == n))
                             for n in sorted(stuck)[:2]
                         ]
-                        raise ValueError(
+                        raise Unschedulable(
                             f"{self.name}: the regions over steps {spans[0]} and "
                             f"{spans[1]} each depend on the other: their "
                             f"contraction is cyclic, so no order runs each one's "
@@ -2639,13 +2671,13 @@ class Recording:
                         heapq.heappush(ready, m)
             if len(order) < len(self.steps) and edges is contraction:
                 stuck = [nodes[n] for n, k in needs.items() if k and len(nodes[n]) > 1]
-                raise ValueError(
+                raise Unschedulable(
                     f"{self.name}: the regions over steps {stuck[0]} and "
                     f"{stuck[-1]} each depend on the other: their contraction is "
                     f"cyclic, so no order runs each one's steps together"
                 )
             if len(order) < len(self.steps):
-                raise ValueError(
+                raise Unschedulable(
                     f"{self.name}: its schedule runs a part past a host step, "
                     f"which no step moves past"
                 )
@@ -2671,8 +2703,8 @@ class Recording:
         merged ones, or ``entry`` carries nothing across calls.
 
         Raises:
-            ValueError: A call's producer does not write what the next call's
-                consumer reads: a carry across calls is a buffer the
+            Unschedulable: A call's producer does not write what the next
+                call's consumer reads: a carry across calls is a buffer the
                 recording carries, read where it was written.
             NotImplementedError: A call holds no match of ``entry``.
         """
@@ -2719,7 +2751,7 @@ class Recording:
                     )
                 )
                 if wrote != read:
-                    raise ValueError(
+                    raise Unschedulable(
                         f"{e} carries {sorted(wrote)} into the next call, which "
                         f"reads {sorted(read)}: a carry across calls is a buffer "
                         f"the recording carries, read where it was written"
@@ -2778,14 +2810,31 @@ class Recording:
         steps = []
         for step in self.steps:
             if id(step.op) not in ops:
-                ops[id(step.op)] = step.op.merged(calls)
+                kept = frozenset(
+                    b.name
+                    for b, h in zip(step.op.buffers, step.slots)
+                    if h.buffer.name in weights
+                )
+                ops[id(step.op)] = step.op.merged(calls, kept)
+            op = ops[id(step.op)]
+            # Each stacked buffer in the merged operator's own shape.
+            shaped = {
+                id(h): (
+                    stacking.handle(h).reshape(tuple(b.shape))
+                    if h.buffer.name in buffers and tuple(b.shape) != h.shape
+                    else stacking.handle(h)
+                )
+                for b, h in zip(op.buffers, step.slots)
+            }
             steps.append(
                 dataclasses.replace(
                     step,
-                    op=ops[id(step.op)],
-                    slots=[stacking.handle(h) for h in step.slots],
-                    inputs=[stacking.handle(h) for h in step.inputs],
-                    outputs=[stacking.handle(h) for h in step.outputs],
+                    op=op,
+                    slots=[shaped[id(h)] for h in step.slots],
+                    inputs=[shaped.get(id(h), stacking.handle(h)) for h in step.inputs],
+                    outputs=[
+                        shaped.get(id(h), stacking.handle(h)) for h in step.outputs
+                    ],
                 )
             )
         return dataclasses.replace(
@@ -2802,6 +2851,132 @@ class Recording:
             calls=calls,
             derived_from=self.version,
             stacked=True,
+        )
+
+    def substituted(
+        self, profile: Profile, among: Collection[int] | None = None
+    ) -> Recording:
+        """Return this recording with each step ``profile`` substitutes run as its graph, in its place (``Operator.equivalent``).
+
+        A step is substituted where its class is a ``Substitution``'s
+        member's and its dims are named there, by the first such. The graph
+        is recorded on the step's own handles and writes its results into the
+        step's outputs, so every buffer but the graph's own intermediates is
+        as recorded; its weights join the recording's, its operators take
+        the per-call bounds its handles carry, and its steps the step's place
+        in recorded order (``places``), in their own order there. Where no
+        step is substituted, this recording.
+
+        Args:
+            profile: The profile whose substitutions run.
+            among: The steps, by index, that may be substituted: those a
+                recording a profile substituted already kept as recorded;
+                None for every one.
+
+        Raises:
+            ValueError: A step's operator declares no such graph, or refuses
+                to record it on the step's handles.
+            NotImplementedError: A substituted step reads a per-call value
+                its graph does not take, or the graph records it other than
+                through its operators' bounds.
+        """
+        chosen = profile.substitutions()
+        if not chosen:
+            return self
+        taken = {h.ref().root for step in self.steps for h in step.slots}
+        taken |= {h.name for h in (*self.inputs, *self.outputs, *self.returned)}
+        taken |= set(self.residents)
+        recorder = Recorder(self.name, inputs=taken)
+        steps: list[Step] = []
+        at: list[int] = []
+        # Each step's place in recorded order: a graph's steps the place of
+        # the step they replace, in their own order there.
+        places: list[tuple[int, int]] = []
+        running: dict[int, list[Operator]] = {}
+        pinned = dict(self.pinned)
+        with recorder:
+            for k, (place, step) in enumerate(
+                zip(self.places(range(len(self.steps))), self.steps)
+            ):
+                at.append(len(steps))
+                op = step.op
+                dims = Profile.dims(type(op), vars(op))
+                by = next(
+                    (
+                        s.by
+                        for s in chosen
+                        if isinstance(op, s.member.cls)
+                        and Profile.matches(s.member.dims, dims)
+                    ),
+                    None,
+                )
+                if among is not None and k not in among:
+                    by = None
+                if by is None:
+                    steps.append(step)
+                    places.append((place, 0))
+                    continue
+                first = len(recorder.steps)
+                try:
+                    op.equivalent(
+                        by, {b.name: h for b, h in zip(op.buffers, step.slots)}
+                    )
+                except TypeError as e:
+                    raise NotImplementedError(
+                        f"{self.name}: {type(op).__name__} as {by!r} on its "
+                        f"handles is not built yet: {e}"
+                    ) from e
+                made = recorder.steps[first:]
+                steps += made
+                places += [(place, k) for k in range(len(made))]
+                running.setdefault(id(op), []).extend(s.op for s in made)
+                # A buffer the step named whole that its graph names only in
+                # part (a window of it) takes its size from here.
+                whole = {
+                    h.ref().root
+                    for s in made
+                    for h in s.slots
+                    if h.ref().nbytes is None
+                }
+                for h in step.slots:
+                    if h.buffer.name not in whole:
+                        pinned.setdefault(h.buffer.name, h.buffer.nbytes)
+        kept = [b for b in self.bindings if id(b.op) not in running]
+        for b in self.bindings:
+            taking = [
+                c
+                for c in recorder.bindings
+                if any(c.op is new for new in running.get(id(b.op), ()))
+            ]
+            if id(b.op) in running and not any(
+                c.expression == b.expression for c in taking
+            ):
+                raise NotImplementedError(
+                    f"{self.name}: {type(b.op).__name__} reads {b.member.name} = "
+                    f"{b.expression}, which the graph it runs as does not take: "
+                    f"substituting it is not built yet"
+                )
+        if recorder.states or recorder.encoders or recorder.addresses or recorder.host:
+            raise NotImplementedError(
+                f"{self.name}: a graph substituted for a step holding state, "
+                f"gathering by ids or running on the host is not built yet"
+            )
+        rank = {p: k for k, p in enumerate(sorted(places))}
+        return dataclasses.replace(
+            self,
+            steps=steps,
+            weights={**self.weights, **recorder.weights},
+            bindings=kept + recorder.bindings,
+            limits=self.limits + recorder.limits,
+            pinned=pinned,
+            host=[
+                dataclasses.replace(h, at=at[h.at] if h.at < len(at) else len(steps))
+                for h in self.host
+            ],
+            recorded_order=(
+                tuple(rank[p] for p in places) if self.recorded_order else ()
+            ),
+            graph=None,
         )
 
     def occurrences(self, entry: Entry) -> tuple[tuple[int, ...], ...]:
@@ -3207,6 +3382,11 @@ class Recording:
             ref = h.ref()
             if ref.root not in buffers:
                 buffers[ref.root] = np.zeros(h.buffer.nbytes, np.uint8)
+            if isinstance(h.layout, Strided):
+                # A view a step reads (``Operand.view``): its walk of the buffer.
+                whole = buffers[ref.root].view(h.dtype)
+                walked = h.layout.tap.gather(np.arange(whole.size))
+                return whole[walked].reshape(h.shape)
             raw = buffers[ref.root][ref.start : ref.start + h.nbytes]
             return raw if bfp.is_bfp(h.dtype) else raw.view(h.dtype).reshape(h.shape)
 
@@ -3260,6 +3440,11 @@ class Recording:
                 # Each extent reads as this call's in the reference.
                 op = op._at_extents(**extents)
             declared = list(zip(op.buffers, step.slots))
+            if any(isinstance(h.layout, Strided) for b, h in declared if b.drains):
+                raise NotImplementedError(
+                    f"{self.name}: step {type(op).__name__} writes a view, which "
+                    f"only a copy's walk does"
+                )
             inputs = {
                 b.name: logical[h.name] if h.name in logical else view(h)
                 for b, h in declared
@@ -3863,7 +4048,7 @@ class Recorder:
                     like = called[[i.name for i in ins].index(b.like.name)]
                     shape, bounds = like.shape, dict(like.valid)
                 # A copy of a view has the view's; like= gives the buffer's dims.
-                elif type(op).accept_views and called[0].elements == b.elements:
+                elif type(op).copies_views and called[0].elements == b.elements:
                     shape, bounds = called[0].shape, dict(called[0].valid)
                 if not bounds:
                     bounds = self._output_bounds(op, b, len(shape))

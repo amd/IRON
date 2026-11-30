@@ -9,9 +9,11 @@ import dataclasses
 
 import numpy as np
 import pytest
+from aie.utils import set_current_device
 from ml_dtypes import bfloat16
 
 import iron
+from iron.common.declare import Unresolvable
 from iron.common.declare.composition import (
     Edge,
     Entry,
@@ -22,26 +24,31 @@ from iron.common.declare.composition import (
     Region,
     RuntimePlan,
     Schedule,
+    Scope,
 )
+from iron.common.declare.operand import Staging, Unstageable
 from iron.common.declare.profile import Profile
 from iron.common.elementwise import FinishStep
 from iron.common.graph.compiled import apply_profile
 from iron.common.graph.fusion import composed
 from iron.common.graph.record import HostStep, Recording, rows_apart
+from iron.common.graph.sdf import Derivation
 from iron.common.image.link import FullELF
 from iron.common.image.sequence import Image
 from iron.common.image.step import BufferRef, SequenceStep
 from iron.operators import (
+    GEMM,
     GEMV,
     MHA,
     DepthwiseConv1d,
     ElementwiseAdd,
     ReLU,
     RoPE,
+    Sigmoid,
     SiLU,
     Tanh,
 )
-from iron.tests.support import sequences, toys_dataflow, toys_settings
+from iron.tests.support import sequences, toys_dataflow, toys_schedule, toys_settings
 from iron.tests.support import toys_composition as toys
 from iron.tests.support.llama_model import small
 from iron.tests.support.toys_edges import member
@@ -49,7 +56,9 @@ from iron.tests.support.tuning import unbuilt
 from iron.tune.autotune import Timed
 from iron.tune.fusions import drawn_inputs
 from iron.tune.search import (
+    CONNECTED_STEPS,
     AddEntry,
+    DepthEdge,
     HoldEdge,
     PlanRegion,
     ScheduleVersion,
@@ -63,13 +72,6 @@ from iron.tune.search import (
 pytestmark = pytest.mark.usefixtures("device")
 
 M = 64
-
-# Llama 1B decode (16 layers, 293 steps): convex connected sets a legal order makes
-# consecutive, up to 8 steps, of which this many are consecutive already, and legal
-# orders per layer.
-LLAMA1B_DECODE_CONVEX_SETS = 770
-LLAMA1B_DECODE_CONSECUTIVE = 446
-LLAMA1B_DECODE_ORDERS_PER_LAYER = 252
 
 
 def _qkv_region() -> Region:
@@ -169,7 +171,6 @@ def test_a_partial_order_of_independent_regions_round_trips(tmp_path, device):
     )
 
 
-@unbuilt
 @pytest.mark.extensive
 def test_a_whole_graph_partition_drops_no_step(device):
     """Every step of a small decoder layer is in exactly one region or alone; a recomputed copy is the only duplicate."""
@@ -184,17 +185,93 @@ def test_a_whole_graph_partition_drops_no_step(device):
     assert touched <= set(range(len(recording.steps)))
 
 
-@unbuilt
-@pytest.mark.extensive
-def test_llama_1b_decode_s_region_count_is_an_a_expectation(device):
-    """Llama 1B decode's region count, as what a cheap, device-free candidate generator should reach."""
+def test_the_regions_proposed_on_a_decode_are_its_convex_joined_sets(device):
+    """Every convex set of 2 to ``CONNECTED_STEPS`` steps hand-offs or memory dependences join is proposed on the small decode.
+
+    Every region proposed is convex, and each with edges consecutive or
+    joined. Enumerated here from
+    the recording's dependences and its steps' buffers, not by
+    ``candidates``' code: a hand-off joins a step to a later one reading a
+    buffer it alone writes, whole; a memory dependence one reading a buffer
+    it writes in part or beside others (a KV cache two copies write); a set
+    is convex
+    where no step outside it depends on one of it and has one depend on it,
+    and no host step runs among its steps. Some sets are joined only
+    through memory.
+    """
     model = small()
     # Each device resolves its own widths: the small model's profile is npu2's tune.
     model.profile = Profile()
     decode_shapes, _ = model.shapes()
     recording = model.record(**decode_shapes)
-    found = list(candidates([Timed(recording)], Profile(), device))
-    assert len(found) <= LLAMA1B_DECODE_CONVEX_SETS
+    steps = recording.steps
+    after: list[set[int]] = [set() for _ in steps]
+    for i, j in recording.dependences():
+        after[i].add(j)
+    reach: list[set[int]] = [set() for _ in steps]
+    for i in reversed(range(len(steps))):
+        for j in after[i]:
+            reach[i] |= {j} | reach[j]
+    whole = [
+        {
+            ref.root
+            for ref, b in zip(step.refs(), step.op.buffers)
+            if b.drains and ref.nbytes is None
+        }
+        for step in steps
+    ]
+    _, writers = recording.users()
+    handed: list[set[int]] = [set() for _ in steps]
+    joined: list[set[int]] = [set() for _ in steps]
+    for j, later in enumerate(steps):
+        reads, _ = later.roots()
+        for i in range(j):
+            shared = set(reads) & set(steps[i].roots()[1])
+            if shared:
+                joined[i] |= {j}
+                joined[j] |= {i}
+            if any(writers[r] == [i] for r in shared & whole[i]):
+                handed[i] |= {j}
+                handed[j] |= {i}
+
+    def convex(group: frozenset[int]) -> bool:
+        outside = set().union(*(reach[i] for i in group)) - group
+        return not any(reach[o] & group for o in outside) and not any(
+            min(group) < h.at <= max(group) for h in recording.host
+        )
+
+    def connected(group: frozenset[int], near: list[set[int]]) -> bool:
+        seen, frontier = {min(group)}, [min(group)]
+        while frontier:
+            for j in near[frontier.pop()] & group - seen:
+                seen.add(j)
+                frontier.append(j)
+        return seen == group
+
+    edits = list(candidates([Timed(recording)], Profile(), device))
+    regions = [
+        e
+        for e in edits
+        if isinstance(e, AddEntry)
+        and isinstance(e.entry.root, Region)
+        and len(e.entry.root.parts) > 1
+        and all(isinstance(p, Member) and p.part is None for p in e.entry.root.parts)
+    ]
+    assert all(convex(e.touches) for e in regions)
+    assert all(
+        connected(e.touches, joined) or max(e.touches) - min(e.touches) < len(e.touches)
+        for e in regions
+        if e.entry.root.edges
+    )
+    proposed = {frozenset(m) for e in regions for m in recording.occurrences(e.entry)}
+    sets: set[frozenset[int]] = set()
+    grown = {frozenset([s]) for s in range(len(steps))}
+    for _ in range(CONNECTED_STEPS - 1):
+        grown = {g | {k} for g in grown for s in g for k in joined[s] - g}
+        sets |= {g for g in grown if convex(g)}
+    assert {g for g in sets if connected(g, handed)}
+    assert {g for g in sets if not connected(g, handed)}
+    assert not sorted(sorted(g) for g in sets - proposed)
 
 
 @pytest.mark.supported_devices("npu1", "npu2")
@@ -239,7 +316,7 @@ def test_an_inflow_s_source_sent_as_packets_feeds_its_readers_too(device):
     )
     profile = Profile()
     profile.add_entry(Entry(root=region))
-    built, (fusion,), _ = apply_profile(recording.ordered(profile), profile, device)
+    built, (fusion,), _ = apply_profile(recording, profile, device)
     inputs = drawn_inputs(built, 0)
     outputs = []
     for fusions in ((dataclasses.replace(fusion, packets=True),), ()):
@@ -489,6 +566,27 @@ def test_interleaved_regions_run_at_once_are_bit_identical(device):
     assert result.ok, result.why
 
 
+def test_interleaved_nested_regions_edges_are_proposed_deeper(device):
+    """``R1 = {a, d}`` and ``R2 = {b, c}`` nested, their steps interleaved in recorded order: ``candidates`` proposes each edge deeper, analysed as built."""
+    a, b, c, d = toys.crossed_pairs()
+    recording = toys.crossed_pairs_recording("interleaved_depths", a, b, c, d)
+    entry = Entry(
+        Region(
+            (
+                Region((member(a), member(d)), (Edge(0, "y", 1, "x"),)),
+                Region((member(b), member(c)), (Edge(0, "y", 1, "x"),)),
+            )
+        )
+    )
+    start = Profile()
+    start.add_entry(entry)
+    for index in range(2):
+        assert any(
+            isinstance(edit, DepthEdge) and edit.entry == entry and edit.index == index
+            for edit in candidates([Timed(recording)], start, device)
+        )
+
+
 @pytest.mark.supported_devices("npu1", "npu2")
 def test_a_recomputed_step_is_bit_identical(device):
     """A SiLU two steps read, run again right before each: bit-identical to the recorded order."""
@@ -736,9 +834,7 @@ def test_a_step_reading_what_a_later_host_step_writes_is_not_run_again(device):
     recording = StagedAfterARead().record(x=(M,))
     with pytest.raises(ValueError, match="a host step after it writes"):
         recording.recomputed([0])
-    edits = []
-    with pytest.raises(NotImplementedError, match="does not generate yet"):
-        edits.extend(candidates([Timed(recording)], Profile(), device))
+    edits = list(candidates([Timed(recording)], Profile(), device))
     assert not any(
         isinstance(e, ScheduleVersion) and e.field == "recompute" for e in edits
     )
@@ -762,9 +858,7 @@ def test_a_schedule_running_a_part_past_a_host_step_is_refused(device):
     between = dataclasses.replace(recording, host=[HostStep(2, print, (), ())])
     with pytest.raises(ValueError, match="past a host step"):
         between.ordered(ordered)
-    edits = []
-    with pytest.raises(NotImplementedError, match="does not generate yet"):
-        edits.extend(candidates([Timed(between)], start, device))
+    edits = list(candidates([Timed(between)], start, device))
     assert not any(isinstance(e, ScheduleVersion) and e.field == "order" for e in edits)
 
 
@@ -822,9 +916,7 @@ def test_a_part_naming_fewer_bytes_than_its_operator_declares_is_refused(device)
 
 def _fissions(recording, device) -> list[Entry]:
     """Return the entries ``candidates`` proposes from an empty profile whose members name a share."""
-    edits = []
-    with pytest.raises(NotImplementedError, match="does not generate yet"):
-        edits.extend(candidates([Timed(recording)], Profile(), device))
+    edits = list(candidates([Timed(recording)], Profile(), device))
     return [
         e.entry
         for e in edits
@@ -964,3 +1056,274 @@ def test_the_rows_check_refuses_where_its_reference_refuses_the_split(device):
     decode, _ = toys_settings.coded_consumer(M, M, rows=2)
     why = rows_apart(decode.resolved(device), "M", [(0, M // 2), (M // 2, M)])
     assert why is not None and "its reference refuses" in why
+
+
+@pytest.mark.parametrize(
+    "device", [pytest.param("npu1", id="device_npu1")], indirect=True
+)
+def test_a_half_that_does_not_resolve_on_the_device_is_neither_proposed_nor_fitted(
+    device,
+):
+    """On npu1 a GEMM's halves of K, their partial sums float32, take more core memory than a core holds.
+
+    Not proposed, and fit refuses one named rather than raising.
+    """
+    recording = toys_schedule.PreNormMLP(512, 1024, device.cols).record(
+        x=(256, 512), up=(512, 1024), down=(1024, 512)
+    )
+    gemm = next(step.op for step in recording.steps if isinstance(step.op, GEMM))
+    assert not any(
+        p.cls is GEMM and p.part[0] == "K"
+        for e in _fissions(recording, device)
+        for p in e.root.parts
+    )
+    verdict = fit(_halves(gemm, "K", gemm.K), [Timed(recording)], device)
+    assert not verdict.ok and verdict.stage == "counts"
+    assert "of its region over steps" in (verdict.why or "")
+    assert "a core holds" in (verdict.why or "")
+
+
+def test_a_half_its_operator_refuses_is_a_refusal_naming_its_steps(device):
+    """A hand-written split whose halves take a GEMV's pinned 64-row tile at 32 rows: each half's GEMV refuses it.
+
+    Fit refuses the region over them, naming its steps.
+    """
+    gemv = GEMV(
+        M=M,
+        K=M,
+        tile_size_input=4,
+        tile_size_output=M,
+        num_aie_columns=1,
+        num_channels=1,
+    )
+    recording = Recording.of_steps(
+        "pinned_tile", sequences.steps((gemv, "A", "B", "C")), ["A", "B"], ["C"]
+    )
+    verdict = fit(_halves(gemv, "M", M), [Timed(recording)], device)
+    assert not verdict.ok and verdict.stage == "counts"
+    assert "over steps [0, 1]" in (verdict.why or "")
+    assert "exceeds M/lanes" in (verdict.why or "")
+
+
+def test_a_region_whose_first_match_another_takes_is_fitted_where_it_runs(device):
+    """A GEMV -> SiLU entry whose first match's SiLU an entry before it takes: fitted at its second match, where the composer builds it.
+
+    The first GEMV spreads over four lanes, so the entry's whole-M tile
+    resolves only at the second.
+    """
+    wide, narrow = (
+        GEMV(
+            M=M,
+            K=M,
+            tile_size_input=4,
+            tile_size_output=16,
+            num_aie_columns=lanes,
+            num_channels=lanes,
+        )
+        for lanes in (2, 1)
+    )
+    first, second = (SiLU(size=M, tile_size=M) for _ in range(2))
+    relu = ReLU(size=M, tile_size=M)
+    recording = Recording.of_steps(
+        "first_match_taken",
+        sequences.steps(
+            (wide, "A0", "B0", "mid0"),
+            (first, "mid0", "act0"),
+            (relu, "act0", "out0"),
+            (narrow, "A1", "B1", "mid1"),
+            (second, "mid1", "out1"),
+        ),
+        ["A0", "B0", "A1", "B1"],
+        ["out0", "out1"],
+    )
+    window = Entry(
+        Region(
+            (
+                dataclasses.replace(member(narrow), tunables={"tile_size_output": M}),
+                member(second),
+            ),
+            (Edge(0, "C", 1, "x"),),
+        )
+    )
+    assert recording.occurrences(window) == ((0, 1), (3, 4))
+    profile = Profile()
+    profile.add_entry(
+        Entry(Region((member(first), member(relu)), (Edge(0, "y", 1, "x"),)))
+    )
+    profile.add_entry(window)
+    verdict = fit(profile, [Timed(recording)], device)
+    assert verdict.ok, verdict.why
+
+
+def test_an_entry_scoped_to_its_second_run_is_proposed_deeper_from_that_run(device):
+    """A GEMV -> SiLU entry scoped to its second run, whose whole-M tile resolves there and not at the first: ``candidates`` analyses the run it names.
+
+    The first GEMV spreads over four lanes, the second over one.
+    """
+    wide, narrow = (
+        GEMV(
+            M=M,
+            K=M,
+            tile_size_input=4,
+            tile_size_output=16,
+            num_aie_columns=lanes,
+            num_channels=lanes,
+        )
+        for lanes in (2, 1)
+    )
+    first, second = (SiLU(size=M, tile_size=M) for _ in range(2))
+    recording = Recording.of_steps(
+        "second_run",
+        sequences.steps(
+            (wide, "A0", "B0", "mid0"),
+            (first, "mid0", "out0"),
+            (narrow, "A1", "B1", "mid1"),
+            (second, "mid1", "out1"),
+        ),
+        ["A0", "B0", "A1", "B1"],
+        ["out0", "out1"],
+    )
+    entry = Entry(
+        Region(
+            (
+                dataclasses.replace(member(narrow), tunables={"tile_size_output": M}),
+                member(second),
+            ),
+            (Edge(0, "C", 1, "x"),),
+        ),
+        Scope(occurrences=(1,)),
+    )
+    assert recording.occurrences(entry) == ((2, 3),)
+    start = Profile()
+    start.add_entry(entry)
+    assert any(
+        isinstance(edit, DepthEdge) and edit.entry == entry
+        for edit in candidates([Timed(recording)], start, device)
+    )
+
+
+def _two_layers_interleaved(lanes: int) -> tuple[Recording, Entry]:
+    """Return ``a -> d`` beside ``b -> c`` twice, recorded ``a, b, c, d`` then ``a, b, d, c``, and the entry nesting the two pairs, ``a`` at a whole-size tile.
+
+    The second layer's ``a`` spreads over ``lanes`` columns.
+    """
+    layers = [
+        (
+            ReLU(size=M, tile_size=32, num_aie_columns=columns, num_channels=1),
+            Tanh(size=M, tile_size=32),
+            SiLU(size=M, tile_size=32),
+            Sigmoid(size=M, tile_size=M),
+        )
+        for columns in (1, lanes)
+    ]
+    rows = []
+    for k, (a, b, c, d) in enumerate(layers):
+        pair = [(c, f"o_b{k}", f"o_c{k}"), (d, f"o_a{k}", f"o_d{k}")]
+        rows += [(a, f"x{k}", f"o_a{k}"), (b, f"y{k}", f"o_b{k}")]
+        rows += pair if k == 0 else pair[::-1]
+    recording = Recording.of_steps(
+        f"two_layers_{lanes}",
+        sequences.steps(*rows),
+        ["x0", "y0", "x1", "y1"],
+        ["o_c0", "o_d0", "o_c1", "o_d1"],
+    )
+    a, b, c, d = layers[0]
+    entry = Entry(
+        Region(
+            (
+                Region(
+                    (
+                        dataclasses.replace(member(a), tunables={"tile_size": M}),
+                        member(d),
+                    ),
+                    (Edge(0, "y", 1, "x"),),
+                ),
+                Region((member(b), member(c)), (Edge(0, "y", 1, "x"),)),
+            )
+        )
+    )
+    return recording, entry
+
+
+@pytest.mark.parametrize("lanes", [1, 2])
+def test_each_order_an_entry_s_matches_take_is_fitted_and_analysed(lanes, device):
+    """One nested entry over two layers, recorded ``a, b, c, d`` and ``a, b, d, c``: each order is fitted, and depths are proposed from both.
+
+    On two lanes the second layer's ``a`` takes no whole-size tile: fit
+    refuses it, and no depth is proposed from the first layer alone.
+    """
+    recording, entry = _two_layers_interleaved(lanes)
+    assert {(0, 3, 1, 2), (4, 6, 5, 7)} <= set(recording.occurrences(entry))
+    profile = Profile()
+    profile.add_entry(entry)
+    verdict = fit(profile, [Timed(recording)], device)
+    proposed = list(candidates([Timed(recording)], profile, device))
+    deeper = [e for e in proposed if isinstance(e, DepthEdge) and e.entry == entry]
+    if lanes == 1:
+        assert verdict.ok, verdict.why
+        assert {e.index for e in deeper} == {0, 1}
+    else:
+        assert not verdict.ok
+        assert "do not divide into whole" in (verdict.why or "")
+        assert not deeper
+
+
+@pytest.mark.parametrize(
+    "device", [pytest.param("npu2", id="device_npu2")], indirect=True
+)
+def test_a_side_writing_its_own_sequence_is_unstageable(device):
+    """The small decode's RoPE into its one-query MHA on npu2: the MHA's Q has no obj_shape, so no restage is planned.
+
+    MHA writes its own sequence; a refusal, not an error.
+    """
+    model = small()
+    model.profile = Profile()
+    decode_shapes, _ = model.shapes()
+    recording = model.record(**decode_shapes)
+    rope = next(s.op for s in recording.steps if isinstance(s.op, RoPE))
+    mha = next(s.op for s in recording.steps if isinstance(s.op, MHA))
+    (y,) = [b for b in rope.resolved(device).buffers if b.name == "y"]
+    (q,) = [b for b in mha.resolved(device).buffers if b.name == "Q"]
+    with set_current_device(device):
+        with pytest.raises(Unstageable, match="writes its own sequence"):
+            Staging(y, q)
+
+
+def test_a_bound_no_word_counts_is_unstageable_on_an_own_sequence_side(device):
+    """The small prompt's projection GEMM: its A is bounded per call with no word counting its tiles, so no restage into it is planned.
+
+    Its own sequence moves A; a refusal, not an error.
+    """
+    model = small()
+    model.profile = Profile()
+    _, prompt_shapes = model.shapes()
+    recording = model.record(**prompt_shapes)
+    _, writers = recording.users()
+    step = next(
+        step for step in recording.steps if type(step.op).__name__ == "ProjectionGEMM"
+    )
+    gemm = step.op.resolved(device)
+    (a,) = [b for b in gemm.buffers if b.name == "A"]
+    assert a.unworded is not None
+    root = dict(zip((b.name for b in step.op.buffers), step.refs()))["A"].root
+    (p,) = writers[root]
+    made = recording.steps[p]
+    producer = made.op.resolved(device)
+    (source,) = [
+        b
+        for b, ref in zip(producer.buffers, made.refs())
+        if b.drains and ref.root == root
+    ]
+    with set_current_device(device):
+        with pytest.raises(Unstageable, match="no per-call word counts its tiles"):
+            Staging(source, a)
+
+
+def test_a_region_matching_no_step_raises_out_of_its_derivation(device):
+    """A region of another recording's steps matches none of this one's: an error in the analysis, which raises rather than reading as a refusal."""
+    recording = toys.independent_regions_recording("matches_none")
+    a, b, _, _ = toys.crossed_pairs()
+    region = Region((member(a), member(b)), (Edge(0, "y", 1, "x"),))
+    with pytest.raises(ValueError, match="matches none of the recording") as raised:
+        Derivation(region, recording, device)
+    assert not isinstance(raised.value, Unresolvable)

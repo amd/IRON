@@ -126,7 +126,7 @@ class LMHead(Operator):
     def compatible(self) -> None:
         per_round = self.cols * self.rows * M_TILE
         if self.vocab % per_round:
-            raise ValueError(
+            raise Unresolvable(
                 f"LMHead: vocab ({self.vocab}) must be a multiple of {per_round}, "
                 "the out-features one round produces"
             )
