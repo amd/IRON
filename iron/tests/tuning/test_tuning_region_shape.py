@@ -1528,6 +1528,39 @@ def test_an_entry_built_in_one_call_is_not_refused_for_running_apart_in_another(
     assert verdict.apart == ((apart.name, (0, 2)),)
 
 
+def test_an_entry_folded_in_one_call_is_not_refused_for_running_apart_in_another(
+    device,
+):
+    """An RMSNorm -> Mul region on one worker, folded in one call, around a SiLU on the path in another: it fits, the second run apart."""
+    rms, mul = toys.rmsnorm_mul_pair()
+    silu = SiLU(size=64, tile_size=64, num_aie_columns=1)
+    together = toys.rmsnorm_mul_recording("together", rms, mul)
+    apart = Recording.of_steps(
+        "apart",
+        sequences.steps(
+            (rms, "x", "mid"), (silu, "mid", "g"), (mul, "mid", "g", "out")
+        ),
+        ["x"],
+        ["out"],
+    )
+    profile = Profile()
+    profile.add_entry(
+        Entry(
+            Region(
+                (member(rms), member(mul)), (Edge(0, "y", 1, "a"),), workers=((0, 1),)
+            )
+        )
+    )
+    verdict = fit(profile, [Timed(together), Timed(apart)], device)
+    assert verdict.ok, verdict.why
+    assert verdict.apart == ((apart.name, (0, 2)),)
+    with set_current_device(device):
+        folded, fusions, _ = apply_profile(together, profile, device)
+        assert [type(s.op) for s in folded.steps] == [type(rms)] and not fusions
+        unfused, fusions, _ = apply_profile(apart, profile, device)
+        assert len(unfused.steps) == 3 and not fusions
+
+
 def test_a_nested_region_matches_whatever_order_its_parts_are_listed_in(device):
     """A ReLU read by a Tanh (nested with it) and a SiLU, the SiLU listed first though recorded last: it matches, and fits as the in-order listing does.
 

@@ -3240,8 +3240,11 @@ def fit(
                 # Not a fold: the composer joins its cores, counted below.
                 if folds:
                     matched.add(index)
+                    built_or_waiting.add(index)
                     with set_current_device(device):
-                        folded = apply_folds(prefold, folds[:1]).steps[folds[0].steps[0]]
+                        folded = apply_folds(prefold, folds[:1]).steps[
+                            folds[0].steps[0]
+                        ]
                         refused = refusal(folded.op)
                     if refused is not None and set(placements) != {"sequential"}:
                         waiting.append(
