@@ -490,8 +490,8 @@ def test_a_phased_fusion_whose_build_names_no_later_entries_is_refused_at_link_o
         timeout=300,
     )
     assert result.returncode == 0, result.stdout + result.stderr
-    assert "RAISED" in result.stdout, result.stdout + result.stderr
-    message = result.stdout.split("RAISED", 1)[1].strip()
+    assert result.stdout.startswith("RAISED "), result.stdout + result.stderr
+    message = result.stdout.removeprefix("RAISED ").strip()
     assert "a phased fusion of 2 phases, but its build records 0" in message
     assert not message.startswith("MLIR_AIE:"), message
 
