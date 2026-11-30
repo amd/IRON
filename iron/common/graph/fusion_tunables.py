@@ -55,7 +55,7 @@ def rebuild(
     rebuilt: dict[int, list] = {}
     for i, t in tunables.items():
         op = recording.steps[i].op
-        coding = coding_tunables(op)
+        coding = coding_tunables(type(op))
         # From the recorded operator: a tunable resolved at its old widths
         # resolves again at the new ones.
         narrowed = op._with_tunables(

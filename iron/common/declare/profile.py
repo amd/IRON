@@ -748,7 +748,7 @@ class Profile:
         ``Recording.code_weights``, not by a shape entry.
         """
         given = {n: vars(op)[n] for n in op.given}
-        coding = coding_tunables(op)
+        coding = coding_tunables(type(op))
         return {
             n: v
             for n, v in self.tunables_for(type(op), given).items()
