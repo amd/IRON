@@ -840,6 +840,91 @@ def test_a_step_reading_what_a_later_host_step_writes_is_not_run_again(device):
     )
 
 
+def _silu_then_a_tanh_apart() -> Recording:
+    """Return a SiLU of ``x``, a Tanh of ``y`` and a ReLU of the SiLU's output: run again before the ReLU, the SiLU runs after the Tanh."""
+    silu, tanh, relu = (op(size=M, tile_size=32) for op in (SiLU, Tanh, ReLU))
+    steps = sequences.steps((silu, "x", "s"), (tanh, "y", "t"), (relu, "s", "r"))
+    return Recording.of_steps("moved_by_a_recompute", steps, ["x", "y"], ["t", "r"])
+
+
+def test_regions_proposed_after_a_recompute_match_the_steps_run_again(device):
+    """The SiLU run again before the ReLU, after the Tanh: each region ``candidates`` then proposes matches the steps as they run.
+
+    So ``fit`` decides each. Proposed over the steps as recorded, a region
+    of the SiLU and the Tanh would match nowhere ``fit`` looks: the SiLU now
+    runs after the Tanh.
+    """
+    recording = _silu_then_a_tanh_apart()
+    profile = Profile()
+    profile.add_schedule(Schedule(version=recording.version, recompute=(0,)))
+    calls = [Timed(recording)]
+    regions = [
+        edit.entry
+        for edit in candidates(calls, profile, device)
+        if isinstance(edit, AddEntry) and isinstance(edit.entry.root, Region)
+    ]
+    assert Entry(Region(tuple(member(s.op) for s in recording.steps[1::-1]))) in regions
+    for entry in regions:
+        edited = profile.copy()
+        edited.add_entry(entry)
+        assert recording.ordered(edited).occurrences(entry), entry
+        try:
+            fit(edited, calls, device)
+        except NotImplementedError:
+            continue
+
+
+def test_regions_proposed_beside_a_fission_name_its_parts(device):
+    """Each GEMV split in halves of its rows: each region ``candidates`` then proposes matches the parts, each named by its step and share.
+
+    None is split again.
+    """
+    recording = toys.independent_regions_recording("beside_a_fission")
+    profile = _halves(recording.steps[0].op, "M", M)
+    calls = [Timed(recording)]
+    regions = [
+        edit.entry
+        for edit in candidates(calls, profile, device)
+        if isinstance(edit, AddEntry) and isinstance(edit.entry.root, Region)
+    ]
+    split = {m.part for entry in regions for m in entry.root.steps() if m.cls is GEMV}
+    assert split == {("M", 0, M // 2), ("M", M // 2, M)}
+    for entry in regions:
+        edited = profile.copy()
+        edited.add_entry(entry)
+        assert recording.ordered(edited).occurrences(entry), entry
+
+
+def test_a_region_of_steps_a_recompute_moves_apart_gives_way(device):
+    """The SiLU and the Tanh as recorded, the SiLU run again after the Tanh: the region gives way to the schedule, built nowhere.
+
+    It names the call's steps as recorded, so it is no other graph's entry.
+    """
+    recording = _silu_then_a_tanh_apart()
+    profile = Profile()
+    profile.add_schedule(Schedule(version=recording.version, recompute=(0,)))
+    profile.add_entry(Entry(Region(tuple(member(s.op) for s in recording.steps[:2]))))
+    assert fit(profile, [Timed(recording)], device).ok
+    _, fused = composed(recording.ordered(profile), profile)
+    assert not fused
+
+
+def test_a_split_of_steps_another_split_takes_gives_way(device):
+    """Each GEMV split in halves of its rows, then in halves of its sum: the second split gives way to the first, as which the steps run.
+
+    The first entry naming a step splits it, so the second's parts are
+    nowhere; with its own split alone it matches the steps, so it is no
+    other graph's entry.
+    """
+    recording = toys.independent_regions_recording("split_twice")
+    gemv = recording.steps[0].op
+    profile = _halves(gemv, "M", M)
+    profile.add_entry(_halves(gemv, "K", M).entries()[0])
+    assert fit(profile, [Timed(recording)], device).ok
+    parts = {step.part for step in recording.ordered(profile).steps}
+    assert parts == {None, ("M", 0, M // 2), ("M", M // 2, M)}
+
+
 def test_a_schedule_running_a_part_past_a_host_step_is_refused(device):
     """The second GEMV -> SiLU window scheduled first, a host step between the windows: refused and not proposed.
 

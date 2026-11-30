@@ -629,7 +629,11 @@ def candidates(
     only where the step's own operator does not resolve on the device. Every
     other edit is of the calls as the profile's substitutions record them
     (``Recording.substituted``), so a later round composes a graph's steps
-    as any others.
+    as any others, and as its schedule then runs them again and splits them,
+    each at its recorded place (``Recording.ordered``, not gathered): the
+    steps ``fit`` and the composer match entries on, a part of a step split
+    by fission named by its step and its share. A schedule's recomputes are
+    of the steps as substituted, which it indexes.
 
     Before the schedules, after the configurations, each per-call value a
     call takes and ``profile`` does not vary yet, split in two ranges at each
@@ -701,13 +705,22 @@ def candidates(
     # Read once a region is analysed: it asks the NPU for its power mode.
     ceiling: Ceiling | None = None
     looked = False
+    # Each call as the profile's substitutions record it, which its schedule
+    # recomputes by index, and its steps then run again and split, each at its
+    # recorded place: the steps fit and the composer match entries on.
+    as_run: list[tuple[Recording, Recording]] = []
     for timed in calls:
-        # The steps the profile's substitutions record, which its entries name.
         try:
             with set_current_device(device):
-                recording = timed.recording.substituted(profile)
+                substituted = timed.recording.substituted(profile)
         except (NotImplementedError, ValueError):
-            recording = timed.recording  # fit refuses it or waits
+            substituted = timed.recording  # fit refuses it or waits
+        try:
+            with set_current_device(device):
+                as_run.append((substituted, substituted.ordered(profile, gather=False)))
+        except (NotImplementedError, ValueError):
+            as_run.append((substituted, substituted))  # fit refuses it or waits
+    for timed, (substituted, recording) in zip(calls, as_run):
         for entry in profile.entries():
             root = entry.root
             if not isinstance(root, Region):
@@ -839,10 +852,15 @@ def candidates(
         steps = recording.steps
         _, writers = recording.users()
         held = recording.held
-        members = [
-            Member(type(step.op), Profile.dims(type(step.op), vars(step.op)))
-            for step in steps
-        ]
+        # A part of a step split by fission is named by its step and its share.
+        members = []
+        for step in steps:
+            whole = step.op if step.whole is None else step.whole
+            members.append(
+                Member(
+                    type(whole), Profile.dims(type(whole), vars(whole)), part=step.part
+                )
+            )
         kinds: dict[tuple[int, str, int, str], EdgeKind | None] = {}
         columns = []
         recorded = []
@@ -1126,7 +1144,7 @@ def candidates(
             Member(type(step.op), Profile.dims(type(step.op), vars(step.op)))
             for step in timed.recording.steps
         ]
-        running = {id(step.op) for step in recording.steps}
+        running = {id(step.op) for step in substituted.steps}
         kept = {id(step.op) for step in timed.recording.steps}
         for i, m in enumerate(named):
             if (
@@ -1155,11 +1173,11 @@ def candidates(
                 alone = Profile()
                 alone.add_substitution(substitution)
                 recorded = [
-                    k for k, step in enumerate(recording.steps) if id(step.op) in kept
+                    k for k, step in enumerate(substituted.steps) if id(step.op) in kept
                 ]
                 try:
                     with set_current_device(device):
-                        graph = recording.substituted(alone, recorded)
+                        graph = substituted.substituted(alone, recorded)
                 except (NotImplementedError, ValueError):
                     yield Substitute(substitution, at, refined)  # for fit to say
                     continue
@@ -1779,9 +1797,9 @@ def candidates(
     # A schedule's recomputed steps and its order (#18): each step that reads
     # only what no step writes (nor a host step after it), read whole by a
     # later step, run again where it is read; and each two parts of different
-    # entries no path joins nor a host step parts, the later run first.
-    for timed in calls:
-        recording = timed.recording
+    # entries no path joins nor a host step parts, the later run first. A step
+    # recomputed is the substituted recording's; a part, the steps it runs.
+    for recording, rerun in as_run:
         version = recording.version
         held = [s for s in profile.schedules() if s.version == version]
         schedule = held[0] if held else Schedule(version)
@@ -1812,14 +1830,14 @@ def candidates(
             if repr((version, "recompute", value)) not in planned:
                 planned.add(repr((version, "recompute", value)))
                 yield ScheduleVersion(version, "recompute", value, every)
-        parts = recording.parts(profile)
+        parts = rerun.parts(profile)
         if len(parts) < 2:
             continue
         succeeding: dict[int, set[int]] = {}
-        for i, j in recording.dependences():
+        for i, j in rerun.dependences():
             succeeding.setdefault(i, set()).add(j)
-        reach: list[set[int]] = [set() for _ in recording.steps]
-        for i in reversed(range(len(recording.steps))):
+        reach: list[set[int]] = [set() for _ in rerun.steps]
+        for i in reversed(range(len(rerun.steps))):
             for j in succeeding.get(i, ()):
                 reach[i] |= reach[j] | {j}
         for a, (k, first) in enumerate(parts):
@@ -1827,7 +1845,7 @@ def candidates(
                 if (
                     k == n
                     or min(first) >= min(second)
-                    or recording.crosses_host(min(first), max(second))
+                    or rerun.crosses_host(min(first), max(second))
                     or any(set(second) & reach[i] for i in first)
                     or any(set(first) & reach[j] for j in second)
                 ):
@@ -2364,8 +2382,11 @@ def fit(
     one, composed and placed as built.
     A region whose steps share one worker is IRON's fold of them
     (``composed_folds``), placed as the one operator it folds into. Each other
-    region entry, at its first match in each call's recording, then passes
-    three stages in turn. The counts are
+    region entry, at its first match in each call's recording no entry
+    before it took a step of, then passes three stages in turn; one matching
+    nowhere there that matches the call's steps with its own splits alone
+    gives way to what the profile's other choices made of them (a step run
+    again elsewhere, split otherwise or folded). The counts are
     lower bounds from the target model, so they never refuse what fits: the
     cores its steps record (steps sharing a worker counted once, at the most
     any of them takes), each edge held at a chosen depth against one
@@ -2478,11 +2499,12 @@ def fit(
         max_images: The images the host may hold loaded at once; None for no limit.
 
     Raises:
-        ValueError: An entry or a substitution matches none of the calls'
-            steps, a schedule none of their versions, a region names other
-            than a phase per edge, a binding or a set of variants names a
-            value no call gives, a state layout a buffer no call holds as
-            state, or one the calls hold at two shapes.
+        ValueError: An entry (with its own splits alone) or a substitution
+            matches none of the calls' steps, a schedule none of their
+            versions, a region names other than a phase per edge, a binding
+            or a set of variants names a value no call gives, a state layout
+            a buffer no call holds as state, or one the calls hold at two
+            shapes.
         NotImplementedError: What is not fitted yet, where nothing refuses:
             a state laid out other than as recorded,
             a schedule's choices past its packaging, a range's design at a
@@ -3223,16 +3245,21 @@ def fit(
             else:
                 found = recording.occurrences(entry)
             if not found:
-                # Named whole where another entry splits its steps by fission:
-                # it gives way.
-                split = {
-                    id(step.whole) for step in prefold.steps if step.whole is not None
-                }
-                as_recorded = single.occurrences(entry)
-                if as_recorded and all(
-                    any(id(single.steps[s].op) in split for s in match)
-                    for match in as_recorded
-                ):
+                # Matching the call's steps as its own splits make them, it
+                # gives way to what the profile's other choices made of them:
+                # a step run again elsewhere, split otherwise, or folded.
+                alone = Profile()
+                alone.add_entry(entry)
+                try:
+                    with set_current_device(device):
+                        own = single.ordered(alone, gather=False)
+                except NotImplementedError as e:
+                    matched.add(index)
+                    waiting.append(str(e))
+                    continue
+                except Unschedulable as e:
+                    return Fit(False, "analysis", str(e))
+                if own.occurrences(entry):
                     matched.add(index)
                 continue
             matched.add(index)
