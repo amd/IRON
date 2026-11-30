@@ -192,8 +192,13 @@ def test_a_tile_past_what_one_core_holds_is_refused_not_split(npu2):
 
 
 def test_a_decode_whose_tiles_overflow_a_core_is_refused(npu2):
-    """Four 8192-wide rows are 64 KiB of output alone; resolution takes rows that fit."""
-    with pytest.raises(ValueError, match="bytes of a core's 65536"):
+    """Four 8192-wide rows are 64 KiB of output alone; resolution takes rows that fit.
+
+    Resolve refuses them, a capacity of the device, as the catalog skips.
+    """
+    with pytest.raises(Unresolvable, match="bytes of a core's 65536"):
+        Decode(M=64, K=8192, rows=4).resolve(npu2)
+    with pytest.raises(Unresolvable, match="bytes of a core's 65536"):
         Decode(M=64, K=8192, rows=4, num_aie_columns=8).resolved(npu2)
     op = Decode(M=64, K=8192).resolved(npu2)
     assert op.held(npu2, op.rows) <= npu2.core_memory_bytes
@@ -384,6 +389,21 @@ def test_mha_one_core_a_block_past_aie2p_is_refused(kwargs, why, npu2):
             kv_paired=True,
             cores_per_block=1,
         ).resolved(npu2)
+
+
+def test_mha_with_lanes_its_resolve_does_not_set_is_an_error_not_a_refusal(npu2):
+    """KV lanes are resolve's to set (one for three cores a block): another count is an error in the code, which no fallback hides."""
+    op = MHA(
+        num_heads=8,
+        d=64,
+        seq_len=256,
+        heads_interleaved=True,
+        kv_paired=True,
+        cores_per_block=3,
+    ).resolved(npu2)
+    assert op.kv_lanes == 1
+    with pytest.raises(RuntimeError, match="resolve\\(\\) sets it"):
+        op.replace(kv_lanes=2)
 
 
 def test_sample_with_more_cores_than_a_memtile_joins_is_refused(npu2):

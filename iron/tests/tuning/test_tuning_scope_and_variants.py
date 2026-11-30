@@ -34,8 +34,9 @@ from iron.operators.elementwise_add import ElementwiseAdd
 from iron.operators.gemm import GEMM
 from iron.operators.gemv import GEMV
 from iron.operators.layer_norm import LayerNorm
+from iron.operators.relu import ReLU
 from iron.operators.rms_norm import RMSNorm
-from iron.tests.support import toys_schedule
+from iron.tests.support import sequences, toys_schedule
 from iron.tests.support.fusable import gemv_silu_mul, gemv_silu_mul_recording
 from iron.tests.support.toys_edges import member
 from iron.tests.support.toys_settings import (
@@ -831,6 +832,33 @@ def test_a_half_chunk_of_a_graph_reading_a_coded_weight_waits(device):
     profile.add_schedule(Schedule(version=recording.version, size="half_chunk"))
     with pytest.raises(NotImplementedError, match="a coded weight"):
         fit(profile, [Timed(recording)], device)
+
+
+@pytest.mark.parametrize(
+    "built, why",
+    [
+        ("of_steps", "built of steps"),
+        ("lines", "not legal at that capacity"),
+    ],
+)
+def test_a_half_chunk_no_graph_records_is_refused(built, why, device):
+    """A half chunk of a recording built of steps, or of a ReLU whose half is no whole number of its lines: refused, not raised.
+
+    192 rows of 64-element lines halve to 96.
+    """
+    relu = ReLU(size=192, tile_size=64, num_aie_columns=1, num_channels=1)
+    recording = (
+        Recording.of_steps(
+            "relu_steps", sequences.steps((relu, "x", "y")), ["x"], ["y"]
+        )
+        if built == "of_steps"
+        else toys_schedule.Lines(64).record(x=(192,))
+    )
+    profile = Profile()
+    profile.add_schedule(Schedule(version=recording.version, size="half_chunk"))
+    verdict = fit(profile, [Timed(recording)], device)
+    assert not verdict.ok and verdict.stage == "counts"
+    assert why in (verdict.why or "")
 
 
 def test_a_malformed_range_entry_is_raised_not_refused_as_illegal(device):

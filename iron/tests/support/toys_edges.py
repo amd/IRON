@@ -10,6 +10,7 @@ import itertools
 import math
 from typing import Any, Mapping
 
+import aie.utils as aie_utils
 import numpy as np
 from aie.helpers.taplib import TensorAccessPattern
 from aie.iron.device import Device
@@ -352,10 +353,18 @@ def rms_norm_into_rowwise_mul(rows=8, size=256):
 
 
 def gemm_into_rowwise_add(M=64, K=64, N=256):
-    """Return a projection's rows plus its bias row (``RowwiseAdd``): the GEMM's tiles restaged into the add's rows."""
+    """Return a projection's rows plus its bias row (``RowwiseAdd``): the GEMM's tiles restaged into the add's rows.
+
+    The GEMM at the bound device's full width, but one column on npu1,
+    all of whose sixteen cores its full width would take.
+    """
+    npu1 = aie_utils.get_current_device().resolve().name == "npu1"
+    gemm = GEMM(
+        M=M, K=K, N=N, precision=Precision.MEDIUM, num_aie_columns=1 if npu1 else None
+    )
     return _pair(
         "toy_gemm_rowwise_add",
-        (GEMM(M=M, K=K, N=N, precision=Precision.MEDIUM), "A", "B", "h"),
+        (gemm, "A", "B", "h"),
         (RowwiseAdd(rows=M, tile_size=N, num_aie_columns=1), "h", "bias", "y"),
         kind=EdgeKind.STAGED,
     )

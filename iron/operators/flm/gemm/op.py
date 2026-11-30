@@ -448,7 +448,7 @@ class ProjectionGEMM(Operator):
         # so a k tile the compute tile's slice does not divide is
         # inexpressible.
         if self.k_tile % self.ct_k:
-            raise ValueError(
+            raise Unresolvable(
                 f"flm.ProjectionGEMM: k_tile ({self.k_tile}) must be a multiple of ct_k "
                 f"({self.ct_k})"
             )
@@ -460,21 +460,21 @@ class ProjectionGEMM(Operator):
             ("N", self.N, self.tile_n),
         ):
             if value % unit != 0:
-                raise ValueError(
+                raise Unresolvable(
                     f"flm.ProjectionGEMM: {name} ({value}) must be a multiple of {unit}"
                 )
         m_row_blocks = self._m_row_blocks
         if m_row_blocks % self.m_chunk:
             # A partial group is inexpressible: the object is m_chunk tiles
             # wide and the forward always drains that much.
-            raise ValueError(
+            raise Unresolvable(
                 f"flm.ProjectionGEMM: m_row_blocks ({m_row_blocks}) must be a multiple of m_chunk "
                 f"({self.m_chunk}); pass m_chunk=1 for this shape"
             )
         # A bound's A transfer is one unit's row block a descriptor
         # dimension long; a unit of m_chunk blocks has no dimension left.
         if "valid" in self.bound_extents and self.m_chunk != 1:
-            raise ValueError(
+            raise Unresolvable(
                 f"flm.ProjectionGEMM: m_chunk ({self.m_chunk}) must be 1 under a per-call "
                 f"row bound"
             )

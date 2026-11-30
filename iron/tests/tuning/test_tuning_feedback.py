@@ -255,6 +255,33 @@ def test_a_carry_held_on_chip_is_bit_identical_to_the_calls_run_apart(
     assert result.ok, result.why
 
 
+def test_a_carry_into_a_buffer_the_next_call_does_not_read_is_refused(device):
+    """Two calls a command, an edge carrying the multiply's output into the next call's add, which reads ``x`` there: refused, not raised."""
+    recording, region = _accumulator_into_mul()
+    crossed = dataclasses.replace(region, edges=(*region.edges, Edge(1, "y", 0, "b")))
+    profile = Profile()
+    profile.add_entry(Entry(crossed))
+    profile.add_schedule(Schedule(version=recording.version, calls_per_command=2))
+    verdict = fit(profile, [Timed(recording)], device)
+    assert not verdict.ok and verdict.stage == "analysis"
+    assert "read where it was written" in (verdict.why or "")
+
+
+def test_a_malformed_entry_carrying_across_calls_raises(device):
+    """Two calls a command, the carry's add naming its tile among its dims: an error in the profile, which raises rather than reading as a refusal."""
+    recording, region = _accumulator_into_mul()
+    add, mul = region.parts
+    malformed = dataclasses.replace(
+        region.held(0, Hold.MEMTILE),
+        parts=(dataclasses.replace(add, dims={**add.dims, "tile_size": 64}), mul),
+    )
+    profile = Profile()
+    profile.add_entry(Entry(malformed))
+    profile.add_schedule(Schedule(version=recording.version, calls_per_command=2))
+    with pytest.raises(ValueError, match="dims name its tunables"):
+        fit(profile, [Timed(recording)], device)
+
+
 def test_a_carry_kept_in_one_core_across_calls_takes_each_call_s_inputs_there(device):
     """Two calls a command, the carry kept in one core's memory, put both calls' adds on that core: the placer refuses it before any build.
 
