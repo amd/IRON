@@ -7,7 +7,7 @@ from aie.iron.controlflow import range_
 from aie.utils.compile.jit.params import param, per_call
 from aie.utils.verify import Tolerance
 
-from iron.common import Built, Operator, Rtp
+from iron.common import Built, Operator, Rtp, Unresolvable
 from iron.common.testing import Case, Testing
 
 # EmbeddingGemma 2's placeholders, (id, row), the towers' rows past 2048 text rows.
@@ -122,7 +122,7 @@ class Merge(Operator):
 
     def compatible(self) -> None:
         if self.rows % self.block:
-            raise ValueError(
+            raise Unresolvable(
                 f"Merge: rows ({self.rows}) are not whole {self.block}-row blocks"
             )
 

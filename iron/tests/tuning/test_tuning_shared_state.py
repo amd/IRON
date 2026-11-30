@@ -13,14 +13,16 @@ from aie.helpers.taplib import TensorAccessPattern
 import iron
 from iron import Scratchpad
 from iron.common.declare import Profile
-from iron.common.declare.composition import Refinement, StateLayout
+from iron.common.declare.composition import Entry, Refinement, Region, StateLayout
 from iron.common.design.runtime import laid_out
 from iron.common.graph.compiled import unbuilt_image
 from iron.common.image.compose import Composition
 from iron.common.image.packaging import Plan
 from iron.operators.copy import Copy
+from iron.operators.softmax import Softmax
 from iron.tests.support.build import generated_sequence
 from iron.tests.support.tools import DEVICES
+from iron.tests.support.toys_edges import member
 from iron.tests.support.toys_settings import (
     kv_rows,
     mirrored_cache,
@@ -34,7 +36,6 @@ from iron.tune.search import LayOutState, candidates, check, fit, measure, searc
 pytestmark = pytest.mark.usefixtures("device")
 
 
-@unbuilt
 def test_a_state_layout_round_trips_and_applies_to_every_version(tmp_path, device):
     """One ``StateLayout`` for the persistent buffer every version that writes or reads it round-trips, and ``candidates`` proposes it.
 
@@ -125,13 +126,11 @@ def test_a_layout_is_proposed_once_for_both_versions_and_fits_both(device):
     """Over prefill and decode together, ``candidates`` proposes each layout reordering ``kv`` once, one for both versions, and each fits both."""
     graph = shared_kv_state(tile=32, positions=4)
     calls = [Timed(graph.record(x=(256,))), Timed(graph.record(x=(512,)))]
-    proposed = []
-    try:
-        for edit in candidates(calls, Profile(), device):
-            if isinstance(edit, LayOutState):
-                proposed.append(edit)
-    except NotImplementedError:
-        pass  # raised after every edit: the kinds it does not generate yet
+    proposed = [
+        edit
+        for edit in candidates(calls, Profile(), device)
+        if isinstance(edit, LayOutState)
+    ]
     layouts = [edit.layout for edit in proposed]
     assert layouts and all(layout.buffer == "kv" for layout in layouts)
     assert len(set(layouts)) == len(layouts)
@@ -341,6 +340,25 @@ def test_a_sequence_bug_walking_a_laid_state_escapes_fit(device):
     )
     with pytest.raises(ValueError, match="name a lane"):
         fit(profile, [Timed(recording, values={"pos": 0, "n": 8})], device)
+
+
+def test_a_copy_bounded_below_a_descriptor_wrap_is_refused_not_raised(device):
+    """A region over a copy into a cache, its source bounded per call below a descriptor dimension of 1-element units, is a refusal (``DescriptorRefused``), not an escape."""
+    cache = iron.state((16, 4, 256), name="cache")
+
+    class G(iron.Graph):
+        def body(self, x, *, n: Scratchpad[np.int32], pos: Scratchpad[np.int32]):
+            Copy.step(Softmax.step(x[:, :n]), cache[:, pos])
+
+    recording = G().record(x=(16, 256))
+    (copy,) = [s.op for s in recording.steps if isinstance(s.op, Copy)]
+    profile = Profile()
+    profile.add_entry(Entry(Region((member(copy),))))
+    result = fit(profile, [Timed(recording, values={"n": 100, "pos": 0})], device)
+    assert not result.ok and result.stage == "analysis"
+    assert "has no descriptor dimension of 1-element units below the iteration" in (
+        result.why or ""
+    )
 
 
 def test_a_walk_of_runs_of_positions_sized_per_call_waits_in_either_packaging(device):

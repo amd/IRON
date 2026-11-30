@@ -44,6 +44,10 @@ def slices(vocab: int, cores: int, k_max: int) -> tuple[int, int]:
     """`(slice, last)`: the logits each select core but the last reads, and the last's.
 
     An even split where there is one, else the smallest slice of the fewest calls.
+
+    Raises:
+        Unresolvable: No split over ``cores`` gives even slices of at least
+            ``k_max``.
     """
     if vocab % cores == 0 and vocab // cores % 2 == 0 and vocab // cores >= k_max:
         return vocab // cores, vocab // cores
@@ -62,7 +66,7 @@ def slices(vocab: int, cores: int, k_max: int) -> tuple[int, int]:
             if best[0] == fewest:
                 break
     if best is None:
-        raise ValueError(
+        raise Unresolvable(
             f"Sample: vocab ({vocab}) does not split over {cores} cores into even "
             f"slices (4-byte DMA) of at least k_max ({k_max})"
         )
@@ -178,9 +182,12 @@ class Sample(Operator):
     def compatible(self) -> None:
         # The factories' own checks: chunk divides the slice, k_max fits.
         config = self.layout()
-        for run in config.runs:
-            config.select(*run)
-        config.combine()
+        try:
+            for run in config.runs:
+                config.select(*run)
+            config.combine()
+        except ValueError as e:
+            raise Unresolvable(f"Sample: {e}") from e
 
     @property
     def runs(self) -> list[tuple[int, int, int]]:
@@ -191,7 +198,7 @@ class Sample(Operator):
         size, last = slices(self.vocab, self.cores, self.k_max)
         tail = self.chunk if last == size else _largest_chunk(last, last // 2)
         if tail is None:
-            raise ValueError(
+            raise Unresolvable(
                 f"Sample: the last slice of {last} logits does not split into even "
                 f"chunks (4-byte DMA)"
             )

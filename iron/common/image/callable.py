@@ -776,16 +776,16 @@ class PerStepCallable(ImageCallable):
             if checked:
                 inputs, expected = self._reference(step_op, args)
             symbols = self._links[index].symbols
-            kernel(
-                *args,
-                **{
-                    name: self.dispatch_values[symbols.get(name, name)]
-                    for name in kernel.dispatch_params
-                },
-            )
-            # A phased fusion's later phases, each once the one before is done.
-            for phase in self._links[index].phases:
-                phase(*args)
+            # A phased fusion's later phases, each once the one before is done,
+            # with the same arguments and per-call values.
+            for run in (kernel, *self._links[index].phases):
+                run(
+                    *args,
+                    **{
+                        name: self.dispatch_values[symbols.get(name, name)]
+                        for name in run.dispatch_params
+                    },
+                )
             if checked:
                 written = {
                     spec.name: buf.numpy()[: spec.elements]

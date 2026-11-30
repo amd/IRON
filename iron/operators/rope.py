@@ -17,7 +17,7 @@ from aie.utils.compile.jit.params import param, per_call, tunable, widths
 from aie.utils.verify import Tolerance
 from ml_dtypes import bfloat16
 
-from iron.common import Built, Operator, Rtp
+from iron.common import Built, Operator, Rtp, Unresolvable
 from iron.common.testing import Case, Testing
 
 
@@ -99,11 +99,11 @@ class RoPE(Operator):
     def compatible(self) -> None:
         n = self.num_aie_columns
         if self.rows % n:
-            raise ValueError(
+            raise Unresolvable(
                 f"RoPE: rows ({self.rows}) must be a multiple of num_aie_columns ({n})"
             )
         if not (self.angle_rows >= n and self.angle_rows % n == 0):
-            raise ValueError(
+            raise Unresolvable(
                 f"RoPE: angle_rows ({self.angle_rows}) must be a multiple of "
                 f"num_aie_columns ({n})"
             )

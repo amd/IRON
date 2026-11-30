@@ -169,7 +169,7 @@ def composed_folds(recording: Recording, profile: Profile) -> tuple[Fusion, ...]
     its members' cores (``fusion.composed``).
 
     Raises:
-        ValueError: IRON folds the steps, but the fold does not resolve here
+        Unresolvable: IRON folds the steps, but the fold does not resolve here
             (it does not fit a core, say): the operator's own reason.
     """
     admitted = {(f.steps, f.edges): f for f in fold_candidates(recording)}
