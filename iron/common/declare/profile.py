@@ -46,8 +46,10 @@ from .composition import (
     Variants,
     Version,
 )
+from .operator import coding_tunables
 
 if TYPE_CHECKING:
+    from ..graph.record import Recording
     from .operator import Operator
 
 _Op = TypeVar("_Op", bound="Operator")
@@ -723,6 +725,47 @@ class Profile:
                         f"entries of equal specificity"
                     )
         return {name: value for name, (_, value) in chosen.items()}
+
+    def moved(self, op: Operator) -> dict[str, Any]:
+        """Return the tunables this profile's entries move ``op`` to: those its shape takes (``tunables_for``) that it neither pins nor already holds.
+
+        A coding tunable (``In(coded=)``) is left at its recorded value
+        everywhere, as a build does (``fusion_tunables.rebuild``): coding is
+        decided per array before the search, through
+        ``Recording.code_weights``, not by a shape entry.
+        """
+        given = {n: vars(op)[n] for n in op.given}
+        coding = coding_tunables(op)
+        return {
+            n: v
+            for n, v in self.tunables_for(type(op), given).items()
+            if n not in op.pinned and n not in coding and vars(op)[n] != v
+        }
+
+    def as_built(self, op: Operator, given: Mapping[str, Any]) -> dict[str, Any]:
+        """Return the tunables a build gives ``op``, a step as recorded: its shape's entries' (``moved``), then ``given`` over them.
+
+        ``given`` is a region's for it. Taken on the recorded operator,
+        unresolved, so a tunable resolved at the entries' widths resolves
+        again at the region's.
+        """
+        return {**self.moved(op), **given}
+
+    def tuned(self, recording: Recording) -> Recording:
+        """Return ``recording`` with each step at its shape's entries' tunables (``moved``), unresolved, as a build takes it before a region's own."""
+        steps = list(recording.steps)
+        replaced: dict[int, list[Operator]] = {}
+        for i, step in enumerate(steps):
+            moved = self.moved(step.op)
+            if moved:
+                op = step.op._with_tunables(**moved)
+                replaced.setdefault(id(step.op), []).append(op)
+                steps[i] = dataclasses.replace(step, op=op)
+        if not replaced:
+            return recording
+        tuned = dataclasses.replace(recording, steps=steps)
+        tuned.rebind(replaced)
+        return tuned
 
     @staticmethod
     def dims(kind: type, given: Mapping[str, Any]) -> dict[str, Any]:

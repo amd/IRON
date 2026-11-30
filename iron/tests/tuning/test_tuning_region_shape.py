@@ -16,6 +16,7 @@ import iron
 from iron.common.declare import Unresolvable
 from iron.common.declare.composition import (
     Edge,
+    EdgeWaits,
     Entry,
     Hold,
     Inflow,
@@ -28,20 +29,21 @@ from iron.common.declare.composition import (
 )
 from iron.common.declare.operand import Staging, Unstageable
 from iron.common.declare.profile import Profile
-from iron.common.elementwise import FinishStep
+from iron.common.elementwise import BinaryElementwise, FinishStep
 from iron.common.graph.compiled import apply_profile, image_recording
 from iron.common.graph.fusion import composed
 from iron.common.graph.record import HostStep, Recording, rows_apart
 from iron.common.graph.sdf import Derivation
 from iron.common.image.link import FullELF
 from iron.common.image.sequence import Image
-from iron.common.image.step import BufferRef, SequenceStep
+from iron.common.image.step import BufferRef, EdgeKind, SequenceStep
 from iron.operators import (
     GEMM,
     GEMV,
     MHA,
     DepthwiseConv1d,
     ElementwiseAdd,
+    ElementwiseMul,
     ReLU,
     RoPE,
     Sigmoid,
@@ -51,7 +53,7 @@ from iron.operators import (
 from iron.tests.support import sequences, toys_dataflow, toys_schedule, toys_settings
 from iron.tests.support import toys_composition as toys
 from iron.tests.support.llama_model import small
-from iron.tests.support.toys_edges import member
+from iron.tests.support.toys_edges import chain, member
 from iron.tests.support.tuning import unbuilt
 from iron.tune.autotune import Timed
 from iron.tune.fusions import drawn_inputs
@@ -171,6 +173,111 @@ def test_a_partial_order_of_independent_regions_round_trips(tmp_path, device):
         entry in edit.apply(Profile()).entries()
         for edit in candidates(calls, Profile(), device)
     )
+
+
+def _projection_rope_mha() -> tuple[Recording, Region]:
+    """Return the small decode and its projection -> RoPE -> split MHA, staged."""
+    model = small()
+    decode, _ = model.shapes()
+    recording = model.record(**decode)
+    mha = next(s for s in recording.steps if isinstance(s.op, MHA))
+    (q,) = [r.root for b, r in zip(mha.op.buffers, mha.refs()) if b.name == "Q"]
+    rope = next(
+        s
+        for s in recording.steps
+        if s is not mha and any(r.root == q for r in s.refs())
+    )
+    (x,) = [r.root for b, r in zip(rope.op.buffers, rope.refs()) if b.name == "x"]
+    projection = next(
+        s
+        for s in recording.steps
+        if s is not rope and any(r.root == x for r in s.refs())
+    )
+    plain = Region(
+        tuple(member(s.op) for s in (projection, rope, mha)),
+        (
+            Edge(0, "C", 1, "x", kind=EdgeKind.STAGED),
+            Edge(1, "y", 2, "Q", kind=EdgeKind.STAGED),
+        ),
+    )
+    return recording, plain
+
+
+def test_a_wait_naming_its_edge_is_held_only_at_that_edge_s_role(device):
+    """The small decode's projection -> RoPE -> split MHA waits on its ``Q`` edge: held at that role alone, it fits in host memory.
+
+    ``Q`` rides ``KV``'s lanes.
+
+    ``EdgeWaits`` names the edge, so ``Region.held_forms`` keeps only the
+    moves holding MHA's ``Q`` edges.
+    """
+    if device.resolve().name != "npu2":
+        pytest.skip("the small model's profile splits MHA on npu2 only")
+    recording, plain = _projection_rope_mha()
+    profile = Profile()
+    profile.add_entry(Entry(root=plain))
+    with pytest.raises(EdgeWaits, match="streams on no fifo of its own") as waits:
+        fit(profile, [Timed(recording)], device)
+    assert waits.value.role == (MHA, "Q")
+    every = [repr(form) for form in plain.held_forms()]
+    scoped = [repr(form) for form in plain.held_forms(waits.value.role)]
+    assert set(scoped) < set(every)
+    held = plain.held(1, Hold.DDR)
+    assert repr(held) in scoped
+    assert repr(plain.held(0, Hold.DDR)) not in scoped
+    profile = Profile()
+    profile.add_entry(Entry(root=held))
+    result = fit(profile, [Timed(recording)], device)
+    assert result.ok, result.why
+
+
+def test_an_l1_edge_held_elsewhere_leaves_the_worker_no_other_l1_edge_keeps():
+    """Held anywhere but ``L1``, an edge's steps leave the worker it put them on, but where another ``L1`` edge still joins them."""
+    _, region = chain()
+    both = region.held(0, Hold.L1).held(1, Hold.L1)
+    assert both.workers == ((0, 1, 2),)
+    assert both.held(1, Hold.MEMTILE).workers == ((0, 1),)
+    assert both.held(0, Hold.DDR).workers == ((1, 2),)
+    assert both.held(0, Hold.MEMORY).workers == ((1, 2),)
+    for place in Hold:
+        if place is not Hold.L1:
+            held = region.held(1, Hold.L1).held(1, place)
+            assert held.workers == ()
+            assert held == region.held(1, place)
+
+
+def test_a_wait_s_role_holds_the_edges_of_a_member_naming_its_class_or_a_base():
+    """A member naming ``BinaryElementwise``, which the multiply's step is: a wait at the multiply's ``a`` holds that member's edge, as its occurrences match."""
+    _, region = chain()
+    norm, mul = region.parts[1:]
+    based = dataclasses.replace(
+        region,
+        parts=(
+            region.parts[0],
+            norm,
+            Member(BinaryElementwise, mul.dims, mul.tunables),
+        ),
+    )
+    held = based.held_forms((ElementwiseMul, "a"))
+    assert held
+    assert held == based.held_forms((BinaryElementwise, "a"))
+    assert based.held_forms((SiLU, "a")) == ()
+
+
+def test_a_form_moving_an_l1_role_off_it_fits_as_the_region_held_there_alone(device):
+    """The small decode's projection -> RoPE -> split MHA, ``Q`` held in ``L1``: its forms holding ``Q`` in host memory are the plain region's, no stale worker, and fit."""
+    if device.resolve().name != "npu2":
+        pytest.skip("the small model's profile splits MHA on npu2 only")
+    recording, plain = _projection_rope_mha()
+    on_one = plain.held(1, Hold.L1)
+    assert on_one.workers == ((1, 2),)
+    for form in (on_one.held(1, Hold.DDR), on_one.held(1, Hold.DDR).held(0, Hold.DDR)):
+        assert form.workers == ()
+        profile = Profile()
+        profile.add_entry(Entry(root=form))
+        result = fit(profile, [Timed(recording)], device)
+        assert result.ok, result.why
+    assert on_one.held(1, Hold.DDR) == plain.held(1, Hold.DDR)
 
 
 @pytest.mark.extensive
@@ -751,7 +858,10 @@ def test_search_keeps_the_reordering_that_pays(device):
 
 @pytest.mark.supported_devices("npu1", "npu2")
 def test_a_non_convex_set_is_refused(device):
-    """``{gemv_q, consumer}`` is not convex: ``rope_q``, the only path between them, is outside the set."""
+    """``{gemv_q, consumer}`` is not convex: ``rope_q``, the only path between them, is outside the set.
+
+    No hold of its edges changes that, so it is no stepping stone (``Fit.held``).
+    """
     region = Region(
         parts=(Member(GEMV, dict(M=M, K=M)), Member(ElementwiseAdd, dict(size=M)))
     )
@@ -760,6 +870,7 @@ def test_a_non_convex_set_is_refused(device):
     recording = toys.qkv_among_rope_recording("non_convex")
     verdict = fit(profile, [Timed(recording)], device)
     assert not verdict.ok and verdict.stage == "analysis"
+    assert not verdict.held
 
 
 def test_two_regions_each_depending_on_the_other_are_refused(device):
@@ -951,7 +1062,7 @@ def test_no_region_is_proposed_over_a_kept_fold_s_steps(device):
         edited = profile.copy()
         edited.add_entry(entry)
         with set_current_device(device):
-            image, _, _ = image_recording(recording, edited, device)
+            image = image_recording(recording, edited)
         assert image.occurrences(entry), entry
 
 

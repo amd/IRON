@@ -3,6 +3,7 @@
 
 """Transformation tests for coded weights, decoded on chip by a ``Decode`` actor."""
 
+import aie.utils as aie_utils
 import numpy as np
 import pytest
 from ml_dtypes import bfloat16
@@ -11,18 +12,22 @@ import iron
 from iron.common.declare import Profile
 from iron.common.declare.composition import (
     Configuration,
+    Edge as CompositionEdge,
     Entry,
     Member,
     Refinement,
     Region,
 )
+from iron.common.graph.compiled import apply_profile, image_recording
 from iron.common.graph.record import Recording
+from iron.common.graph.sdf import Derivation
 from iron.common.image.step import Edge, HandOff
 from iron.operators.decode import Decode
 from iron.operators.gemv import GEMV
+from iron.operators.silu import SiLU
 from iron.tests.support import sequences
 from iron.tests.support.tools import DEVICES
-from iron.tests.support.toys_edges import combination_toy
+from iron.tests.support.toys_edges import combination_toy, member
 from iron.tests.support.toys_settings import (
     coded_consumer,
     coded_consumer_recording,
@@ -347,3 +352,52 @@ def test_candidates_generate_from_a_gemv_setting_a_later_round_adds(tunables, de
     profile.add_entry(Entry(Region(tuple(Member(GEMV, dims, t) for t in tunables))))
     for _ in candidates([call], profile, device):
         pass
+
+
+def test_fit_s_image_keeps_a_coded_entry_at_its_recorded_value(device):
+    """A GEMV recorded plain whose shape entry sets ``coded_a``: fit's image and the build keep it at the recorded value, not the entry's.
+
+    Coding is decided per array before the search (``declare.operator.coding_tunables``,
+    ``Recording.code_weights``), not by a shape entry: ``Profile.moved`` leaves
+    a coding tunable alone, as ``fusion_tunables.rebuild`` already does for the
+    build, so ``Profile.tuned`` (fit's image) and ``Profile.as_built`` (a
+    region's own) agree with ``apply_profile`` (the actual build).
+    """
+    gemv = GEMV(M=2048, K=2048, num_aie_columns=4)
+    recording = Recording.of_steps(
+        "coded_entry", sequences.steps((gemv, "W", "x", "y")), ["W", "x"], ["y"]
+    )
+    profile = Profile()
+    profile.add(GEMV, M=2048, K=2048, coded_a=True)
+    with aie_utils.set_current_device(device):
+        assert "coded_a" not in profile.moved(gemv)
+        fitted = profile.tuned(image_recording(recording, profile))
+        built, _, _ = apply_profile(recording, profile, device)
+    assert fitted.steps[0].op.coded_a == gemv.coded_a
+    assert built.steps[0].op.coded_a == gemv.coded_a
+
+
+def test_fit_s_derivation_keeps_a_coded_region_member_at_its_recorded_value(device):
+    """``GEMV`` into ``SiLU`` as a region, the ``GEMV`` recorded plain and its shape entry coding its weight: fit's ``Derivation`` and the build agree on ``coded_a``."""
+    gemv = GEMV(M=2048, K=2048, num_aie_columns=4)
+    silu = SiLU(size=2048, num_aie_columns=4)
+    recording = Recording.of_steps(
+        "coded_region",
+        sequences.steps((gemv, "W", "x", "y"), (silu, "y", "out")),
+        ["W", "x"],
+        ["out"],
+    )
+    region = Region((member(gemv), member(silu)), (CompositionEdge(0, "C", 1, "x"),))
+    profile = Profile()
+    profile.add(GEMV, M=2048, K=2048, coded_a=True)
+    entry = Entry(region)
+    profile.add_entry(entry)
+    with aie_utils.set_current_device(device):
+        result = fit(profile, [Timed(recording)], device)
+        assert result.ok, result.why
+        fitted = profile.tuned(image_recording(recording, profile))
+        derivation = Derivation(region, fitted, device)
+        built, _, _ = apply_profile(recording, profile, device)
+        match = built.occurrences(entry)[0]
+    assert derivation.ops[0].coded_a == gemv.coded_a
+    assert built.steps[match[0]].op.coded_a == gemv.coded_a

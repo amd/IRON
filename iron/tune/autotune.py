@@ -27,9 +27,9 @@ from typing import Any
 import numpy as np
 from aie.iron.device import Device
 from aie.utils.compile import NPU_CACHE_HOME
-from aie.utils.compile.jit.params import OperatorParam
 
 from iron.common.declare import Operator, Profile
+from iron.common.declare.operator import coding_tunables
 from iron.common.declare.profile import Version
 from iron.common.design import OperatorDesign
 from iron.common.graph.compiled import apply_profile
@@ -213,15 +213,6 @@ class Timed:
             for buf, ref in zip(op.buffers, step.refs())
             if ref.nbytes is None and ref.root in self.contents
         }
-
-
-def coding_tunables(op: Operator) -> set[str]:
-    """Return the tunables of ``op`` that make an input move as coded rows (``In(coded=)``)."""
-    return {
-        b.declared_coded.name
-        for b in op.inputs
-        if isinstance(b.declared_coded, OperatorParam) and b.declared_coded.tunable
-    }
 
 
 def settings(

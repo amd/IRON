@@ -15,10 +15,11 @@ limit comes from the device's target model.
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 import itertools
 import math
-from collections import Counter
+from collections import Counter, OrderedDict
 from collections.abc import Collection, Hashable, Mapping, Sequence
 from dataclasses import dataclass, field
 from fractions import Fraction
@@ -28,6 +29,7 @@ import numpy as np
 from aie import ir
 from aie.dialects._aie_enum_gen import ObjectFifoLinkMode, ObjectFifoPort
 from aie.dialects.aiex import shim_dims
+from aie.helpers.taplib import TensorAccessPattern
 from aie.iron import DmaEndpoint, Program, Worker
 from aie.iron.dataflow.objectfifo import ObjectFifo, ObjectFifoHandle, ObjectFifoLink
 from aie.iron.device import Device
@@ -38,16 +40,16 @@ from aie.iron.trace import Recording as Recorded
 from aie.utils import bfp, set_current_device
 
 from ..declare import Operator, Value
-from ..declare.composition import Entry, Inflow, Region, Unschedulable
+from ..declare.composition import EdgeWaits, Entry, Inflow, Region, Unschedulable
 from ..declare.operand import concrete, sized_transfers
 from ..declare.profile import Profile
 from ..design import BuiltArray, OperatorDesign, configuration
 from ..elementwise import Elementwise
 from ..image import compose
 from ..image.compose import Spliced, cascade_cores, splice, spliceable
-from ..image.step import BufferRef, Edge, EdgeKind, HandOff
+from ..image.step import BufferRef, Edge, EdgeKind, HandOff, unread
 from .clock import kernel_cycles
-from .fusion import composed
+from .fusion import bypasses, composed, dissolves, keeps
 from .record import Recording
 
 # The most values of a per-call value a region is analysed at to hold its
@@ -561,6 +563,111 @@ class Analysis:
         return knees
 
 
+@dataclass
+class Alone:
+    """A member design built alone, as a ``Derivation`` reads it.
+
+    Attributes:
+        array: Its array, built from its operator's design.
+        built: What building it recorded.
+        workers: Its array's workers as built: no derivation adds any.
+        key: Its ``Designs.kept`` key, read back to drop it where resolving
+            it raises.
+        program: Once a derivation asks (``resolve``), its program resolved,
+            what resolving it recorded and the transfers it sized per call.
+    """
+
+    array: BuiltArray
+    built: Recorded
+    workers: tuple[Worker, ...]
+    key: Hashable
+    program: tuple[ir.Module, Recorded, list[tuple[ObjectFifo, Value, int]]] | None = (
+        None
+    )
+
+    def recorded(self) -> Recorded:
+        """Return a copy of what building it recorded, which a derivation extends with what its resolve records."""
+        copy = Recorded()
+        copy.cores = list(self.built.cores)
+        copy.links = list(self.built.links)
+        copy.transfers = list(self.built.transfers)
+        return copy
+
+    def resolve(
+        self, device: Device
+    ) -> tuple[ir.Module, Recorded, list[tuple[ObjectFifo, Value, int]]]:
+        """Return its program resolved on ``device``, what resolving it recorded and the transfers it sized per call, resolved the first time."""
+        if self.program is None:
+            issued: list[tuple[ObjectFifo, Value, int]] = []
+            listened = sized_transfers.set(issued)
+            try:
+                with set_current_device(device), record() as resolved:
+                    module = self.array.program().resolve_program()
+            finally:
+                sized_transfers.reset(listened)
+            self.program = (module, resolved, issued)
+        return self.program
+
+
+class Designs:
+    """The member designs a search's derivations build alone, each built and resolved once.
+
+    A member is built alone where nothing splices or cascades it, no worker
+    shares its cores and no restage lands on them: a derivation reads its
+    array, adds none of its workers and copies its record before extending
+    it. Kept by ``Operator.design_key``, under which equal operators build
+    byte-identical designs, and by which of a derivation's members of that
+    design it is: each member is its own actors, so two of one design in a
+    region are two arrays. The least recently used past ``size`` is dropped;
+    a design whose workers changed after it was kept raises.
+
+    Args:
+        size: The most designs kept.
+    """
+
+    def __init__(self, size: int = 256) -> None:
+        self.size = size
+        self.kept: OrderedDict[Hashable, Alone] = OrderedDict()
+
+    def alone(self, op: Operator, device: Device, copy: int = 0) -> Alone:
+        """Return ``op``'s design built alone on ``device``, built the first time.
+
+        Args:
+            op: The member's operator, resolved.
+            device: The device it is built for.
+            copy: Which of a derivation's members of its design it is.
+
+        Raises:
+            RuntimeError: Its workers changed after it was kept.
+        """
+        key = (op.design_key(), copy)
+        found = self.kept.get(key)
+        if found is None:
+            with set_current_device(device), record() as built:
+                array = BuiltArray(OperatorDesign(op))
+            found = Alone(array, built, tuple(array.workers), key)
+            self.kept[key] = found
+            if len(self.kept) > self.size:
+                self.kept.popitem(last=False)
+            return found
+        self.kept.move_to_end(key)
+        if tuple(found.array.workers) != found.workers:
+            raise RuntimeError(
+                f"{type(op).__name__}'s design built alone changed after it was "
+                f"kept: {len(found.workers)} workers built, "
+                f"{len(found.array.workers)} now"
+            )
+        return found
+
+    def cores(self, op: Operator, device: Device) -> int:
+        """Return the cores ``op``'s design built alone on ``device`` takes: a worker each."""
+        return len(self.alone(op, device).workers)
+
+    def drop(self, alone: Alone) -> None:
+        """Remove ``alone`` from ``kept``, where resolving it left it half-resolved: the next derivation of its key builds fresh."""
+        self.kept.pop(alone.key, None)
+
+
 def _bits(kind: ir.Type) -> int | None:
     """Return the bits a word of integer type ``kind`` holds (an index's 64), None where it is no integer."""
     if isinstance(kind, ir.IntegerType):
@@ -629,6 +736,9 @@ class Derivation:
             time. Where the composer groups the region into several phases,
             each is an actor rates or none: a phase ends only once its
             transfers do.
+        designs: The member designs built alone so far (``Designs``),
+            which a search shares across its derivations; None builds each
+            afresh.
         match: The match analysed (``Recording.occurrences``); None for
             its first.
 
@@ -653,7 +763,10 @@ class Derivation:
         values: Mapping[str, int] | None = None,
         rates: Mapping[int, float] | None = None,
         match: tuple[int, ...] | None = None,
+        designs: Designs | None = None,
     ) -> None:
+        if designs is None:
+            designs = Designs()
         matches = recording.occurrences(Entry(region))
         if not matches:
             raise ValueError("the region matches none of the recording's steps")
@@ -668,6 +781,37 @@ class Derivation:
         self.rates = dict(rates) if rates else None
         self.wired, self.fed = region.wiring()
         groups = [set(group) for group in region.workers]
+        # The tree as one region, its steps depth-first as the match takes
+        # them: each edge's ends numbered as ``wiring`` numbers them, as
+        # ``composed`` decides on the region it flattens.
+        flat = region.flattened()
+        wired = {
+            dataclasses.replace(e, producer=p, consumer=c): e for e, p, c in self.wired
+        }
+        # A step that passes through, held in L1 beside one that computes, is
+        # that step's DMA: it has no actors, and its edge is the neighbour's
+        # host stream.
+        self.dissolved = {
+            wired[e]: j for e, j in dissolves(recording, self.match, flat).items()
+        }
+        # An edge out of a Copy the composer builds as no lanes: its reader
+        # reads the Copy's source through its walk, the Copy still running
+        # where another step or the host reads its output, else dissolved
+        # (``Fusion.bypassed``), as ``composed`` decides. Each numbered as
+        # ``wiring`` numbers its ends.
+        with set_current_device(device):
+            self.bypassed = bypasses(recording, self.match, flat)
+        self.read_through = dict(self.dissolved) | {
+            wired[e]: e.producer for e in self.bypassed
+        }
+        on_chip = [
+            e for e in flat.edges if not e.across_calls and e.kind is not EdgeKind.DDR
+        ]
+        for e in unread(self.bypassed, on_chip, keeps(recording, self.match, flat)):
+            self.dissolved[wired[e]] = e.producer
+        # Each edge's walk its neighbour's lanes land through, and the per-call
+        # value offsetting it.
+        self.through: dict[Edge, tuple[TensorAccessPattern, Value | None]] = {}
         # A carry across calls is no splice within the call: its initial
         # objects model it.
         one_core = [
@@ -675,6 +819,7 @@ class Derivation:
             for e, p, c in self.wired
             if e.kind is EdgeKind.STREAM
             and not e.across_calls
+            and e not in self.dissolved
             and any({p, c} <= g for g in groups)
         ]
         # Built as the composer builds them: an output leaving on the cascade,
@@ -700,7 +845,14 @@ class Derivation:
         self.refs: list[dict[str, BufferRef]] = []
         self.spliced: dict[Edge, list[tuple[Worker, Worker, ObjectFifo]]] = {}
         self.per_core: dict[tuple[int, str], list[ObjectFifo]] = {}
+        # Each group's program as resolved: its ops (its fifos', its cores')
+        # live while it does.
+        self.modules: list[ir.Module] = []
         spliced_into: dict[int, tuple[int, Spliced]] = {}
+        # The members built alone, from ``designs``, and how many of each
+        # design so far.
+        held: dict[int, Alone] = {}
+        copies: Counter[Hashable] = Counter()
         # Per step, the graph expression each of its per-call values is bound
         # to, and its extents at this call.
         bindings: list[tuple[dict[str, Any], dict[str, int]]] = []
@@ -735,49 +887,63 @@ class Derivation:
                 ).join
                 is not None
             ]
-            with set_current_device(device), record() as recorded:
-                if not into:
-                    array: BuiltArray = BuiltArray(
-                        OperatorDesign(op), splices=splices.get(i, ())
-                    )
-                else:
-                    (edge, p), *more = into
-                    if more or any(i in g and g != {p, i} for g in groups):
-                        raise NotImplementedError(
-                            f"one core for steps {sorted(g for g in groups if i in g)} "
-                            f"is not built yet: a step spliced into its producer's "
-                            f"cores shares them with no other"
+            if (
+                not into
+                and not splices.get(i)
+                and not any(i in g for g in groups)
+                and not any(
+                    e.kind is EdgeKind.CASCADE and i in (p, c) for e, p, c in self.wired
+                )
+            ):
+                held[i] = designs.alone(op, device, copies[op.design_key()])
+                copies[op.design_key()] += 1
+                array, recorded = held[i].array, held[i].recorded()
+            else:
+                with set_current_device(device), record() as recorded:
+                    if not into:
+                        array = BuiltArray(
+                            OperatorDesign(op), splices=splices.get(i, ())
                         )
-                    producer = self.recorded[p][0]
-                    cascaded = any(
-                        e.kind is EdgeKind.CASCADE and q == i for e, q, _ in self.wired
-                    )
-                    made = splice(
-                        edge,
-                        OperatorDesign(op),
-                        producer,
-                        [e for e, _, c in self.wired if c == i],
-                        cascaded,
-                    )
-                    array = made.array
-                    spliced_into[i] = (p, made)
-                    (source,) = [
-                        b for b in producer.op.buffers if b.name == edge.output
-                    ]
-                    self.spliced[edge] = [
-                        (writer, stage.workers[0], core)
-                        for (writer, stage), core in zip(
-                            made.cores,
-                            [f for fifos in source.core_fifos for f in fifos],
-                            strict=True,
+                    else:
+                        (edge, p), *more = into
+                        if more or any(i in g and g != {p, i} for g in groups):
+                            raise NotImplementedError(
+                                f"one core for steps {sorted(g for g in groups if i in g)} "
+                                f"is not built yet: a step spliced into its producer's "
+                                f"cores shares them with no other"
+                            )
+                        producer = self.recorded[p][0]
+                        cascaded = any(
+                            e.kind is EdgeKind.CASCADE and q == i
+                            for e, q, _ in self.wired
                         )
-                    ]
-                    for name, fifos in made.arriving.items():
-                        self.per_core[(i, name)] = fifos
-                    if cascaded:
-                        self.per_core[(i, array.op.outputs[0].name)] = [
-                            stage.op.outputs[0].lane_fifos[0] for _, stage in made.cores
+                        made = splice(
+                            edge,
+                            OperatorDesign(op),
+                            producer,
+                            [e for e, _, c in self.wired if c == i],
+                            cascaded,
+                        )
+                        array = made.array
+                        spliced_into[i] = (p, made)
+                        (source,) = [
+                            b for b in producer.op.buffers if b.name == edge.output
                         ]
+                        self.spliced[edge] = [
+                            (writer, stage.workers[0], core)
+                            for (writer, stage), core in zip(
+                                made.cores,
+                                [f for fifos in source.core_fifos for f in fifos],
+                                strict=True,
+                            )
+                        ]
+                        for name, fifos in made.arriving.items():
+                            self.per_core[(i, name)] = fifos
+                        if cascaded:
+                            self.per_core[(i, array.op.outputs[0].name)] = [
+                                stage.op.outputs[0].lane_fifos[0]
+                                for _, stage in made.cores
+                            ]
             for b in array.op.buffers:
                 if (b.splices or (i, b.name) in restaged_cores) and b.join is not None:
                     self.per_core[(i, b.name)] = [f for fs in b.core_fifos for f in fs]
@@ -860,37 +1026,53 @@ class Derivation:
                     staged = [stage.workers[0] for _, stage in made.cores]
                     arrays[p].workers += staged
                     owner |= {id(w): c for w in staged}
-            listened = sized_transfers.set(issued)
-            try:
-                with set_current_device(device), record() as resolved:
-                    for e, p, c in relayed:
-                        if p not in group:
-                            continue
-                        (sink,) = [b for b in arrays[c].op.buffers if b.name == e.input]
-                        pairs = cascade_cores(
-                            e,
-                            arrays[p],
-                            spliced_into[p][1] if p in spliced_into else None,
-                            spliced_into[c][1] if c in spliced_into else None,
-                            sink,
-                            {},
-                            {},
-                        )
-                        arrays[steps[0]].workers += [w for pair in pairs for w in pair]
-                    if len(steps) == 1:
-                        module = arrays[steps[0]].program().resolve_program()
-                    else:
-                        configured = configuration(
-                            "analysed",
-                            {str(j): arrays[j] for j in steps},
-                            steps=[str(j) for j in steps],
-                            fuse=True,
-                        )
-                        module = Program.compose(
-                            [configured], entry=configured.runtimes[0]
-                        ).resolve_program()
-            finally:
-                sized_transfers.reset(listened)
+            if len(steps) == 1 and steps[0] in held:
+                alone = held[steps[0]]
+                try:
+                    module, resolved, sized_alone = alone.resolve(device)
+                except Exception:
+                    # Its array may be half-resolved: the next derivation of
+                    # this key builds fresh rather than retrying it.
+                    designs.drop(alone)
+                    raise
+                issued += sized_alone
+            else:
+                listened = sized_transfers.set(issued)
+                try:
+                    with set_current_device(device), record() as resolved:
+                        for e, p, c in relayed:
+                            if p not in group:
+                                continue
+                            (sink,) = [
+                                b for b in arrays[c].op.buffers if b.name == e.input
+                            ]
+                            pairs = cascade_cores(
+                                e,
+                                arrays[p],
+                                spliced_into[p][1] if p in spliced_into else None,
+                                spliced_into[c][1] if c in spliced_into else None,
+                                sink,
+                                {},
+                                {},
+                            )
+                            arrays[steps[0]].workers += [
+                                w for pair in pairs for w in pair
+                            ]
+                        if len(steps) == 1:
+                            module = arrays[steps[0]].program().resolve_program()
+                        else:
+                            configured = configuration(
+                                "analysed",
+                                {str(j): arrays[j] for j in steps},
+                                steps=[str(j) for j in steps],
+                                fuse=True,
+                            )
+                            module = Program.compose(
+                                [configured], entry=configured.runtimes[0]
+                            ).resolve_program()
+                finally:
+                    sized_transfers.reset(listened)
+            self.modules.append(module)
             self._read_trips(module, resolved.cores, words)
             # A spliced step's host operands move along its producer's lanes:
             # their transfers are its own. A buffer any of whose lanes is no
@@ -912,6 +1094,23 @@ class Derivation:
                 step = fifo_step.get(transfer.fifo, steps[0])
                 self.recorded[step][1].transfers.append(transfer)
             self.recorded[steps[0]][1].links.extend(resolved.links)
+        ends = {e: (p, c) for e, p, c in self.wired}
+        for e, j in self.read_through.items():
+            if e in self.dissolved:
+                recorded = self.recorded[j][1]
+                recorded.cores.clear()
+                recorded.links.clear()
+                recorded.transfers.clear()
+            # Its neighbour's lanes land through its walk as the build moves them.
+            p, c = ends[e]
+            neighbour, name = (p, e.output) if j == c else (c, e.input)
+            (moved,) = [
+                b for b in self.recorded[neighbour][0].op.buffers if b.name == name
+            ]
+            through = self.recorded[j][0].op.moved_through(moved)
+            assert through is not None, "dissolves() found it moved through"
+            moved.landing(through, device)
+            self.through[e] = through
         # A restaged joined output's join and drain are not built: its cores'
         # fifos are read on chip.
         for i, name in restaged_cores:
@@ -1028,11 +1227,18 @@ class Derivation:
     def _step_phases(self) -> list[int] | None:
         """Return each of the region's steps' phase as the build's phased fusion groups them (``compose.phases``).
 
-        A region without chosen phases or a DDR edge runs in one. None where
-        the composer does not group the steps.
+        A region without chosen phases, a DDR edge or a step reading what
+        another writes to host memory runs in one. None where the composer
+        does not group the steps.
+
+        Raises:
+            ValueError: Its edges' demands contradict, so it runs in no
+                phases (``compose.phases``).
         """
-        if self.region.phases is None and not any(
-            e.kind is EdgeKind.DDR for e in self.region.edges
+        if (
+            self.region.phases is None
+            and not any(e.kind is EdgeKind.DDR for e in self.region.edges)
+            and not self.recording.memory_waits(self.match, self.region.edges)
         ):
             return [0] * len(self.match)
         alone = Profile()
@@ -1041,9 +1247,13 @@ class Derivation:
         try:
             with set_current_device(self.device):
                 _, fused = composed(self.recording, alone)
-                (fusion,) = [f for f in fused if set(f.steps) == set(self.match)]
-                step = compose.phases(fusion, ops)
         except (NotImplementedError, ValueError):
+            return None
+        (fusion,) = [f for f in fused if set(f.steps) == set(self.match)]
+        try:
+            with set_current_device(self.device):
+                step = compose.phases(fusion, ops)
+        except NotImplementedError:
             return None
         return [step[s] for s in self.match]
 
@@ -2402,6 +2612,29 @@ class Derivation:
         # element its own first is (``Staging.pairs``); the rest run alone,
         # restaged as a memtile would. A lane several cores read joins its
         # producer's core to the first of them; the rest read it apart.
+        # An end streaming on no fifo of its own meets no lane, on one worker
+        # or apart.
+        for edge, p, c in self.wired:
+            if edge in self.spliced or edge.kind is EdgeKind.DDR:
+                continue
+            unstreamed = [
+                b.name
+                for s, name in ((p, edge.output), (c, edge.input))
+                for b in self.recorded[s][0].op.buffers
+                if b.name == name
+                and (
+                    not b.streamed
+                    or not all(isinstance(h, ObjectFifoHandle) for h in b.lane_handles)
+                )
+            ]
+            if unstreamed:
+                raise EdgeWaits(
+                    f"{edge}: {unstreamed[0]} streams on no fifo of its own (it "
+                    f"rides another's, is held whole, or moves on shim channels "
+                    f"or a route); an edge with it is not modelled yet",
+                    edge,
+                    type(self.ops[c]),
+                )
         lead: dict[int, int] = {}
         # A step spliced into its producer's cores: each core and its stage.
         for cores in self.spliced.values():
@@ -2409,11 +2642,13 @@ class Derivation:
                 lead[actor_of[id(stage)]] = actor_of[id(writing)]
         for group in self.region.workers:
             for edge, p, c in self.wired:
-                # A carry across calls joins no actors within the call.
+                # A carry across calls joins no actors within the call, nor
+                # does a step dissolved into its neighbour's DMA.
                 if (
                     p not in group
                     or c not in group
                     or edge in self.spliced
+                    or edge in self.read_through
                     or edge.across_calls
                 ):
                     continue
@@ -2430,9 +2665,11 @@ class Derivation:
                     or any(actor_step[writer[f]] is None for f in outs)
                     or any(actor_step[readers[f][0]] is None for f in ins)
                 ):
-                    raise NotImplementedError(
+                    raise EdgeWaits(
                         f"{edge}: steps on one core whose lanes do not pair one "
-                        f"core to one core are not modelled yet"
+                        f"core to one core are not modelled yet",
+                        edge,
+                        type(self.ops[c]),
                     )
                 pairs = list(zip(outs, ins))
                 if len(outs) != len(ins):
@@ -2525,7 +2762,11 @@ class Derivation:
         hosted: dict[int, ObjectFifo] = {}
         # One phase source for channels and actors: the composer's grouping,
         # else the chosen phases, whose period then waits (Flow.period).
-        grouped = self._step_phases()
+        try:
+            grouped = self._step_phases()
+            contradicts = None
+        except ValueError as e:  # its demands put it in no phases
+            grouped, contradicts = None, str(e)
         phases = self.region.phases
         position = {s: i for i, s in enumerate(self.match)}
         waits = [
@@ -2544,6 +2785,40 @@ class Derivation:
         ]
         for n, (edge, p, c) in enumerate(self.wired):
             phase = grouped[c] if grouped is not None else phases[n] if phases else 0
+            if edge in self.read_through:
+                # The neighbour's lanes run to or from the host, at the edge's
+                # depth: a host actor at the far end of each, in its phase.
+                out = self.read_through[edge] == c
+                near = p if out else c
+                if grouped is not None:
+                    phase = grouped[near]
+                for fifo in self.lanes[near][edge.output if out else edge.input]:
+                    # A lane no core writes this call moves nothing to the host.
+                    if out and fifo not in writer:
+                        continue
+                    host = len(programs)
+                    programs.append(
+                        [
+                            (fifo, not out, acquire, 1)
+                            for _ in range(self.objects[fifo])
+                            for acquire in (True, False)
+                        ]
+                    )
+                    hosted[host] = fifo
+                    if out:
+                        ends = [(writer[fifo], host)]
+                        readers[fifo] = [host]
+                    else:
+                        ends = [(host, actor) for actor in readers.get(fifo, [])]
+                        writer[fifo] = host
+                    for writing, reading in ends:
+                        channels.append(Channel(writing, reading, phase=phase))
+                        e = len(channels) - 1
+                        writes.setdefault(fifo, []).append(e)
+                        reads[(fifo, reading)] = e
+                        edge_channels.setdefault(edge, []).append(e)
+                hand_off[edge] = HandOff.EQUAL
+                continue
             # Spliced, a core's tile stays on the core: its stage reads it.
             # A cascade into or out of such cores runs core to core.
             if edge in self.spliced or (
@@ -2559,17 +2834,21 @@ class Derivation:
                     sends = self.per_core.get((p, edge.output))
                     arrives = self.per_core.get((c, edge.input))
                     if sends is None or arrives is None or len(sends) != len(arrives):
-                        raise NotImplementedError(
+                        raise EdgeWaits(
                             f"{edge}: a cascade between a step's lanes and another's "
                             f"cores, or between cores that do not pair one to one, is "
-                            f"not built yet"
+                            f"not built yet",
+                            edge,
+                            type(self.ops[c]),
                         )
                     pairs = list(zip(sends, arrives))
                     for sent, arriving in pairs:
                         if sent.obj_type != arriving.obj_type:
-                            raise NotImplementedError(
+                            raise EdgeWaits(
                                 f"{edge}: a cascade from a core's {sent.obj_type} into "
-                                f"a core's {arriving.obj_type} is not built yet"
+                                f"a core's {arriving.obj_type} is not built yet",
+                                edge,
+                                type(self.ops[c]),
                             )
                 for sent, arriving in pairs:
                     for actor in readers.get(arriving, []):
@@ -2585,17 +2864,21 @@ class Derivation:
                 edge.kind is EdgeKind.STREAM
                 and any({p, c} <= set(g) for g in self.region.workers)
             ):
-                raise NotImplementedError(
+                raise EdgeWaits(
                     f"{edge}: an output its build joins from its cores' own fifos, "
-                    f"read on its lanes, is not built yet"
+                    f"read on its lanes, is not built yet",
+                    edge,
+                    type(self.ops[c]),
                 )
             if edge.kind is EdgeKind.DDR:
                 for inp in self.lanes[c].get(edge.input, []):
                     if inp not in self.objects or not readers.get(inp):
-                        raise NotImplementedError(
+                        raise EdgeWaits(
                             f"{edge}: a DDR edge into {inp.name}, whose objects a "
                             f"call moves or whose reader the build does not settle, "
-                            f"is not modelled yet"
+                            f"is not modelled yet",
+                            edge,
+                            type(self.ops[c]),
                         )
                     source = len(programs)
                     programs.append(
@@ -2641,18 +2924,6 @@ class Derivation:
                     + (f" from its element {at}" if sliced else "")
                     + " are not one buffer"
                 )
-            unstreamed = [
-                b.name
-                for b in (source, sink)
-                if not b.streamed
-                or not all(isinstance(h, ObjectFifoHandle) for h in b.lane_handles)
-            ]
-            if unstreamed:
-                raise NotImplementedError(
-                    f"{edge}: {unstreamed[0]} streams on no fifo of its own (it "
-                    f"rides another's, is held whole, or moves on shim channels "
-                    f"or a route); an edge with it is not modelled yet"
-                )
             # More objects than its own buffer holds; a call bounded short of
             # it moves fewer.
             if (
@@ -2660,14 +2931,18 @@ class Derivation:
                 and all(f in self.objects for f in ins)
                 and sum(self.objects[f] for f in ins) > sink.elements // sizes[1]
             ):
-                raise NotImplementedError(
+                raise EdgeWaits(
                     f"{edge}: {sink.name}'s fifos carry another buffer's objects "
-                    f"too (it rides them); an edge into it is not modelled yet"
+                    f"too (it rides them); an edge into it is not modelled yet",
+                    edge,
+                    type(self.ops[c]),
                 )
             if any(not readers.get(f) for f in ins):
-                raise NotImplementedError(
+                raise EdgeWaits(
                     f"{edge}: no core of {type(self.ops[c]).__name__} reads "
-                    f"{sink.name}'s lanes; an edge into it is not modelled yet"
+                    f"{sink.name}'s lanes; an edge into it is not modelled yet",
+                    edge,
+                    type(self.ops[c]),
                 )
             outs, produced = self._made(p, edge.output)
             consumed = self._streams(sink)
@@ -2957,7 +3232,7 @@ class Derivation:
                 for edge, es in edge_channels.items()
                 if depths
             },
-            why=why or deadlock or next(iter(uncarried), None),
+            why=why or contradicts or deadlock or next(iter(uncarried), None),
             flow=flow,
             channels=edge_channels,
             fixed=fixed,

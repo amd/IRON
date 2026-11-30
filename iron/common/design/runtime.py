@@ -409,7 +409,11 @@ class OperatorRuntime(Runtime):
         for buf in self.op.inputs:
             for lane, tap, word, unit in buf.transfers(self.op.dev):
                 buf.fill(
-                    tap, lane=lane, group=tg, length_parameter=word, length_unit=unit
+                    tap,
+                    lane=lane,
+                    group=tg,
+                    length_parameter=word,
+                    length_unit=unit,
                 )
         for buf in self.op.outputs:
             for lane, tap, word, unit in buf.transfers(self.op.dev):
@@ -450,6 +454,24 @@ class OperatorRuntime(Runtime):
             lane = 0
         buffer = operand if source is None else source
         tap = buffer.tap if tap is None else tap
+        # Its data, ``source``'s too, moved through a dissolved step's walk of
+        # another buffer, at its offset.
+        if buffer.through is not None:
+            far, word = buffer.through
+            # Through its own buffer whole, only the walk's offset is the walk's.
+            if far == TensorAccessPattern.full(far.tensor_dims):
+                conflicting = [offset_parameter] if word is not None else []
+            else:
+                conflicting = [offset_parameter, length_parameter, repeat_parameter]
+            if any(v is not None for v in conflicting):
+                raise NotImplementedError(
+                    f"{type(self.op).__name__}.{buffer.name}: a transfer offset, "
+                    f"sized or repeated per call, moved through a dissolved step's "
+                    f"view, is not built yet"
+                )
+            tap = buffer.land(tap, buffer.through)
+            if word is not None:
+                offset_parameter = word
         laid = {name: (layout, shape) for name, layout, shape in self.op.relaid}
         if buffer.name in laid:
             # Placed per call, the word the host writes is the place so laid out

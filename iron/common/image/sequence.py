@@ -100,29 +100,6 @@ class Image:
                             f"pack {fusion.steps}: step {i} and step {k} are not "
                             f"independent, so issuing them concurrently is a hazard"
                         )
-            if fusion.kind in (FusionKind.STREAM, FusionKind.STAGED):
-                # A member no edge touches runs beside the chain, not fed by or
-                # feeding it: independent of every other member, the same hazard
-                # a pack's own members must clear, since nothing elides their
-                # host transfers into one another. A pair that waits on host
-                # memory (``Fusion.waits``) runs a phase apart.
-                edged = {e.producer for e in fusion.edges} | {
-                    e.consumer for e in fusion.edges
-                }
-                direct = {(e.producer, e.consumer) for e in fusion.edges} | {
-                    (e.consumer, e.producer) for e in fusion.edges
-                }
-                for i, k in itertools.combinations(fusion.steps, 2):
-                    if (i, k) in fusion.waits or (
-                        (i in edged and k in edged) and (i, k) in direct
-                    ):
-                        continue
-                    if self.steps[i].conflicts(self.steps[k]):
-                        raise ValueError(
-                            f"{fusion.kind.value} {fusion.steps}: step {i} and "
-                            f"step {k} share a root with no edge between them, "
-                            f"so running them in one configuration is a hazard"
-                        )
             for edge in fusion.edges:
                 producer, consumer = (
                     self.steps[edge.producer],
@@ -194,6 +171,30 @@ class Image:
                         + (f"by steps {outside}" if outside else "by the host")
                         + ", but the fusion keeps no copy of it in host memory"
                     )
+            if fusion.kind in (FusionKind.STREAM, FusionKind.STAGED):
+                # Two members sharing a root host memory carries run as
+                # independently as a pack's: an edge orders only the buffers it
+                # carries on chip, and a pair that waits on host memory
+                # (``Fusion.waits``) runs a phase apart.
+                for i, k in itertools.combinations(fusion.steps, 2):
+                    if (i, k) in fusion.waits:
+                        continue
+                    apart = {
+                        (e.output, e.input)
+                        for e in fusion.edges
+                        if (e.producer, e.consumer) == (i, k)
+                    } | {
+                        (e.input, e.output)
+                        for e in fusion.edges
+                        if (e.producer, e.consumer) == (k, i)
+                    }
+                    if self.steps[i].conflicts(self.steps[k], apart):
+                        raise ValueError(
+                            f"{fusion.kind.value} {fusion.steps}: step {i} and "
+                            f"step {k} share a root with no edge between them "
+                            f"carrying it, so running them in one configuration "
+                            f"is a hazard"
+                        )
 
     @property
     def traced(self) -> bool:

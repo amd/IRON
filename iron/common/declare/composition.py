@@ -18,6 +18,7 @@ never tiles or channels.
 
 from __future__ import annotations
 
+import itertools
 import math
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field, replace
@@ -31,6 +32,21 @@ from aie.utils.compile.jit.params import Select
 from ..image.step import Edge, EdgeKind
 
 Version = tuple[tuple[str, tuple[int, ...], str], ...]
+
+
+class EdgeWaits(NotImplementedError):
+    """What is not built or modelled yet of one edge of a region: holding that edge elsewhere may build it.
+
+    Attributes:
+        edge: The edge.
+        role: Its consumer's operator class and input: the edges a held
+            form moves together (``Region.held_forms``).
+    """
+
+    def __init__(self, message: str, edge: Edge, consumer: type) -> None:
+        super().__init__(message)
+        self.edge = edge
+        self.role = (consumer, edge.input)
 
 
 class Unschedulable(ValueError):
@@ -249,6 +265,71 @@ class Region:
                 tunables[consumer].setdefault(flag, streams)
         return tuple(tunables)
 
+    def held_forms(self, role: tuple[type, str] | None = None) -> tuple[Region, ...]:
+        """Return the regions one move of holds takes this one to, a whole role's edges held at once.
+
+        A role is one input of one operator class: the edges into it, in
+        ``wiring``'s order. A move holds each role's edges at each place; for
+        an operator class reading two or more roles on chip, one role's edges
+        in ``L1`` and another's on the cascade (a reader on one producer's
+        cores taking the rest from its neighbours, as a running sum does),
+        the rest as they are; one role in ``L1`` and another in host memory,
+        or left in memory; and every edge in host memory, left in memory, or
+        a phase later. A form needing two moves (a role broken at one of its
+        edges) is not among them. None is this region, and none is repeated.
+
+        Args:
+            role: Only moves holding this role's edges (an ``EdgeWaits``'
+                role), its class a member's or a subclass, as an entry's
+                occurrences match; None for every move.
+        """
+        wired, _ = self.wiring()
+        steps = self.steps()
+        roles: dict[tuple[type, str], list[int]] = {}
+        for index, (edge, _, consumer) in enumerate(wired):
+            roles.setdefault((steps[consumer].cls, edge.input), []).append(index)
+        moves = [
+            {index: place for index in edges}
+            for edges in roles.values()
+            for place in Hold
+        ]
+        for spliced, other in itertools.permutations(roles, 2):
+            places = [Hold.DDR, Hold.MEMORY]
+            if spliced[0] is other[0]:
+                places.append(Hold.CASCADE)
+            moves += [
+                {
+                    **{index: place for index in roles[other]},
+                    **{index: Hold.L1 for index in roles[spliced]},
+                }
+                for place in places
+            ]
+        moves += [
+            {index: place for index in range(len(wired))}
+            for place in (Hold.DDR, Hold.MEMORY, Hold.LATER_PHASE)
+        ]
+        touched = (
+            None
+            if role is None
+            else {
+                index
+                for (cls, name), edges in roles.items()
+                if name == role[1] and issubclass(role[0], cls)
+                for index in edges
+            }
+        )
+        forms: list[Region] = []
+        for move in moves:
+            if touched is not None and not touched & move.keys():
+                continue
+            form = self
+            # Highest first: a MEMORY hold drops its edge, moving those after it.
+            for index in sorted(move, reverse=True):
+                form = form.held(index, move[index])
+            if form != self and form not in forms:
+                forms.append(form)
+        return tuple(forms)
+
     def cores(self, alone: Sequence[int]) -> int:
         """Return the cores its steps take, steps sharing a worker counted once, at the most any of them takes.
 
@@ -399,10 +480,11 @@ class Region:
         """Return this region with edge ``index`` held at ``place``.
 
         ``L1`` makes the edge a stream and puts its two steps on one worker,
-        with any each already shares one with. ``MEMTILE`` and
-        ``LATER_PHASE`` make it staged, ``DDR`` a DDR edge, ``CASCADE`` a
-        cascade edge. ``LATER_PHASE``
-        runs its consumer a phase after its producer, and every step
+        with any each already shares one with; any other place splits their
+        worker into the steps its other ``L1`` edges still join, so a step a
+        hand-written worker holds that no ``L1`` edge joins leaves it too.
+        ``MEMTILE`` and ``LATER_PHASE`` make it staged, ``DDR`` a DDR edge,
+        ``CASCADE`` a cascade edge. ``LATER_PHASE`` runs its consumer a phase after its producer, and every step
         downstream of it later with it: a step's phase is the largest of its
         producers', one more across each edge held a phase later or through
         host memory, whose reader waits on its writer's whole call; a carry
@@ -415,28 +497,21 @@ class Region:
         """
         if index >= len(self.edges):
             return self._in_part(index - len(self.edges), False, Region.held, place)
-        if place is Hold.MEMORY:
-            return replace(
-                self,
-                edges=self.edges[:index] + self.edges[index + 1 :],
-                phases=(
-                    None
-                    if self.phases is None
-                    else self.phases[:index] + self.phases[index + 1 :]
-                ),
-            )
-        kinds = {
-            Hold.L1: EdgeKind.STREAM,
-            Hold.MEMTILE: EdgeKind.STAGED,
-            Hold.DDR: EdgeKind.DDR,
-            Hold.LATER_PHASE: EdgeKind.STAGED,
-            Hold.CASCADE: EdgeKind.CASCADE,
-        }
         edge = self.edges[index]
-        edges = tuple(
-            replace(e, kind=kinds[place]) if i == index else e
-            for i, e in enumerate(self.edges)
-        )
+        if place is Hold.MEMORY:
+            edges = self.edges[:index] + self.edges[index + 1 :]
+        else:
+            kinds = {
+                Hold.L1: EdgeKind.STREAM,
+                Hold.MEMTILE: EdgeKind.STAGED,
+                Hold.DDR: EdgeKind.DDR,
+                Hold.LATER_PHASE: EdgeKind.STAGED,
+                Hold.CASCADE: EdgeKind.CASCADE,
+            }
+            edges = tuple(
+                replace(e, kind=kinds[place]) if i == index else e
+                for i, e in enumerate(self.edges)
+            )
         workers = self.workers
         if place is Hold.L1 and edge.producer != edge.consumer:
             joined = {edge.producer, edge.consumer}
@@ -447,6 +522,38 @@ class Region:
                 else:
                     apart.append(group)
             workers = tuple(sorted([*apart, tuple(sorted(joined))]))
+        elif place is not Hold.L1:
+            # Off L1, a worker keeps the steps its other L1 edges still join.
+            regrouped = []
+            for group in self.workers:
+                if not {edge.producer, edge.consumer} <= set(group):
+                    regrouped.append(group)
+                    continue
+                reach = {s: {s} for s in group}
+                for e in edges:
+                    if (
+                        e.kind is EdgeKind.STREAM
+                        and e.producer in reach
+                        and e.consumer in reach
+                    ):
+                        merged = reach[e.producer] | reach[e.consumer]
+                        for s in merged:
+                            reach[s] = merged
+                regrouped += sorted(
+                    {tuple(sorted(r)) for r in reach.values() if len(r) > 1}
+                )
+            workers = tuple(sorted(regrouped))
+        if place is Hold.MEMORY:
+            return replace(
+                self,
+                edges=edges,
+                workers=workers,
+                phases=(
+                    None
+                    if self.phases is None
+                    else self.phases[:index] + self.phases[index + 1 :]
+                ),
+            )
         phases = self.phases
         if place is Hold.LATER_PHASE or phases is not None:
             old = {e.consumer: p for e, p in zip(self.edges, self.phases or ())}

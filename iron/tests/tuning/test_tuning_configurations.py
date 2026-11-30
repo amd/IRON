@@ -29,6 +29,7 @@ from iron.common.declare.composition import (
     Member,
     Refinement,
     Region,
+    RuntimePlan,
     Schedule,
     Switch,
     Variants,
@@ -57,7 +58,7 @@ from iron.operators.gelu import GELU
 from iron.operators.relu import ReLU
 from iron.operators.sigmoid import Sigmoid
 from iron.operators.tanh import Tanh
-from iron.tests.support import sequences, toys_schedule
+from iron.tests.support import sequences, toys_edges, toys_schedule
 from iron.tests.support.fusable import gemv_silu_mul, gemv_silu_mul_recording
 from iron.tests.support.tools import DEVICES
 from iron.tests.support.toys_composition import independent_regions_recording
@@ -1131,7 +1132,7 @@ def test_the_designs_saving_most_switches_are_proposed_first_narrowed_to_co_resi
 
 
 def test_each_array_of_one_shape_is_proposed_by_its_shape(device):
-    """The through-memory toy's copies share one shape on arrays of other widths: each configuration proposed names that shape, and fits or is refused."""
+    """The through-memory toy's SiLUs share one shape on arrays of other widths: each configuration proposed names some of the toy's shapes, and fits or is refused."""
     _, recording, _, _ = combination_toy(
         device, HandOff.SPLIT, "through_memory", "memtile", "min", "same", "recorded"
     )
@@ -1142,8 +1143,10 @@ def test_each_array_of_one_shape_is_proposed_by_its_shape(device):
         if isinstance(edit, AddEntry) and isinstance(edit.entry.root, Configuration)
     ]
     assert proposed
+    shapes = [member(step.op) for step in recording.steps]
     for edit in proposed:
-        assert edit.entry.root.parts == (member(recording.steps[0].op),)
+        parts = edit.entry.root.parts
+        assert parts and all(part in shapes for part in parts)
         fit(edit.apply(Profile()), calls, device)
 
 
@@ -1213,6 +1216,31 @@ def test_a_member_given_more_columns_than_its_configuration_is_refused(device):
     assert not result.ok
     assert result.stage == "counts"
     assert "columns" in (result.why or "")
+
+
+def test_a_part_whose_regions_choose_two_runtime_plans_is_refused(device):
+    """A configuration's part nesting ``mul`` beside ``add -> norm``, each region choosing its own tasks in flight, is refused.
+
+    One region of steps runs one plan.
+    """
+    recording, _ = toys_edges.chain()
+    add, norm, mul = (step.op for step in recording.steps)
+    part = Region(
+        (
+            Region(
+                (member(add), member(norm)),
+                (CompositionEdge(0, "y", 1, "x"),),
+                runtime=RuntimePlan(in_flight=1),
+            ),
+            Region((member(mul),), runtime=RuntimePlan(in_flight=2)),
+        )
+    )
+    profile = Profile()
+    profile.add_entry(Entry(root=Configuration(parts=(part,))))
+    result = fit(profile, [Timed(recording)], device)
+    assert not result.ok
+    assert result.stage == "analysis"
+    assert "one region of steps runs one plan" in (result.why or "")
 
 
 def _kept_through_a_teardown(gemv, mul) -> Profile:
