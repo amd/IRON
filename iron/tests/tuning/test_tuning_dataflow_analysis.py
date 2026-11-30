@@ -5,6 +5,7 @@
 
 import re
 
+import aie.utils as aie_utils
 import pytest
 from aie import ir
 from aie.dialects.aie import get_target_model
@@ -20,7 +21,7 @@ from iron.tests.support import toys_dataflow as toys
 from iron.tests.support.llama_model import small
 from iron.tests.support.toys_edges import member
 from iron.tune.autotune import Timed
-from iron.tune.search import candidates, check, fit
+from iron.tune.search import AddEntry, candidates, check, fit
 
 pytestmark = pytest.mark.usefixtures("device")
 
@@ -378,6 +379,36 @@ def test_a_kept_design_whose_resolve_raises_is_dropped_and_built_fresh(device):
     assert rebuilt.program is not None
 
 
+def _said_fit(profile, calls, device, designed):
+    """Return ``fit``'s verdict on ``profile``, a placer's temporary file name normalised away."""
+    try:
+        fitted = fit(profile, calls, device, designed=designed)
+        said = (fitted.ok, fitted.stage, fitted.why)
+    except (NotImplementedError, ValueError) as e:
+        said = (type(e).__name__, str(e))
+    return re.sub(r"/tmp/\S+\.mlir", "<module>", repr(said))
+
+
+def _said_analysis(region, recording, values, device, designed):
+    """Return a region's analysis: why, each member's cores and transfers, min_depth, hand_off and the objects a derivation reads."""
+    try:
+        with aie_utils.set_current_device(device):
+            derivation = Derivation(region, recording, device, values, designs=designed)
+            analysis = derivation.analysis()
+        return repr(
+            (
+                analysis.why,
+                sorted(len(r.cores) for _, r in derivation.recorded),
+                sorted(len(r.transfers) for _, r in derivation.recorded),
+                sorted((repr(k), v) for k, v in analysis.min_depth.items()),
+                sorted((repr(k), repr(v)) for k, v in analysis.hand_off.items()),
+                sorted(derivation.objects.values()),
+            )
+        )
+    except (NotImplementedError, ValueError) as e:
+        return repr((type(e).__name__, str(e)))
+
+
 @pytest.mark.parametrize(
     "stride",
     [
@@ -386,7 +417,7 @@ def test_a_kept_design_whose_resolve_raises_is_dropped_and_built_fresh(device):
     ],
 )
 def test_a_searchs_shared_designs_fit_each_proposal_as_fresh_ones_do(stride, device):
-    """The small decode's round-one proposals, every ``stride``-th: fit with one ``Designs`` the search shares gives each the verdict fit with its own gives."""
+    """The small decode's round-one proposals, every ``stride``-th: fit and a region's analysis with one ``Designs`` the search shares give each the verdict a fresh ``Designs`` gives."""
     model = small()
     model.profile = Profile()
     decode, _ = model.shapes()
@@ -408,15 +439,16 @@ def test_a_searchs_shared_designs_fit_each_proposal_as_fresh_ones_do(stride, dev
         seen.add(repr(edit))
         if (len(seen) - 1) % stride:
             continue
-        verdicts = []
-        for designed in (None, shared):
-            try:
-                fitted = fit(edit.apply(Profile()), calls, device, designed=designed)
-                said = (fitted.ok, fitted.stage, fitted.why)
-            except (NotImplementedError, ValueError) as e:
-                said = (type(e).__name__, str(e))
-            # A placer's refusal names a temporary file of its own.
-            verdicts.append(re.sub(r"/tmp/\S+\.mlir", "<module>", repr(said)))
+        verdicts = [
+            _said_fit(edit.apply(Profile()), calls, device, designed)
+            for designed in (None, shared)
+        ]
         assert verdicts[0] == verdicts[1], repr(edit)
+        if isinstance(edit, AddEntry) and isinstance(edit.entry.root, Region):
+            analyses = [
+                _said_analysis(edit.entry.root, recording, calls[0].values, device, designed)
+                for designed in (None, shared)
+            ]
+            assert analyses[0] == analyses[1], repr(edit)
         compared += 1
     assert compared
