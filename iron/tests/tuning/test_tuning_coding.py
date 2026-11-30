@@ -3,6 +3,8 @@
 
 """Transformation tests for coded weights, decoded on chip by a ``Decode`` actor."""
 
+import dataclasses
+
 import aie.utils as aie_utils
 import numpy as np
 import pytest
@@ -401,3 +403,34 @@ def test_fit_s_derivation_keeps_a_coded_region_member_at_its_recorded_value(devi
         match = built.occurrences(entry)[0]
     assert derivation.ops[0].coded_a == gemv.coded_a
     assert built.steps[match[0]].op.coded_a == gemv.coded_a
+
+
+def test_a_region_member_s_coding_tunable_is_left_at_its_recorded_value(device):
+    """``GEMV`` into ``SiLU`` as a region, the ``GEMV`` recorded plain, its member setting ``coded_a``: fit's ``Derivation`` and the build keep it plain.
+
+    Coding is decided per array before the search: a region member, as a
+    shape entry, leaves it at its recorded value.
+    """
+    gemv = GEMV(M=2048, K=2048, num_aie_columns=4)
+    silu = SiLU(size=2048, num_aie_columns=4)
+    recording = Recording.of_steps(
+        "coded_member",
+        sequences.steps((gemv, "W", "x", "y"), (silu, "y", "out")),
+        ["W", "x"],
+        ["out"],
+    )
+    coded = dataclasses.replace(member(gemv), tunables={"coded_a": True})
+    region = Region((coded, member(silu)), (CompositionEdge(0, "C", 1, "x"),))
+    assert "coded_a" not in region.step_tunables()[0]
+    profile = Profile()
+    entry = Entry(region)
+    profile.add_entry(entry)
+    with aie_utils.set_current_device(device):
+        result = fit(profile, [Timed(recording)], device)
+        assert result.ok, result.why
+        fitted = profile.tuned(image_recording(recording, profile))
+        derivation = Derivation(region, fitted, device)
+        built, _, _ = apply_profile(recording, profile, device)
+        match = built.occurrences(entry)[0]
+    assert derivation.ops[0].coded_a is False
+    assert built.steps[match[0]].op.coded_a is False

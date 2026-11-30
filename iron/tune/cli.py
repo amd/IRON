@@ -250,7 +250,7 @@ def tune(
             Shape(s.op).key
             for c in record(seed)
             for s in c.recording.steps
-            if any(vars(s.op)[n] for n in coding_tunables(s.op))
+            if any(vars(s.op)[n] for n in coding_tunables(type(s.op)))
         }
         surveys = _surveys(
             args, record, start, dev, model, coded_shapes, cycles, core_mhz, log

@@ -432,7 +432,7 @@ def shapes(calls: Sequence[Timed], dev) -> list[Shape]:
             shape = Shape(op)
             shape = found.setdefault(shape.key, shape)
             # Coding is decided per array before the search (plan.coded_seed).
-            shape.pinned |= op.pinned | coding_tunables(op)
+            shape.pinned |= op.pinned | coding_tunables(type(op))
             identity = _identity(op, dev)
             if identity not in seen:
                 seen.add(identity)
