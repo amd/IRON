@@ -32,6 +32,7 @@ from .compose import (
     Composition,
     Packing,
     fused_configuration,
+    phases,
     transported,
 )
 from .packaging import require_device
@@ -424,6 +425,17 @@ class PerStep:
             design = fused_designs[id(fusion)]
             compiled, image, label = chained[id(fusion)]
             dispatched = bool(compiled.dispatch_params)
+            if fusion.phased:
+                # The later phases come from the build's manifest, which reads
+                # as no entries where it is missing or unreadable, as for one.
+                ops = {j: d.op for j, d in zip(fusion.steps, design.designs)}
+                count = len(set(phases(fusion, ops).values()))
+                if len(compiled.entries) != (count if count > 1 else 0):
+                    raise RuntimeError(
+                        f"{label}: a phased fusion of {count} phases, but its "
+                        f"build records {len(compiled.entries)} entries "
+                        f"{list(compiled.entries)}; its later phases would not run"
+                    )
             base = replace(
                 linked(compiled, image, label, design.name),
                 symbols=design.symbols,

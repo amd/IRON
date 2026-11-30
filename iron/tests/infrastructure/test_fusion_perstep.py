@@ -7,11 +7,13 @@ Its steps link as one ``FusedDesign``, one xclbin dispatched once with every mem
 buffers and per-call values; device-free below "On the device" and "npu1: device-free".
 """
 
+import json
 from pathlib import Path
 
 import numpy as np
 import pytest
 from aie.helpers.taplib import TensorAccessPattern
+from aie.utils.compile.jit._manifest import MANIFEST_NAME
 from aie.utils.verify import Tolerance, compare
 from ml_dtypes import bfloat16
 
@@ -416,11 +418,11 @@ def test_gemv_fusions_build_an_xclbin_per_fused_step_on_npu1(npu1):
     )
 
 
-def test_a_phased_fusion_builds_one_xclbin_and_a_stream_a_phase_on_npu1(npu1):
-    """The multiply into the down projection, a phase each: one xclbin, the later phase its own stream, dispatched after the first."""
-    mul = ElementwiseMul(size=8192, num_aie_columns=4, tile_size=1024)
-    down = GEMV(M=2048, K=8192, feed_b=True)
-    img = Image(
+def _phased_mul_down(size: int, rows: int) -> Image:
+    """Return a ``size``-element multiply into a ``rows``-row down projection, one fusion of a phase each, an xclbin per step."""
+    mul = ElementwiseMul(size=size, num_aie_columns=4, tile_size=1024)
+    down = GEMV(M=rows, K=size, feed_b=True)
+    return Image(
         Recording.of_steps(
             "npu1_phased",
             sequences.steps((mul, "g", "u", "mid"), (down, "W", "mid", "out")),
@@ -432,6 +434,11 @@ def test_a_phased_fusion_builds_one_xclbin_and_a_stream_a_phase_on_npu1(npu1):
             Fusion(FusionKind.STAGED, (0, 1), (Edge(0, "y", 1, "B"),), phased=True),
         ),
     )
+
+
+def test_a_phased_fusion_builds_one_xclbin_and_a_stream_a_phase_on_npu1(npu1):
+    """The multiply into the down projection, a phase each: one xclbin, the later phase its own stream, dispatched after the first."""
+    img = _phased_mul_down(8192, 2048)
     img.compile()
     link = img.packaging.step_links[0]
     (later,) = link.phases
@@ -439,6 +446,31 @@ def test_a_phased_fusion_builds_one_xclbin_and_a_stream_a_phase_on_npu1(npu1):
     assert later.kernel_name == link.kernel.kernel_name
     first, second = (Path(k.insts_path).read_bytes() for k in (link.kernel, later))
     assert first and second and first != second
+
+
+def test_a_phased_fusion_whose_build_names_no_later_entries_is_refused_at_link_on_npu1(
+    npu1,
+):
+    """The phased multiply into the down projection, its build's manifest then naming no entries: linking it again raises, naming its phases.
+
+    Not its first phase run alone. The manifest's inputs are left as
+    built, so the build is reused.
+    """
+    img = _phased_mul_down(4096, 1024)
+    img.compile()
+    (later,) = img.packaging.step_links[0].phases
+    manifest = Path(later.insts_path).parent / MANIFEST_NAME
+    built = manifest.read_text()
+    payload = json.loads(built)
+    del payload["entries"]
+    manifest.write_text(json.dumps(payload))
+    try:
+        with pytest.raises(
+            RuntimeError, match="a phased fusion of 2 phases, but its build records 0"
+        ):
+            _phased_mul_down(4096, 1024).compile()
+    finally:
+        manifest.write_text(built)
 
 
 def test_a_phased_fusion_reading_per_call_values_builds_a_library_a_phase_on_npu1(npu1):
