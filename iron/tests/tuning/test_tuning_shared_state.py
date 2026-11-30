@@ -34,7 +34,6 @@ from iron.tune.search import LayOutState, candidates, check, fit, measure, searc
 pytestmark = pytest.mark.usefixtures("device")
 
 
-@unbuilt
 def test_a_state_layout_round_trips_and_applies_to_every_version(tmp_path, device):
     """One ``StateLayout`` for the persistent buffer every version that writes or reads it round-trips, and ``candidates`` proposes it.
 
@@ -125,13 +124,11 @@ def test_a_layout_is_proposed_once_for_both_versions_and_fits_both(device):
     """Over prefill and decode together, ``candidates`` proposes each layout reordering ``kv`` once, one for both versions, and each fits both."""
     graph = shared_kv_state(tile=32, positions=4)
     calls = [Timed(graph.record(x=(256,))), Timed(graph.record(x=(512,)))]
-    proposed = []
-    try:
-        for edit in candidates(calls, Profile(), device):
-            if isinstance(edit, LayOutState):
-                proposed.append(edit)
-    except NotImplementedError:
-        pass  # raised after every edit: the kinds it does not generate yet
+    proposed = [
+        edit
+        for edit in candidates(calls, Profile(), device)
+        if isinstance(edit, LayOutState)
+    ]
     layouts = [edit.layout for edit in proposed]
     assert layouts and all(layout.buffer == "kv" for layout in layouts)
     assert len(set(layouts)) == len(layouts)

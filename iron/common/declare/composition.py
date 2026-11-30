@@ -7,8 +7,9 @@ loaded together, run in schedule order) or a ``Region`` (parts run at once,
 linked on chip by ``Edge``s). A ``Member`` is one step, named by its
 operator class, dims and tunables as a profile entry names it. Beside the
 entries, a profile carries per-version ``Schedule``s, per-call
-``Variants`` and ``Binding``s, and one ``StateLayout`` per persistent
-buffer. A composition names choices only; what the operators and the
+``Variants`` and ``Binding``s, one ``StateLayout`` per persistent buffer,
+and ``Substitution``s, steps run as an equivalent graph of other
+operators. A composition names choices only; what the operators and the
 recording already fix (an edge's tokens, lanes, type and initial values, a
 dependence through memory) the dataflow analysis derives. Placement and
 transport are the compiler's: a composition names counts and constraints,
@@ -48,6 +49,15 @@ class EdgeWaits(NotImplementedError):
         self.role = (consumer, edge.input)
 
 
+class Unschedulable(ValueError):
+    """The profile asks for what no build of its steps runs.
+
+    A step run again, split or gathered where that breaks a dependence or
+    changes what it computes, a call split where its graph does not record
+    the part, or one region of steps on two runtime plans.
+    """
+
+
 class Hold(Enum):
     """Where an edge's value waits between its producer and its consumer.
 
@@ -68,11 +78,11 @@ class Hold(Enum):
 
 
 class Switch(Enum):
-    """How a call enters a configuration: a full ``RELOAD``, only the ``CHANGED_CORES``, or ``OVERLAPPED`` with compute."""
+    """How a call enters a configuration: a full ``RELOAD``, only the ``CHANGED_CORES``, or ``CONTROL_PACKETS``, streamed once the configuration before has run."""
 
     RELOAD = "reload"
     CHANGED_CORES = "changed_cores"
-    OVERLAPPED = "overlapped"
+    CONTROL_PACKETS = "control_packets"
 
 
 class Refinement(Enum):
@@ -619,7 +629,7 @@ class Region:
                 keeps them depth-first.
 
         Raises:
-            ValueError: Its regions choose different runtime plans: one region
+            Unschedulable: Its regions choose different runtime plans: one region
                 of steps runs one.
         """
         if all(isinstance(p, Member) for p in self.parts):
@@ -627,7 +637,7 @@ class Region:
         tree = self.nested()
         plans = list(dict.fromkeys(r.runtime for r, _ in tree if r.runtime is not None))
         if len(plans) > 1:
-            raise ValueError(
+            raise Unschedulable(
                 f"its regions choose runtime plans {plans[0]} and {plans[1]}: one "
                 f"region of steps runs one plan"
             )
@@ -891,6 +901,22 @@ class StateLayout:
         for size, stride in zip(sizes, strides):
             index = index[..., None] + stride * np.arange(size, dtype=np.int64)
         return index.reshape(-1)
+
+
+@dataclass(frozen=True)
+class Substitution:
+    """Steps of one shape run as a graph of other operators their operator declares equivalent (``Operator.equivalents``).
+
+    Applied before the entries, which name the steps the graph records.
+
+    Attributes:
+        member: The steps replaced: each of its class whose dims it names, by
+            shape alone (no tunables).
+        by: The graph, by the name its operator declares it under.
+    """
+
+    member: Member
+    by: str
 
 
 def streamed_flags(cls: type) -> dict[str, tuple[str, bool]]:

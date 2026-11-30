@@ -19,7 +19,7 @@ import functools
 import itertools
 import math
 from collections import Counter
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Collection, Hashable, Mapping, Sequence
 from dataclasses import dataclass, field
 from fractions import Fraction
 from typing import Any, get_origin
@@ -28,7 +28,7 @@ import numpy as np
 from aie import ir
 from aie.dialects._aie_enum_gen import ObjectFifoLinkMode, ObjectFifoPort
 from aie.dialects.aiex import shim_dims
-from aie.iron import Program, Worker
+from aie.iron import DmaEndpoint, Program, Worker
 from aie.iron.dataflow.objectfifo import ObjectFifo, ObjectFifoHandle, ObjectFifoLink
 from aie.iron.device import Device
 from aie.iron.kernel import ExternalFunction
@@ -38,7 +38,7 @@ from aie.iron.trace import Recording as Recorded
 from aie.utils import bfp, set_current_device
 
 from ..declare import Operator, Value
-from ..declare.composition import EdgeWaits, Entry, Inflow, Region
+from ..declare.composition import EdgeWaits, Entry, Inflow, Region, Unschedulable
 from ..declare.operand import concrete, sized_transfers
 from ..declare.profile import Profile
 from ..design import BuiltArray, OperatorDesign, configuration
@@ -49,6 +49,15 @@ from ..image.step import BufferRef, Edge, EdgeKind, HandOff
 from .clock import kernel_cycles
 from .fusion import composed
 from .record import Recording
+
+# The most values of a per-call value a region is analysed at to hold its
+# balance, or its least depths, over the range (``Derivation.balanced_at``);
+# past it, the region waits.
+BALANCED_POINTS = 512
+
+
+class PinnedLane(NotImplementedError):
+    """A lane its build pins to shim channels (a ``DmaEndpoint``) on an edge or inflow kept on chip: no object fifo carries it, which the analysis does not model."""
 
 
 @dataclass(frozen=True)
@@ -414,10 +423,10 @@ class Analysis:
         """Return why the region deadlocks with ``depths`` on the edges it names and the minimum on every other, or None where it runs.
 
         Raises:
-            ValueError: The region cannot run at any depth (``why``).
+            Unschedulable: The region cannot run at any depth (``why``).
         """
         if self.why is not None:
-            raise ValueError(f"the region cannot run at any depth: {self.why}")
+            raise Unschedulable(f"the region cannot run at any depth: {self.why}")
         held = dict(self.fixed)
         for edge, es in self.channels.items():
             held.update((e, depths.get(edge, self.min_depth[edge])) for e in es)
@@ -508,12 +517,12 @@ class Analysis:
         A call in phases runs them end to end, once (``Flow.period``).
 
         Raises:
-            ValueError: The region cannot run at any depth (``why``).
+            Unschedulable: The region cannot run at any depth (``why``).
             NotImplementedError: An edge runs in a phase the composer does
                 not group, or ``costs`` does not price the call.
         """
         if self.why is not None:
-            raise ValueError(f"the region cannot run at any depth: {self.why}")
+            raise Unschedulable(f"the region cannot run at any depth: {self.why}")
         period = self.flow.period(self.flow.ceiling(self.fixed), self.costs)
         assert period is not None, "the ceiling depths run"
         return period
@@ -550,6 +559,25 @@ class Analysis:
                 depth += 1
             knees[edge] = depth
         return knees
+
+
+def _bits(kind: ir.Type) -> int | None:
+    """Return the bits a word of integer type ``kind`` holds (an index's 64), None where it is no integer."""
+    if isinstance(kind, ir.IntegerType):
+        return kind.width
+    if isinstance(kind, ir.IndexType):
+        # aiecc lowers a core's index to i64 on aie2 and aie2p alike: the
+        # device sets no data layout, so MLIR's default width holds.
+        return 64
+    return None
+
+
+def _wrapped(word: int, bits: int | None, signed: bool = True) -> int:
+    """Return ``word`` wrapped to ``bits`` bits, read signed or unsigned; as it is where ``bits`` is None."""
+    if bits is None:
+        return word
+    word %= 1 << bits
+    return word - (1 << bits) if signed and word >= 1 << (bits - 1) else word
 
 
 class Derivation:
@@ -601,6 +629,8 @@ class Derivation:
             time. Where the composer groups the region into several phases,
             each is an actor rates or none: a phase ends only once its
             transfers do.
+        match: The match analysed (``Recording.occurrences``); None for
+            its first.
 
     Raises:
         NotImplementedError: What the analysis does not model yet: a
@@ -608,10 +638,11 @@ class Derivation:
             per call other than by a lane's length word, a slice, a
             restaging IRON's ``Staging`` cannot plan, or a loop no fifo's
             objects settle.
-        ValueError: The region matches none of the recording's steps, a
-            member's tunables do not resolve (``Unresolvable``), an edge's
-            two ends are not one buffer, or a per-call value the call does
-            not give is bounded by no limit of the recording.
+        Unresolvable: A member's tunables do not resolve.
+        Unschedulable: An edge's two ends are not one buffer.
+        ValueError: The region matches none of the recording's steps, or
+            not ``match``, or a per-call value the call does not give is
+            bounded by no limit of the recording: an error in its caller.
     """
 
     def __init__(
@@ -621,13 +652,16 @@ class Derivation:
         device: Device,
         values: Mapping[str, int] | None = None,
         rates: Mapping[int, float] | None = None,
+        match: tuple[int, ...] | None = None,
     ) -> None:
         matches = recording.occurrences(Entry(region))
         if not matches:
             raise ValueError("the region matches none of the recording's steps")
+        if match is not None and match not in matches:
+            raise ValueError(f"the region does not match steps {list(match)}")
         self.region = region
         self.recording = recording
-        self.match = matches[0]
+        self.match = matches[0] if match is None else match
         self.device = device
         self.values = dict(values or {})
         # No rates measured are none given: the host streams wait on them.
@@ -670,7 +704,7 @@ class Derivation:
         # Per step, the graph expression each of its per-call values is bound
         # to, and its extents at this call.
         bindings: list[tuple[dict[str, Any], dict[str, int]]] = []
-        for i, (s, given) in enumerate(zip(matches[0], region.step_tunables())):
+        for i, (s, given) in enumerate(zip(self.match, region.step_tunables())):
             step = recording.steps[s]
             op = step.op
             bound = {
@@ -762,15 +796,18 @@ class Derivation:
         # call; one the call does not fix is left out, its loops solved from
         # the objects they move.
         words: dict[str, int] = {}
-        for op, (bound, extents) in zip(self.ops, bindings, strict=True):
-            for v in op.values:
-                try:
+        with set_current_device(device):
+            for op, (bound, extents) in zip(self.ops, bindings, strict=True):
+                for v in op.values:
                     if v.name in bound:
-                        words[v.symbol] = self._evaluate(recording, bound[v.name])
+                        name = bound[v.name].value.name
+                        if (
+                            name in self.values
+                            or recording.value_range(name) is not None
+                        ):
+                            words[v.symbol] = self._evaluate(recording, bound[v.name])
                     elif v.derive is not None:
                         words[v.symbol] = op.derived_at(v.name, **extents)
-                except ValueError:
-                    pass
         # A loop's trips the program reads off this call's words, by id of its scope.
         self.read: dict[int, int | tuple[int, ...]] = {}
         # Per core, by id of its scope, for each of its accesses in program
@@ -792,18 +829,27 @@ class Derivation:
         for group in sorted(set(part.values()), key=min):
             steps = sorted(group)
             arrays = {j: self.recorded[j][0] for j in steps}
-            # A lane no object fifo carries: shim channels (a DmaEndpoint) or
-            # a flow its build places itself.
+            # A lane pinned to shim channels its build places itself (a
+            # DmaEndpoint) on an edge or an inflow kept on chip, in a call or
+            # across calls, waits; one only the host reads or writes, like one
+            # over a flow it routes itself, carries no edge's objects, and the
+            # analysis leaves it out (below).
+            on_chip = {
+                end
+                for e, p, c in self.wired
+                if e.kind is not EdgeKind.DDR
+                for end in ((p, e.output), (c, e.input))
+            } | {(c, i.input) for i, c in self.fed}
             pinned = [
                 (type(arrays[j].op).__name__, b.name, type(h).__name__)
                 for j in steps
                 for b in arrays[j].op.buffers
-                if b.streamed
+                if b.streamed and (j, b.name) in on_chip
                 for h in b.lane_handles
-                if not isinstance(h, ObjectFifoHandle)
+                if isinstance(h, DmaEndpoint)
             ]
             if pinned:
-                raise NotImplementedError(
+                raise PinnedLane(
                     f"{pinned[0][0]}.{pinned[0][1]} moves over a {pinned[0][2]} its "
                     f"build places itself, no object fifo; analysing it is not "
                     f"modelled yet"
@@ -847,12 +893,16 @@ class Derivation:
                 sized_transfers.reset(listened)
             self._read_trips(module, resolved.cores, words)
             # A spliced step's host operands move along its producer's lanes:
-            # their transfers are its own.
+            # their transfers are its own. A buffer any of whose lanes is no
+            # fifo has none, as below.
             fifo_step = {
                 h.object_fifo: j
                 for j in steps
                 for b in arrays[j].op.buffers
                 if b.streamed
+                and all(
+                    isinstance(h, ObjectFifoHandle) for h in b.lane_handles or [None]
+                )
                 for h in b.lane_handles
             }
             for core in resolved.cores:
@@ -884,74 +934,93 @@ class Derivation:
         self.objects: dict[ObjectFifo, int] = {}
         self.lanes: list[dict[str, list[ObjectFifo]]] = []
         self.obj_elements: list[dict[str, int]] = []
-        for op, (array, recorded), (bound, extents) in zip(
-            self.ops, self.recorded, bindings, strict=True
-        ):
-            lanes: dict[str, list[ObjectFifo]] = {}
-            obj_elements: dict[str, int] = {}
-            # Per fifo, the elements each transfer its lane's per-call length
-            # sizes moves this call, in order.
-            sized: dict[ObjectFifo, list[int]] = {}
-            per_call = any(t.elements is None for t in recorded.transfers)
-            for b in array.op.buffers:
-                if not b.streamed or not b.lane_handles:
-                    continue
-                lanes[b.name] = [h.object_fifo for h in b.lane_handles]
-                obj_elements[b.name] = math.prod(b.obj_shape)
-                for lane, tap, length, unit in b.transfers(device) if per_call else ():
-                    if length is None:
+        with set_current_device(device):
+            for op, (array, recorded), (bound, extents) in zip(
+                self.ops, self.recorded, bindings, strict=True
+            ):
+                lanes: dict[str, list[ObjectFifo]] = {}
+                obj_elements: dict[str, int] = {}
+                # Per fifo, the elements each transfer its lane's per-call length
+                # sizes moves this call, in order.
+                sized: dict[ObjectFifo, list[int]] = {}
+                per_call = any(t.elements is None for t in recorded.transfers)
+                for b in array.op.buffers:
+                    # A lane pinned to a shim channel or a route is no fifo.
+                    if not b.streamed or not all(
+                        isinstance(h, ObjectFifoHandle)
+                        for h in b.lane_handles or [None]
+                    ):
                         continue
-                    tiles = (
-                        self._evaluate(recording, bound[length.name])
-                        if length.name in bound
-                        else op.derived_at(length.name, **extents)
-                    )
-                    # The length is each of the descriptor's iterations'.
-                    _, sizes, _ = shim_dims(tap)
-                    iterations, *_ = concrete(sizes, tap)
-                    sized.setdefault(lanes[b.name][lane], []).append(
-                        tiles * unit * iterations
-                    )
-            # A sequence of its own sizes its transfers by values it names.
-            declared = set(sized)
-            own = {f for fifos in lanes.values() for f in fifos}
-            for fifo, value, unit in issued:
-                if fifo in own and fifo not in declared and value.symbol in words:
-                    sized.setdefault(fifo, []).append(words[value.symbol] * unit)
-            # A lane's transfers stream into its objects in turn, one transfer
-            # finishing the object the one before began.
-            moved: dict[ObjectFifo, int] = {}
-            for transfer in recorded.transfers:
-                fifo = transfer.fifo
-                elements = transfer.elements
-                if elements is None and sized.get(fifo):
-                    elements = sized[fifo].pop(0)
-                if elements is None:
-                    site = transfer.site
-                    raise NotImplementedError(
-                        f"{type(array.op).__name__}'s {transfer.kind} of "
-                        f"{fifo.name} is sized per call"
-                        + (f" ({site.filename}:{site.line})" if site else "")
-                        + " other than by a lane's length; analysing it is not "
-                        "modelled yet"
-                    )
-                moved[fifo] = moved.get(fifo, 0) + elements
-            self.objects.update(
-                {f: -(-elements // math.prod(f.shape)) for f, elements in moved.items()}
-            )
-            self.lanes.append(lanes)
-            self.obj_elements.append(obj_elements)
-            self._through_links(recorded.links)
-        # A joined output's core fifos each move what the lane they join into
-        # would drain (``Operand.moved_per_lane``), whatever reads them instead.
+                    lanes[b.name] = [h.object_fifo for h in b.lane_handles]
+                    obj_elements[b.name] = math.prod(b.obj_shape)
+                    # One its own sequence moves under a bound, in no declared
+                    # order, is sized by the words it issues (below), or waits.
+                    try:
+                        described = b.transfers(device) if per_call else []
+                    except ValueError:
+                        described = []
+                    for lane, tap, length, unit in described:
+                        if length is None:
+                            continue
+                        tiles = (
+                            self._evaluate(recording, bound[length.name])
+                            if length.name in bound
+                            else op.derived_at(length.name, **extents)
+                        )
+                        # The length is each of the descriptor's iterations'.
+                        _, sizes, _ = shim_dims(tap)
+                        iterations, *_ = concrete(sizes, tap)
+                        sized.setdefault(lanes[b.name][lane], []).append(
+                            tiles * unit * iterations
+                        )
+                # A sequence of its own sizes its transfers by values it names.
+                declared = set(sized)
+                own = {f for fifos in lanes.values() for f in fifos}
+                for fifo, value, unit in issued:
+                    if fifo in own and fifo not in declared and value.symbol in words:
+                        sized.setdefault(fifo, []).append(words[value.symbol] * unit)
+                # A lane's transfers stream into its objects in turn, one transfer
+                # finishing the object the one before began.
+                moved: dict[ObjectFifo, int] = {}
+                for transfer in recorded.transfers:
+                    fifo = transfer.fifo
+                    elements = transfer.elements
+                    if elements is None and sized.get(fifo):
+                        elements = sized[fifo].pop(0)
+                    if elements is None:
+                        site = transfer.site
+                        raise NotImplementedError(
+                            f"{type(array.op).__name__}'s {transfer.kind} of "
+                            f"{fifo.name} is sized per call"
+                            + (f" ({site.filename}:{site.line})" if site else "")
+                            + " other than by a lane's length; analysing it is not "
+                            "modelled yet"
+                        )
+                    moved[fifo] = moved.get(fifo, 0) + elements
+                self.objects.update(
+                    {
+                        f: -(-elements // math.prod(f.shape))
+                        for f, elements in moved.items()
+                    }
+                )
+                self.lanes.append(lanes)
+                self.obj_elements.append(obj_elements)
+                self._through_links(recorded.links)
+        # A joined output's core fifos each move their share of what the lane
+        # they join into would drain (``Operand.moved_per_lane``), from their
+        # offset to the next, whatever reads them instead.
         for i, (array, _) in enumerate(self.recorded):
             for b in array.op.buffers:
                 if (i, b.name) in self.per_core and b.join is not None:
                     each = b.moved_per_lane(self.device)
+                    per_object = math.prod(b.obj_shape)
+                    ends = sorted([*b.join.offsets, per_object])
                     for lane, fifos in enumerate(b.core_fifos):
-                        for f in fifos:
+                        objects = -(-each.get(lane, 0) // per_object)
+                        for f, at in zip(fifos, b.join.offsets, strict=True):
+                            share = min(e for e in ends if e > at) - at
                             self.objects.setdefault(
-                                f, -(-each.get(lane, 0) // math.prod(b.obj_shape))
+                                f, objects * share // math.prod(f.shape)
                             )
         self.links = [link for _, recorded in self.recorded for link in recorded.links]
         self._through_links(self.links)
@@ -1051,6 +1120,97 @@ class Derivation:
             self.values[name] = admitted[1]
         return expression.evaluate(self.values)
 
+    def balanced_at(self, name: str, lo: int, hi: int) -> list[int] | None:
+        """Return the values of ``name`` in ``[lo, hi]`` at which a region's balance holds it at every one.
+
+        What a call moves varies with ``name`` only through its steps' per-call
+        words and the objects each lane a word sizes moves, each a step function
+        of it: past its first ``s`` values, ``f(n + p) - f(n)`` is constant for
+        some ``p``, both read off the function's own values (where its
+        differences settle into repeating, and their period), the pair taking
+        the fewest analyses. With ``S`` the most values any takes to settle and
+        ``L`` the least common multiple of every such ``p``, past the first
+        ``S`` a count an edge's two ends move differs by a polynomial in ``k``
+        on each class ``r + kL``, of degree two at most where two of a call's
+        varying counts multiply (a loop's trips by the objects in it): the
+        analysis at the first ``S`` values, then at three of each class's, ``L``
+        at each end of what is left and ``L`` from its middle, holds every
+        value. The whole range where that is no fewer.
+
+        Returns:
+            The values, in order; None where more than ``BALANCED_POINTS``.
+        """
+        start, period = self.settling(name, lo, hi)
+        size = hi - start + 1
+        if 3 * period >= size:
+            points = list(range(lo, hi + 1))
+        else:
+            middle = start + (size // 2 // period) * period
+            points = sorted(
+                {
+                    *range(lo, start + period),
+                    *range(middle, middle + period),
+                    *range(hi - period + 1, hi + 1),
+                }
+            )
+        return points if len(points) <= BALANCED_POINTS else None
+
+    def settling(self, name: str, lo: int, hi: int) -> tuple[int, int]:
+        """Return where what a call moves settles over ``name`` in ``[lo, hi]`` and its period there (``balanced_at``).
+
+        Past ``hi`` where the words cannot be read at some value: every value
+        is then its own.
+        """
+        others = {k: v for k, v in self.values.items() if k != name}
+        series: list[list[int]] = []
+        for s, op, (array, _) in zip(self.match, self.ops, self.recorded):
+            bound = {
+                b.member.name: b.expression
+                for b in self.recording.bindings
+                if b.op is self.recording.steps[s].op
+            }
+            if not any(e.value.name == name for e in bound.values()):
+                continue
+            rows: list[list[int]] = []
+            for n in range(lo, hi + 1):
+                values = {**others, name: n}
+                try:
+                    extents = {e: bound[e].evaluate(values) for e in op.bound_extents}
+                    words = {
+                        v.name: (
+                            bound[v.name].evaluate(values)
+                            if v.name in bound
+                            else op.derived_at(v.name, **extents)
+                        )
+                        for v in op.values
+                        if v.name in bound or v.derive is not None
+                    }
+                except (ValueError, TypeError):
+                    return hi + 1, 1  # no settling read: every value
+                row = [words[k] for k in sorted(words)]
+                for b in array.op.buffers:
+                    if not b.streamed or not b.lane_handles:
+                        continue
+                    for _, _, length, unit in b.transfers(self.device):
+                        if length is not None and length.name in words:
+                            row.append(
+                                -(-words[length.name] * unit // math.prod(b.obj_shape))
+                            )
+                rows.append(row)
+            series += [list(column) for column in zip(*rows)]
+        settled, period = 0, 1
+        for values in series:
+            steps = np.diff(values)
+            # Per p, the s past which steps[i] == steps[i + p]: one past their
+            # last difference. p = len(steps) always holds, from s = 0.
+            found = [(0, max(len(steps), 1))]
+            for p in range(1, min(len(steps), BALANCED_POINTS // 3) + 1):
+                differ = np.flatnonzero(steps[:-p] != steps[p:])
+                found.append((int(differ[-1]) + 1 if len(differ) else 0, p))
+            s, p = min(found, key=lambda sp: sp[0] + 3 * sp[1])
+            settled, period = max(settled, s), math.lcm(period, p)
+        return lo + settled, period
+
     def _read_trips(
         self, module: ir.Module, cores: Sequence[Scope], words: Mapping[str, int]
     ) -> None:
@@ -1070,7 +1230,7 @@ class Derivation:
         the call's words (``_called``), by ``id`` of its scope: the trace's
         accesses, matched by kind and fifo in order.
         """
-        written: dict[tuple[str, int], int | None] = {}
+        written = self._written(module, words)
         programs: list[list[ir.Operation]] = []
         bodies: list[ir.Operation] = []
         # Per core, whether it calls a kernel.
@@ -1086,13 +1246,6 @@ class Derivation:
                 programs[-1].append(operation)
             elif operation.name == "func.call" and programs:
                 calling[-1] = True
-            elif operation.name == "aiex.npu.rtp_write":
-                key = (
-                    ir.FlatSymbolRefAttr(operation.attributes["buffer"]).value,
-                    ir.IntegerAttr(operation.attributes["index"]).value,
-                )
-                value = self._word(operation.operands[0], {}, words)
-                written[key] = value if written.get(key, value) == value else None
             stack += reversed(
                 [
                     inner.operation
@@ -1130,13 +1283,21 @@ class Derivation:
                         None,
                     )
                 )
-            # Each loop's entries in program order, by the indices of the loops
-            # around it: built only for a loop whose bound reads an index, and
-            # for the loops around it.
-            entries: dict[int, list[tuple[tuple[ir.Value, int], ...]] | None] = {}
+            # Each loop's entries in program order, by the indices and the
+            # carried values (``iter_args``) of the loops around it: built only
+            # for a loop whose bound reads one, and for the loops around it.
+            entries: dict[int, list[tuple[tuple[ir.Value, int | None], ...]] | None]
+            entries = {}
+            # Per loop, what reading its entries' spans did not evaluate
+            # (``_word``'s ``missing``), and each carried value of the loop
+            # around it its entries read unknown, with why.
+            spanned: dict[int, list[str]] = {}
+            unknown: dict[int, list[tuple[ir.Value, str]]] = {}
             for k, (scope, loop) in enumerate(zip(scopes, loops)):
                 # A bound no loop index moves is read once.
-                bounds = [self._word(v, written, words) for v in loop.operands[:3]]
+                bounds = [
+                    Derivation._word(v, written, words) for v in loop.operands[:3]
+                ]
                 if None not in bounds:
                     self.read[id(scope)] = len(range(*bounds))
                     continue
@@ -1145,11 +1306,13 @@ class Derivation:
                 while outer is not None:
                     around.append(outer)
                     outer = enclosing[outer]
-                indices = [loops[o].regions[0].blocks[0].arguments[0] for o in around]
+                carried = [
+                    a for o in around for a in loops[o].regions[0].blocks[0].arguments
+                ]
                 reads, stack = False, list(loop.operands[:3])
                 while stack and not reads:
                     value = stack.pop()
-                    reads = any(ir.Value.__eq__(i, value) is True for i in indices)
+                    reads = any(ir.Value.__eq__(a, value) is True for a in carried)
                     if isinstance(value.owner, ir.OpView):
                         stack += list(value.owner.operation.operands)
                 # One no index moves is solved from the objects it moves.
@@ -1159,37 +1322,92 @@ class Derivation:
                     if o in entries:
                         continue
                     outer = enclosing[o]
-                    at: list[tuple[tuple[ir.Value, int], ...]] | None = [()]
+                    spanned[o], unknown[o] = [], []
+                    at: list[tuple[tuple[ir.Value, int | None], ...]] | None = [()]
                     if outer is not None and entries[outer] is None:
                         at = None
                     elif outer is not None:
-                        index = loops[outer].regions[0].blocks[0].arguments[0]
+                        block = loops[outer].regions[0].blocks[0]
+                        index, *args = block.arguments
+                        (step,) = [op for op in block.operations][-1:]
                         at = []
                         for env in entries[outer]:
                             spans = [
-                                self._word(v, written, words, env)
+                                Derivation._word(v, written, words, env, spanned[o])
                                 for v in loops[outer].operands[:3]
                             ]
                             if None in spans:
                                 at = None
                                 break
-                            at += [(*env, (index, i)) for i in range(*spans)]
+                            # Each trip's carried values: the loop's own at the
+                            # first, then what the trip before yields.
+                            given, made = list(loops[outer].operands[3:]), env
+                            for i in range(*spans):
+                                held = []
+                                for a, v in zip(args, given):
+                                    why: list[str] = []
+                                    held.append(
+                                        Derivation._word(v, written, words, made, why)
+                                    )
+                                    unknown[o] += [(a, w) for w in why]
+                                trip = (*env, (index, i), *zip(args, held))
+                                at.append(trip)
+                                given, made = list(step.operation.operands), trip
                     entries[o] = at
-                trips = []
+                trips: list[int] = []
+                missing: list[str] = []
                 for env in entries[k] or ():
                     bounds = [
-                        self._word(v, written, words, env) for v in loop.operands[:3]
+                        Derivation._word(v, written, words, env, missing)
+                        for v in loop.operands[:3]
                     ]
                     if None in bounds:
                         break
                     trips.append(len(range(*bounds)))
                 # Solved as one count for every entry, it could settle wrongly.
                 if entries[k] is None or len(trips) < len(entries[k]):
+                    # Its causes: what the bound and the spans around it read,
+                    # through each carried value to what starts and yields it.
+                    read: list[ir.Value] = []
+                    stack = [
+                        *loop.operands[:3],
+                        *(v for o in around for v in loops[o].operands[:3]),
+                    ]
+                    while stack:
+                        value = stack.pop()
+                        if any(ir.Value.__eq__(r, value) is True for r in read):
+                            continue
+                        read.append(value)
+                        if isinstance(value.owner, ir.OpView):
+                            stack += list(value.owner.operation.operands)
+                        for o in around:
+                            block = loops[o].regions[0].blocks[0]
+                            _, *args = block.arguments
+                            (step,) = [op for op in block.operations][-1:]
+                            stack += [
+                                v
+                                for j, a in enumerate(args)
+                                if ir.Value.__eq__(a, value) is True
+                                for v in (
+                                    loops[o].operands[3 + j],
+                                    step.operation.operands[j],
+                                )
+                            ]
+                    for o in [*reversed(around), k]:
+                        missing += spanned[o] + [
+                            w
+                            for a, w in unknown[o]
+                            if any(ir.Value.__eq__(a, r) is True for r in read)
+                        ]
+                    why = (
+                        f"through {'; '.join(dict.fromkeys(missing))}"
+                        if missing
+                        else "at entries whose counts the program does not fix"
+                    )
                     raise NotImplementedError(
                         f"the loop at {scope.site.filename}:{scope.site.line} "
-                        f"reads the index of a loop around it, at entries whose "
-                        f"counts the program does not fix: analysing it is not "
-                        f"modelled yet"
+                        f"reads the index or a carried value of a loop around "
+                        f"it {why}: analysing it is not modelled yet"
                     )
                 # One count where every entry runs alike, else one an entry.
                 self.read[id(scope)] = (
@@ -1220,7 +1438,7 @@ class Derivation:
     def _called(
         self,
         operation: ir.Operation,
-        written: Mapping[tuple[str, int], int | None],
+        written: Mapping[tuple[str, int | None], int | None],
         words: Mapping[str, int],
         env: tuple[tuple[ir.Value, int], ...],
         accesses: list[tuple[str, str, tuple[int | None, ...]]],
@@ -1251,7 +1469,8 @@ class Derivation:
                     "call",
                     callee,
                     tuple(
-                        self._word(v, written, words, env) for v in operation.operands
+                        Derivation._word(v, written, words, env)
+                        for v in operation.operands
                     ),
                 )
             )
@@ -1270,7 +1489,9 @@ class Derivation:
         ]
         if name != "scf.for":
             return all(self._called(op, written, words, env, accesses) for op in inner)
-        bounds = [self._word(v, written, words, env) for v in operation.operands[:3]]
+        bounds = [
+            Derivation._word(v, written, words, env) for v in operation.operands[:3]
+        ]
         if None in bounds:
             return False
         index = operation.regions[0].blocks[0].arguments[0]
@@ -1280,17 +1501,73 @@ class Derivation:
             for op in inner
         )
 
+    @staticmethod
+    def _written(
+        module: ir.Module, words: Mapping[str, int]
+    ) -> dict[tuple[str, int | None], int | None]:
+        """Return the words ``module``'s sequence writes into named buffers (``aiex.npu.rtp_write``), by buffer and index.
+
+        A buffer some op uses other than to load from (a store, a kernel
+        call, a view, a DMA) is under index None: no word of it is known. A
+        word the sequence writes twice differently is None.
+        """
+        written: dict[tuple[str, int | None], int | None] = {}
+        stack = [module.operation]
+        while stack:
+            operation = stack.pop()
+            if (
+                operation.name == "aie.buffer"
+                and "sym_name" in operation.attributes
+                and any(
+                    use.owner.operation.name != "memref.load"
+                    for use in operation.result.uses
+                )
+            ):
+                sym = ir.StringAttr(operation.attributes["sym_name"]).value
+                written[(sym, None)] = None
+            elif operation.name == "aiex.npu.rtp_write":
+                key = (
+                    ir.FlatSymbolRefAttr(operation.attributes["buffer"]).value,
+                    ir.IntegerAttr(operation.attributes["index"]).value,
+                )
+                value = Derivation._word(operation.operands[0], {}, words)
+                written[key] = value if written.get(key, value) == value else None
+            stack += reversed(
+                [
+                    inner.operation
+                    for region in operation.regions
+                    for block in region.blocks
+                    for inner in block.operations
+                ]
+            )
+        return written
+
+    @staticmethod
     def _word(
-        self,
         value: ir.Value,
-        written: Mapping[tuple[str, int], int | None],
+        written: Mapping[tuple[str, int | None], int | None],
         words: Mapping[str, int],
-        env: Sequence[tuple[ir.Value, int]] = (),
+        env: Sequence[tuple[ir.Value, int | None]] = (),
+        missing: list[str] | None = None,
     ) -> int | None:
         """Return ``value`` at this call as the program computes it, None where a word it reads is not known.
 
-        ``env`` gives the loops' indices it may read: each index and its
-        value at this entry.
+        A word is its type's width of bits, read signed (an index as 64): an
+        op reads its operands signed, or unsigned where it is an unsigned op,
+        and wraps its result to its own width; a division by zero, a signed
+        one past its range or a shift past its width is poison, None. A
+        buffer's word is what the sequence writes there (``_written``), else,
+        where nothing but loads uses the buffer, its integer initial value (a
+        core's own constant, as ProjectionGEMM's column).
+
+        Args:
+            value: The value.
+            written: The words the sequence writes to a buffer.
+            words: The scratchpad parameters' words, by symbol.
+            env: The loops' indices and carried values it may read: each and
+                its value at this entry, None where not known.
+            missing: Where each op the analysis does not evaluate, or whose
+                result is poison, is noted with why.
         """
         # The values' own identity: an arith value's == builds a comparison.
         given = [i for index, i in env if ir.Value.__eq__(index, value) is True]
@@ -1301,13 +1578,20 @@ class Derivation:
             return None  # a block argument: another loop's index
         operation = owner.operation
         name = operation.name
+        out = _bits(operation.results[0].type) if len(operation.results) == 1 else None
         if name == "arith.constant":
             attribute = operation.attributes["value"]
-            return attribute.value if isinstance(attribute, ir.IntegerAttr) else None
+            # An i1 true is all its one bit set: -1, read signed.
+            if isinstance(attribute, ir.BoolAttr):
+                return -1 if attribute.value else 0
+            if not isinstance(attribute, ir.IntegerAttr):
+                return None
+            return _wrapped(attribute.value, out)
         if name == "aiex.read_scratchpad_parameter":
-            return words.get(
+            word = words.get(
                 ir.FlatSymbolRefAttr(operation.attributes["parameter"]).value
             )
+            return None if word is None else _wrapped(word, out)
         if name == "memref.load":
             buffer = operation.operands[0].owner
             # An unnamed buffer holds no word the sequence writes.
@@ -1317,78 +1601,121 @@ class Derivation:
                 or "sym_name" not in buffer.operation.attributes
             ):
                 return None
-            index = [self._word(v, written, words, env) for v in operation.operands[1:]]
+            index = [
+                Derivation._word(v, written, words, env, missing)
+                for v in operation.operands[1:]
+            ]
             if len(index) != 1 or index[0] is None:
                 return None
-            return written.get(
-                (ir.StringAttr(buffer.operation.attributes["sym_name"]).value, index[0])
+            attributes = buffer.operation.attributes
+            sym = ir.StringAttr(attributes["sym_name"]).value
+            held = (
+                attributes["initial_value"] if "initial_value" in attributes else None
             )
-        args = [self._word(v, written, words, env) for v in operation.operands]
+            if (sym, index[0]) in written or (sym, None) in written:
+                word = written.get((sym, index[0]))
+            elif isinstance(held, ir.DenseIntElementsAttr) and 0 <= index[0] < len(
+                held
+            ):
+                word = int(held[index[0]])
+            else:
+                word = None
+            return None if word is None else _wrapped(word, out)
+        args = [
+            Derivation._word(v, written, words, env, missing)
+            for v in operation.operands
+        ]
         if None in args:
             return None
-        # An unsigned op reads a negative word as a large one: not modelled.
-        if name.endswith("ui") and min(args) < 0:
-            return None
-        if name in (
-            "arith.index_cast",
-            "arith.index_castui",
-            "arith.extsi",
-            "arith.extui",
+        widths = [_bits(v.type) for v in operation.operands]
+        # Each operand's bits read unsigned, as an unsigned op reads them.
+        bits = [_wrapped(a, w, signed=False) for a, w in zip(args, widths)]
+        if name in ("arith.index_cast", "arith.extsi", "arith.trunci"):
+            result = args[0]
+        elif name in ("arith.index_castui", "arith.extui"):
+            result = bits[0]
+        elif name == "arith.addi":
+            result = args[0] + args[1]
+        elif name == "arith.subi":
+            result = args[0] - args[1]
+        elif name == "arith.muli":
+            result = args[0] * args[1]
+        elif name in (
+            "arith.divsi",
+            "arith.divui",
+            "arith.ceildivsi",
+            "arith.ceildivui",
+            "arith.floordivsi",
+            "arith.remsi",
+            "arith.remui",
+        ) and (
+            args[1] == 0
+            # The least signed word over -1 overflows.
+            or name.endswith("si")
+            and args[1] == -1
+            and args[0] == -(1 << (widths[0] - 1))
         ):
-            return args[0]
-        if name == "arith.addi":
-            return args[0] + args[1]
-        if name == "arith.subi":
-            return args[0] - args[1]
-        if name == "arith.muli":
-            return args[0] * args[1]
-        if (
-            name
-            in (
-                "arith.divsi",
-                "arith.divui",
-                "arith.ceildivsi",
-                "arith.ceildivui",
-                "arith.floordivsi",
-            )
-            and args[1] == 0
-        ):
+            if missing is not None:
+                why = (
+                    "a division by zero"
+                    if args[1] == 0
+                    else "a signed division overflow"
+                )
+                missing.append(f"{name}, {why}")
             return None
-        if name in ("arith.divsi", "arith.divui"):
+        elif name == "arith.divsi":
             quotient = abs(args[0]) // abs(args[1])
-            return quotient if (args[0] < 0) == (args[1] < 0) else -quotient
-        if name in ("arith.ceildivsi", "arith.ceildivui"):
-            return -(-args[0] // args[1])
-        if name == "arith.floordivsi":
-            return args[0] // args[1]
-        if name in ("arith.minsi", "arith.minui"):
-            return min(args)
-        if name in ("arith.maxsi", "arith.maxui"):
-            return max(args)
-        if name in ("arith.remsi", "arith.remui") and args[1] != 0:
+            result = quotient if (args[0] < 0) == (args[1] < 0) else -quotient
+        elif name == "arith.divui":
+            result = bits[0] // bits[1]
+        elif name == "arith.ceildivsi":
+            result = -(-args[0] // args[1])
+        elif name == "arith.ceildivui":
+            result = -(-bits[0] // bits[1])
+        elif name == "arith.floordivsi":
+            result = args[0] // args[1]
+        elif name == "arith.remsi":
             remainder = abs(args[0]) % abs(args[1])
-            return -remainder if args[0] < 0 else remainder
-        if name == "arith.shrsi":
-            return args[0] >> args[1]
-        if name == "arith.andi":
-            return args[0] & args[1]
-        if name == "arith.ori":
-            return args[0] | args[1]
-        if name == "arith.select":
-            return args[1] if args[0] else args[2]
-        if name == "arith.cmpi":
-            predicate = ir.IntegerAttr(operation.attributes["predicate"]).value
-            # arith's CmpIPredicate: eq, ne, then slt, sle, sgt, sge, then
-            # their unsigned forms, which read a negative word as large.
-            if predicate >= 6 and min(args) < 0:
+            result = -remainder if args[0] < 0 else remainder
+        elif name == "arith.remui":
+            result = bits[0] % bits[1]
+        elif name in ("arith.minsi", "arith.maxsi"):
+            result = (min if name.startswith("arith.min") else max)(args)
+        elif name in ("arith.minui", "arith.maxui"):
+            result = (min if name.startswith("arith.min") else max)(bits)
+        elif name in ("arith.shli", "arith.shrsi", "arith.shrui"):
+            if bits[1] >= widths[0]:
+                if missing is not None:
+                    missing.append(f"{name}, a shift past its width")
                 return None
-            a, b = args
-            return int(
-                (a == b, a != b, a < b, a <= b, a > b, a >= b)[
-                    predicate if predicate < 6 else predicate - 4
-                ]
+            result = (
+                args[0] << bits[1]
+                if name == "arith.shli"
+                else args[0] >> bits[1] if name == "arith.shrsi" else bits[0] >> bits[1]
             )
-        return None
+        elif name == "arith.andi":
+            result = args[0] & args[1]
+        elif name == "arith.ori":
+            result = args[0] | args[1]
+        elif name == "arith.xori":
+            result = args[0] ^ args[1]
+        elif name == "arith.select":
+            result = args[1] if args[0] else args[2]
+        elif name == "arith.cmpi":
+            predicate = ir.IntegerAttr(operation.attributes["predicate"]).value
+            # arith's CmpIPredicate: eq, ne, slt, sle, sgt, sge, then ult,
+            # ule, ugt, uge, which read the bits unsigned.
+            a, b = bits if predicate >= 6 else args
+            held = (a == b, a != b, a < b, a <= b, a > b, a >= b)[
+                predicate if predicate < 6 else predicate - 4
+            ]
+            # i1's true, all its one bit set, reads -1 signed.
+            result = -1 if held else 0
+        else:
+            if missing is not None:
+                missing.append(f"{name}, which the analysis does not evaluate")
+            return None
+        return _wrapped(result, out)
 
     def _through_links(self, links: Sequence[ObjectFifoLink]) -> None:
         """Carry the objects a call moves across ``links``, from the fifos that know them to those that do not."""
@@ -1398,21 +1725,56 @@ class Derivation:
             for link in links:
                 srcs = [h.object_fifo for h in link.srcs]
                 dsts = [h.object_fifo for h in link.dsts]
-                time = link.mode == ObjectFifoLinkMode.Time
-                for side, other in ((dsts, srcs), (srcs, dsts)):
-                    known = [self.objects[f] for f in other if f in self.objects]
-                    if len(known) != len(other):
-                        continue
-                    if time and len(other) == 1:
-                        each = known[0] // len(side)
-                    elif time:
-                        each = sum(known)
-                    else:
-                        each = known[0]
-                    for f in side:
-                        if f not in self.objects:
-                            self.objects[f] = each
+                if link.mode == ObjectFifoLinkMode.Time:
+                    for side, other in ((dsts, srcs), (srcs, dsts)):
+                        known = [self.objects[f] for f in other if f in self.objects]
+                        if len(known) != len(other):
+                            continue
+                        each = known[0] // len(side) if len(other) == 1 else sum(known)
+                        for f in side:
+                            if f not in self.objects:
+                                self.objects[f] = each
+                                changed = True
+                    continue
+                one, many, shares = self._shares(link)
+                if one in self.objects:
+                    for f, share in zip(many, shares, strict=True):
+                        moved = self.objects[one] * share
+                        if f not in self.objects and not moved % math.prod(f.shape):
+                            self.objects[f] = moved // math.prod(f.shape)
                             changed = True
+                    continue
+                for f, share in zip(many, shares, strict=True):
+                    moved = self.objects.get(f, 0) * math.prod(f.shape)
+                    if moved and not moved % share:
+                        self.objects[one] = moved // share
+                        changed = True
+                        break
+
+    @staticmethod
+    def _shares(
+        link: ObjectFifoLink,
+    ) -> tuple[ObjectFifo, list[ObjectFifo], list[int]]:
+        """Return a space link's one side, its many side, and the elements of each of the one side's objects each of the many takes.
+
+        A join's sources, or a split's destinations, each take the share
+        from its offset to the next (else its own object); a forward's one
+        side is its larger end, whose object the other's take whole.
+        """
+        srcs = [h.object_fifo for h in link.srcs]
+        dsts = [h.object_fifo for h in link.dsts]
+        if len(srcs) == len(dsts) == 1:
+            one, other = sorted((srcs[0], dsts[0]), key=lambda f: -math.prod(f.shape))
+            return one, [other], [math.prod(one.shape)]
+        one, many, offsets = (
+            (dsts[0], srcs, link.src_offsets)
+            if len(srcs) > 1
+            else (srcs[0], dsts, link.dst_offsets)
+        )
+        if not offsets:
+            return one, many, [math.prod(f.shape) for f in many]
+        ends = sorted([*offsets, math.prod(one.shape)])
+        return one, many, [min(e for e in ends if e > at) - at for at in offsets]
 
     def _trips(self, core: Scope) -> dict[int, int | tuple[int, ...]]:
         """Return each loop of ``core``'s trip count, by ``id`` of its scope, solved from the objects its fifos move.
@@ -1640,11 +2002,34 @@ class Derivation:
                 events += [(src, False, True, 1), (dsts[0], True, True, 1)]
                 events += [(src, False, False, 1), (dsts[0], True, False, 1)]
         else:
-            for _ in range(max(self.objects[f] for f in srcs + dsts)):
-                events += [(f, False, True, 1) for f in srcs]
-                events += [(f, True, True, 1) for f in dsts]
-                events += [(f, False, False, 1) for f in srcs]
-                events += [(f, True, False, 1) for f in dsts]
+            # A firing an object of the one side, each other fifo its share.
+            one, many, shares = self._shares(link)
+            counts = {one: 1}
+            for f, share in zip(many, shares, strict=True):
+                if share % math.prod(f.shape):
+                    raise NotImplementedError(
+                        f"a link moving part of an object of {f.name} at a time "
+                        f"is not modelled yet"
+                    )
+                counts[f] = share // math.prod(f.shape)
+            written = one in dsts
+            for _ in range(self.objects[one]):
+                if all(n == 1 for n in counts.values()):
+                    events += [(f, False, True, 1) for f in srcs]
+                    events += [(f, True, True, 1) for f in dsts]
+                    events += [(f, False, False, 1) for f in srcs]
+                    events += [(f, True, False, 1) for f in dsts]
+                    continue
+                # The DMA moves the share's objects one at a time, into or
+                # out of the one object it holds.
+                events.append((one, written, True, 1))
+                for f in many:
+                    for _ in range(counts[f]):
+                        events += [
+                            (f, not written, True, 1),
+                            (f, not written, False, 1),
+                        ]
+                events.append((one, written, False, 1))
         return events
 
     def _channel(
@@ -1690,7 +2075,7 @@ class Derivation:
             (sink,) = [b for b in self.ops[c].buffers if b.name == edge.input]
             at, skew = divmod(read.start - made.start, bfp.itemsize(source.dtype))
             if skew or at < 0 or at + sink.elements > source.elements:
-                raise ValueError(
+                raise Unschedulable(
                     f"{edge}: {sink.name} reads {read}, which is not a run of "
                     f"whole elements of what {source.name} makes, {made}"
                 )
@@ -1715,8 +2100,12 @@ class Derivation:
         for lane, handle in enumerate(operand.lane_handles):
             own = [(tap, length) for k, tap, length, _ in transfers if k == lane]
             stream = np.concatenate([tap.gather(index) for tap, _ in own])
+            # A lane pinned to a shim channel or a route moves its walk whole.
+            if whole or not isinstance(handle, ObjectFifoHandle):
+                streams.append(stream)
+                continue
             fifo = handle.object_fifo
-            objects = None if whole else self.objects.get(fifo)
+            objects = self.objects.get(fifo)
             if objects is None or objects * math.prod(fifo.shape) >= len(stream):
                 streams.append(stream)
                 continue
@@ -2033,13 +2422,17 @@ class Derivation:
                 b.name
                 for s, name in ((p, edge.output), (c, edge.input))
                 for b in self.recorded[s][0].op.buffers
-                if b.name == name and not b.streamed
+                if b.name == name
+                and (
+                    not b.streamed
+                    or not all(isinstance(h, ObjectFifoHandle) for h in b.lane_handles)
+                )
             ]
             if unstreamed:
                 raise EdgeWaits(
                     f"{edge}: {unstreamed[0]} streams on no fifo of its own (it "
-                    f"rides another's or is held whole); an edge with it is not "
-                    f"modelled yet",
+                    f"rides another's, is held whole, or moves on shim channels "
+                    f"or a route); an edge with it is not modelled yet",
                     edge,
                     type(self.ops[c]),
                 )
@@ -2289,7 +2682,7 @@ class Derivation:
             if source.dtype != sink.dtype or (
                 not sliced and source.elements != sink.elements
             ):
-                raise ValueError(
+                raise Unschedulable(
                     f"{edge}: {source.name}'s {source.elements} elements of "
                     f"{np.dtype(source.dtype).name} and {sink.name}'s "
                     f"{sink.elements} of {np.dtype(sink.dtype).name}"
@@ -2647,6 +3040,229 @@ def _priced(
             else tuple(call for span in between for call in span)
         )
     return priced
+
+
+# Each region's least depths over the values its image serves, by what decides
+# them (``least_depths``): composed anew for each build, they are the analysis at
+# every balance point.
+_LEASTS: dict[Hashable, dict[Edge, int]] = {}
+
+
+def least_depths(
+    region: Region,
+    recording: Recording,
+    device: Device,
+    match: Sequence[int] | None = None,
+) -> dict[Edge, int]:
+    """Return each of ``region``'s edges' least depth over every value of ``recording`` it is built for: one image serves every call.
+
+    The analysis at every point of the grid of the balance points
+    (``Derivation.balanced_at``) of the values the steps of one dataflow read
+    (joined by edges, shared cores or a host stream several read), the
+    others at their tops; each edge at the most any asks. Then, a value alone (the
+    others at their tops), on each class ``r + kL`` of its period past where
+    it settles (``Derivation.settling``): an edge's least is read at the
+    class's first two values and at its middle and last ones, and where those
+    are not one polynomial of degree two in ``k``, or it peaks between them,
+    at every value of the class. Kept a process by what decides it
+    (``_LEASTS``).
+
+    Args:
+        region: The region.
+        recording: The recording it is built in.
+        device: The device it is built for.
+        match: The match built (``Recording.occurrences``); None for its first.
+
+    Raises:
+        NotImplementedError: What the analysis does not model at one of
+            them, or more than ``BALANCED_POINTS`` analyses to take.
+        ValueError: A per-call value no limit of the recording bounds
+            (``Derivation``).
+    """
+    matches = recording.occurrences(Entry(region)) if match is None else (tuple(match),)
+    key = None
+    if matches:
+        steps = [recording.steps[s] for s in matches[0]]
+        bound = [
+            (k, b)
+            for k, step in enumerate(steps)
+            for b in recording.bindings
+            if b.op is step.op
+        ]
+        readers, _ = recording.users()
+        # An output read past the region drains to the host too, as the
+        # profile's other steps decide.
+        kept = tuple(
+            (k, b.name)
+            for k, step in enumerate(steps)
+            for b, h in zip(step.op.buffers, step.slots)
+            if b.drains
+            and (
+                set(readers.get(h.ref().root, ())) - set(matches[0])
+                or h.ref().root in recording.held
+            )
+        )
+        key = (
+            repr(region),
+            tuple(step.op.design_key() for step in steps),
+            tuple(sorted((k, b.member.name, repr(b.expression)) for k, b in bound)),
+            tuple(
+                (name, recording.value_range(name))
+                for name in sorted({b.expression.value.name for _, b in bound})
+            ),
+            kept,
+            device.resolve().name,
+        )
+        if key in _LEASTS:
+            return dict(_LEASTS[key])
+    derivation = Derivation(region, recording, device, match=match)
+    tops = dict(derivation.values)
+    seen: dict[tuple, dict[Edge, int]] = {}
+    # The steps one dataflow joins (edges, shared cores, one host stream read
+    # by several), whose values may interact; apart, they do not.
+    readers: dict[str, set[int]] = {}
+    for inflow in region.inflows:
+        readers.setdefault(inflow.buffer, set()).add(inflow.consumer)
+    parts = [{k} for k in range(len(derivation.match))]
+    for group in [
+        *({e.producer, e.consumer} for e in region.edges),
+        *(set(g) for g in region.workers),
+        *readers.values(),
+    ]:
+        joined = set(group).union(*(p for p in parts if p & group))
+        parts = [p for p in parts if not p & group] + [joined]
+    reads = {
+        frozenset(steps): {
+            b.expression.value.name
+            for b in recording.bindings
+            for k in steps
+            if b.op is recording.steps[derivation.match[k]].op
+        }
+        for steps in parts
+    }
+    least: dict[Edge, int] = {}
+    axes = []
+    for names in reads.values():
+        grid = []
+        for name in sorted(names):
+            admitted = recording.value_range(name)
+            if admitted is None:
+                continue
+            points = derivation.balanced_at(name, *admitted)
+            if points is None:
+                raise NotImplementedError(
+                    f"holding {region}'s least depths over {name} in "
+                    f"{list(admitted)} takes more than {BALANCED_POINTS} analyses"
+                )
+            grid.append((name, *admitted, points))
+        if math.prod(len(points) for *_, points in grid) > BALANCED_POINTS:
+            raise NotImplementedError(
+                f"holding {region}'s least depths over the grid of "
+                f"{[name for name, *_ in grid]}' balance points takes more than "
+                f"{BALANCED_POINTS} analyses"
+            )
+        for at in itertools.product(*(points for *_, points in grid)):
+            values = {**tops, **{name: v for (name, *_), v in zip(grid, at)}}
+            for edge, depth in _least_at(
+                region, recording, device, derivation.match, values, seen
+            ).items():
+                least[edge] = max(least.get(edge, 0), depth)
+        axes += grid
+    # A class's least is held to a polynomial of degree two in k, and a value
+    # of one dataflow's grid is read on it with the others at their tops.
+    for name, lo, hi, _ in axes:
+        first, period = derivation.settling(name, lo, hi)
+        size = hi - first + 1
+        if 3 * period >= size:
+            continue  # every value was a balance point
+        # Offsets of the class's first, second, middle and last values.
+        middle = size // 2 // period * period
+        last = (size - period) // period * period
+        for r in range(period):
+            samples = [
+                _least_at(
+                    region,
+                    recording,
+                    device,
+                    derivation.match,
+                    {**tops, name: first + r + k},
+                    seen,
+                )
+                for k in (0, period, middle, last)
+            ]
+            held = _class_least(middle // period, last // period, samples)
+            if held is not None:
+                for edge, depth in held.items():
+                    least[edge] = max(least.get(edge, 0), depth)
+                continue
+            every = range(first + r, hi + 1, period)
+            if len(every) > BALANCED_POINTS:
+                raise NotImplementedError(
+                    f"{region}'s least depths over {name} peak between its "
+                    f"balance points on the class {first + r} + k * {period}; "
+                    f"reading every value of it takes more than "
+                    f"{BALANCED_POINTS} analyses"
+                )
+            for v in every:
+                values = {**tops, name: v}
+                for edge, depth in _least_at(
+                    region, recording, device, derivation.match, values, seen
+                ).items():
+                    least[edge] = max(least.get(edge, 0), depth)
+    if key is not None:
+        _LEASTS[key] = dict(least)
+    return least
+
+
+def _least_at(
+    region: Region,
+    recording: Recording,
+    device: Device,
+    match: Sequence[int],
+    values: Mapping[str, int],
+    seen: dict[tuple, dict[Edge, int]],
+) -> dict[Edge, int]:
+    """Return ``region``'s least depths at ``match`` and ``values``, each analysis once a call of ``least_depths`` (``seen``)."""
+    point = tuple(sorted(values.items()))
+    if point not in seen:
+        seen[point] = (
+            Derivation(region, recording, device, values, match=match)
+            .analysis()
+            .min_depth
+        )
+    return seen[point]
+
+
+def _class_least(
+    middle: int, last: int, samples: Sequence[Mapping[Edge, int]]
+) -> dict[Edge, int] | None:
+    """Return each edge's most over a class's least read at ``k`` = 0, 1, ``middle`` and ``last``; None where every value of the class must be read.
+
+    Every value is read where an edge's four reads are no polynomial of
+    degree two in ``k`` (its counts', ``Derivation.settling``), or one
+    peaking between them above them all.
+    """
+    most: dict[Edge, int] = {}
+    for edge in set().union(*samples):
+        d0, d1, dm, dz = (Fraction(read.get(edge, 0)) for read in samples)
+        # Newton's form through (0, d0), (1, d1), (last, dz).
+        b = d1 - d0
+        a = ((dz - d0) / last - b) / (last - 1)
+        if a * middle * (middle - 1) + b * middle + d0 != dm:
+            return None
+        vertex = Fraction(1, 2) - b / (2 * a) if a < 0 else None
+        if (
+            vertex is not None
+            and 0 < vertex < last
+            and max(
+                a * k * (k - 1) + b * k + d0
+                for k in (math.floor(vertex), math.ceil(vertex))
+            )
+            > max(d0, d1, dm, dz)
+        ):
+            return None
+        most[edge] = int(max(d0, d1, dm, dz))
+    return most
 
 
 def analyze(

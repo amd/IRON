@@ -37,14 +37,23 @@ from aie.iron.device import Device, Tile
 from aie.iron.kernels import fused_mm
 from aie.utils import bfp, set_current_device
 from aie.utils.compile.jit.context import compile_context
-from aie.utils.compile.jit.params import Select, divisors, param, per_call, tunable
+from aie.utils.compile.jit.params import (
+    Select,
+    divisors,
+    param,
+    per_call,
+    tunable,
+    widths,
+)
 from aie.utils.compile.utils import resolve_target_arch
 from aie.utils.verify import Tolerance
 from ml_dtypes import bfloat16
 
 from iron.common import Built, Operator, Precision, Rtp, Unresolvable
 from iron.common.declare import Operand
+from iron.common.declare.operand import Join
 from iron.common.declare.operator import LaneTransfers
+from iron.common.testing import Case, Testing
 from iron.operators.flm.gemm.design import (
     A_DEPTH,
     B_MAX_SLOTS,
@@ -146,13 +155,42 @@ def _resident_drained(op) -> Any:
 
 
 class ProjectionGEMM(Operator):
-    """AIE-accelerated bf16 GEMM on a 4-row grid, as wide as the device.
+    """AIE-accelerated bf16 GEMM on a 4-row grid, as wide as the device or ``num_aie_columns``.
 
     With a fused epilogue. M, K, N and the activation are values written to
     the cores, so every shape on one ``config_name`` shares an xclbin. Used
     wherever ``iron.operators.GEMM`` doesn't apply (a weight operand,
     MEDIUM/HIGH, two or more rows).
     """
+
+    # B as stored, as iron.functional.linear runs it; test.py covers the rest.
+    test = Testing(
+        [
+            Case(
+                dict(
+                    M=256,
+                    K=512,
+                    N=512,
+                    b_col_maj=True,
+                    epilogue_modes=(Epilogue.NONE,),
+                    precision=Precision.MEDIUM,
+                ),
+                id="b_col_maj",
+            ),
+            Case(
+                dict(
+                    M=256,
+                    K=512,
+                    N=576,
+                    b_col_maj=True,
+                    epilogue_modes=(Epilogue.NONE,),
+                    precision=Precision.MEDIUM,
+                ),
+                id="trailing_column_block",
+            ),
+        ],
+        draw=lambda op: dict(normal=(op.A,)),
+    )
 
     M: int = param()
     K: int = param()
@@ -210,11 +248,12 @@ class ProjectionGEMM(Operator):
         repr=False,
         init=False,
     )
+    # The device's columns unless narrowed, to sit beside other steps.
+    num_aie_columns: int = tunable(domain=widths, repr=False)
     # Filled by resolve, from the device: the macs, the grid, B's storage,
     # the L2 tiles.
     emulate_bf16_mmul_with_bfp16: bool = tunable(repr=False, init=False)
     rows: int = tunable(repr=False, init=False)
-    cols: int = tunable(repr=False, init=False)
     joins: int = tunable(repr=False, init=False)
     l1_b_depth: int = tunable(repr=False, init=False)
     a_l2: int = tunable(repr=False, init=False)
@@ -241,9 +280,9 @@ class ProjectionGEMM(Operator):
         ),
         dtype=b_dtype,
         obj_shape=(b_l2,),
-        per=(cols,),
+        per=(num_aie_columns,),
     )
-    C = Out(M, N, obj_shape=(c_l2,), per=(cols, joins), depth=C_DEPTH)
+    C = Out(M, N, obj_shape=(c_l2,), per=(num_aie_columns, joins), depth=C_DEPTH)
     # M, or fewer rows per call (``A[:n]`` in a graph). A and C move, and the
     # cores compute, only the units (rows * M_TILE rows each) the bound
     # reaches; past them the cores drain each column-block's B replay
@@ -344,7 +383,11 @@ class ProjectionGEMM(Operator):
             raise Unresolvable(
                 "flm.ProjectionGEMM is sized from the device's L1 and grid"
             )
-        rows, cols = compute_rows(dev), dev.cols
+        rows, cols = compute_rows(dev), self.num_aie_columns or dev.cols
+        if not 1 <= cols <= dev.cols:
+            raise Unresolvable(
+                f"flm.ProjectionGEMM: {cols} columns on a device of {dev.cols}"
+            )
         # AIE2 has no BFP types, so its mmul lowers onto four native bf16 macs.
         emulate = dev.arch == AIEArch.AIE2p and self.precision == Precision.MEDIUM
         bfp16_b = self.bfp16_b
@@ -385,7 +428,7 @@ class ProjectionGEMM(Operator):
             ct_k=ct_k,
             tile_ma=tile_ma,
             rows=rows,
-            cols=cols,
+            num_aie_columns=cols,
             joins=C_JOINS,
             emulate_bf16_mmul_with_bfp16=emulate,
             l1_b_depth=l1_b_depth,
@@ -395,11 +438,17 @@ class ProjectionGEMM(Operator):
         )
 
     def compatible(self) -> None:
+        # Each row's A forward is on its column's memtile; fewer columns pile two on one.
+        if self.num_aie_columns < self.rows:
+            raise ValueError(
+                f"flm.ProjectionGEMM: {self.num_aie_columns} columns hold the A forwards of "
+                f"{self.rows} rows on {self.num_aie_columns} memtiles, more channels than one has"
+            )
         # B_ITERS = k_tile // ct_k counts the B chunks one k step consumes,
         # so a k tile the compute tile's slice does not divide is
         # inexpressible.
         if self.k_tile % self.ct_k:
-            raise ValueError(
+            raise Unresolvable(
                 f"flm.ProjectionGEMM: k_tile ({self.k_tile}) must be a multiple of ct_k "
                 f"({self.ct_k})"
             )
@@ -411,21 +460,21 @@ class ProjectionGEMM(Operator):
             ("N", self.N, self.tile_n),
         ):
             if value % unit != 0:
-                raise ValueError(
+                raise Unresolvable(
                     f"flm.ProjectionGEMM: {name} ({value}) must be a multiple of {unit}"
                 )
         m_row_blocks = self._m_row_blocks
         if m_row_blocks % self.m_chunk:
             # A partial group is inexpressible: the object is m_chunk tiles
             # wide and the forward always drains that much.
-            raise ValueError(
+            raise Unresolvable(
                 f"flm.ProjectionGEMM: m_row_blocks ({m_row_blocks}) must be a multiple of m_chunk "
                 f"({self.m_chunk}); pass m_chunk=1 for this shape"
             )
         # A bound's A transfer is one unit's row block a descriptor
         # dimension long; a unit of m_chunk blocks has no dimension left.
         if "valid" in self.bound_extents and self.m_chunk != 1:
-            raise ValueError(
+            raise Unresolvable(
                 f"flm.ProjectionGEMM: m_chunk ({self.m_chunk}) must be 1 under a per-call "
                 f"row bound"
             )
@@ -469,6 +518,7 @@ class ProjectionGEMM(Operator):
                 if dev.arch == AIEArch.AIE2p and not t.emulate_bf16_mmul_with_bfp16
                 else ""
             )
+            + ("" if t.num_aie_columns == dev.cols else f"_c{t.num_aie_columns}")
             + f"_{dev.name}"
         )
 
@@ -537,7 +587,7 @@ class ProjectionGEMM(Operator):
             raise Unresolvable(
                 "flm.ProjectionGEMM: build() runs on a bound device; none is bound"
             )
-        COLS, ROWS, JOINS = self.cols, self.rows, self.joins
+        COLS, ROWS, JOINS = self.num_aie_columns, self.rows, self.joins
         N_TILE, CT_K, M_CHUNK, T_MA = (
             self.tile_n,
             self.ct_k,
@@ -622,24 +672,22 @@ class ProjectionGEMM(Operator):
         # column c's shim, as the shared image has them: where the placer
         # chose, a shape whose transfers differ would move them.
         HALF = ROWS // JOINS
-        c_fifos = self.C.fifos(
-            C_DEPTH, tiles=[Tile(c, 0) for c in range(COLS) for _ in range(JOINS)]
+        c_cores = self.C.fifos(
+            C_DEPTH,
+            tiles=[Tile(c, 0) for c in range(COLS) for _ in range(JOINS)],
+            join=Join(
+                offsets=[C_SLICE_LEN * p for p in range(HALF)],
+                obj_types=[ct_out_ty] * HALF,
+                depths=[C_DEPTH] * HALF,
+                tiles=[mt_tiles[c] for c in range(COLS) for _ in range(JOINS)],
+                from_streams=[gather_dims] * HALF,
+            ),
         )
         c_prod = {}
         for c in range(COLS):
             for h in range(JOINS):
-                sub = (
-                    c_fifos[c * JOINS + h]
-                    .prod()
-                    .join(
-                        [C_SLICE_LEN * p for p in range(HALF)],
-                        tile=mt_tiles[c],
-                        obj_types=[ct_out_ty] * HALF,
-                        from_stream=[gather_dims] * HALF,
-                    )
-                )
                 for p in range(HALF):
-                    c_prod[(h * HALF + p, c)] = sub[p]
+                    c_prod[(h * HALF + p, c)] = c_cores[c * JOINS + h][p]
 
         # A: shim -> memtile -> broadcast along the compute row, reblocking on
         # the forward(). One fifo per row even at M_CHUNK > 1: a second would
@@ -987,7 +1035,7 @@ class ProjectionGEMM(Operator):
 
     def sequence(self, rt):
         M, K, N = self.M, self.K, self.N
-        COLS, ROWS, JOINS = self.cols, self.rows, self.joins
+        COLS, ROWS, JOINS = self.num_aie_columns, self.rows, self.joins
         N_TILE, M_CHUNK, K_TILE = self.tile_n, self.m_chunk, self.k_tile
         k_iters, n_units = self._k_iters, self._n_units
         pool = rt.built.b_pool
@@ -1350,7 +1398,8 @@ class ProjectionGEMM(Operator):
                             length_unit=HALF * M_TILE * N_TILE,
                             managed=False,
                         )
-                        if last:
+                        # Fed on-chip, C is no drain of its own to await.
+                        if last and task is not None:
                             last_c.append(task)
             for task in last_c:
                 task.await_()
@@ -1395,7 +1444,7 @@ class ProjectionGEMM(Operator):
             return None
         if self.m_chunk > 1 or "valid" in self.bound_extents:
             return None
-        COLS, ROWS, JOINS = self.cols, self.rows, self.joins
+        COLS, ROWS, JOINS = self.num_aie_columns, self.rows, self.joins
         N_TILE, K_TILE = self.tile_n, self.k_tile
         k_iters, n_units = self._k_iters, self._n_units
         HALF = ROWS // JOINS
@@ -1434,7 +1483,11 @@ class ProjectionGEMM(Operator):
 
         The smallest valid one, so the shape-independence is explicit.
         """
-        return (M_TILE * self.rows * self.m_chunk, self.k_tile, self.tile_n * self.cols)
+        return (
+            M_TILE * self.rows * self.m_chunk,
+            self.k_tile,
+            self.tile_n * self.num_aie_columns,
+        )
 
     def xclbin_operator(self):
         """Return this configuration at its reference shape and activation.
@@ -1453,6 +1506,7 @@ class ProjectionGEMM(Operator):
             ct_k=self.ct_k,
             tile_ma=self.tile_ma,
             m_chunk=self.m_chunk,
+            num_aie_columns=self.num_aie_columns,
             epilogue=Epilogue.NONE,
             epilogue_modes=self.compiled_modes,
             packed_blocks=None,

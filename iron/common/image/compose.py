@@ -344,8 +344,18 @@ def fused_configuration(
     # a call's objects a lane, since the producer's body runs through before
     # its reader's (``share``), as it does before its cascade relay's.
     chosen = {e: e.depth for e in fusion.edges if e.depth is not None}
+    # Where none is chosen, each is read at least as deep as the analysis's
+    # least (``Fusion.least``).
+    least = {
+        e: d
+        for e, d in zip(fusion.edges, fusion.least)
+        if d is not None and e.depth is None
+    }
+    # Spliced into its cores, a stage holds the same call's objects in the
+    # cores' own (``Operand.pass_objects``).
+    passes: dict[tuple[int, str], int] = {}
     for e in fusion.edges:
-        if e in chosen or not (
+        if not (
             e.kind is EdgeKind.CASCADE
             or any({e.producer, e.consumer} <= set(group) for group in fusion.workers)
         ):
@@ -353,9 +363,11 @@ def fused_configuration(
         made = designs[fusion.steps.index(e.producer)].op
         (source,) = [b for b in made.buffers if b.name == e.output]
         per_object = math.prod(source.obj_shape)
-        chosen[e] = max(
+        objects = max(
             -(-n // per_object) for n in source.moved_per_lane(source.op.dev).values()
         )
+        passes[(e.producer, e.output)] = objects
+        chosen.setdefault(e, max(objects, least.get(e, 0)))
     # A lane's first reader of several objects run a phase after its producer
     # holds the producer's call: at its end, or restaged, in memtile pools (a
     # slice's memtile holds the whole output already).
@@ -579,6 +591,21 @@ def fused_configuration(
                     if reader == j and depth is not None
                 },
             },
+            leasts={
+                **{
+                    e.output: least[e]
+                    for (p, _), e in first_reader.items()
+                    if p == j
+                    and e in least
+                    and e not in chosen
+                    and (p, e.output) not in kept
+                },
+                **{
+                    e.input: least[e]
+                    for e in incoming.get(j, ())
+                    if e in least and e not in chosen
+                },
+            },
             packeted=(
                 [
                     b.name
@@ -614,6 +641,7 @@ def fused_configuration(
                 else None
             ),
             delivers={o: t for (p, o), t in delivered.items() if p == j},
+            passes={o: n for (p, o), n in passes.items() if p == j},
         )
         # A slice read in place pairs its core with its producer's, and links
         # once share() makes them one (``Slicing.wire``).
@@ -885,6 +913,13 @@ def splice(
                 tiles[b.name] = [ObjectFifo(t, depth=objects) for t in types]
                 arriving[b.name] += tiles[b.name]
                 continue
+            if join.from_streams is not None:
+                raise NotImplementedError(
+                    f"splicing {type(op).__name__} into {type(producer.op).__name__}'s "
+                    f"cores is not built yet where another of its inputs is split "
+                    f"to them: each core's objects are in a layout its join "
+                    f"restores, which the split would have to make"
+                )
             mirror = ObjectFifo(
                 np.ndarray[tuple(source.obj_shape), np.dtype[b.dtype]],
                 depth=source.lane_fifos[lane].depth,
@@ -896,12 +931,24 @@ def splice(
                 join.offsets, tile=join.tiles[lane], obj_types=types, depths=join.depths
             )
         made = []
+        # Each core's share of a lane's object, from its offset to the next:
+        # several of its own objects where its object is smaller.
+        ends = sorted([*join.offsets, per_object])
         for k, core in enumerate(cores):
             line = math.prod(core.shape)
+            share = min(e for e in ends if e > join.offsets[k]) - join.offsets[k]
             stage = BuiltArray(
-                OperatorDesign(step.consumer_at(line, op.dev, objects * line)),
+                OperatorDesign(
+                    step.consumer_at(line, op.dev, objects * share // line * line)
+                ),
                 words,
                 fed={edge.input: core} | {n: fifos[k] for n, fifos in tiles.items()},
+                # Joined as the producer's core would be, in its layout.
+                walked=(
+                    {out.name: join.from_streams[k]}
+                    if join.from_streams is not None
+                    else None
+                ),
             )
             made.append(stage.op.outputs[0])
             (writer,) = [
@@ -1308,9 +1355,15 @@ def fits(
     its members are ``designs`` keyed by their step index (``str``), built fused
     (``fused_configuration``); any other key of ``designs`` packs beside it, its own
     sequence in the same configuration. Where ``streams``, the control
-    overlay is placed and routed beside them (``places``).
+    overlay is placed and routed beside them (``places``). An exported design
+    (another tool's) is a device of its own, which packs with no other.
     """
     exported = [n for n, d in designs.items() if d.op.exported_design() is not None]
+    if exported and len(designs) > 1:
+        return (
+            f"{exported[0]} is exported by another tool, a device of its own, so "
+            f"it packs with none of {list(designs)}"
+        )
     try:
         unvalued(designs)
         if exported:
@@ -1391,16 +1444,16 @@ class Composition:
         # than one design: one design is configured by the first dispatch
         # alone, as the firmware skips an unexpanded load of the PDI it has
         # loaded, unless the build is traced or asks to reconfigure. Its loads
-        # expand into writes, or stream as control packets (OVERLAPPED).
+        # expand into writes, or stream as control packets (CONTROL_PACKETS).
         reconfigures = (
             len(self.designs) + len(self.fusions) > 1
             or seq.traced
             or full_elf.reconfigure
         )
-        self.streams = reconfigures and full_elf.switch is Switch.OVERLAPPED
+        self.streams = reconfigures and full_elf.switch is Switch.CONTROL_PACKETS
         self.expands = reconfigures and full_elf.switch not in (
             Switch.RELOAD,
-            Switch.OVERLAPPED,
+            Switch.CONTROL_PACKETS,
         )
         # aiecc tears a configuration down only where its loads expand or stream.
         self.teardown = full_elf.teardown and (self.expands or self.streams)
@@ -1725,6 +1778,9 @@ class Composition:
         fills: dict[str, Runtime] = {}
         model = get_target_model(device.resolve())
         row = next(r for r in range(device.rows) if model.is_mem_tile(0, r))
+        # One flow into each pinned memtile, its lanes filled over it in turn:
+        # one receiving channel a memtile, however many lanes it keeps.
+        into_memtile: dict[int, tuple[Flow, Tile]] = {}
         for symbol, (view_type, walks, obj_type, counts, columns) in kept.items():
             dtype = np_ndarray_type_get_dtype(obj_type)
             lanes = []
@@ -1732,14 +1788,20 @@ class Composition:
                 lane_type = np.ndarray[(count,), np.dtype[dtype]]
                 # The memtile each reader's lane is pinned to, so the fill
                 # writes where the reader sends from.
-                memtile = (
-                    Tile(columns[k], row, tile_type=AIETileType.MemTile)
-                    if columns
-                    else Tile(tile_type=AIETileType.MemTile)
-                )
+                if columns:
+                    if columns[k] not in into_memtile:
+                        memtile = Tile(columns[k], row, tile_type=AIETileType.MemTile)
+                        into_memtile[columns[k]] = (
+                            Flow(Tile(tile_type=AIETileType.ShimNOCTile), memtile),
+                            memtile,
+                        )
+                    into, memtile = into_memtile[columns[k]]
+                else:
+                    memtile = Tile(tile_type=AIETileType.MemTile)
+                    into = Flow(Tile(tile_type=AIETileType.ShimNOCTile), memtile)
                 lanes.append(
                     (
-                        Flow(Tile(tile_type=AIETileType.ShimNOCTile), memtile),
+                        into,
                         memtile,
                         Buffer(
                             lane_type,

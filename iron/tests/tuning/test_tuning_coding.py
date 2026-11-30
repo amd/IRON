@@ -17,11 +17,12 @@ from iron.common.declare.composition import (
     Region,
 )
 from iron.common.graph.record import Recording
-from iron.common.image.step import Edge
+from iron.common.image.step import Edge, HandOff
 from iron.operators.decode import Decode
 from iron.operators.gemv import GEMV
 from iron.tests.support import sequences
 from iron.tests.support.tools import DEVICES
+from iron.tests.support.toys_edges import combination_toy
 from iron.tests.support.toys_settings import (
     coded_consumer,
     coded_consumer_recording,
@@ -112,7 +113,6 @@ def test_coding_legality_depends_on_the_weights_own_values(device):
         decode_consumer.code_weights()
 
 
-@unbuilt
 def test_coding_is_proposed_wherever_capacity_holds_at_that_width(tmp_path, device):
     """Coding round-trips as a ``Region`` whose ``Decode`` and its consumer share a worker, and is proposed wherever capacity holds."""
     decode, gemv = coded_consumer(M=128, K=128, rows=1, num_aie_columns=1)
@@ -287,7 +287,6 @@ def test_a_gemv_a_decode_feeds_streams_its_vector_on_its_own(device):
     assert region.step_tunables()[1]["feed_b"] is True
 
 
-@unbuilt
 def test_lossy_coding_is_never_proposed(device):
     """Coding is lossless by declaration (``Decode.tolerance`` is exact); a lossy encoding is never among the candidates."""
     decode, gemv = coded_consumer(M=128, K=128, rows=1, num_aie_columns=1)
@@ -314,3 +313,37 @@ def test_lossy_coding_is_never_proposed(device):
     assert all(
         part.cls(**part.dims).tolerance().rtol is None for part in decode_members
     )
+
+
+@pytest.mark.parametrize(
+    "tunables",
+    [
+        pytest.param(
+            ({"tile_size_input": 1, "feed_b": False, "coded_a": True},), id="coded"
+        ),
+        pytest.param(({"num_aie_columns": 4},) * 2, id="unresolved_width"),
+    ],
+)
+def test_candidates_generate_from_a_gemv_setting_a_later_round_adds(tunables, device):
+    """The EQUAL fan_in toy from a profile holding its GEMVs at a setting a later round adds: candidates generates every edit it has.
+
+    A coded GEMV's head copy declares its contract, as an inline kernel does,
+    so the analysis prices its call. A region whose GEMVs do not resolve at
+    4 columns (an output tile past M over its lanes) loads no configuration
+    and plans no transfers: fit refuses it.
+    """
+    _, recording, _, _ = combination_toy(
+        device, HandOff.EQUAL, "fan_in", "memtile", "min", "same", "recorded"
+    )
+    call = Timed(
+        recording,
+        values={
+            v.name: limit.hi - 1 for v, limit in zip(recording.values, recording.limits)
+        },
+    )
+    gemv = next(s.op for s in recording.steps if isinstance(s.op, GEMV))
+    dims = Profile.dims(GEMV, vars(gemv))
+    profile = Profile()
+    profile.add_entry(Entry(Region(tuple(Member(GEMV, dims, t) for t in tunables))))
+    for _ in candidates([call], profile, device):
+        pass

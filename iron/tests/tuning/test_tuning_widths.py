@@ -98,9 +98,7 @@ def test_a_width_a_member_does_not_resolve_at_is_not_proposed(device):
     norm = recording.steps[1].op
     with set_current_device(device), pytest.raises(ValueError, match="do not divide"):
         norm._with_tunables(num_aie_columns=2).resolved(device)
-    edits = []
-    with pytest.raises(NotImplementedError, match="does not generate yet"):
-        edits.extend(candidates([Timed(recording)], Profile(), device))
+    edits = list(candidates([Timed(recording)], Profile(), device))
     widths = {
         m.tunables["num_aie_columns"]
         for edit in edits

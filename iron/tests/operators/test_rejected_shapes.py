@@ -21,6 +21,7 @@ from ml_dtypes import bfloat16
 import iron
 from iron import Scratchpad
 from iron.common import Precision, Unresolvable
+from iron.common.design import OperatorDesign
 from iron.operators.clamp import Clamp
 from iron.operators.copy import Copy, Gather
 from iron.operators.decode import Decode
@@ -118,6 +119,30 @@ def test_transfer_size_not_dividing_a_bounded_row_is_rejected(npu2):
     assert copy().resolved(npu2).tile_size == G * D
 
 
+def test_a_bound_landing_on_the_descriptors_iteration_is_refused(npu2):
+    """A 4-D walk bounded on its outermost axis, the three below it not merging: refused by name.
+
+    The bound would land on the descriptor's iteration, whose passes a
+    per-call length does not count: the copy would move its iterations'
+    rows each per row its reference moves.
+    """
+    copy = Copy(
+        input_buffer_size=8 * 6 * 10 * 128,
+        src=TensorAccessPattern(
+            (8, 6, 10, 128), 0, [8, 3, 5, 64], [7680, 2560, 256, 1]
+        ),
+        dst=TensorAccessPattern((8, 960), 0, [8, 960], [960, 1]),
+        src_bound=0,
+        dst_bound=0,
+        dtype=bfloat16,
+    )
+    resolved = copy.resolved(npu2)
+    with pytest.raises(Unresolvable, match="lands on the descriptor's iteration"):
+        resolved.x.transfers(npu2)
+    with pytest.raises(Unresolvable, match="lands on the descriptor's iteration"):
+        OperatorDesign(resolved).module()
+
+
 def test_channels_not_dividing_the_shared_run_are_rejected():
     """The channels split the run both sides' innermost axes hold a whole number of.
 
@@ -192,8 +217,13 @@ def test_a_tile_past_what_one_core_holds_is_refused_not_split(npu2):
 
 
 def test_a_decode_whose_tiles_overflow_a_core_is_refused(npu2):
-    """Four 8192-wide rows are 64 KiB of output alone; resolution takes rows that fit."""
-    with pytest.raises(ValueError, match="bytes of a core's 65536"):
+    """Four 8192-wide rows are 64 KiB of output alone; resolution takes rows that fit.
+
+    Resolve refuses them, a capacity of the device, as the catalog skips.
+    """
+    with pytest.raises(Unresolvable, match="bytes of a core's 65536"):
+        Decode(M=64, K=8192, rows=4).resolve(npu2)
+    with pytest.raises(Unresolvable, match="bytes of a core's 65536"):
         Decode(M=64, K=8192, rows=4, num_aie_columns=8).resolved(npu2)
     op = Decode(M=64, K=8192).resolved(npu2)
     assert op.held(npu2, op.rows) <= npu2.core_memory_bytes
@@ -386,6 +416,21 @@ def test_mha_one_core_a_block_past_aie2p_is_refused(kwargs, why, npu2):
         ).resolved(npu2)
 
 
+def test_mha_with_lanes_its_resolve_does_not_set_is_an_error_not_a_refusal(npu2):
+    """KV lanes are resolve's to set (one for three cores a block): another count is an error in the code, which no fallback hides."""
+    op = MHA(
+        num_heads=8,
+        d=64,
+        seq_len=256,
+        heads_interleaved=True,
+        kv_paired=True,
+        cores_per_block=3,
+    ).resolved(npu2)
+    assert op.kv_lanes == 1
+    with pytest.raises(RuntimeError, match="resolve\\(\\) sets it"):
+        op.replace(kv_lanes=2)
+
+
 def test_sample_with_more_cores_than_a_memtile_joins_is_refused(npu2):
     """Each select core's summary is one input stream of the memtile they join in.
 
@@ -410,6 +455,19 @@ def test_a_streamed_softmax_core_with_more_rows_than_it_unrolls_is_refused(npu2)
     with pytest.raises(ValueError, match="at most 48 rows"):
         Softmax(rows=1024, cols=8192, num_aie_columns=1).resolved(npu2)
     assert Softmax(rows=256, cols=8192, num_aie_columns=8).resolved(npu2).streamed
+
+
+def test_a_capped_float32_softmax_row_past_a_core_is_refused(npu2):
+    """The float32 path streams only a plain row: a capped one, held whole, is refused at a deep cache's row; a plain one streams."""
+    with pytest.raises(ValueError, match="holds a row of 32704 cols whole"):
+        Softmax(rows=32, cols=32704, input_dtype=np.float32, soft_cap=50.0).resolved(
+            npu2
+        )
+    plain = Softmax(rows=32, cols=32704, input_dtype=np.float32).resolved(npu2)
+    assert plain.streamed and plain.cols % plain.block == 0
+    assert (
+        not Softmax(rows=32, cols=1024, input_dtype=np.float32).resolved(npu2).streamed
+    )
 
 
 def test_a_float32_softmax_under_a_per_call_bound_is_refused(npu2):

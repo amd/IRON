@@ -11,7 +11,7 @@ from typing import Any, ClassVar
 
 import numpy as np
 from aie.dialects.aie import DMAChannelDir, WireBundle
-from aie.dialects.aiex import shim_dims
+from aie.dialects.aiex import reserve_bd_ids, shim_dims
 from aie.helpers.taplib import TensorAccessPattern
 from aie.iron import (
     DmaEndpoint,
@@ -74,7 +74,26 @@ class Gather(Operator):
     ``pad_bytes`` instead, a descriptor's minimum 16-byte unit.
     """
 
+    test = Testing(
+        [
+            Case(dict(rows=64, table_rows=1024, row=256), id="four_pairs"),
+            Case(dict(rows=15, table_rows=1024, row=256), id="short_last_batch"),
+            Case(
+                dict(rows=16, table_rows=64, row=64, dtype=np.float32),
+                id="float32",
+                lower=True,
+            ),
+            # A table no larger than the rows, so its bytes are the ones moved.
+            Case(
+                dict(rows=2048, table_rows=2048, row=2048),
+                id="bench_prompt_chunk",
+                bench=True,
+            ),
+        ]
+    )
+
     chain: ClassVar[int] = 8
+    programs_shims: ClassVar[bool] = True
     # Measured: a fifth pair of shims would gain little over four.
     max_feeds: ClassVar[int] = 4
     control_id: ClassVar[int] = 29
@@ -165,13 +184,13 @@ class Gather(Operator):
             "valid_rows" in self.bound_extents
             and self.row * np.dtype(self.dtype).itemsize % 16
         ):
-            raise ValueError(
+            raise Unresolvable(
                 f"Gather: a row of {self.row} {np.dtype(self.dtype).name} is not whole "
                 f"16-byte units, which a bounded drain's length counts"
             )
         pairs = -(-len(self.batches) // 2)
         if self.feeds > pairs:
-            raise ValueError(
+            raise Unresolvable(
                 f"Gather: {self.rows} rows are {pairs} pairs of batches of {self.chain}, "
                 f"and a feed streams whole pairs, so {self.feeds} feeds leave "
                 f"{self.feeds - pairs} idle"
@@ -214,6 +233,10 @@ class Gather(Operator):
         words = rt.data(self.control)
         controls, pushes = rt.built.controls, rt.built.pushes
         chain, batches, runs = self.chain, self.batches, self.runs
+        # The descriptors the packets write, two sets of a chain on each feed
+        # shim, kept from every other task a configuration it shares issues.
+        for push in pushes:
+            reserve_bd_ids(push.tile.op, list(range(2 * chain)))
         bounded = "valid_rows" in self.bound_extents
         unit = 16 // np.dtype(self.dtype).itemsize
         drained, pending = [], []
@@ -398,6 +421,28 @@ class Gather(Operator):
             )
         }
 
+    def reference(self, table, control):
+        """Return the rows of ``table`` that ``control`` names, read with the table at address 0.
+
+        As ``addressed_inputs`` writes them at address 0.
+
+        Raises:
+            ValueError: An address is not a row of the table at address 0.
+        """
+        _, slots = self.template
+        words = np.asarray(control).astype(np.uint64)
+        at = (words[slots] | (words[slots + 2] << np.uint64(32))) - np.uint64(APERTURE)
+        rows, apart = np.divmod(at, np.uint64(self.row * np.dtype(self.dtype).itemsize))
+        if apart.any() or (rows >= self.table_rows).any():
+            raise ValueError(
+                f"Gather: control names addresses off the rows of a table at "
+                f"address 0, as addressed_inputs writes them there: "
+                f"{at[(apart != 0) | (rows >= self.table_rows)][:4]}"
+            )
+        return np.asarray(table).reshape(self.table_rows, self.row)[
+            rows.astype(np.int64)
+        ]
+
     def tolerance(self) -> Tolerance:
         return Tolerance.exact()
 
@@ -575,6 +620,7 @@ class Copy(Operator):
     """
 
     accept_views = (("src", "in_offset"), ("dst", "out_offset"))
+    copies_views = True
 
     test = Testing(
         [
@@ -740,7 +786,7 @@ class Copy(Operator):
             *(concrete(tap.sizes, tap)[-1] for walk in self.walks() for tap in walk)
         )
         if step % channels:
-            raise ValueError(
+            raise Unresolvable(
                 f"Copy: the innermost axes of {self.src} and {self.dst} have a common "
                 f"run of {step} elements, which num_channels ({channels}) must divide"
             )
@@ -749,7 +795,7 @@ class Copy(Operator):
                 sizes = concrete(tap.sizes, tap)
                 per_channel = prod(sizes) // channels
                 if per_channel % self.tile_size:
-                    raise ValueError(
+                    raise Unresolvable(
                         f"Copy: tile_size ({self.tile_size}) must divide the per-channel "
                         f"transfer {per_channel} (= {prod(sizes)} / {channels} "
                         f"channels)"
@@ -757,13 +803,13 @@ class Copy(Operator):
         item = np.dtype(self.dtype).itemsize
         for row in self._row_shares():
             if row % self.tile_size:
-                raise ValueError(
+                raise Unresolvable(
                     f"Copy: tile_size ({self.tile_size}) must divide the {row} elements "
                     f"per channel one row of the bounded axis moves: a call "
                     f"moves any number of rows"
                 )
             if row * item % 16:
-                raise ValueError(
+                raise Unresolvable(
                     f"Copy: one row of the bounded axis moves {row * item} bytes per "
                     f"channel over {self.num_channels} channels; a per-call length "
                     f"counts whole 16-byte units"
@@ -811,7 +857,9 @@ class Copy(Operator):
 
         Raises:
             ValueError: The bound is on a channel-split innermost axis.
-            DescriptorRefused: A bounded share fits no one descriptor.
+            DescriptorRefused: A bounded share fits no one descriptor, or its
+                bounded axis lands on the descriptor's iteration, whose passes
+                a per-call length does not count.
         """
         shares = self._shares(tap)
         if bound is None:
@@ -871,6 +919,14 @@ class Copy(Operator):
                 raise DescriptorRefused(
                     f"Copy: {tap} does not fit one descriptor per channel, which a "
                     f"bounded axis needs (its size is patched in place)"
+                )
+            # A per-call length counts passes of the dimensions below the
+            # iteration, at each of its iterations (DMATask).
+            if not on_d2 and dim == 0:
+                raise DescriptorRefused(
+                    f"Copy: {tap} bounded on axis {bound} lands on the descriptor's "
+                    f"iteration, whose passes a per-call length does not count; bound "
+                    f"an axis with at most two below it that do not merge"
                 )
             _, raw_sizes, _ = shim_dims(placed)
             sizes = concrete(raw_sizes, placed)

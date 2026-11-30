@@ -502,7 +502,7 @@ class Elementwise(Finishing):
         (out,) = self.outputs
         share = self.cores * self.tile_size
         if out.elements % share:
-            raise ValueError(
+            raise Unresolvable(
                 f"{type(self).__name__}: {out.elements} elements do not divide "
                 f"into whole {self.tile_size}-element lines over "
                 f"{self.num_aie_columns} columns x {self.num_channels} channels "
@@ -893,7 +893,12 @@ class UnaryElementwise(Elementwise):
         }
         return self.replace(size=elements, tile_size=line, bound_values={}, **one)
 
-    def merged(self, calls: int) -> Self:
+    def merged(self, calls: int, kept: frozenset[str]) -> Self:
+        if kept:
+            raise NotImplementedError(
+                f"{type(self).__name__}: {calls} calls merged into one, each "
+                f"reading {sorted(kept)} as one, are not built yet"
+            )
         return self.replace(size=self.size * calls)
 
 
@@ -946,6 +951,12 @@ class BinaryElementwise(Elementwise):
 
     over = UnaryElementwise.over
     merged = UnaryElementwise.merged
+
+    def fold(self, consumer: Operator, at: int) -> Self | None:
+        # A finish step's other input rides a's tile, bf16 only (``validate``).
+        if len(consumer.inputs) > 1 and np.dtype(self.dtype) != np.dtype(bfloat16):
+            return None
+        return super().fold(consumer, at)
 
     def validate(self) -> None:
         super().validate()

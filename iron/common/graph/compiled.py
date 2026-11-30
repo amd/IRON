@@ -666,7 +666,7 @@ class Graph:
             elf, torn, switch = full_elf, teardown, None
             if not check and design_profile is not None:
                 design, fused, packing = apply_profile(
-                    design.ordered(design_profile), design_profile, require_device()
+                    design, design_profile, require_device()
                 )
                 chosen_elf, chosen_teardown, switch = packaged(design, design_profile)
                 elf = chosen_elf if elf is None else elf
@@ -860,20 +860,53 @@ class Graph:
         return profile
 
 
+def image_recording(
+    recording: Recording, profile: Profile, batched: bool = False
+) -> Recording:
+    """Return the recording ``profile``'s image of ``recording`` is composed from: what ``fit`` analyses and every build composes.
+
+    Its steps run as the graphs ``profile`` substitutes
+    (``Recording.substituted``), its version as its schedule builds it
+    (``Recording.scheduled``) where ``batched``, else a call at a time in
+    the order its regions take (``Recording.ordered``), and its folds
+    applied, each step as recorded: a build gives it its shape's entries'
+    tunables, then its region's over them (``Profile.as_built``), and fit
+    analyses it at its entries (``Profile.tuned``).
+
+    Raises:
+        NotImplementedError: Substituting, scheduling or ordering does not
+            build it yet.
+        ValueError: A substitution, its schedule, its order or a fold
+            refuses it.
+    """
+    profile = profile.for_part(attached_part())
+    recording = recording.substituted(profile)
+    recording = recording.scheduled(profile) if batched else recording.ordered(profile)
+    folds = chosen_folds(recording, profile)
+    folded = {s for f in folds for s in f.steps}
+    folds += tuple(
+        f for f in composed_folds(recording, profile) if not folded & set(f.steps)
+    )
+    if folds:
+        recording = apply_folds(recording, folds)
+    return recording
+
+
 def apply_profile(
-    recording: Recording, profile: Profile, dev
+    recording: Recording, profile: Profile, dev, batched: bool = False
 ) -> tuple[Recording, tuple[Fusion, ...], Packing]:
     """Return ``recording`` as ``profile`` compiles it on ``dev``.
 
-    Its folds applied, its tunable entries' settings (``Profile.tunables_for``,
-    each one its step's caller did not pin and that moves it), its
-    composition entries' tunables and regions (``composed``), which win over
-    a tunable entry's, its fusions and their steps' tunables, and its
-    packings and configurations (``configured``). A fusion entry's fusion
-    overlapping a composed region gives way to it. A region of one step whose
-    runtime plan chooses a burst length or a transfer size gives them to its
-    step's operator (``Operator.burst_length``, ``Operator.transfer_bytes``).
-    A buffer a configuration keeps on chip is read from there by its steps
+    The recording its image is composed from (``image_recording``, its calls
+    batched where ``batched``), its composition entries' tunables and
+    regions (``composed``), which win over a tunable entry's
+    (``Profile.as_built``), its fusions and their steps'
+    tunables, and its packings and configurations (``configured``). A
+    fusion entry's fusion overlapping a composed region gives way to it. A
+    region of one step whose runtime plan chooses a burst length or a
+    transfer size gives them to its step's operator
+    (``Operator.burst_length``, ``Operator.transfer_bytes``). A buffer a
+    configuration keeps on chip is read from there by its steps
     (``Recording.resided``). An entry scoped to a device part applies only
     on that part (``attached_part``); where no runtime reads the part, none
     applies, and the log says which.
@@ -890,14 +923,8 @@ def apply_profile(
                 sorted({str(e.scope.device_part) for e in scoped}),
             )
     profile = profile.for_part(part)
-    folds = chosen_folds(recording, profile)
-    folded = {s for f in folds for s in f.steps}
-    folds += tuple(
-        f for f in composed_folds(recording, profile) if not folded & set(f.steps)
-    )
-    if folds:
-        recording = apply_folds(recording, folds)
-    tunables, regions = composed(recording, profile)
+    recording = image_recording(recording, profile, batched)
+    tunables, regions = composed(recording, profile, dev)
     built = {
         i: profile.as_built(step.op, tunables.get(i, {}))
         for i, step in enumerate(recording.steps)
@@ -959,7 +986,7 @@ def packaged(
     every configuration of an image alike, so an entry naming no switch, and
     a configuration no entry names, take the one another names. A full reload
     (``Switch.RELOAD``) leaves each configuration's PDI to the firmware, and
-    an overlapped one (``Switch.OVERLAPPED``) streams it as control packets.
+    one entered as control packets (``Switch.CONTROL_PACKETS``) streams it.
     One entered by its changed cores (``Switch.CHANGED_CORES``) is its
     teardown's: each configuration a teardown precedes keeps the core
     programs it shares with the one before (mlir-aie writes it ``after``
