@@ -10,7 +10,7 @@ from aie.iron.kernels import conv
 from aie.utils.compile.jit.params import param, per_call, tunable, widths
 from ml_dtypes import bfloat16
 
-from iron.common import Built, Operator, Rtp
+from iron.common import Built, Operator, Rtp, Unresolvable
 from iron.common.testing import Case, Testing
 
 TAPS = 5
@@ -70,7 +70,7 @@ class DepthwiseConv1d(Operator):
     def compatible(self) -> None:
         cols = self.num_aie_columns
         if self.rows % cols or self.rows // cols < TAPS - 1:
-            raise ValueError(
+            raise Unresolvable(
                 f"DepthwiseConv1d: rows ({self.rows}) must split into "
                 f"{cols} runs of at least {TAPS - 1} rows"
             )

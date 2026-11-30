@@ -13,6 +13,7 @@ from iron.operators.elementwise_add import ElementwiseAdd
 from iron.operators.elementwise_mul import ElementwiseMul
 from iron.operators.gemm import GEMM
 from iron.operators.gemv import GEMV
+from iron.operators.relu import ReLU
 from iron.operators.rms_norm import RMSNorm
 from iron.operators.silu import SiLU
 from iron.tests.support import sequences
@@ -99,6 +100,20 @@ class Wide(iron.Graph):
             for op in (ReLU, Tanh, Sigmoid):
                 x = op.step(x, num_aie_columns=self.columns, num_channels=2)
         return x
+
+
+class Lines(iron.Graph):
+    """A ReLU over ``tile``-element lines on one core: a call's rows are whole lines, or the ReLU refuses them.
+
+    Args:
+        tile: The ReLU's tile, one line.
+    """
+
+    def __init__(self, tile: int) -> None:
+        self.tile = tile
+
+    def body(self, x):
+        return ReLU.step(x, tile_size=self.tile, num_aie_columns=1, num_channels=1)
 
 
 class PreNormMLP(iron.Graph):

@@ -24,6 +24,7 @@ from iron.common.declare.composition import (
     Region,
 )
 from iron.common.declare.profile import Profile
+from iron.common.graph.fold import composed_folds
 from iron.common.graph.record import Recording
 from iron.operators import (
     GEMV,
@@ -93,6 +94,31 @@ def test_a_fold_reads_its_producers_tile_in_its_type(device):
     assert np.dtype(folded.outputs[0].dtype) == np.dtype(bfloat16)
     silu = SiLU(size=2048, tile_size=256, num_aie_columns=1).resolved(device)
     assert silu.fold(convert, 0) is None
+
+
+def test_a_float32_sum_folds_no_sum_its_tile_would_carry(device):
+    """A second float32 sum's other input would ride the first's tile, which a finish reads as bf16: no fold, so the composer joins their cores."""
+    first, second = (
+        ElementwiseAdd(
+            size=1024,
+            dtype=np.float32,
+            tile_size=1024,
+            num_aie_columns=1,
+            num_channels=1,
+        )
+        for _ in range(2)
+    )
+    assert first.resolved(device).fold(second, 0) is None
+    recording = Recording.of_steps(
+        "float32_sums",
+        sequences.steps((first, "a", "b", "s"), (second, "s", "c", "t")),
+        ["a", "b", "c"],
+        ["t"],
+    )
+    profile = Profile()
+    profile.add_entry(Entry(_joined_region(member(first), member(second), "y", "a")))
+    with set_current_device(device):
+        assert composed_folds(recording, profile) == ()
 
 
 @pytest.mark.parametrize("name", toys.PAIR_TOYS)

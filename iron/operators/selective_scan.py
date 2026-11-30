@@ -155,26 +155,28 @@ class SelectiveScan(Operator):
             )
 
     def resolve(self, dev):
-        return resolve_rows(resolve_heads(self, dev, self.heads), dev)
+        if dev is None:
+            raise Unresolvable(
+                "SelectiveScan: a core's memory sizes its block; none is bound"
+            )
+        resolved = resolve_rows(resolve_heads(self, dev, self.heads), dev)
+        if not fits(resolved, dev, resolved.block // SLICE):
+            raise Unresolvable(
+                f"SelectiveScan: block ({resolved.block}) does not fit a core's "
+                f"{dev.core_memory_bytes} bytes with one slice's state"
+            )
+        return resolved
 
     def compatible(self) -> None:
         if self.block <= 0 or self.block % SLICE:
-            raise ValueError(
+            raise Unresolvable(
                 f"SelectiveScan: block ({self.block}) must be a positive "
                 f"multiple of {SLICE}"
             )
         if self.rows % (self.block // SLICE):
-            raise ValueError(
+            raise Unresolvable(
                 f"SelectiveScan: block ({self.block}) must hold a row count "
                 f"dividing rows ({self.rows})"
-            )
-        dev = self.dev
-        if dev is None:
-            raise Unresolvable("SelectiveScan: compatible() needs a bound device")
-        if not fits(self, dev, self.block // SLICE):
-            raise ValueError(
-                f"SelectiveScan: block ({self.block}) does not fit a core's "
-                f"{dev.core_memory_bytes} bytes with one slice's state"
             )
 
     @property

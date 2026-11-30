@@ -405,7 +405,4 @@ def test_candidates_finish_a_prompt(device):
     Its projections' flows wait, and their ``A``, moved by their own
     sequence, shares no read.
     """
-    edits = []
-    with pytest.raises(NotImplementedError, match="does not generate yet"):
-        edits.extend(candidates([Timed(_small_prompt())], Profile(), device))
-    assert edits
+    assert list(candidates([Timed(_small_prompt())], Profile(), device))

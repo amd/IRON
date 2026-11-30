@@ -204,11 +204,13 @@ class DequantBFP(Operator):
 
     def compatible(self) -> None:
         if self.K % K_TILE_B:
-            raise ValueError(
+            raise Unresolvable(
                 f"DequantBFP: K ({self.K}) must be a multiple of {K_TILE_B}"
             )
         if self.N % N_TILE:
-            raise ValueError(f"DequantBFP: N ({self.N}) must be a multiple of {N_TILE}")
+            raise Unresolvable(
+                f"DequantBFP: N ({self.N}) must be a multiple of {N_TILE}"
+            )
 
     @property
     def config_name(self) -> str:

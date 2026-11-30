@@ -531,10 +531,10 @@ def test_a_region_of_reads_sized_per_call_is_analysed_on_its_device(
 ):
     """A row written per call and the rows read back sized per call, as one region, are analysed with the fitted device bound.
 
-    A DDR edge fits where a full ELF dispatches, and waits on an xclbin per
-    step, whose entries (its phases) take no per-call values; a stream edge,
-    one row written and four read, is refused. Copy's lanes read the device's
-    descriptor limits as the analysis derives what each call moves.
+    A DDR edge fits, on an xclbin per step as on a full ELF: each phase is an
+    entry taking the call's per-call values. A stream edge, one row written
+    and four read, is refused. Copy's lanes read the device's descriptor
+    limits as the analysis derives what each call moves.
     """
     recording = kv_rows().record(x=(64,))
     write, read = (s.op for s in recording.steps)
@@ -551,12 +551,6 @@ def test_a_region_of_reads_sized_per_call_is_analysed_on_its_device(
     # the analysis reads the fitted device's limits, not the bound one's.
     calls = [Timed(recording, values={"pos": 3, "n": 4})]
     with aie_utils.set_current_device(None):
-        if verdict is None and not device.can_dispatch_full_elf:
-            with pytest.raises(
-                NotImplementedError, match="a phased region on an xclbin"
-            ):
-                fit(profile, calls, device)
-            return
         result = fit(profile, calls, device)
     if verdict is None:
         assert result.ok, result.why
@@ -833,6 +827,21 @@ def test_a_kept_output_read_a_phase_later_holds_no_call_so_below_its_least_depth
     result = fit(profile, [Timed(recording)], device)
     assert not result.ok and result.stage == "analysis"
     assert "below its least depth" in (result.why or "")
+
+
+@pytest.mark.parametrize("depth", [None, 6])
+def test_a_kept_output_read_a_phase_later_whose_lanes_meet_fits_at_its_least_depth(
+    depth, device
+):
+    """The kept add's output with no chosen depth, its lanes meeting: no memtile restages it, so its reader's end holds the least depth, 6, as when 6 is chosen.
+
+    Not a memtile pool's default two rounds.
+    """
+    region, recording = _add_into_mul_a_phase_later(16384, 1024, 1024, depth, kept=True)
+    profile = Profile()
+    profile.add_entry(Entry(root=region))
+    result = fit(profile, [Timed(recording)], device)
+    assert result.ok, result.why
 
 
 def test_a_stream_read_a_phase_later_holds_the_call_in_its_reader_s_end(device):
