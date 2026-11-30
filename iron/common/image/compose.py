@@ -1449,16 +1449,16 @@ class Composition:
         # than one design: one design is configured by the first dispatch
         # alone, as the firmware skips an unexpanded load of the PDI it has
         # loaded, unless the build is traced or asks to reconfigure. Its loads
-        # expand into writes, or stream as control packets (OVERLAPPED).
+        # expand into writes, or stream as control packets (CONTROL_PACKETS).
         reconfigures = (
             len(self.designs) + len(self.fusions) > 1
             or seq.traced
             or full_elf.reconfigure
         )
-        self.streams = reconfigures and full_elf.switch is Switch.OVERLAPPED
+        self.streams = reconfigures and full_elf.switch is Switch.CONTROL_PACKETS
         self.expands = reconfigures and full_elf.switch not in (
             Switch.RELOAD,
-            Switch.OVERLAPPED,
+            Switch.CONTROL_PACKETS,
         )
         # aiecc tears a configuration down only where its loads expand or stream.
         self.teardown = full_elf.teardown and (self.expands or self.streams)

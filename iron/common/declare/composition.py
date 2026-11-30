@@ -62,11 +62,11 @@ class Hold(Enum):
 
 
 class Switch(Enum):
-    """How a call enters a configuration: a full ``RELOAD``, only the ``CHANGED_CORES``, or ``OVERLAPPED``, streamed as control packets once the configuration before has run."""
+    """How a call enters a configuration: a full ``RELOAD``, only the ``CHANGED_CORES``, or ``CONTROL_PACKETS``, streamed once the configuration before has run."""
 
     RELOAD = "reload"
     CHANGED_CORES = "changed_cores"
-    OVERLAPPED = "overlapped"
+    CONTROL_PACKETS = "control_packets"
 
 
 class Refinement(Enum):

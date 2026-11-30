@@ -1990,7 +1990,7 @@ def _chosen(calls: Sequence[Timed], profile: Profile, device: Device) -> Iterato
                             None,
                             *(() if root.teardown else (Switch.RELOAD,)),
                             *(
-                                (Switch.OVERLAPPED,)
+                                (Switch.CONTROL_PACKETS,)
                                 if device.can_dispatch_full_elf
                                 else ()
                             ),
@@ -3103,7 +3103,7 @@ def fit(
                     "down after use: the reload resets the array the teardown "
                     "would undo",
                 )
-            streams = switch is Switch.OVERLAPPED
+            streams = switch is Switch.CONTROL_PACKETS
             if streams and (elf is False or not device.can_dispatch_full_elf):
                 return Fit(
                     False,
@@ -5058,9 +5058,9 @@ def _configuration_fit(
             (
                 # aiecc's control-packet path clones a run's lock ahead of
                 # its tile until the install carries this fix.
-                "control-packet loads (OVERLAPPED), which compile only with "
+                "control-packet loads (CONTROL_PACKETS), which compile only with "
                 "mlir-aie 53f7a87c,",
-                configuration.switch is Switch.OVERLAPPED,
+                configuration.switch is Switch.CONTROL_PACKETS,
             ),
             (
                 "buffers resident on chip and regions among its parts",
