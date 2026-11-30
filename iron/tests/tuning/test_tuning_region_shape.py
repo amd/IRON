@@ -1322,6 +1322,27 @@ def test_pruning_keeps_what_another_part_builds(device):
     assert built_alike(kept, profile, calls, device)
 
 
+def test_pruning_drops_a_repeat_scoped_to_another_part(device):
+    """One region scoped to another part twice: pruning drops the repeat, which that part builds nowhere."""
+    ops = [op(size=M, tile_size=32) for op in (SiLU, Tanh)]
+    recording = Recording.of_steps(
+        "pruned_repeat",
+        sequences.steps(*((op, f"v{k}", f"v{k + 1}") for k, op in enumerate(ops))),
+        ["v0"],
+        ["v2"],
+    )
+    region = Region(
+        (member(ops[0]), member(ops[1])), (Edge(0, "y", 1, "x", kind=EdgeKind.STREAM),)
+    )
+    other = next(p for p in ("krackan", "phoenix") if p != attached_part())
+    profile = Profile()
+    for _ in range(2):
+        profile.add_entry(Entry(region, Scope(device_part=other)))
+    calls = [Timed(recording)]
+    kept = pruned(profile, calls, device)
+    assert kept.entries() == profile.entries()[:1]
+
+
 @pytest.mark.supported_devices("npu1", "npu2")
 def test_a_search_s_profile_holds_no_entry_composing_nowhere(device):
     """The two windows searched: what search keeps prunes to itself, no entry built alike without."""

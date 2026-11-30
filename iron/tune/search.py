@@ -7010,11 +7010,11 @@ def pruned(profile: Profile, calls: Sequence[Timed], device: Device) -> Profile:
     dropped in turn from what the ones before left, where that still builds
     as ``profile`` does; one whose profile does not build without it stays.
 
-    An entry scoped to a device part other than this host's
-    (``attached_part``) stays, as this host builds only its own. One
-    applying here is dropped only where every part it applies on builds
+    An entry is dropped only where every device part it applies on builds
     alike without it, each part's profile built here as ``fit`` fits it
-    (``Profile.for_part``), and so the one a part none names builds.
+    (``Profile.for_part``), and so the one a part none names builds: an
+    entry scoped to another part than this host's is pruned as one scoped
+    here.
 
     Each call is built at each design its whole range runs: at its timed
     points, and, timed or not, at the top of each combination of one range
@@ -7063,7 +7063,7 @@ def pruned(profile: Profile, calls: Sequence[Timed], device: Device) -> Profile:
             )
         )
     kept = profile
-    for entry in profile.for_part(attached_part()).entries():
+    for entry in profile.entries():
         without = kept.copy()
         without.remove_entry(entry)
         try:
