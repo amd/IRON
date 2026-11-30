@@ -22,11 +22,12 @@ from ..declare.composition import (
     Region,
     RuntimePlan,
     Schedule,
+    Unschedulable,
 )
 from ..declare.operand import Slicing
 from ..declare.profile import Profile
 from ..design import BuiltArray, OperatorDesign
-from ..image.step import Edge, EdgeKind, Fusion, FusionKind
+from ..image.step import Edge, EdgeKind, Fusion, FusionKind, dissolved
 from .record import Recording
 
 logger = logging.getLogger(__name__)
@@ -222,6 +223,197 @@ def _stream_runs(recording: Recording) -> list[Fusion]:
             kind = FusionKind.STAGED if staged else FusionKind.STREAM
             fusion = Fusion(kind, tuple(window), tuple(edges))
             found.append(fusion)
+    return found
+
+
+class NoCoreHolds(Unschedulable):
+    """An edge held in L1 between two steps that compute nothing, whose buffer between them is kept, so neither dissolves."""
+
+
+def dissolves(
+    recording: Recording, match: Sequence[int], region: Region
+) -> dict[Edge, int]:
+    """Return each of ``region``'s edges, matched at ``match``, whose step at one end dissolves into its neighbour's DMA, and that step (``step.dissolved``).
+
+    Raises:
+        NoCoreHolds: Both steps pass through, so no core holds the edge, and
+            the buffer between them is read by another step or held by the
+            host, so neither dissolves.
+        NotImplementedError: What the composer does not build of one: the
+            dissolved step on another edge, or its neighbour's operand on
+            another; the buffer between them read by any other step or held
+            by the host; or the step's other buffer one its neighbour also
+            reads or writes.
+    """
+    ops = {i: recording.steps[s].op for i, s in enumerate(match)}
+    found = dissolved(region.edges, region.workers, ops)
+    readers, _ = recording.users()
+    for e, j in found.items():
+        near, (neighbour, name) = (
+            (e.input, (e.producer, e.output))
+            if j == e.consumer
+            else (e.output, (e.consumer, e.input))
+        )
+        roots = {
+            b.name: ref.root
+            for b, ref in zip(
+                recording.steps[match[j]].op.buffers,
+                recording.steps[match[j]].refs(),
+            )
+        }
+        (far,) = [root for b, root in roots.items() if b != near]
+        between = roots[near]
+        others = {
+            ref.root
+            for b, ref in zip(
+                recording.steps[match[neighbour]].op.buffers,
+                recording.steps[match[neighbour]].refs(),
+            )
+            if b.name != name
+        }
+        kept = between in recording.held or set(readers.get(between, [])) != {
+            match[e.consumer]
+        }
+        (moved,) = [b for b in ops[j].buffers if b.name == near]
+        if kept and ops[neighbour].moved_through(moved) is not None:
+            raise NoCoreHolds(
+                f"{e}: an edge held in L1 between two steps that compute nothing "
+                f"has no core to hold it, and the buffer between them is kept "
+                f"(held, or read by another step), so neither dissolves"
+            )
+        if (
+            any(
+                d != e
+                and (
+                    j in (d.producer, d.consumer)
+                    or (neighbour, name)
+                    in ((d.producer, d.output), (d.consumer, d.input))
+                )
+                for d in region.edges
+            )
+            or kept
+            or far in others
+        ):
+            raise NotImplementedError(
+                f"{e}: a step dissolved into its neighbour's DMA whose buffers "
+                f"another edge, step or the host also reads, or whose other "
+                f"buffer its neighbour also moves, is not built yet"
+            )
+    return found
+
+
+def keeps(
+    recording: Recording, match: Sequence[int], region: Region
+) -> list[tuple[int, str]]:
+    """Return each ``(member, output)`` of ``region``'s on-chip edges, at ``match``, that the host keeps (``Fusion.kept``, by member).
+
+    One a step outside the region reads, the host holds, or a DDR edge of
+    the region reads through host memory. Its members are its whole tree's,
+    each edge's ends as ``Region.wiring`` numbers them.
+    """
+    readers, _ = recording.users()
+    wired, _ = region.wiring()
+    found: list[tuple[int, str]] = []
+    for e, p, _ in wired:
+        if e.across_calls or e.kind is EdgeKind.DDR or (p, e.output) in found:
+            continue
+        step = recording.steps[match[p]]
+        (root,) = [
+            ref.root
+            for ref, b in zip(step.refs(), step.op.buffers)
+            if b.name == e.output
+        ]
+        if (
+            set(readers.get(root, [])) - set(match)
+            or root in recording.held
+            or any(
+                d.kind is EdgeKind.DDR
+                and not d.across_calls
+                and (q, d.output) == (p, e.output)
+                for d, q, _ in wired
+            )
+        ):
+            found.append((p, e.output))
+    return found
+
+
+def bypasses(recording: Recording, match: Sequence[int], region: Region) -> list[Edge]:
+    """Return each of ``region``'s stream edges, at ``match``, whose reader reads its producer's source through its walk (``Fusion.bypassed``).
+
+    The stream is built as no lanes.
+
+    A stream out of a step that passes through (``Operator.moved_through``,
+    a Copy) to a reader on cores apart, reading the whole of its output on
+    lanes of its own, which the composer builds as no lanes of the two
+    (``admits``): the reader's fill reads what the producer reads, as its
+    walk moves it, at its per-call offset. The producer still runs where
+    another step or the host reads its output; else it builds nothing
+    (``Fusion.dissolved``, ``step.unread``). The region's step tunables
+    resolve each end, with the device bound.
+
+    Raises:
+        NotImplementedError: A step between the two writes the producer's
+            source, so the reader would read other values than it copied;
+            or a step of the region writes it, whose lifetime on chip the
+            read is not shown to fall within.
+    """
+    given = region.step_tunables()
+    steps = region.steps()
+    _, writers = recording.users()
+    within = set(match)
+    found = []
+    for e in region.edges:
+        if (
+            e.kind is not EdgeKind.STREAM
+            or e.across_calls
+            or any({e.producer, e.consumer} <= set(group) for group in region.workers)
+        ):
+            continue
+        made, taken = (
+            {
+                b.name: (ref.start, ref.nbytes)
+                for ref, b in zip(step.refs(), step.op.buffers)
+            }[name]
+            for step, name in (
+                (recording.steps[match[e.producer]], e.output),
+                (recording.steps[match[e.consumer]], e.input),
+            )
+        )
+        if made != taken:
+            continue
+        copy, reader = (
+            recording.steps[match[i]].op._with_tunables(**given[i]).resolved()
+            for i in (e.producer, e.consumer)
+        )
+        (read,) = [b for b in reader.buffers if b.name == e.input]
+        # An operand riding another's lanes has no fill of its own to land.
+        if (
+            not read.streamed
+            or copy.moved_through(read) is None
+            or admits(copy, e.output, reader, e.input) is FusionKind.STREAM
+        ):
+            continue
+        (source,) = [
+            ref.root
+            for ref, b in zip(recording.steps[match[e.producer]].refs(), copy.buffers)
+            if b.name != e.output
+        ]
+        first, last = match[e.producer], match[e.consumer]
+        if any(first < w < last for w in writers.get(source, [])):
+            raise NotImplementedError(
+                f"{e}: {steps[e.consumer].cls.__name__} reading {source} through "
+                f"{steps[e.producer].cls.__name__}'s walk, which a step between "
+                f"them writes, is not built yet: it would read other values than "
+                f"were copied"
+            )
+        if within & set(writers.get(source, [])):
+            raise NotImplementedError(
+                f"{e}: {steps[e.consumer].cls.__name__} reading {source} through "
+                f"{steps[e.producer].cls.__name__}'s walk, a step of the region "
+                f"writing it, is not built yet: the read is not shown to fall "
+                f"within its lifetime on chip"
+            )
+        found.append(e)
     return found
 
 
@@ -692,6 +884,8 @@ def composed(
                         f"reads {sorted(read)}: a carry across calls is a buffer "
                         f"the recording carries, read where it was written"
                     )
+            dissolves(recording, match, region)
+            bypass = bypasses(recording, match, region)
             ordered = (
                 *recording.memory_waits(match, region.edges),
                 *((match[a], match[b]) for a, b in turns),
@@ -708,7 +902,7 @@ def composed(
                     (match.index(a), match.index(b)) for a, b in ordered
                 )
             )
-            kept: list[tuple[int, str]] = []
+            kept = [(match[m], output) for m, output in keeps(recording, match, region)]
             slices: list[tuple[int, str, int]] = []
             sliced: dict[tuple[int, str, bool], list[tuple[Operator, str, int]]] = {}
             for e in on_chip:
@@ -726,16 +920,6 @@ def composed(
                     )
                     if b.name == e.input
                 ]
-                root_name = made_ref.root
-                if (
-                    set(readers.get(root_name, [])) - set(match)
-                    or root_name in recording.held
-                    or any(
-                        (d.producer, d.output) == (e.producer, e.output)
-                        for d in through_memory
-                    )
-                ) and (match[e.producer], e.output) not in kept:
-                    kept.append((match[e.producer], e.output))
                 # Each as the region builds it, its tunables there.
                 p, c = (
                     recording.steps[match[i]].op._with_tunables(**given[i]).resolved()
@@ -770,15 +954,20 @@ def composed(
                         (c, e.input, at)
                     )
                     continue
+                # A bypassed stream builds no lanes to meet.
                 if (
-                    e.kind is EdgeKind.STREAM
-                    and any(
-                        {e.producer, e.consumer} <= set(group)
-                        for group in region.workers
+                    e in bypass
+                    or (
+                        e.kind is EdgeKind.STREAM
+                        and any(
+                            {e.producer, e.consumer} <= set(group)
+                            for group in region.workers
+                        )
                     )
-                ) or (
-                    e.kind is EdgeKind.CASCADE
-                    and bool({e.producer, e.consumer} & grouped)
+                    or (
+                        e.kind is EdgeKind.CASCADE
+                        and bool({e.producer, e.consumer} & grouped)
+                    )
                 ):
                     continue
                 built = admits(p, e.output, c, e.input)
@@ -865,6 +1054,16 @@ def composed(
                         ),
                         phased=phased or bool(ordered),
                         kept=tuple(kept),
+                        bypassed=tuple(
+                            Edge(
+                                match[e.producer],
+                                e.output,
+                                match[e.consumer],
+                                e.input,
+                                depth=e.depth,
+                            )
+                            for e in bypass
+                        ),
                         waits=(
                             *(
                                 (match[e.producer], match[e.consumer])
