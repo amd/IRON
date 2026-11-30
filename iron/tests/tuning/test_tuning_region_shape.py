@@ -36,6 +36,7 @@ from iron.common.graph.fusion import composed
 from iron.common.graph.record import HostStep, Recording, rows_apart
 from iron.common.graph.sdf import Derivation
 from iron.common.image.link import FullELF
+from iron.common.image.packaging import attached_part
 from iron.common.image.sequence import Image
 from iron.common.image.step import BufferRef, EdgeKind, SequenceStep
 from iron.operators import (
@@ -1286,6 +1287,39 @@ def test_pruning_keeps_every_entry_that_composes(device):
     )
     calls = [Timed(recording)]
     assert pruned(profile, calls, device).entries() == profile.entries()
+
+
+def test_pruning_keeps_what_another_part_builds(device):
+    """A chain of four steps: a region over the first two scoped to another part, regions over the middle two and the last two, and the first two again unscoped: pruning drops only the repeat.
+
+    This host builds the middle region alone, so the last region composes
+    nowhere here; but the other part builds its own region over the first
+    two, the middle region gives way, and the last composes there. Both the
+    other part's region and the last stay; the build here is unchanged.
+    """
+    ops = [op(size=M, tile_size=32) for op in (SiLU, Tanh, ReLU, Sigmoid)]
+    recording = Recording.of_steps(
+        "pruned_by_part",
+        sequences.steps(*((op, f"v{k}", f"v{k + 1}") for k, op in enumerate(ops))),
+        ["v0"],
+        ["v4"],
+    )
+    first, middle, last = (
+        Region(
+            (member(ops[k]), member(ops[k + 1])),
+            (Edge(0, "y", 1, "x", kind=EdgeKind.STREAM),),
+        )
+        for k in range(3)
+    )
+    other = next(p for p in ("krackan", "phoenix") if p != attached_part())
+    theirs = Entry(first, Scope(device_part=other))
+    profile = Profile()
+    for entry in (theirs, Entry(middle), Entry(last), Entry(first)):
+        profile.add_entry(entry)
+    calls = [Timed(recording)]
+    kept = pruned(profile, calls, device)
+    assert kept.entries() == profile.entries()[:3]
+    assert built_alike(kept, profile, calls, device)
 
 
 @pytest.mark.supported_devices("npu1", "npu2")

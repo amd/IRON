@@ -2615,16 +2615,7 @@ def fit(
         # applies their union. A refusal on any wins over a wait on another.
         waits: list[str] = []
         for part in (None, *parts):
-            applied = profile.for_part(part)
-            for entry in applied.entries():
-                if entry.scope.device_part is not None:
-                    applied.replace_entry(
-                        entry,
-                        dataclasses.replace(
-                            entry,
-                            scope=dataclasses.replace(entry.scope, device_part=None),
-                        ),
-                    )
+            applied = profile.for_part(part, unscoped=True)
             try:
                 fitted = fit(
                     applied, calls, device, placements, max_images, designed=designed
@@ -7018,13 +7009,29 @@ def pruned(profile: Profile, calls: Sequence[Timed], device: Device) -> Profile:
     of its steps takes them from an entry naming them as recorded. Each is
     dropped in turn from what the ones before left, where that still builds
     as ``profile`` does; one whose profile does not build without it stays.
+
+    An entry scoped to a device part other than this host's
+    (``attached_part``) stays, as this host builds only its own. One
+    applying here is dropped only where every part it applies on builds
+    alike without it, each part's profile built here as ``fit`` fits it
+    (``Profile.for_part``), and so the one a part none names builds.
     """
+    parts = sorted({e.scope.device_part for e in profile.entries()} - {None}, key=str)
     kept = profile
-    for entry in profile.entries():
+    for entry in profile.for_part(attached_part()).entries():
         without = kept.copy()
         without.remove_entry(entry)
         try:
-            if built_alike(without, kept, calls, device):
+            if all(
+                built_alike(
+                    without.for_part(part, unscoped=True),
+                    kept.for_part(part, unscoped=True),
+                    calls,
+                    device,
+                )
+                for part in (None, *parts)
+                if entry.scope.device_part in (None, part)
+            ):
                 kept = without
         except (NotImplementedError, ValueError):
             continue
