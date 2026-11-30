@@ -36,9 +36,9 @@ from ..declare import Built, Operator, Value
 from ..declare.operand import (
     DescriptorRefused,
     Operand,
+    SizedTransfer,
     active_runtime,
     concrete,
-    SizedTransfer,
     lane_streams,
     sized_transfers,
 )
