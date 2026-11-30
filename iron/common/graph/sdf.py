@@ -15,6 +15,7 @@ limit comes from the device's target model.
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 import itertools
 import math
@@ -28,6 +29,7 @@ import numpy as np
 from aie import ir
 from aie.dialects._aie_enum_gen import ObjectFifoLinkMode, ObjectFifoPort
 from aie.dialects.aiex import shim_dims
+from aie.helpers.taplib import TensorAccessPattern
 from aie.iron import DmaEndpoint, Program, Worker
 from aie.iron.dataflow.objectfifo import ObjectFifo, ObjectFifoHandle, ObjectFifoLink
 from aie.iron.device import Device
@@ -45,9 +47,9 @@ from ..design import BuiltArray, OperatorDesign, configuration
 from ..elementwise import Elementwise
 from ..image import compose
 from ..image.compose import Spliced, cascade_cores, splice, spliceable
-from ..image.step import BufferRef, Edge, EdgeKind, HandOff
+from ..image.step import BufferRef, Edge, EdgeKind, HandOff, unread
 from .clock import kernel_cycles
-from .fusion import composed
+from .fusion import bypasses, composed, dissolves, keeps
 from .record import Recording
 
 # The most values of a per-call value a region is analysed at to hold its
@@ -668,6 +670,37 @@ class Derivation:
         self.rates = dict(rates) if rates else None
         self.wired, self.fed = region.wiring()
         groups = [set(group) for group in region.workers]
+        # The tree as one region, its steps depth-first as the match takes
+        # them: each edge's ends numbered as ``wiring`` numbers them, as
+        # ``composed`` decides on the region it flattens.
+        flat = region.flattened()
+        wired = {
+            dataclasses.replace(e, producer=p, consumer=c): e for e, p, c in self.wired
+        }
+        # A step that passes through, held in L1 beside one that computes, is
+        # that step's DMA: it has no actors, and its edge is the neighbour's
+        # host stream.
+        self.dissolved = {
+            wired[e]: j for e, j in dissolves(recording, self.match, flat).items()
+        }
+        # An edge out of a Copy the composer builds as no lanes: its reader
+        # reads the Copy's source through its walk, the Copy still running
+        # where another step or the host reads its output, else dissolved
+        # (``Fusion.bypassed``), as ``composed`` decides. Each numbered as
+        # ``wiring`` numbers its ends.
+        with set_current_device(device):
+            self.bypassed = bypasses(recording, self.match, flat)
+        self.read_through = dict(self.dissolved) | {
+            wired[e]: e.producer for e in self.bypassed
+        }
+        on_chip = [
+            e for e in flat.edges if not e.across_calls and e.kind is not EdgeKind.DDR
+        ]
+        for e in unread(self.bypassed, on_chip, keeps(recording, self.match, flat)):
+            self.dissolved[wired[e]] = e.producer
+        # Each edge's walk its neighbour's lanes land through, and the per-call
+        # value offsetting it.
+        self.through: dict[Edge, tuple[TensorAccessPattern, Value | None]] = {}
         # A carry across calls is no splice within the call: its initial
         # objects model it.
         one_core = [
@@ -675,6 +708,7 @@ class Derivation:
             for e, p, c in self.wired
             if e.kind is EdgeKind.STREAM
             and not e.across_calls
+            and e not in self.dissolved
             and any({p, c} <= g for g in groups)
         ]
         # Built as the composer builds them: an output leaving on the cascade,
@@ -700,6 +734,9 @@ class Derivation:
         self.refs: list[dict[str, BufferRef]] = []
         self.spliced: dict[Edge, list[tuple[Worker, Worker, ObjectFifo]]] = {}
         self.per_core: dict[tuple[int, str], list[ObjectFifo]] = {}
+        # Each group's program as resolved: its ops (its fifos', its cores')
+        # live while it does.
+        self.modules: list[ir.Module] = []
         spliced_into: dict[int, tuple[int, Spliced]] = {}
         # Per step, the graph expression each of its per-call values is bound
         # to, and its extents at this call.
@@ -891,6 +928,7 @@ class Derivation:
                         ).resolve_program()
             finally:
                 sized_transfers.reset(listened)
+            self.modules.append(module)
             self._read_trips(module, resolved.cores, words)
             # A spliced step's host operands move along its producer's lanes:
             # their transfers are its own. A buffer any of whose lanes is no
@@ -912,6 +950,23 @@ class Derivation:
                 step = fifo_step.get(transfer.fifo, steps[0])
                 self.recorded[step][1].transfers.append(transfer)
             self.recorded[steps[0]][1].links.extend(resolved.links)
+        ends = {e: (p, c) for e, p, c in self.wired}
+        for e, j in self.read_through.items():
+            if e in self.dissolved:
+                recorded = self.recorded[j][1]
+                recorded.cores.clear()
+                recorded.links.clear()
+                recorded.transfers.clear()
+            # Its neighbour's lanes land through its walk as the build moves them.
+            p, c = ends[e]
+            neighbour, name = (p, e.output) if j == c else (c, e.input)
+            (moved,) = [
+                b for b in self.recorded[neighbour][0].op.buffers if b.name == name
+            ]
+            through = self.recorded[j][0].op.moved_through(moved)
+            assert through is not None, "dissolves() found it moved through"
+            moved.landing(through, device)
+            self.through[e] = through
         # A restaged joined output's join and drain are not built: its cores'
         # fifos are read on chip.
         for i, name in restaged_cores:
@@ -2443,11 +2498,13 @@ class Derivation:
                 lead[actor_of[id(stage)]] = actor_of[id(writing)]
         for group in self.region.workers:
             for edge, p, c in self.wired:
-                # A carry across calls joins no actors within the call.
+                # A carry across calls joins no actors within the call, nor
+                # does a step dissolved into its neighbour's DMA.
                 if (
                     p not in group
                     or c not in group
                     or edge in self.spliced
+                    or edge in self.read_through
                     or edge.across_calls
                 ):
                     continue
@@ -2584,6 +2641,40 @@ class Derivation:
         ]
         for n, (edge, p, c) in enumerate(self.wired):
             phase = grouped[c] if grouped is not None else phases[n] if phases else 0
+            if edge in self.read_through:
+                # The neighbour's lanes run to or from the host, at the edge's
+                # depth: a host actor at the far end of each, in its phase.
+                out = self.read_through[edge] == c
+                near = p if out else c
+                if grouped is not None:
+                    phase = grouped[near]
+                for fifo in self.lanes[near][edge.output if out else edge.input]:
+                    # A lane no core writes this call moves nothing to the host.
+                    if out and fifo not in writer:
+                        continue
+                    host = len(programs)
+                    programs.append(
+                        [
+                            (fifo, not out, acquire, 1)
+                            for _ in range(self.objects[fifo])
+                            for acquire in (True, False)
+                        ]
+                    )
+                    hosted[host] = fifo
+                    if out:
+                        ends = [(writer[fifo], host)]
+                        readers[fifo] = [host]
+                    else:
+                        ends = [(host, actor) for actor in readers.get(fifo, [])]
+                        writer[fifo] = host
+                    for writing, reading in ends:
+                        channels.append(Channel(writing, reading, phase=phase))
+                        e = len(channels) - 1
+                        writes.setdefault(fifo, []).append(e)
+                        reads[(fifo, reading)] = e
+                        edge_channels.setdefault(edge, []).append(e)
+                hand_off[edge] = HandOff.EQUAL
+                continue
             # Spliced, a core's tile stays on the core: its stage reads it.
             # A cascade into or out of such cores runs core to core.
             if edge in self.spliced or (

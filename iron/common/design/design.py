@@ -147,6 +147,39 @@ class OperatorDesign:
         return design
 
 
+def _parameters(
+    op: Operator,
+    full_elf: bool,
+    words: Mapping[str, str],
+    dispatch: Mapping[str, object],
+) -> None:
+    """Give each of ``op``'s per-call values its device parameter: its scratchpad word on a full ELF, else its dispatch-time scalar.
+
+    Raises:
+        ValueError: A full ELF is asked to carry a ``DispatchTime`` value, or
+            an xclbin is given no scalar for a value.
+    """
+    for value in op.values:
+        if full_elf and not value.dispatch:
+            value.param = ScratchpadParameter(
+                words.get(value.symbol, value.symbol),
+                value.dtype,
+            )
+        elif full_elf:
+            raise ValueError(
+                f"{type(op).__name__}.{value.name} is a DispatchTime value, "
+                f"which a full ELF cannot carry (its stream is fixed at build "
+                f"time); compile with full_elf=False"
+            )
+        elif value.symbol not in dispatch:
+            raise ValueError(
+                f"{type(op).__name__}.{value.name}: no dispatch parameter "
+                f"{value.symbol!r} was handed to the build"
+            )
+        else:
+            value.param = dispatch[value.symbol]
+
+
 class BuiltArray:
     """One design's array, built on a resolved copy of its operator (``op``).
 
@@ -182,6 +215,9 @@ class BuiltArray:
             memtile (``Operand.drain_join``).
         delivers: Output name -> the object type its first on-chip reader
             takes, either a whole number of the other (``Operand.delivers``).
+        drain_depths: Output name -> the depth its lanes' fifos take where
+            the host drains them at a dissolved edge's chosen depth
+            (``Operand.drain_depth``).
         walked: Output name -> the walk its on-chip readers take of its
             stream into their objects (``Operand.walked``).
         passes: Output name -> the objects each lane moves in a call, which
@@ -213,6 +249,7 @@ class BuiltArray:
         restaged_by: Mapping[str, Operand] | None = None,
         joined_drains: Mapping[str, int] | None = None,
         delivers: Mapping[str, Any] | None = None,
+        drain_depths: Mapping[str, int] | None = None,
         walked: Mapping[str, Any] | None = None,
         passes: Mapping[str, int] | None = None,
     ):
@@ -222,25 +259,7 @@ class BuiltArray:
         self._words, self._dispatch = words, dispatch
         op = design.op.copy()  # a build binds streams
         # Before build(), which may hand a core-read value to a worker.
-        for value in op.values:
-            if design.full_elf and not value.dispatch:
-                value.param = ScratchpadParameter(
-                    words.get(value.symbol, value.symbol),
-                    value.dtype,
-                )
-            elif design.full_elf:
-                raise ValueError(
-                    f"{type(op).__name__}.{value.name} is a DispatchTime value, "
-                    f"which a full ELF cannot carry (its stream is fixed at build "
-                    f"time); compile with full_elf=False"
-                )
-            elif value.symbol not in dispatch:
-                raise ValueError(
-                    f"{type(op).__name__}.{value.name}: no dispatch parameter "
-                    f"{value.symbol!r} was handed to the build"
-                )
-            else:
-                value.param = dispatch[value.symbol]
+        _parameters(op, design.full_elf, words, dispatch)
         view = op.layout()
         resident = {
             name: (symbol, counts, columns)
@@ -266,6 +285,7 @@ class BuiltArray:
             built.as_host = mine
             mine.drain_join = built.drain_join = (joined_drains or {}).get(mine.name, 1)
             mine.delivers = built.delivers = (delivers or {}).get(mine.name)
+            built.drain_depth = (drain_depths or {}).get(mine.name)
             mine.walked = built.walked = (walked or {}).get(mine.name)
             mine.pass_objects = built.pass_objects = (passes or {}).get(mine.name)
             mine.resident = built.resident = resident.get(mine.name)
@@ -461,6 +481,48 @@ class SplicedArray(BuiltArray):
             self.built,
             [OperatorRuntime(s.op, s.built) for s in self.stages],
             name=name,
+        )
+
+
+class DissolvedArray(BuiltArray):
+    """A step that passes through, dissolved into its neighbour's DMA (``Fusion.dissolved``).
+
+    It builds nothing and runs no sequence: each of its operands is
+    ``dissolved``, the neighbour's transfer moving the step's other buffer,
+    at the per-call offset its own value gives where it has one.
+
+    Args:
+        design: The step's design.
+        words: On a full ELF, design symbol -> the scratchpad word it shares.
+        dispatch: On an xclbin, each per-call value's dispatch-time scalar.
+    """
+
+    def __init__(
+        self,
+        design: OperatorDesign,
+        words: Mapping[str, str] | None = None,
+        dispatch: Mapping[str, object] | None = None,
+    ):
+        self._words, self._dispatch = words or {}, dispatch or {}
+        op = design.op.copy()
+        _parameters(op, design.full_elf, self._words, self._dispatch)
+        for b in op.buffers:
+            b.dissolved = True
+        self.built = Built([])
+        self.design = design
+        self.op = op
+        self.workers = []
+        self.traced = []
+
+    def runtime(self, other: BuiltArray, name: str | None) -> OperatorRuntime:
+        """Raise: a dissolved step runs no sequence of its own.
+
+        Raises:
+            ValueError: Always; its neighbour's sequence moves its buffer.
+        """
+        raise ValueError(
+            f"a {type(self.op).__name__} dissolved into its neighbour's DMA runs no "
+            f"sequence of its own"
         )
 
 

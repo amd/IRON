@@ -162,6 +162,11 @@ class Fusion:
     (``Operand.least_depth``); empty where the fusion was not analysed.
     ``transfer_bytes`` cuts each host transfer of its members into shim DMA
     tasks of that many bytes; None leaves each one task.
+    ``bypassed`` names each of ``edges`` out of a member that passes through
+    (a Copy) whose reader reads the member's source through its walk
+    (``Operator.moved_through``), the stream between them built as no
+    lanes: the member still runs for its other readers, else builds
+    nothing (``dissolved``).
     """
 
     kind: FusionKind
@@ -180,6 +185,7 @@ class Fusion:
     burst: int | None = None
     least: tuple[int | None, ...] = ()
     transfer_bytes: int | None = None
+    bypassed: tuple[Edge, ...] = ()
 
     def __post_init__(self) -> None:
         if len(self.steps) < 2:
@@ -204,6 +210,10 @@ class Fusion:
             )
         if self.kind in (FusionKind.PACK, FusionKind.MERGE) and self.edges:
             raise ValueError(f"a {self.kind.value} fusion takes no edges")
+        if any(e not in self.edges for e in self.bypassed):
+            raise ValueError(
+                f"fusion {self.steps}: bypassed {self.bypassed} are not all its edges"
+            )
         members = set(self.steps)
         fed: set[tuple[int, str]] = set()
         for edge in self.edges:
@@ -295,21 +305,76 @@ class Fusion:
             yield i, fusion
             i = i + 1 if fusion is None else fusion.steps[-1] + 1
 
-    @property
-    def on_chip(self) -> set[tuple[int, str]]:
-        """Each ``(step, buffer name)`` of its members the host does not see: an edge's ends and an inflow's reader, but a kept output."""
+    def dissolved(self, ops: Sequence[Operator]) -> dict[Edge, int]:
+        """Return each edge whose member at one end passes through, dissolved into the other's DMA, and that member (``dissolved``).
+
+        A ``bypassed`` edge's member dissolves where it has no reader left
+        (``unread``).
+
+        Args:
+            ops: The members' operators, in ``steps``' order.
+        """
+        found = dissolved(
+            self.edges, self.workers, dict(zip(self.steps, ops, strict=True))
+        )
+        for e in unread(self.bypassed, self.edges, self.kept):
+            found[e] = e.producer
+        return found
+
+    def read_through(self, ops: Sequence[Operator]) -> dict[Edge, int]:
+        """Return each edge whose neighbour's operand moves its member's other buffer through that member's walk, and that member.
+
+        Those ``dissolved`` and those ``bypassed``.
+
+        Args:
+            ops: The members' operators, in ``steps``' order.
+        """
+        return {e: e.producer for e in self.bypassed} | self.dissolved(ops)
+
+    def on_chip(self, ops: Sequence[Operator]) -> set[tuple[int, str]]:
+        """Each ``(step, buffer name)`` of its members the host does not see: an edge's ends and an inflow's reader, but a kept output.
+
+        An edge read through a member's walk (``read_through``) is no
+        hand-off on chip: its neighbour's buffer moves to and from the host.
+
+        Args:
+            ops: The members' operators, in ``steps``' order.
+        """
+        through = self.read_through(ops)
         return (
-            {(e.producer, e.output) for e in self.edges} - set(self.kept)
-            | {(e.consumer, e.input) for e in self.edges}
+            {(e.producer, e.output) for e in self.edges if e not in through}
+            - set(self.kept)
+            | {(e.consumer, e.input) for e in self.edges if e not in through}
             | {(reader, input) for _, _, reader, input, _ in self.inflows}
         )
 
     def host_refs(self, steps: Sequence[SequenceStep]) -> tuple[BufferRef, ...]:
-        """Its members' buffers in ``steps`` the host sees, in member order (all but ``on_chip``)."""
-        elided = self.on_chip
+        """Its members' buffers in ``steps`` the host sees, in member order (all but ``on_chip``).
+
+        A member dissolved into its neighbour's DMA (``dissolved``) shows the
+        host nothing: its neighbour's operand moves its other buffer instead,
+        as a ``bypassed`` edge's reader does, its member still running.
+        """
+        ops = [steps[j].op for j in self.steps]
+        gone = set(self.dissolved(ops).values())
+        elided = self.on_chip(ops)
+        moved: dict[tuple[int, str], BufferRef] = {}
+        for e, j in self.read_through(ops).items():
+            near, neighbour = (
+                (e.input, (e.producer, e.output))
+                if j == e.consumer
+                else (e.output, (e.consumer, e.input))
+            )
+            (far,) = [
+                ref
+                for ref, b in zip(steps[j].buffers, steps[j].op.buffers)
+                if b.name != near
+            ]
+            moved[neighbour] = far
         return tuple(
-            ref
+            moved.get((j, b.name), ref)
             for j in self.steps
+            if j not in gone
             for ref, b in zip(steps[j].buffers, steps[j].op.buffers)
             if (j, b.name) not in elided
         )
@@ -348,11 +413,90 @@ class Fusion:
         if self.transfer_bytes is not None:
             wiring += f"/{self.transfer_bytes}"
         wiring += "".join(f"<{self.steps.index(c)}:{i}={d}" for c, i, d in self.filled)
+        wiring += "".join(
+            f"!{self.steps.index(e.producer)}:{e.output}>{self.steps.index(e.consumer)}"
+            f":{e.input}"
+            for e in self.bypassed
+        )
         kind = f"{self.kind.value}/phased" if self.phased else self.kind.value
         digest = hashlib.sha256(
             f"{kind}[{'|'.join(designs)}]({wiring})".encode()
         ).hexdigest()[:8]
         return f"fusion{len(designs)}_{digest}"
+
+
+def dissolved(
+    edges: Sequence[Edge],
+    workers: Sequence[Sequence[int]],
+    ops: Mapping[int, Operator],
+) -> dict[Edge, int]:
+    """Return each stream edge held in L1 (its two steps in one of ``workers``) whose step at one end passes through, and that step.
+
+    Such a step (``Operator.moved_through``, of its neighbour's operand on
+    the edge) builds no core: its neighbour's DMA moves the neighbour's
+    operand straight to or from the step's other buffer, element for
+    element. Where both ends pass through (a copy into a copy), the one on
+    no other edge dissolves, the producer first: its neighbour's walk
+    reads or writes past it.
+
+    Args:
+        edges: The edges, their steps keys of ``ops``.
+        workers: The groups of steps sharing cores.
+        ops: Each step's operator.
+    """
+    found: dict[Edge, int] = {}
+    for e in edges:
+        if (
+            e.kind is not EdgeKind.STREAM
+            or e.across_calls
+            or not any({e.producer, e.consumer} <= set(group) for group in workers)
+        ):
+            continue
+        ends = {e.producer: e.output, e.consumer: e.input}
+        through = [
+            s
+            for s, other in ((e.producer, e.consumer), (e.consumer, e.producer))
+            if ops[s].moved_through(
+                next(b for b in ops[other].buffers if b.name == ends[other])
+            )
+            is not None
+        ]
+        free = [
+            s
+            for s in through
+            if not any(d != e and s in (d.producer, d.consumer) for d in edges)
+        ]
+        if through:
+            found[e] = (free or through)[0]
+    return found
+
+
+def unread(
+    bypassed: Sequence[Edge],
+    edges: Sequence[Edge],
+    kept: Collection[tuple[int, str]],
+) -> list[Edge]:
+    """Return each of ``bypassed`` whose producer no reader is left: its output ``kept`` for none, and on no other of ``edges`` but those bypassed out of it.
+
+    Each bypassed edge's reader reads the producer's source through its
+    walk (``Fusion.bypassed``), so the producer runs only for a reader that
+    reads what it makes.
+
+    Args:
+        bypassed: The bypassed edges.
+        edges: The on-chip edges, ``bypassed`` among them.
+        kept: Each ``(step, output)`` the host keeps (``Fusion.kept``).
+    """
+    return [
+        e
+        for e in bypassed
+        if (e.producer, e.output) not in kept
+        and all(
+            e.producer not in (d.producer, d.consumer)
+            or (d in bypassed and d.producer == e.producer)
+            for d in edges
+        )
+    ]
 
 
 @dataclass(frozen=True)
