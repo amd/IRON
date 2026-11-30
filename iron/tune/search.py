@@ -762,9 +762,8 @@ def candidates(
                 # through host memory alone: it is held on chip nowhere.
                 pinned = False
                 if e.kind is EdgeKind.DDR and not e.across_calls:
-                    ops = [
-                        recording.steps[found[0][k]].op for k in (producer, consumer)
-                    ]
+                    ends = (found[0][producer], found[0][consumer])
+                    ops = [built.steps[s].op for s in ends]
                     try:
                         Derivation(
                             Region(
@@ -774,9 +773,10 @@ def candidates(
                                 ),
                                 (Edge(0, e.output, 1, e.input, kind=EdgeKind.STAGED),),
                             ),
-                            recording,
+                            built,
                             device,
                             timed.values,
+                            match=ends,
                         )
                     except PinnedLane:
                         pinned = True

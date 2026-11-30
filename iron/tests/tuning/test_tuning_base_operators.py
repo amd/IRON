@@ -22,6 +22,7 @@ from iron.common.declare.composition import (
     Hold,
     Refinement,
     Region,
+    Schedule,
 )
 from iron.common.image.step import EdgeKind
 from iron.operators import SiLU
@@ -30,6 +31,7 @@ from iron.tests.support.llama_model import small
 from iron.tests.support.toys_base_operators import (
     beside,
     embedded,
+    embedded_after_an_activation,
     pair,
     projected,
     projected_norm,
@@ -64,6 +66,29 @@ def test_a_lookup_held_in_ddr_is_offered_no_hold_on_chip(device):
     recording = embedded()
     profile = Profile()
     profile.add_entry(pair(recording, "y", "a", EdgeKind.DDR))
+    holds = {
+        edit.place
+        for edit in candidates([Timed(recording)], profile, device)
+        if isinstance(edit, HoldEdge)
+    }
+    assert holds <= {Hold.MEMORY}
+
+
+def test_a_lookup_held_in_ddr_after_a_step_run_again_is_offered_no_hold_on_chip(
+    device,
+):
+    """The lookup held in host memory into its add, a SiLU recorded before it run again after: read where the schedule runs it, no hold on chip is offered."""
+    recording = embedded_after_an_activation()
+    gather, add = (recording.steps[s].op for s in (1, 2))
+    profile = Profile()
+    profile.add_schedule(Schedule(version=recording.version, recompute=(0,)))
+    entry = Entry(
+        Region(
+            (member(gather), member(add)), (Edge(0, "y", 1, "a", kind=EdgeKind.DDR),)
+        )
+    )
+    profile.add_entry(entry)
+    assert recording.ordered(profile).occurrences(entry) == ((0, 1),)
     holds = {
         edit.place
         for edit in candidates([Timed(recording)], profile, device)
