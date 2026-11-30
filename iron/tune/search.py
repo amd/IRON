@@ -3625,30 +3625,31 @@ def fit(
                     dataclasses.replace(e, producer=p, consumer=c): (e, p, c)
                     for e, p, c in derivation.wired
                 }
-                later = (
-                    []
-                    if phase is None
-                    else [
-                        wired[e]
-                        for e in held_calls(
-                            [
-                                e
-                                for e in region.edges
-                                if not e.across_calls
-                                and e.kind is not EdgeKind.DDR
-                                and wired[e][0] not in derivation.read_through
-                            ],
-                            sorted(range(len(found[0])), key=found[0].__getitem__),
-                            {
-                                k: array.op
-                                for k, (array, _) in enumerate(derivation.recorded)
-                            },
-                            dict(enumerate(phase)),
-                            set(keeps(recording, derivation.match, region)),
-                            {(c, name) for c, name, _ in derivation.slices},
-                        )
-                    ]
-                )
+                with set_current_device(device):
+                    later = (
+                        []
+                        if phase is None
+                        else [
+                            wired[e]
+                            for e in held_calls(
+                                [
+                                    e
+                                    for e in region.edges
+                                    if not e.across_calls
+                                    and e.kind is not EdgeKind.DDR
+                                    and wired[e][0] not in derivation.read_through
+                                ],
+                                sorted(range(len(found[0])), key=found[0].__getitem__),
+                                {
+                                    k: array.op
+                                    for k, (array, _) in enumerate(derivation.recorded)
+                                },
+                                dict(enumerate(phase)),
+                                set(keeps(recording, derivation.match, region)),
+                                {(c, name) for c, name, _ in derivation.slices},
+                            )
+                        ]
+                    )
                 unplaceable = []
                 for edge, p, c in derivation.wired:
                     if edge.depth is None or (edge, p, c) in later:

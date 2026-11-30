@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import aie.utils as aie_utils
 import pytest
 
 from iron.common.declare import Profile
@@ -247,6 +248,25 @@ def test_each_toys_region_matches_its_own_recording(combo, device):
     """Each toy's region matches exactly one run of its own recording's steps, so a test of it tests the steps it names."""
     _, recording, region, _ = combination_toy(device, *combo)
     assert len(recording.occurrences(Entry(region))) == 1
+
+
+@pytest.mark.parametrize("combo", COMBOS, ids=_combo_id)
+def test_fit_with_no_device_bound_gives_each_toy_the_verdict_it_gives_bound(
+    combo, device
+):
+    """``search`` calls ``fit`` with no device bound: each toy gets the verdict, or the wait, it gets with the device bound, never another raise."""
+    _, recording, region, _ = combination_toy(device, *combo)
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    outcomes = []
+    for binding in (device, None):
+        with aie_utils.set_current_device(binding):
+            try:
+                verdict = fit(profile, [Timed(recording)], device)
+                outcomes.append((verdict.ok, verdict.stage, verdict.why))
+            except NotImplementedError as e:
+                outcomes.append(("waits", str(e)))
+    assert outcomes[1] == outcomes[0]
 
 
 @pytest.mark.parametrize("combo", COMBOS, ids=_combo_id)
