@@ -40,8 +40,8 @@ from aie.iron.trace import Recording as Recorded
 from aie.utils import bfp, set_current_device
 
 from ..declare import Operator, Value
-from ..declare.composition import Entry, Inflow, Region, Unschedulable
-from ..declare.operand import concrete, sized_transfers
+from ..declare.composition import EdgeWaits, Entry, Inflow, Region, Unschedulable
+from ..declare.operand import SizedTransfer, concrete, sized_transfers
 from ..declare.profile import Profile
 from ..design import BuiltArray, OperatorDesign, configuration
 from ..elementwise import Elementwise
@@ -60,6 +60,10 @@ BALANCED_POINTS = 512
 
 class PinnedLane(NotImplementedError):
     """A lane its build pins to shim channels (a ``DmaEndpoint``) on an edge or inflow kept on chip: no object fifo carries it, which the analysis does not model."""
+
+
+class Unbounded(ValueError):
+    """A per-call value the call does not give and no limit of the recording bounds: no call's largest is known to analyse at."""
 
 
 @dataclass(frozen=True)
@@ -750,9 +754,10 @@ class Derivation:
             objects settle.
         Unresolvable: A member's tunables do not resolve.
         Unschedulable: An edge's two ends are not one buffer.
+        Unbounded: A per-call value the call does not give is bounded by no
+            limit of the recording.
         ValueError: The region matches none of the recording's steps, or
-            not ``match``, or a per-call value the call does not give is
-            bounded by no limit of the recording: an error in its caller.
+            not ``match``: an error in its caller.
     """
 
     def __init__(
@@ -984,7 +989,9 @@ class Derivation:
         )
         # Each transfer a sequence sizes per call by a value of its own choosing
         # (not a lane's declared length), as it issues them.
-        issued: list[tuple[ObjectFifo, Value, int]] = []
+        issued: list[SizedTransfer] = []
+        # Each transfer a step's own sequence sizes per call (``settling``).
+        self.issued = issued
         part = {i: frozenset([i]) for i in range(len(self.recorded))}
         for p, c in [(p, c) for c, (p, _) in spliced_into.items()] + [
             (p, c) for _, p, c in relayed
@@ -1175,9 +1182,13 @@ class Derivation:
                 # A sequence of its own sizes its transfers by values it names.
                 declared = set(sized)
                 own = {f for fifos in lanes.values() for f in fifos}
-                for fifo, value, unit in issued:
-                    if fifo in own and fifo not in declared and value.symbol in words:
-                        sized.setdefault(fifo, []).append(words[value.symbol] * unit)
+                for transfer in issued:
+                    fifo = transfer.fifo
+                    if fifo not in own or fifo in declared:
+                        continue
+                    elements = transfer.elements(words)
+                    if elements is not None:
+                        sized.setdefault(fifo, []).append(elements)
                 # A lane's transfers stream into its objects in turn, one transfer
                 # finishing the object the one before began.
                 moved: dict[ObjectFifo, int] = {}
@@ -1227,11 +1238,18 @@ class Derivation:
     def _step_phases(self) -> list[int] | None:
         """Return each of the region's steps' phase as the build's phased fusion groups them (``compose.phases``).
 
-        A region without chosen phases or a DDR edge runs in one. None where
-        the composer does not group the steps.
+        A region without chosen phases, a DDR edge or a step reading what
+        another writes to host memory runs in one. None where the composer
+        does not group the steps.
+
+        Raises:
+            ValueError: Its edges' demands contradict, so it runs in no
+                phases (``compose.phases``).
         """
-        if self.region.phases is None and not any(
-            e.kind is EdgeKind.DDR for e in self.region.edges
+        if (
+            self.region.phases is None
+            and not any(e.kind is EdgeKind.DDR for e in self.region.edges)
+            and not self.recording.memory_waits(self.match, self.region.edges)
         ):
             return [0] * len(self.match)
         alone = Profile()
@@ -1240,9 +1258,13 @@ class Derivation:
         try:
             with set_current_device(self.device):
                 _, fused = composed(self.recording, alone)
-                (fusion,) = [f for f in fused if set(f.steps) == set(self.match)]
-                step = compose.phases(fusion, ops)
         except (NotImplementedError, ValueError):
+            return None
+        (fusion,) = [f for f in fused if set(f.steps) == set(self.match)]
+        try:
+            with set_current_device(self.device):
+                step = compose.phases(fusion, ops)
+        except NotImplementedError:
             return None
         return [step[s] for s in self.match]
 
@@ -1293,15 +1315,15 @@ class Derivation:
         """Return graph ``expression`` at this call: its value as the call gives it, else the largest every limit of the recording on it admits.
 
         Raises:
-            ValueError: The call does not give the value and no limit of the
-                recording bounds it, or the limits admit none
-                (``Recording.value_range``).
+            Unbounded: The call does not give the value and no limit of the
+                recording bounds it.
+            ValueError: The limits admit none (``Recording.value_range``).
         """
         name = expression.value.name
         if name not in self.values:
             admitted = recording.value_range(name)
             if admitted is None:
-                raise ValueError(
+                raise Unbounded(
                     f"{recording.name}: the call does not give {name}, and no limit "
                     f"of the recording bounds it"
                 )
@@ -1379,11 +1401,38 @@ class Derivation:
                 for b in array.op.buffers:
                     if not b.streamed or not b.lane_handles:
                         continue
-                    for _, _, length, unit in b.transfers(self.device):
+                    # One its own sequence moves in no declared order follows
+                    # the words above.
+                    try:
+                        described = b.transfers(self.device)
+                    except ValueError:
+                        described = []
+                    for _, _, length, unit in described:
                         if length is not None and length.name in words:
                             row.append(
                                 -(-words[length.name] * unit // math.prod(b.obj_shape))
                             )
+                # Each transfer its own sequence sizes per call, in objects of
+                # its fifo: a unit that is no whole number of them sets a
+                # longer period.
+                # A word's symbol names the device it is written on.
+                with set_current_device(self.device):
+                    symbols = {
+                        v.symbol: words[v.name] for v in op.values if v.name in words
+                    }
+                own = {
+                    h.object_fifo
+                    for b in array.op.buffers
+                    for h in b.lane_handles or ()
+                    if isinstance(h, ObjectFifoHandle)
+                }
+                for transfer in self.issued:
+                    if transfer.fifo not in own:
+                        continue
+                    with set_current_device(self.device):
+                        elements = transfer.elements(symbols)
+                    if elements is not None:
+                        row.append(-(-elements // math.prod(transfer.fifo.shape)))
                 rows.append(row)
             series += [list(column) for column in zip(*rows)]
         settled, period = 0, 1
@@ -2601,6 +2650,29 @@ class Derivation:
         # element its own first is (``Staging.pairs``); the rest run alone,
         # restaged as a memtile would. A lane several cores read joins its
         # producer's core to the first of them; the rest read it apart.
+        # An end streaming on no fifo of its own meets no lane, on one worker
+        # or apart.
+        for edge, p, c in self.wired:
+            if edge in self.spliced or edge.kind is EdgeKind.DDR:
+                continue
+            unstreamed = [
+                b.name
+                for s, name in ((p, edge.output), (c, edge.input))
+                for b in self.recorded[s][0].op.buffers
+                if b.name == name
+                and (
+                    not b.streamed
+                    or not all(isinstance(h, ObjectFifoHandle) for h in b.lane_handles)
+                )
+            ]
+            if unstreamed:
+                raise EdgeWaits(
+                    f"{edge}: {unstreamed[0]} streams on no fifo of its own (it "
+                    f"rides another's, is held whole, or moves on shim channels "
+                    f"or a route); an edge with it is not modelled yet",
+                    edge,
+                    type(self.ops[c]),
+                )
         lead: dict[int, int] = {}
         # A step spliced into its producer's cores: each core and its stage.
         for cores in self.spliced.values():
@@ -2631,9 +2703,11 @@ class Derivation:
                     or any(actor_step[writer[f]] is None for f in outs)
                     or any(actor_step[readers[f][0]] is None for f in ins)
                 ):
-                    raise NotImplementedError(
+                    raise EdgeWaits(
                         f"{edge}: steps on one core whose lanes do not pair one "
-                        f"core to one core are not modelled yet"
+                        f"core to one core are not modelled yet",
+                        edge,
+                        type(self.ops[c]),
                     )
                 pairs = list(zip(outs, ins))
                 if len(outs) != len(ins):
@@ -2726,7 +2800,11 @@ class Derivation:
         hosted: dict[int, ObjectFifo] = {}
         # One phase source for channels and actors: the composer's grouping,
         # else the chosen phases, whose period then waits (Flow.period).
-        grouped = self._step_phases()
+        try:
+            grouped = self._step_phases()
+            contradicts = None
+        except ValueError as e:  # its demands put it in no phases
+            grouped, contradicts = None, str(e)
         phases = self.region.phases
         position = {s: i for i, s in enumerate(self.match)}
         waits = [
@@ -2794,17 +2872,21 @@ class Derivation:
                     sends = self.per_core.get((p, edge.output))
                     arrives = self.per_core.get((c, edge.input))
                     if sends is None or arrives is None or len(sends) != len(arrives):
-                        raise NotImplementedError(
+                        raise EdgeWaits(
                             f"{edge}: a cascade between a step's lanes and another's "
                             f"cores, or between cores that do not pair one to one, is "
-                            f"not built yet"
+                            f"not built yet",
+                            edge,
+                            type(self.ops[c]),
                         )
                     pairs = list(zip(sends, arrives))
                     for sent, arriving in pairs:
                         if sent.obj_type != arriving.obj_type:
-                            raise NotImplementedError(
+                            raise EdgeWaits(
                                 f"{edge}: a cascade from a core's {sent.obj_type} into "
-                                f"a core's {arriving.obj_type} is not built yet"
+                                f"a core's {arriving.obj_type} is not built yet",
+                                edge,
+                                type(self.ops[c]),
                             )
                 for sent, arriving in pairs:
                     for actor in readers.get(arriving, []):
@@ -2820,17 +2902,21 @@ class Derivation:
                 edge.kind is EdgeKind.STREAM
                 and any({p, c} <= set(g) for g in self.region.workers)
             ):
-                raise NotImplementedError(
+                raise EdgeWaits(
                     f"{edge}: an output its build joins from its cores' own fifos, "
-                    f"read on its lanes, is not built yet"
+                    f"read on its lanes, is not built yet",
+                    edge,
+                    type(self.ops[c]),
                 )
             if edge.kind is EdgeKind.DDR:
                 for inp in self.lanes[c].get(edge.input, []):
                     if inp not in self.objects or not readers.get(inp):
-                        raise NotImplementedError(
+                        raise EdgeWaits(
                             f"{edge}: a DDR edge into {inp.name}, whose objects a "
                             f"call moves or whose reader the build does not settle, "
-                            f"is not modelled yet"
+                            f"is not modelled yet",
+                            edge,
+                            type(self.ops[c]),
                         )
                     source = len(programs)
                     programs.append(
@@ -2876,18 +2962,6 @@ class Derivation:
                     + (f" from its element {at}" if sliced else "")
                     + " are not one buffer"
                 )
-            unstreamed = [
-                b.name
-                for b in (source, sink)
-                if not b.streamed
-                or not all(isinstance(h, ObjectFifoHandle) for h in b.lane_handles)
-            ]
-            if unstreamed:
-                raise NotImplementedError(
-                    f"{edge}: {unstreamed[0]} streams on no fifo of its own (it "
-                    f"rides another's, is held whole, or moves on shim channels "
-                    f"or a route); an edge with it is not modelled yet"
-                )
             # More objects than its own buffer holds; a call bounded short of
             # it moves fewer.
             if (
@@ -2895,14 +2969,18 @@ class Derivation:
                 and all(f in self.objects for f in ins)
                 and sum(self.objects[f] for f in ins) > sink.elements // sizes[1]
             ):
-                raise NotImplementedError(
+                raise EdgeWaits(
                     f"{edge}: {sink.name}'s fifos carry another buffer's objects "
-                    f"too (it rides them); an edge into it is not modelled yet"
+                    f"too (it rides them); an edge into it is not modelled yet",
+                    edge,
+                    type(self.ops[c]),
                 )
             if any(not readers.get(f) for f in ins):
-                raise NotImplementedError(
+                raise EdgeWaits(
                     f"{edge}: no core of {type(self.ops[c]).__name__} reads "
-                    f"{sink.name}'s lanes; an edge into it is not modelled yet"
+                    f"{sink.name}'s lanes; an edge into it is not modelled yet",
+                    edge,
+                    type(self.ops[c]),
                 )
             outs, produced = self._made(p, edge.output)
             consumed = self._streams(sink)
@@ -3192,7 +3270,7 @@ class Derivation:
                 for edge, es in edge_channels.items()
                 if depths
             },
-            why=why or deadlock or next(iter(uncarried), None),
+            why=why or contradicts or deadlock or next(iter(uncarried), None),
             flow=flow,
             channels=edge_channels,
             fixed=fixed,

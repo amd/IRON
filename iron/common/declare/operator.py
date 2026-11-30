@@ -24,7 +24,7 @@ import numpy as np
 from aie.helpers.taplib import TensorAccessPattern
 from aie.utils.compile.jit import operator as jit
 from aie.utils.compile.jit.operator import Unresolvable
-from aie.utils.compile.jit.params import PerCallMember, Select
+from aie.utils.compile.jit.params import OperatorParam, PerCallMember, Select
 from aie.utils.hostruntime.tensor_class import NpuTensor
 from aie.utils.trace import TraceConfig
 from aie.utils.verify import Tolerance, Verdict, compare
@@ -971,6 +971,15 @@ class Operator(jit.Operator, library=True):
             for m in self.declaration.operands
             if m.when is None or vars(self)[m.when.name]
         ]
+
+
+def coding_tunables(op: Operator) -> set[str]:
+    """Return the tunables of ``op`` that make an input move as coded rows (``In(coded=)``)."""
+    return {
+        b.declared_coded.name
+        for b in op.inputs
+        if isinstance(b.declared_coded, OperatorParam) and b.declared_coded.tunable
+    }
 
 
 class _Reads(dict):

@@ -38,6 +38,7 @@ from aie.iron.device import Device
 from aie.utils.compile.jit.params import widths
 
 from iron.common.declare import Operator, Profile
+from iron.common.declare.operator import coding_tunables
 from iron.common.declare.profile import FusionEntry, PackingEntry, Version
 from iron.common.design import BuiltArray, OperatorDesign
 from iron.common.graph.compiled import _words, apply_profile
@@ -49,7 +50,6 @@ from .autotune import (
     Shape,
     Timed,
     _json_safe,
-    coding_tunables,
     time_shape,
 )
 from .costmodel import FEATURES, CostModel

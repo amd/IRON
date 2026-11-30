@@ -10,11 +10,12 @@ import pytest
 from aie import ir
 from aie.dialects.aie import get_target_model
 
-from iron.common.declare.composition import Edge, Entry, Refinement, Region
+from iron.common.declare.composition import Edge, Entry, Hold, Refinement, Region
 from iron.common.declare.profile import Profile
+from iron.common.graph.compiled import apply_profile
 from iron.common.graph.record import Recording
 from iron.common.graph.sdf import Derivation, Designs, analyze
-from iron.common.image.step import EdgeKind, HandOff
+from iron.common.image.step import EdgeKind, FusionKind, HandOff
 from iron.operators import MHA, RoPE
 from iron.tests.support import sequences, toys_composition, toys_edges
 from iron.tests.support import toys_dataflow as toys
@@ -267,6 +268,54 @@ def test_a_split_mha_s_feed_q_is_no_setting_the_tuner_tries(device):
     mha = next(s.op for s in recording.steps if isinstance(s.op, MHA))
     tried = settings(mha, device)
     assert tried and not any("feed_q" in setting for setting in tried)
+
+
+def _rope_into_split_q(device, place: Hold) -> tuple[Recording, Profile]:
+    """Return the small decode and a profile of its query RoPE into its split MHA's ``Q``, staged and held at ``place``."""
+    model = small()
+    decode, _ = model.shapes()
+    recording = model.record(**decode)
+    mha = next(s for s in recording.steps if isinstance(s.op, MHA))
+    (q,) = [r.root for b, r in zip(mha.op.buffers, mha.refs()) if b.name == "Q"]
+    rope = next(
+        s
+        for s in recording.steps
+        if any(r.root == q for r in s.refs()) and s is not mha
+    )
+    region = Region(
+        (member(rope.op), member(mha.op)),
+        (Edge(0, "y", 1, "Q", kind=EdgeKind.STAGED),),
+    ).held(0, place)
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    return recording, profile
+
+
+def test_an_edge_into_a_split_mha_s_q_at_the_memtile_fits_and_is_built_staged(device):
+    """The small decode's RoPE into split MHA's ``Q``, held at the memtile: fit admits it, and the build composes it staged.
+
+    The edge feeds ``Q`` on a fifo of its own (``feed_q``); aiecc builds it
+    too, device-free.
+    """
+    if device.resolve().name != "npu2":
+        pytest.skip("the small model's profile splits MHA on npu2 only")
+    recording, profile = _rope_into_split_q(device, Hold.MEMTILE)
+    verdict = fit(profile, [Timed(recording)], device)
+    assert verdict.ok, verdict.why
+    with aie_utils.set_current_device(device):
+        _, fused, _ = apply_profile(recording, profile, device)
+    assert fused and all(f.kind is FusionKind.STAGED for f in fused)
+
+
+def test_an_edge_into_a_split_mha_s_q_in_l1_is_refused_by_its_core_s_descriptors(
+    device,
+):
+    """The small decode's RoPE into split MHA's ``Q``, held in L1: fit refuses it by a core's buffer descriptors, which the composer does not build either."""
+    if device.resolve().name != "npu2":
+        pytest.skip("the small model's profile splits MHA on npu2 only")
+    recording, profile = _rope_into_split_q(device, Hold.L1)
+    verdict = fit(profile, [Timed(recording)], device)
+    assert not verdict.ok and "a buffer descriptor each" in (verdict.why or "")
 
 
 def test_a_lane_moves_the_objects_its_transfers_fill_in_turn(device):

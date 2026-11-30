@@ -5,6 +5,9 @@
 
 from __future__ import annotations
 
+import logging
+import re
+
 import pytest
 from aie.dialects.aie import get_target_model
 
@@ -191,6 +194,119 @@ def test_a_gemm_cascade_reducer_fits_by_the_annealing_placer(splits, device):
     assert verdict.ok, verdict.why
     sequential = fit(profile, [Timed(recording)], device, placements=("sequential",))
     assert not sequential.ok and sequential.stage == "placer"
+
+
+@pytest.mark.parametrize(("device", "splits"), GEMM_CHAINS, indirect=["device"])
+def test_the_gemm_cascade_reducer_is_one_move_of_holds_from_its_plain_region(
+    splits, device
+):
+    """The partials and adds as recorded, every edge as it is, reach the cascade reducer in one move of holds.
+
+    Every running sum held on the cascade and every partial in L1, each a
+    whole role (one input of one operator class): ``Region.held_forms``, the
+    forms ``search`` fits of a region it refuses or waits on.
+    """
+    recording = toys.reduction_recording(
+        f"gemm_forms_{splits}",
+        toys.gemm_k_split_partials(GEMM_M, GEMM_K, GEMM_N, splits),
+    )
+    plain = toys.fan_in_reducer_region(recording)
+    assert toys.cascade_reducer_region(recording) in plain.held_forms()
+
+
+@pytest.mark.parametrize(
+    ("device", "splits"),
+    [
+        pytest.param("npu1", 4, id="device_npu1-splits_4"),
+        pytest.param("npu2", 8, id="device_npu2-splits_8"),
+    ],
+    indirect=["device"],
+)
+def test_every_held_form_of_the_gemm_reducer_s_plain_region_is_fitted(splits, device):
+    """Each form one move of holds takes the partials and adds to is fitted, refused or waited on, as search's stepping stones are; none raises out of fit.
+
+    Running sums left in memory beside partials held in L1 run the adds a
+    phase after their partials, phases the composer cannot order: refused.
+    """
+    recording = toys.reduction_recording(
+        f"gemm_every_form_{splits}",
+        toys.gemm_k_split_partials(GEMM_M, GEMM_K, GEMM_N, splits),
+    )
+    verdicts = []
+    for form in toys.fan_in_reducer_region(recording).held_forms():
+        profile = Profile()
+        profile.add_entry(Entry(root=form))
+        try:
+            verdicts.append(fit(profile, [Timed(recording)], device).ok)
+        except NotImplementedError:
+            verdicts.append(None)
+    assert verdicts
+
+
+@pytest.mark.parametrize(("device", "splits"), GEMM_CHAINS, indirect=["device"])
+def test_running_sums_through_host_memory_on_the_partials_cores_wait_on_shared_channels(
+    splits, device
+):
+    """Each add spliced into its partial's GEMM cores, its running sum read from host memory: three input channels on a core of two.
+
+    A core takes the GEMM's two inputs and the sum, which may take turns on
+    one of the GEMM's channels: not refused, so fit stays a lower bound, but
+    waited on. The cascade carries the sum core to core instead, on no
+    channel (``cascade_reducer_region``).
+    """
+    recording = toys.reduction_recording(
+        f"gemm_memory_sums_{splits}",
+        toys.gemm_k_split_partials(GEMM_M, GEMM_K, GEMM_N, splits),
+    )
+    region = toys.fan_in_reducer_region(recording)
+    for index in reversed(range(len(region.edges))):
+        region = region.held(
+            index, Hold.L1 if region.edges[index].input == "b" else Hold.MEMORY
+        )
+    profile = Profile()
+    profile.add_entry(Entry(root=region))
+    with pytest.raises(NotImplementedError, match="takes 3 input channels"):
+        fit(profile, [Timed(recording)], device)
+
+
+@pytest.mark.extensive
+@pytest.mark.supported_devices("npu1", "npu2")
+@pytest.mark.parametrize(
+    ("device", "splits"),
+    [
+        pytest.param("npu1", 4, id="device_npu1-splits_4"),
+        pytest.param("npu2", 8, id="device_npu2-splits_8"),
+    ],
+    indirect=["device"],
+)
+def test_search_reaches_the_gemm_cascade_reducer_its_plain_region_refuses(
+    splits, device, caplog
+):
+    """From a blank profile, search prices the K-split GEMMs' cascade reducer, though the plain region of its steps takes more cores than the array has.
+
+    The refused region is a stepping stone: its held forms are fitted and
+    priced in the same round, the reducer among them, and kept where it pays.
+    """
+    recording = toys.reduction_recording(
+        f"gemm_search_{splits}",
+        toys.gemm_k_split_partials(GEMM_M, GEMM_K, GEMM_N, splits),
+    )
+    calls = [Timed(recording)]
+    plain = Profile()
+    plain.add_entry(Entry(root=toys.fan_in_reducer_region(recording)))
+    refused = fit(plain, calls, device)
+    assert not refused.ok and "cores;" in (refused.why or "")
+    entry = Entry(root=toys.cascade_reducer_region(recording))
+    with caplog.at_level(logging.INFO, logger=search.__module__):
+        tuned = search(calls, Profile(), device)
+    assert any(
+        re.match(r"search: \d", r.getMessage()) and repr(entry) in r.getMessage()
+        for r in caplog.records
+    )
+    with_entry = Profile()
+    with_entry.add_entry(entry)
+    if measure(with_entry, Profile(), calls, device).ratio < 0.95:
+        assert measure(tuned, with_entry, calls, device).ratio < 1.05
 
 
 @pytest.mark.supported_devices("npu2")

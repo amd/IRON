@@ -12,7 +12,7 @@ import dataclasses
 import itertools
 import math
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, get_args
 
@@ -50,10 +50,40 @@ if TYPE_CHECKING:
 active_runtime: ContextVar[OperatorRuntime | None] = ContextVar(
     "active_runtime", default=None
 )
+
+
+@dataclasses.dataclass(frozen=True)
+class SizedTransfer:
+    """A transfer a sequence sizes per call (``OperatorRuntime.transfer``), on its lane's fifo.
+
+    It moves its descriptor's iterations, ``repeat`` + 1 where a per-call
+    repeat count sets them (else ``iterations``), each ``length`` x
+    ``unit`` elements where a per-call length sizes it (else ``run``).
+    """
+
+    fifo: Any
+    length: Value | None
+    unit: int
+    repeat: Value | None
+    run: int
+    iterations: int
+
+    def elements(self, words: Mapping[str, int]) -> int | None:
+        """Return the elements it moves at ``words``, by symbol; None where it reads a value they do not give."""
+        if any(
+            v is not None and v.symbol not in words for v in (self.length, self.repeat)
+        ):
+            return None
+        iterations = (
+            self.iterations if self.repeat is None else words[self.repeat.symbol] + 1
+        )
+        run = self.run if self.length is None else words[self.length.symbol] * self.unit
+        return iterations * run
+
+
 # Where an analysis keeps each transfer a sequence sizes per call, in issue
-# order: its fifo, the per-call value its length is, and that value's unit
-# in elements (``OperatorRuntime.transfer``); None where none listens.
-sized_transfers: ContextVar[list[tuple[Any, Value, int]] | None] = ContextVar(
+# order (``SizedTransfer``); None where none listens.
+sized_transfers: ContextVar[list[SizedTransfer] | None] = ContextVar(
     "sized_transfers", default=None
 )
 # Where a build keeps what a sequence sends on each named operand's lanes, in
@@ -758,6 +788,7 @@ class Operand:
         """Return how ``source``'s lanes fail to meet this input's as they are, or None where each lane carries the same elements in order.
 
         In this input's objects: the source's own, or those it ``delivers``.
+        A lane its sequence moves in several transfers moves each in turn.
         Read off both declarations, so either may be unbuilt, their lanes'
         transfers as ``dev``'s descriptors take them.
         """
@@ -768,10 +799,33 @@ class Operand:
                 f"{delivered}, but {self.name} reads {self.lanes} lanes of "
                 f"{self.obj_type}"
             )
-        mine = {lane: tap for lane, tap, _, _ in self.transfers(dev)}
-        theirs = {lane: tap for lane, tap, _, _ in source.transfers(dev)}
+        mine, theirs = (
+            [
+                [tap for k, tap, _, _ in transfers if k == lane]
+                for lane in range(self.lanes)
+            ]
+            for transfers in (self.transfers(dev), source.transfers(dev))
+        )
+        # Each lane's walks in turn as tensor indices, a padded place -1.
+        walks = [
+            [
+                np.concatenate(
+                    [np.empty(0, np.int64)]
+                    + [
+                        tap.gather(np.arange(math.prod(tap.tensor_dims)), -1)
+                        for tap in taps
+                    ]
+                )
+                for taps in side
+            ]
+            for side in (mine, theirs)
+        ]
         lane = next(
-            (k for k in sorted(mine) if not theirs[k].compare_access_orders(mine[k])),
+            (
+                k
+                for k in range(self.lanes)
+                if not np.array_equal(walks[0][k], walks[1][k])
+            ),
             None,
         )
         if lane is None:

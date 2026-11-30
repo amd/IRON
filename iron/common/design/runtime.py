@@ -36,6 +36,7 @@ from ..declare import Built, Operator, Value
 from ..declare.operand import (
     DescriptorRefused,
     Operand,
+    SizedTransfer,
     active_runtime,
     concrete,
     lane_streams,
@@ -610,8 +611,24 @@ class OperatorRuntime(Runtime):
             common = dict(wait=wait or settled, managed=False)
         common["burst_length"] = self.burst_length
         listening = sized_transfers.get()
-        if listening is not None and length_parameter is not None and not pinned:
-            listening.append((handle.object_fifo, length_parameter, length_unit))
+        sized = length_parameter is not None or repeat_parameter is not None
+        if listening is not None and sized and not pinned:
+            # The descriptor's iterations, each a run of everything below
+            # them; a per-call length patches dimension ``dim`` of that run.
+            listening.append(
+                SizedTransfer(
+                    handle.object_fifo,
+                    length_parameter,
+                    (
+                        prod(static_sizes[1:dim]) * (length_unit or 1)
+                        if dim is not None
+                        else 0
+                    ),
+                    repeat_parameter,
+                    prod(static_sizes[1:]),
+                    static_sizes[0],
+                )
+            )
         on_channel = self.on_channel.get(symbol, 0)
         if self.transfer_bytes and not pinned:
             # Cut into tasks, every task on a lane's channel is this runtime's,
@@ -873,7 +890,9 @@ class MergedRuntime(Runtime):
 
         Each runs its preamble, then all their transfers go in one task group that
         finishes once (``task_group``), since an operator's input completes only once a
-        later operator drains. With ``await_fills`` (a phase of a phased fusion) the
+        later operator drains; one whose sequence reserves its shims' descriptor ids
+        (``Operator.programs_shims``) runs first, before another's task holds one, as
+        a reservation needs. With ``await_fills`` (a phase of a phased fusion) the
         group awaits the fills as well as the drains, so the next phase's sequence,
         which may take the same shim channels and descriptors, runs once they are done.
         Every transfer takes ``burst_length`` bytes a burst and is cut into
@@ -903,7 +922,9 @@ class MergedRuntime(Runtime):
                 finally:
                     active_runtime.reset(token)
             tg = TaskGroup()
-            for runtime, _ in calls:
+            for runtime, _ in sorted(
+                calls, key=lambda call: not call[0].op.programs_shims
+            ):
                 token = active_runtime.set(runtime)
                 runtime.group = tg
                 runtime.await_fills = await_fills

@@ -54,10 +54,10 @@ from .fusion import composed
 from .fusion import fusions as graph_fusions
 from .fusion_tunables import apply as apply_fusion_tunables
 from .fusion_tunables import rebuild
-from .handle import Carry, Dense, Handle, State, Weight, _Param, is_operand
+from .handle import Carry, Dense, Handle, Range, State, Weight, _Param, is_operand
 from .packing import apply as apply_packings
 from .packing import configured, merges
-from .record import HostStep, Recorder, Recording, version_key
+from .record import HostStep, Limit, Recorder, Recording, version_key
 
 logger = logging.getLogger(__name__)
 
@@ -113,10 +113,19 @@ class _Parameters:
     values: dict[str, tuple[Kind, Any]]
     optional: frozenset[str]
     defaults: dict[str, int]
+    ranges: dict[str, Range]
 
     @property
     def carried(self) -> list[str]:
         return [n for n, (kind, _) in self.values.items() if kind is Kind.CARRIED]
+
+    def limits(self, owner: str, values: Mapping[str, Any]) -> list[Limit]:
+        """Return the limit each declared ``Range`` puts on its value as a call gives it, a per-call expression (a constant is no call's)."""
+        return [
+            Limit(given + 0, declared.lo, declared.hi + 1, f"{owner}.{name}'s range")
+            for name, declared in self.ranges.items()
+            if isinstance(given := values.get(name), (PerCall, Affine))
+        ]
 
     @classmethod
     def of(cls, owner: str, signature: inspect.Signature) -> _Parameters:
@@ -145,6 +154,7 @@ class _Parameters:
         values = {}
         optional = set()
         defaults = {}
+        ranges = {}
         for p in params:
             if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD):
                 if p.default is None:
@@ -174,9 +184,10 @@ class _Parameters:
                 values[p.name] = (kinds[0], dtype)
                 if p.default is not p.empty:
                     defaults[p.name] = p.default
+                ranges |= {p.name: m for m in marks if isinstance(m, Range)}
             elif p.kind in (p.VAR_POSITIONAL, p.VAR_KEYWORD):
                 raise TypeError(f"{owner}.body: *args/**kwargs are not traceable")
-        return cls(inputs, values, frozenset(optional), defaults)
+        return cls(inputs, values, frozenset(optional), defaults, ranges)
 
 
 class _Unbound(_Param):
@@ -460,7 +471,10 @@ class Graph:
         with Recorder(
             self.name, self._profile(), self.held(), params.inputs, self._coded
         ) as recorder:
-            result = self.body(*args, **{v.name: v for v in values})
+            given = {v.name: v for v in values}
+            # A value's declared range holds every call to it.
+            recorder.limits += params.limits(self.name, given)
+            result = self.body(*args, **given)
         items, carry = self._split_carry(result)
         outputs = self._outputs(items, recorder)
         return recorder.finish(
@@ -768,6 +782,8 @@ class Graph:
                     f"{self.name}: a graph called in another's body carries "
                     f"no values of its own; its caller carries them"
                 )
+            # Its values' declared ranges hold the caller's expressions.
+            graph_recorder.get().limits += self._parameters.limits(self.name, values)
             return self.inline(
                 self.body, *(given.get(n) for n in self._parameters.inputs), **values
             )
@@ -861,24 +877,23 @@ class Graph:
 
 
 def image_recording(
-    recording: Recording, profile: Profile, dev, batched: bool = False
-) -> tuple[Recording, Recording, dict[int, dict[str, Any]]]:
+    recording: Recording, profile: Profile, batched: bool = False
+) -> Recording:
     """Return the recording ``profile``'s image of ``recording`` is composed from: what ``fit`` analyses and every build composes.
 
     Its steps run as the graphs ``profile`` substitutes
     (``Recording.substituted``), its version as its schedule builds it
     (``Recording.scheduled``) where ``batched``, else a call at a time in
     the order its regions take (``Recording.ordered``), and its folds
-    applied. Returned with the same steps at its tunable entries' settings
-    (``Profile.tunables_for``, each one its step's caller did not pin and
-    that moves it), over which its regions are composed (``composed``), and
-    those settings by step.
+    applied, each step as recorded: a build gives it its shape's entries'
+    tunables, then its region's over them (``Profile.as_built``), and fit
+    analyses it at its entries (``Profile.tuned``).
 
     Raises:
         NotImplementedError: Substituting, scheduling or ordering does not
             build it yet.
         ValueError: A substitution, its schedule, its order or a fold
-            refuses it, or a step does not resolve at its settings.
+            refuses it.
     """
     profile = profile.for_part(attached_part())
     recording = recording.substituted(profile)
@@ -890,19 +905,7 @@ def image_recording(
     )
     if folds:
         recording = apply_folds(recording, folds)
-    entries: dict[int, dict[str, Any]] = {}
-    for i, step in enumerate(recording.steps):
-        op = step.op
-        given = {n: vars(op)[n] for n in op.given}
-        moved = {
-            n: v
-            for n, v in profile.tunables_for(type(op), given).items()
-            if n not in op.pinned and vars(op)[n] != v
-        }
-        if moved:
-            entries[i] = moved
-    tuned = rebuild(recording, entries, dev) if entries else recording
-    return recording, tuned, entries
+    return recording
 
 
 def apply_profile(
@@ -912,8 +915,8 @@ def apply_profile(
 
     The recording its image is composed from (``image_recording``, its calls
     batched where ``batched``), its composition entries' tunables and
-    regions (``composed``, over its steps as the tunable entries set them),
-    which win over a tunable entry's, its fusions and their steps'
+    regions (``composed``), which win over a tunable entry's
+    (``Profile.as_built``), its fusions and their steps'
     tunables, and its packings and configurations (``configured``). A
     fusion entry's fusion overlapping a composed region gives way to it. A
     region of one step whose runtime plan chooses a burst length or a
@@ -936,18 +939,13 @@ def apply_profile(
                 sorted({str(e.scope.device_part) for e in scoped}),
             )
     profile = profile.for_part(part)
-    recording, tuned, entries = image_recording(recording, profile, dev, batched)
-    tunables, regions = composed(tuned, profile, dev)
-    # From the folded steps as recorded, each at its entries' and its
-    # region's settings at once (``rebuild``).
-    recording = rebuild(
-        recording,
-        {
-            i: {**entries.get(i, {}), **tunables.get(i, {})}
-            for i in entries.keys() | tunables.keys()
-        },
-        dev,
-    )
+    recording = image_recording(recording, profile, batched)
+    tunables, regions = composed(recording, profile, dev)
+    built = {
+        i: profile.as_built(step.op, tunables.get(i, {}))
+        for i, step in enumerate(recording.steps)
+    }
+    recording = rebuild(recording, {i: t for i, t in built.items() if t}, dev)
     # A region of one step whose runtime plan chooses a burst length or a
     # transfer size: its operator's sequence takes them, the first entry
     # naming the step winning.
