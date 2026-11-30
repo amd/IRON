@@ -30,14 +30,23 @@ from iron.common.graph.sdf import BALANCED_POINTS, _class_least, analyze, least_
 from iron.common.image.compose import fused_configuration
 from iron.common.image.step import EdgeKind, FusionKind, HandOff
 from iron.operators import ElementwiseAdd, ElementwiseMul, RMSNorm
-from iron.tests.support import sequences, toys_edges
+from iron.tests.support import sequences, toys_composition, toys_edges
 from iron.tests.support import toys_dataflow as toys
 from iron.tests.support.tools import DEVICES
 from iron.tests.support.toys_edges import member
 from iron.tests.support.tuning import unbuilt
 from iron.tune.autotune import Timed
 from iron.tune.fusions import Applied, _composed_module
-from iron.tune.search import GAINS, check, fit, measure, search
+from iron.tune.search import (
+    GAINS,
+    AddEntry,
+    DepthEdge,
+    candidates,
+    check,
+    fit,
+    measure,
+    search,
+)
 
 pytestmark = pytest.mark.usefixtures("device")
 
@@ -683,6 +692,27 @@ def test_tuner_keeps_a_depth_at_or_past_the_minimum(device):
     analysis = analyze(tuned_entry.root, recording, device)
     assert tuned_edge.depth is not None
     assert tuned_edge.depth >= analysis.min_depth[tuned_edge]
+
+
+def test_a_kept_fold_s_depths_are_proposed_on_the_device_given(device):
+    """A kept fold, no device bound: ``candidates`` prices its knee and widths on the device it is given, so its depths are proposed.
+
+    The fold is a GEMV and the add finished in its cores.
+    """
+    recording = toys_composition.gemv_add_recording("kept_fold")
+    calls = [Timed(recording)]
+    fold = next(
+        edit.entry
+        for edit in candidates(calls, Profile(), device)
+        if isinstance(edit, AddEntry)
+        and isinstance(edit.entry.root, Region)
+        and edit.entry.root.workers
+    )
+    profile = Profile()
+    profile.add_entry(fold)
+    with set_current_device(None):
+        edits = list(candidates(calls, profile, device))
+    assert any(isinstance(edit, DepthEdge) for edit in edits)
 
 
 # npu1's waits on host 203.

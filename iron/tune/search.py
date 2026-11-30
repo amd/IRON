@@ -806,7 +806,8 @@ def candidates(
                     continue
                 depths = [max(leasts) << k for k in range(1, DEPTH_DOUBLINGS + 1)]
                 try:
-                    depths.append(max(a.knee_depth[flat] for flat, a in flats))
+                    with set_current_device(device):
+                        depths.append(max(a.knee_depth[flat] for flat, a in flats))
                 except (NotImplementedError, KeyError):
                     pass  # no knee yet: the doublings alone
                 for depth in sorted(set(depths)):
@@ -825,7 +826,8 @@ def candidates(
                     continue
                 depths = [max(leasts) << k for k in range(DEPTH_DOUBLINGS + 1)]
                 try:
-                    depths.append(max(a.knee_depth[flat] for flat, a in flats))
+                    with set_current_device(device):
+                        depths.append(max(a.knee_depth[flat] for flat, a in flats))
                 except (NotImplementedError, KeyError):
                     pass  # no knee yet: the doublings alone
                 for depth in sorted(set(depths)):
@@ -2106,7 +2108,8 @@ def _chosen(calls: Sequence[Timed], profile: Profile, device: Device) -> Iterato
                     held = Derivation(
                         root, recording, device, timed.values, mixed, match
                     ).analysis()
-                    period: Fraction | None = held.period
+                    with set_current_device(device):
+                        period: Fraction | None = held.period
                 except (NotImplementedError, Unresolvable, Unschedulable):
                     period = None
                 for i in range(len(members)):
@@ -2191,19 +2194,20 @@ def _chosen(calls: Sequence[Timed], profile: Profile, device: Device) -> Iterato
                                 continue
                             if period is not None:
                                 try:
-                                    faster = (
-                                        Derivation(
-                                            revised.root,
-                                            recording,
-                                            device,
-                                            timed.values,
-                                            mixed,
-                                            match,
+                                    with set_current_device(device):
+                                        faster = (
+                                            Derivation(
+                                                revised.root,
+                                                recording,
+                                                device,
+                                                timed.values,
+                                                mixed,
+                                                match,
+                                            )
+                                            .analysis()
+                                            .period
+                                            < period
                                         )
-                                        .analysis()
-                                        .period
-                                        < period
-                                    )
                                 except NotImplementedError:
                                     faster = True  # not priced: the search times it
                                 except (Unresolvable, Unschedulable):
