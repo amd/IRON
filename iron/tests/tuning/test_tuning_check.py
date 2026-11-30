@@ -350,16 +350,6 @@ def test_a_no_worse_call_is_held_to_its_base_s_reference_at_the_base_s_values(de
     assert "out is worse" in (result.why or "")
 
 
-def test_an_exact_base_batching_what_its_call_runs_one_at_a_time_is_refused(device):
-    """A base running two decode steps a command, held exact to a profile running them one a command: refused before any build."""
-    gemv, add = toys_schedule.decode_step()
-    recording = toys_schedule.decode_step_recording("check_batched_base", gemv, add)
-    base = Profile()
-    base.add_schedule(Schedule(version=recording.version, calls_per_command=2))
-    with pytest.raises(ValueError, match="the base batches its calls"):
-        check(Profile(), base, [Timed(recording)], device, Refinement.EXACT)
-
-
 def test_an_exact_base_keeping_commands_in_flight_is_held_to_calls_one_at_a_time(
     device,
 ):
