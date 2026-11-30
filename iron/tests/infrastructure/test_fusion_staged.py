@@ -1513,5 +1513,5 @@ def test_a_profile_naming_a_phased_fusion_builds_and_matches_reference_on_the_de
     _, down = _mul_down(mul_cols=8)
     verdict = compare(out, ref, down.resolved().tolerance())
     assert verdict, verdict.detail
-    direct, _ = hang.bounded(_MLP_TIMEOUT_S, _run_phased, "mul_down")
+    direct, _ = hang.bounded(_MLP_TIMEOUT_S, _run_phased, "mul_down", FullELF)
     _bit_equal({"out": out}, {"out": direct})
