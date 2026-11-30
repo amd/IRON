@@ -3095,13 +3095,6 @@ def fit(
                 continue
             edges, _ = entry.root.wiring()
             for match in timed.recording.occurrences(entry):
-                for k, m in enumerate(entry.root.steps()):
-                    if any(
-                        isinstance(b.declared_coded, OperatorParam)
-                        and (m.tunables or {}).get(b.declared_coded.name) is True
-                        for b in steps[match[k]].op.buffers
-                    ):
-                        coded.add(match[k])
                 for _, p, c in edges:
                     if any(
                         b.declared_coded is True for b in steps[match[p]].op.buffers

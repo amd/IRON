@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Any, Callable, ClassVar, Self, cast
 import aie.utils as aie_utils
 import numpy as np
 from aie.helpers.taplib import TensorAccessPattern
+from aie.iron import In
 from aie.utils.compile.jit import operator as jit
 from aie.utils.compile.jit.operator import Unresolvable
 from aie.utils.compile.jit.params import OperatorParam, PerCallMember, Select
@@ -973,12 +974,14 @@ class Operator(jit.Operator, library=True):
         ]
 
 
-def coding_tunables(op: Operator) -> set[str]:
-    """Return the tunables of ``op`` that make an input move as coded rows (``In(coded=)``)."""
+def coding_tunables(kind: type[Operator]) -> set[str]:
+    """Return the tunables of ``kind`` that make an input move as coded rows (``In(coded=)``), read off its declaration."""
     return {
-        b.declared_coded.name
-        for b in op.inputs
-        if isinstance(b.declared_coded, OperatorParam) and b.declared_coded.tunable
+        m.declared_coded.name
+        for m in kind.declaration.operands
+        if isinstance(m, In)
+        and isinstance(m.declared_coded, OperatorParam)
+        and m.declared_coded.tunable
     }
 
 
