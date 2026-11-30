@@ -187,18 +187,18 @@ class ImagePatches(iron.Graph):
     def signature(self) -> inspect.Signature:
         """Return ``body``'s parameters, each size a call gives in the range one image buffer takes.
 
-        Every size ``pack`` accepts: an image's height up to the buffer's
-        chunks, a line of one chunk each, and its width up to what a line of
-        every chunk holds; its resized sides up to ``patches`` patches along
-        one, the other one patch.
+        Every size ``pack`` accepts: each up to the most ``Resample`` takes
+        of it (``Resample.largest``), a resized side up to ``patches``
+        patches along it, the other one patch.
         """
         signature = super().signature()
-        chunks = self.resample.image_chunks
+        largest = self.resample.largest()
+        resized = self.patches * SIDE
         ranges = {
-            "height": Range(1, chunks),
-            "width": Range(1, chunks * self.chunk // 3),
-            "out_height": Range(SIDE, (self.patches + 1) * SIDE - 1),
-            "out_width": Range(SIDE, (self.patches + 1) * SIDE - 1),
+            "height": Range(1, largest["height"]),
+            "width": Range(1, largest["width"]),
+            "out_height": Range(SIDE, min(largest["out_height"], resized)),
+            "out_width": Range(SIDE, min(largest["out_width"], resized)),
         }
         return signature.replace(
             parameters=[

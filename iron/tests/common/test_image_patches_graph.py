@@ -100,19 +100,39 @@ def test_an_image_a_call_does_not_hold_is_refused():
 
 
 def test_a_caller_s_sizes_take_the_ranges_one_image_buffer_does():
-    """A graph calling ``ImagePatches`` holds each size it passes to the range one image buffer takes.
+    """A graph calling ``ImagePatches`` holds each size it passes to the range its resize takes.
 
-    The image's height up to its 640 chunks, a line one chunk; its width up
-    to what a line of every chunk holds; the resized sides up to its patches
-    along one, the other one patch.
+    The most of it ``Resample`` admits, a resized side at most the call's
+    patches along it.
     """
     tower = Tower()
     rgb = tower.processor.resample.image_chunks, tower.processor.chunk
     recording = tower.record(rgb=(rgb, np.uint8))
-    assert recording.value_range("height") == (1, 640)
-    assert recording.value_range("width") == (1, 640 * 4096 // 3)
-    assert recording.value_range("out_height") == (16, 257 * 16 - 1)
-    assert recording.value_range("out_width") == (16, 257 * 16 - 1)
+    largest = tower.processor.resample.largest()
+    assert recording.value_range("height") == (1, largest["height"])
+    assert recording.value_range("width") == (1, largest["width"])
+    assert recording.value_range("out_height") == (16, largest["out_height"])
+    assert recording.value_range("out_width") == (16, largest["out_width"])
+
+
+@pytest.mark.parametrize(
+    "size, image, out, past",
+    [
+        ("width", (1, 19304), (16, 2032), ((1, 19305), (16, 2032))),
+        ("height", (640, 1), (1344, 16), ((641, 1), (1344, 16))),
+        ("out_width", (1, 1), (16, 2032), ((1, 1), (16, 2048))),
+        ("out_height", (1, 1), (1344, 16), ((1, 1), (1360, 16))),
+    ],
+)
+def test_each_range_tops_at_the_most_pack_accepts(size, image, out, past):
+    """Each size's range ends at the most of it ``pack`` accepts, the others where they admit the most: one past it is refused."""
+    tower = Tower()
+    rgb, values = tower.processor.pack(np.zeros((*image, 3), np.uint8), *out)
+    recording = tower.record(rgb=(rgb.shape, np.uint8))
+    assert recording.value_range(size)[1] == values[size]
+    bigger, resized = past
+    with pytest.raises(ValueError):
+        tower.processor.pack(np.zeros((*bigger, 3), np.uint8), *resized)
 
 
 @pytest.mark.parametrize(
