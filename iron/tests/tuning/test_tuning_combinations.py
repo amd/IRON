@@ -123,6 +123,7 @@ _BUILT_COMBOS = {
         (HandOff.BROADCAST, "fan_out", "l1", "min_minus_one", "same", "recorded"),
         (HandOff.JOIN, "fan_out", "l1", "min_minus_one", "same", "recorded"),
         (HandOff.SLICES, "fan_out", "l1", "more", "same", "recorded"),
+        (HandOff.RATIO, "fan_in", "l1", "more", "same", "recorded"),
         *(
             (shape, role, "l1", "min_minus_one", "same", "recorded")
             for shape, role in (
