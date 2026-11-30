@@ -10,6 +10,7 @@ import itertools
 import math
 from typing import Any, Mapping
 
+import aie.utils as aie_utils
 import numpy as np
 from aie.helpers.taplib import TensorAccessPattern
 from aie.iron.device import Device
@@ -352,10 +353,18 @@ def rms_norm_into_rowwise_mul(rows=8, size=256):
 
 
 def gemm_into_rowwise_add(M=64, K=64, N=256):
-    """Return a projection's rows plus its bias row (``RowwiseAdd``): the GEMM's tiles restaged into the add's rows."""
+    """Return a projection's rows plus its bias row (``RowwiseAdd``): the GEMM's tiles restaged into the add's rows.
+
+    The GEMM at the bound device's full width, but one column on npu1,
+    all of whose sixteen cores its full width would take.
+    """
+    npu1 = aie_utils.get_current_device().resolve().name == "npu1"
+    gemm = GEMM(
+        M=M, K=K, N=N, precision=Precision.MEDIUM, num_aie_columns=1 if npu1 else None
+    )
     return _pair(
         "toy_gemm_rowwise_add",
-        (GEMM(M=M, K=K, N=N, precision=Precision.MEDIUM), "A", "B", "h"),
+        (gemm, "A", "B", "h"),
         (RowwiseAdd(rows=M, tile_size=N, num_aie_columns=1), "h", "bias", "y"),
         kind=EdgeKind.STAGED,
     )
@@ -542,6 +551,47 @@ def rope_row_into_cache(
     region = Region(
         tuple(member(s.op) for s in recording.steps[:2]), (Edge(0, "y", 1, "x"),)
     ).held(0, Hold.L1)
+    return recording, region
+
+
+def angles_row_into_ropes(
+    table_rows: int = 8, groups: int = 4, head_dim: int = 64, readers: int = 2
+):
+    """Return a decode step's RoPE angles row, copied from its table at a per-call position into the q and k RoPEs, and the region of the copy and q's.
+
+    ``readers`` 1 leaves the k RoPE out.
+
+    As a decoder's ``Rope.rows`` reads it for q and k: k's RoPE reads the
+    copy outside the region.
+    """
+    rng = np.random.default_rng(0)
+    table = rng.uniform(-1, 1, (table_rows, head_dim)).astype(bfloat16)
+
+    class _AnglesIntoRope(iron.Graph):
+        def __init__(self):
+            self.table = iron.weight(table)
+
+        def body(self, q, *, position: Scratchpad[np.int32]):
+            angles = Copy.step(self.table[position]).reshape(1, head_dim)
+            return RoPE.step(q, angles, rows=groups, cols=head_dim, angle_rows=1)
+
+    class _AnglesIntoRopes(_AnglesIntoRope):
+        def body(self, q, k, *, position: Scratchpad[np.int32]):
+            angles = Copy.step(self.table[position]).reshape(1, head_dim)
+            return tuple(
+                RoPE.step(x, angles, rows=groups, cols=head_dim, angle_rows=1)
+                for x in (q, k)
+            )
+
+    shapes = {name: (groups, head_dim) for name in ("q", "k")[:readers]}
+    graph = _AnglesIntoRope() if readers == 1 else _AnglesIntoRopes()
+    recording = dataclasses.replace(
+        graph.record(**shapes), name=f"toy_angles_into_{readers}_ropes"
+    )
+    region = Region(
+        tuple(member(s.op) for s in recording.steps[:2]),
+        (Edge(0, "y", 1, "angles"),),
+    )
     return recording, region
 
 

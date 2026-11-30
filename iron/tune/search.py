@@ -43,7 +43,7 @@ from aie.iron.device import Device
 from aie.utils import bfp, set_current_device
 from aie.utils.compile.jit.params import OperatorParam
 
-from ..common.declare import Operator, Profile, Rtp
+from ..common.declare import Operator, Profile, Rtp, Unresolvable
 from ..common.declare.composition import (
     Binding,
     Configuration,
@@ -59,6 +59,7 @@ from ..common.declare.composition import (
     StateLayout,
     Substitution,
     Switch,
+    Unschedulable,
     Variants,
     Version,
     refinement,
@@ -68,17 +69,25 @@ from ..common.declare.operand import (
     DescriptorRefused,
     PastMemtile,
     Staging,
+    Unstageable,
     axis_of,
     in_place,
 )
 from ..common.design import BuiltArray, OperatorDesign
 from ..common.graph.carried import CarriedLoop
 from ..common.graph.coded import CodedWeight, encode_all
-from ..common.graph.compiled import CompiledGraph, _words, image_recording, packaged
+from ..common.graph.compiled import (
+    CompiledGraph,
+    _words,
+    apply_profile,
+    image_recording,
+    packaged,
+)
 from ..common.graph.fold import apply_folds, composed_folds, fold_candidates
-from ..common.graph.fusion import NoCoreHolds, composed, in_turn, narrowed
+from ..common.graph.fusion import NoCoreHolds, composed, in_turn, keeps, narrowed
 from ..common.graph.record import (
     CALL_SUFFIX,
+    RESIDENT_ALIGN,
     Limit,
     NoMemtileHolds,
     NotLegalAtCapacity,
@@ -87,12 +96,13 @@ from ..common.graph.record import (
     pinned,
     rows_apart,
 )
-from ..common.graph.sdf import BALANCED_POINTS, Derivation, PinnedLane
+from ..common.graph.sdf import BALANCED_POINTS, Analysis, Derivation, PinnedLane
 from ..common.image.compose import (
     DISSOLVED_PER_CALL_ON_XCLBIN,
     PLACERS,
     KeptLane,
     call_ends,
+    held_calls,
 )
 from ..common.image.packaging import SCRATCHPAD_WORDS, attached_part
 from ..common.image.step import Edge, EdgeKind, Fusion, FusionKind, HandOff
@@ -488,6 +498,11 @@ JOINT_SPLITS = 2
 # are powers of two up to this many doublings.
 SCHEDULE_DOUBLINGS = 2
 
+# Every convex step set of at most this many steps the recording's hand-offs
+# or memory dependences join is proposed as a region; a window of
+# consecutive steps runs to the array's cores.
+CONNECTED_STEPS = 8
+
 logger = logging.getLogger(__name__)
 
 # A measured ratio under this gains: past the paired timing's noise.
@@ -500,9 +515,6 @@ NO_WORSE_DRAWS = 4
 
 # The |e| quantile a no-worse check compares beside the mean square.
 NO_WORSE_QUANTILE = 0.999
-
-# What candidates does not propose yet, named where it stops.
-_NOT_GENERATED = ("a configuration's switch overlapped with compute",)
 
 
 @dataclass(frozen=True)
@@ -575,8 +587,12 @@ def candidates(
 
     A region edit names a window of consecutive recorded steps, no host step
     inside it and no more steps than the array has cores, or the steps of
-    such a window its edges join to both its ends, where a legal order moves
-    the others out of the way (``Recording.gatherable``), with an edge for
+    such a window its edges join to both its ends, or any other set of at
+    most ``CONNECTED_STEPS`` steps hand-offs or memory dependences join (a
+    step and each later one reading a buffer it writes, whole or in part: a
+    KV cache a copy writes a row of and attention reads, say, composed
+    through memory waits), where a legal order moves the others out of the
+    way (``Recording.gatherable``), with an edge for
     each hand-off the recording makes inside it: one step the only writer of
     a whole, streamed buffer, a later step reading it whole or a slice of it,
     the two ends one buffer (or the reader's a part of it); or, the buffer state the graph holds, any step of the window
@@ -686,10 +702,6 @@ def candidates(
         substitutes: Whether to propose substitutions; False where a
             substitution's own regions are sought, so one graph's proposal
             never runs another's.
-
-    Raises:
-        NotImplementedError: After every edit it yields: the kinds of edit
-            it does not generate yet.
     """
     # What it yielded, each by its repr: an entry's member dims are a dict.
     proposed: set[str] = set()
@@ -772,29 +784,42 @@ def candidates(
                     yield PlanRegion(entry, name, value, touches)
             if not looked:
                 ceiling, looked = Ceiling.stored(device.name), True
-            try:
-                analysis = Derivation(
-                    root.flattened(),
-                    recording,
-                    device,
-                    timed.values,
-                    None if ceiling is None else ceiling.mixed,
-                ).analysis()
-            except (NotImplementedError, ValueError):
-                continue  # depths wait on the analysis modelling the region
-            for index, (edge, p, c) in enumerate(wired):
-                least = analysis.min_depth.get(
-                    dataclasses.replace(edge, producer=p, consumer=c)
-                )
-                if least is None:
+            # Analysed as built: one region of its steps, in recorded order at
+            # each match, each step at its rank there. Each order its matches
+            # take is analysed once, and a depth is the deepest any asks.
+            analyses: list[tuple[list[int], Analysis]] = []
+            analysed = True
+            for each in found:
+                places = recording.places(each)
+                rank = [sorted(places).index(place) for place in places]
+                if any(rank == other for other, _ in analyses):
                     continue
-                depths = [least << k for k in range(1, DEPTH_DOUBLINGS + 1)]
                 try:
-                    depths.append(
-                        analysis.knee_depth[
-                            dataclasses.replace(edge, producer=p, consumer=c)
-                        ]
-                    )
+                    analysis = Derivation(
+                        root.flattened(places),
+                        recording,
+                        device,
+                        timed.values,
+                        None if ceiling is None else ceiling.mixed,
+                        tuple(s for _, s in sorted(zip(places, each))),
+                    ).analysis()
+                except (NotImplementedError, Unresolvable, Unschedulable):
+                    analysed = False  # depths wait on the analysis modelling it
+                    break
+                analyses.append((rank, analysis))
+            if not analysed:
+                continue
+            for index, (edge, p, c) in enumerate(wired):
+                flats = [
+                    (dataclasses.replace(edge, producer=rank[p], consumer=rank[c]), a)
+                    for rank, a in analyses
+                ]
+                leasts = [a.min_depth.get(flat) for flat, a in flats]
+                if None in leasts:
+                    continue
+                depths = [max(leasts) << k for k in range(1, DEPTH_DOUBLINGS + 1)]
+                try:
+                    depths.append(max(a.knee_depth[flat] for flat, a in flats))
                 except (NotImplementedError, KeyError):
                     pass  # no knee yet: the doublings alone
                 for depth in sorted(set(depths)):
@@ -804,14 +829,16 @@ def candidates(
                     yield DepthEdge(entry, index, depth, touches)
             # Each inflow but its buffer's first, its reader's end as deep.
             for index, (inflow, c) in enumerate(fed):
-                least = analysis.min_depth.get(dataclasses.replace(inflow, consumer=c))
-                if least is None:
+                flats = [
+                    (dataclasses.replace(inflow, consumer=rank[c]), a)
+                    for rank, a in analyses
+                ]
+                leasts = [a.min_depth.get(flat) for flat, a in flats]
+                if None in leasts:
                     continue
-                depths = [least << k for k in range(DEPTH_DOUBLINGS + 1)]
+                depths = [max(leasts) << k for k in range(DEPTH_DOUBLINGS + 1)]
                 try:
-                    depths.append(
-                        analysis.knee_depth[dataclasses.replace(inflow, consumer=c)]
-                    )
+                    depths.append(max(a.knee_depth[flat] for flat, a in flats))
                 except (NotImplementedError, KeyError):
                     pass  # no knee yet: the doublings alone
                 for depth in sorted(set(depths)):
@@ -855,105 +882,94 @@ def candidates(
                     continue
                 widths.add(width)
             columns.append(widths)
+
+        def edges_among(group: list[int]) -> list[Edge]:
+            """Return the edges among ``group``'s steps (ascending), by their places in it, ordered by producer, then consumer."""
+            edges: list[Edge] = []
+            for c in group:
+                for sink, read in zip(steps[c].op.buffers, steps[c].refs()):
+                    made = writers.get(read.root, [])
+                    # An input streamed under a flag streams fed on chip
+                    # (``Region.step_tunables``).
+                    if (
+                        not sink.fills
+                        or len(made) != 1
+                        or not sink.streamed
+                        and sink.name not in streamed_flags(type(steps[c].op))
+                    ):
+                        continue
+                    p = made[0]
+                    # State a step of the group writes is carried: read
+                    # from its writer earlier this call, or (the writer
+                    # itself or later) from the call before.
+                    if p not in group or read.root not in held and p >= c:
+                        continue
+                    for source, wrote in zip(steps[p].op.buffers, steps[p].refs()):
+                        if not (
+                            source.drains
+                            and source.streamed
+                            and wrote.root == read.root
+                            and wrote.nbytes is None
+                        ):
+                            continue
+                        pair = (p, source.name, c, sink.name)
+                        if pair not in kinds:
+                            loop = p == c
+                            edge = Edge(0, source.name, int(not loop), sink.name)
+                            try:
+                                pair_of = Derivation(
+                                    Region(
+                                        (
+                                            (members[p],)
+                                            if loop
+                                            else (members[p], members[c])
+                                        ),
+                                        (edge,),
+                                    ),
+                                    recording,
+                                    device,
+                                    timed.values,
+                                )
+                                shape = pair_of.analysis().hand_off[edge]
+                            except PinnedLane:
+                                # No fifo carries a lane its build pins
+                                # to shim channels: host memory does.
+                                kinds[pair] = EdgeKind.DDR
+                            except NotImplementedError:
+                                kinds[pair] = EdgeKind.STAGED
+                            except (Unresolvable, Unschedulable):
+                                kinds[pair] = None
+                            else:
+                                sizes = (
+                                    pair_of.obj_elements[0].get(source.name),
+                                    pair_of.obj_elements[int(not loop)].get(sink.name),
+                                )
+                                kinds[pair] = (
+                                    EdgeKind.STREAM
+                                    if shape in (HandOff.EQUAL, HandOff.BROADCAST)
+                                    and sizes[0] == sizes[1]
+                                    else EdgeKind.STAGED
+                                )
+                        if kinds[pair] is not None:
+                            edges.append(
+                                Edge(
+                                    group.index(p),
+                                    source.name,
+                                    group.index(c),
+                                    sink.name,
+                                    kind=kinds[pair],
+                                )
+                            )
+            return sorted(
+                edges, key=lambda e: (e.producer, e.consumer, e.output, e.input)
+            )
+
         for lo in range(len(steps)):
             for hi in range(lo + 1, min(lo + cores, len(steps))):
                 if recording.crosses_host(lo, hi):
                     break
-                edges: list[Edge] = []
-                for c in range(lo, hi + 1):
-                    for sink, read in zip(steps[c].op.buffers, steps[c].refs()):
-                        made = writers.get(read.root, [])
-                        # An input streamed under a flag streams fed on chip
-                        # (``Region.step_tunables``).
-                        if (
-                            not sink.fills
-                            or len(made) != 1
-                            or not sink.streamed
-                            and sink.name not in streamed_flags(type(steps[c].op))
-                        ):
-                            continue
-                        p = made[0]
-                        # State a step of the window writes is carried: read
-                        # from its writer earlier this call, or (the writer
-                        # itself or later) from the call before.
-                        if not (
-                            lo <= p < c if read.root not in held else lo <= p <= hi
-                        ):
-                            continue
-                        for source, wrote in zip(steps[p].op.buffers, steps[p].refs()):
-                            if not (
-                                source.drains
-                                and source.streamed
-                                and wrote.root == read.root
-                                and wrote.nbytes is None
-                            ):
-                                continue
-                            pair = (p, source.name, c, sink.name)
-                            if pair not in kinds:
-                                loop = p == c
-                                edge = Edge(0, source.name, int(not loop), sink.name)
-                                try:
-                                    pair_of = Derivation(
-                                        Region(
-                                            (
-                                                (members[p],)
-                                                if loop
-                                                else (members[p], members[c])
-                                            ),
-                                            (edge,),
-                                        ),
-                                        recording,
-                                        device,
-                                        timed.values,
-                                    )
-                                    shape = pair_of.analysis().hand_off[edge]
-                                except PinnedLane:
-                                    # No fifo carries a lane its build pins
-                                    # to shim channels: host memory does.
-                                    kinds[pair] = EdgeKind.DDR
-                                except NotImplementedError:
-                                    kinds[pair] = EdgeKind.STAGED
-                                except ValueError:
-                                    kinds[pair] = None
-                                else:
-                                    sizes = (
-                                        pair_of.obj_elements[0].get(source.name),
-                                        pair_of.obj_elements[int(not loop)].get(
-                                            sink.name
-                                        ),
-                                    )
-                                    kinds[pair] = (
-                                        EdgeKind.STREAM
-                                        if shape in (HandOff.EQUAL, HandOff.BROADCAST)
-                                        and sizes[0] == sizes[1]
-                                        else EdgeKind.STAGED
-                                    )
-                            if kinds[pair] is not None:
-                                edges.append(
-                                    Edge(
-                                        p - lo,
-                                        source.name,
-                                        c - lo,
-                                        sink.name,
-                                        kind=kinds[pair],
-                                    )
-                                )
-                entry = Entry(
-                    Region(
-                        tuple(members[lo : hi + 1]),
-                        tuple(
-                            sorted(
-                                edges,
-                                key=lambda e: (
-                                    e.producer,
-                                    e.consumer,
-                                    e.output,
-                                    e.input,
-                                ),
-                            )
-                        ),
-                    )
-                )
+                edges = edges_among(list(range(lo, hi + 1)))
+                entry = Entry(Region(tuple(members[lo : hi + 1]), tuple(edges)))
                 # The steps the window's edges join to both its ends, the
                 # others between moved out of the way where an order keeps
                 # every dependence.
@@ -1008,9 +1024,45 @@ def candidates(
                     if repr(widened) not in proposed:
                         proposed.add(repr(widened))
                         yield AddEntry(widened, touches)
-        # Each buffer's readers independent of one another, run at once.
+        # Every other convex set of steps hand-offs or memory dependences
+        # join, grown a neighbour at a time: a step joined to each later one
+        # reading a buffer it writes, whole or in part.
         readers, _ = recording.users()
         dependences = recording.dependences()
+        near: list[set[int]] = [set() for _ in steps]
+        for root, wrote in writers.items():
+            for w in wrote:
+                for r in readers.get(root, []):
+                    if 0 <= w < r:
+                        near[w].add(r)
+                        near[r].add(w)
+        # Each step's dependents, transitively. The steps a path from a set
+        # leaves to and re-enters it through are those an order must gather
+        # with it: none, it is convex; more than the size allows, no set
+        # grown from it is.
+        reach: list[set[int]] = [set() for _ in steps]
+        for i, j in sorted(dependences, reverse=True):
+            reach[i] |= {j} | reach[j]
+        grown = {frozenset([s]) for s in range(len(steps))}
+        for _ in range(CONNECTED_STEPS - 1):
+            grown = {g | {n} for g in grown for s in g for n in near[s] - g}
+            between = {
+                g: {o for o in set().union(*(reach[s] for s in g)) - g if reach[o] & g}
+                for g in grown
+            }
+            grown = {g for g in grown if len(g) + len(between[g]) <= CONNECTED_STEPS}
+            for group in sorted(sorted(g) for g in grown if not between[g]):
+                if group == list(
+                    range(group[0], group[-1] + 1)
+                ) or recording.crosses_host(group[0], group[-1]):
+                    continue
+                entry = Entry(
+                    Region(tuple(members[s] for s in group), tuple(edges_among(group)))
+                )
+                if repr(entry) not in proposed:
+                    proposed.add(repr(entry))
+                    yield AddEntry(entry, frozenset(group))
+        # Each buffer's readers independent of one another, run at once.
         for reading in readers.values():
             together: list[int] = []
             for s in dict.fromkeys(r for r in reading if r >= 0):
@@ -1241,11 +1293,11 @@ def candidates(
                 else 0
             )
             resolves = True
-            while True:
+            while resolves:
                 together: dict[tuple, int] = {}
-                try:
-                    with set_current_device(device):
-                        for s, m in zip(at, configuration.steps()):
+                with set_current_device(device):
+                    for s, m in zip(at, configuration.steps()):
+                        try:
                             op = (
                                 steps[s]
                                 .op._with_tunables(**m.tunables)
@@ -1253,19 +1305,20 @@ def candidates(
                                 if m.tunables
                                 else resolved[s]
                             )
-                            if op.array_key() not in placed:
-                                placed[op.array_key()] = design_cores(op)
-                            together[design_of[s]] = placed[op.array_key()] + (
-                                together.get(design_of[s], 0)
-                                if design_of[s][0] == "region"
-                                else 0
-                            )
-                # A member the profile's region holds at tunables its step does
-                # not resolve at: fit refuses the region, so nothing loads it.
-                except ValueError:
-                    resolves = False
-                    break
-                if sum(together.values()) <= cores or width <= 1:
+                        # A member the profile's region holds at tunables its
+                        # step does not resolve at: fit refuses the region, so
+                        # nothing loads it.
+                        except ValueError:
+                            resolves = False
+                            break
+                        if op.array_key() not in placed:
+                            placed[op.array_key()] = design_cores(op)
+                        together[design_of[s]] = placed[op.array_key()] + (
+                            together.get(design_of[s], 0)
+                            if design_of[s][0] == "region"
+                            else 0
+                        )
+                if not resolves or sum(together.values()) <= cores or width <= 1:
                     break
                 width -= 1
                 try:
@@ -1420,6 +1473,18 @@ def candidates(
                         apart = rows_apart(op, name, [(0, half), (half, value)])
                     if apart is not None:
                         continue
+                # A half, its partial sums in float32, resolves on the device.
+                partial = (
+                    {"output_dtype": np.float32}
+                    if summed and "output_dtype" in op.declaration.params
+                    else {}
+                )
+                try:
+                    with set_current_device(device):
+                        op.replace(**{name: half}, **partial).resolved(device)
+                except ValueError as e:  # no operator, or none resolving here
+                    logger.info("%s in halves of %s: %s", type(op).__name__, name, e)
+                    continue
                 entry = Entry(
                     Region(
                         tuple(
@@ -1589,7 +1654,7 @@ def candidates(
                 try:
                     with set_current_device(device):
                         small = recording.at_capacity({value.name: b})
-                except (NotImplementedError, NotLegalAtCapacity):
+                except (NotImplementedError, Unschedulable):
                     continue
                 sized_at[((value.name, b),)] = small
                 changed = [
@@ -1662,7 +1727,7 @@ def candidates(
                             with set_current_device(device):
                                 sized_at[bounds] = recording.at_capacity(dict(bounds))
                         sized.append(sized_at[bounds])
-                except (NotImplementedError, NotLegalAtCapacity):
+                except (NotImplementedError, Unschedulable):
                     continue
                 changed = sorted(
                     {
@@ -1783,9 +1848,6 @@ def candidates(
                     planned.add(repr((version, "order", value)))
                     yield ScheduleVersion(version, "order", value, every)
     yield from _chosen(calls, profile, device)
-    raise NotImplementedError(
-        "candidates does not generate yet: " + ", ".join(_NOT_GENERATED)
-    )
 
 
 def _host_lanes(
@@ -1941,7 +2003,7 @@ def _chosen(calls: Sequence[Timed], profile: Profile, device: Device) -> Iterato
                             None,
                             *(() if root.teardown else (Switch.RELOAD,)),
                             *(
-                                (Switch.OVERLAPPED,)
+                                (Switch.CONTROL_PACKETS,)
                                 if device.can_dispatch_full_elf
                                 else ()
                             ),
@@ -2055,10 +2117,10 @@ def _chosen(calls: Sequence[Timed], profile: Profile, device: Device) -> Iterato
                 # no faster never pays alone.
                 try:
                     held = Derivation(
-                        root, recording, device, timed.values, mixed
+                        root, recording, device, timed.values, mixed, match
                     ).analysis()
                     period: Fraction | None = held.period
-                except (NotImplementedError, ValueError):
+                except (NotImplementedError, Unresolvable, Unschedulable):
                     period = None
                 for i in range(len(members)):
                     op = steps[match[i]].op
@@ -2114,7 +2176,7 @@ def _chosen(calls: Sequence[Timed], profile: Profile, device: Device) -> Iterato
                                     shape = pair_of.analysis().hand_off[pair]
                                 except NotImplementedError:
                                     kind = EdgeKind.STAGED
-                                except ValueError:
+                                except (Unresolvable, Unschedulable):
                                     kind = None
                                 else:
                                     if shape not in (
@@ -2149,6 +2211,7 @@ def _chosen(calls: Sequence[Timed], profile: Profile, device: Device) -> Iterato
                                             device,
                                             timed.values,
                                             mixed,
+                                            match,
                                         )
                                         .analysis()
                                         .period
@@ -2156,7 +2219,7 @@ def _chosen(calls: Sequence[Timed], profile: Profile, device: Device) -> Iterato
                                     )
                                 except NotImplementedError:
                                     faster = True  # not priced: the search times it
-                                except ValueError:
+                                except (Unresolvable, Unschedulable):
                                     continue  # it cannot run at any depth
                                 # A tie runs no faster alone, which is how the
                                 # search times it: it would never keep one.
@@ -2227,7 +2290,7 @@ def _chosen(calls: Sequence[Timed], profile: Profile, device: Device) -> Iterato
                         sized.append(
                             recording.at_capacity({name: at}) if at else recording
                         )
-            except (NotImplementedError, NotLegalAtCapacity):
+            except (NotImplementedError, Unschedulable):
                 continue
             changed = sorted(
                 {
@@ -2369,9 +2432,7 @@ def fit(
     no edges) on an xclbin per step reads no per-call value at run time: a
     dispatch parameter, which a pack's one sequence does not carry. A phased
     region on an xclbin per step (a device with no full ELF, or a schedule
-    naming one) runs its phases as the xclbin's entries, a dispatch each;
-    one whose steps read per-call values waits: those entries take no
-    dispatch-time scalar yet.
+    naming one) runs its phases as the xclbin's entries, a dispatch each.
 
     Each call's weights an operator reads coded by declaration (``Decode``),
     with no flag to read them plain, must each code within its rows'
@@ -2487,6 +2548,15 @@ def fit(
                     s, calls_per_command=1, calls_overlapped=0, size=None
                 ),
             )
+        # An entry carrying across a command's calls that no call alone holds
+        # is the batched image's: Graph.compile's composes none of it.
+        for entry in alone.entries():
+            if (
+                isinstance(entry.root, Region)
+                and any(e.across_calls for e in entry.root.edges)
+                and not any(t.recording.occurrences(entry) for t in calls)
+            ):
+                alone.remove_entry(entry)
         unbatched = fit(alone, calls, device, placements, max_images)
         if not unbatched.ok:
             return dataclasses.replace(
@@ -3022,7 +3092,7 @@ def fit(
         single = recording
         try:
             single.ordered(profile)
-        except ValueError as e:
+        except Unschedulable as e:
             return Fit(False, "analysis", str(e))
         batched = True
         try:
@@ -3031,7 +3101,7 @@ def fit(
         except NotImplementedError as e:
             waiting.append(str(e))
             prefold, batched = single, False
-        except ValueError as e:
+        except (Unresolvable, Unschedulable) as e:
             return Fit(False, "counts", f"{single.name} as its schedule builds it: {e}")
         # Packaged as built: its configurations torn down and entered alike.
         streams = False
@@ -3050,7 +3120,7 @@ def fit(
                     "down after use: the reload resets the array the teardown "
                     "would undo",
                 )
-            streams = switch is Switch.OVERLAPPED
+            streams = switch is Switch.CONTROL_PACKETS
             if streams and (elf is False or not device.can_dispatch_full_elf):
                 return Fit(
                     False,
@@ -3087,10 +3157,21 @@ def fit(
             pins, kept_lanes = _resident_lanes(recording, profile, device)
         except NoMemtileHolds as e:
             return Fit(False, "counts", f"{recording.name}: {e}")
+        except NotImplementedError as e:
+            waiting.append(str(e))
+            pins, kept_lanes = {}, ()
+        try:
+            streams = streams and _reconfigures(
+                dataclasses.replace(timed, recording=raw), profile, device
+            )
+        except NotImplementedError as e:
+            waiting.append(str(e))
+            streams = False
         # Every configuration holds each kept lane on its memtile.
         on_memtile = Counter[int]()
         for lane in kept_lanes:
-            on_memtile[lane.column] += lane.count * np.dtype(lane.dtype).itemsize
+            nbytes = lane.count * np.dtype(lane.dtype).itemsize
+            on_memtile[lane.column] += -(-nbytes // RESIDENT_ALIGN) * RESIDENT_ALIGN
         held_in = {
             EdgeKind.STREAM: ("a core tile", model.get_local_memory_size(), None),
             EdgeKind.STAGED: (
@@ -3124,7 +3205,7 @@ def fit(
                 try:
                     with set_current_device(device):
                         folds = composed_folds(prefold, alone)
-                except ValueError as e:  # IRON's fold, unresolvable here
+                except Unresolvable as e:  # IRON's fold, unresolvable here
                     return Fit(False, "counts", f"the fold of its steps: {e}")
                 # Not a fold: the composer joins its cores, counted below.
                 if folds:
@@ -3150,7 +3231,7 @@ def fit(
                 matched.add(index)
                 waiting.append(str(e))
                 continue
-            except ValueError as e:
+            except Unschedulable as e:
                 return Fit(False, "analysis", str(e))
             if spanned is not None:
                 region, found = spanned[0], (spanned[1],)
@@ -3184,13 +3265,13 @@ def fit(
                 if not free:
                     continue
                 found = tuple(free)
-            inside = set(found[0])
+            match = found[0]
+            inside = set(match)
             applied.append(region)
             xclbin = any(
                 s.version == recording.version and s.packaging == "xclbin"
                 for s in profile.schedules()
             )
-            compiled = {b.value for b in profile.bindings() if b.how == "compile"}
             for part in (region, *(() if isinstance(region, Member) else region.parts)):
                 if xclbin and isinstance(part, Configuration) and part.teardown:
                     return Fit(
@@ -3207,39 +3288,15 @@ def fit(
                         "step, whose steps each load their own",
                     )
                 if (
-                    (xclbin or not device.can_dispatch_full_elf)
-                    and isinstance(part, Region)
-                    and (
-                        part.phases is not None
-                        or any(
-                            e.kind is EdgeKind.DDR and not e.across_calls
-                            for e in part.edges
-                        )
-                        or (
-                            part is region
-                            and recording.memory_waits(found[0], part.edges)
-                        )
-                    )
-                    and any(
-                        b.op is recording.steps[s].op
-                        and b.expression.value.name not in compiled
-                        for s in found[0]
-                        for b in recording.bindings
-                    )
-                ):
-                    waiting.append(
-                        "a phased region on an xclbin per step whose steps read "
-                        "per-call values is not built yet: its phases are the "
-                        "xclbin's entries, which mlir-aie's jit builds without "
-                        "dispatch-time scalars"
-                    )
-                if (
                     xclbin
                     and part is region
                     and isinstance(part, Region)
                     and not part.edges
                     and len(part.steps()) > 1
                 ):
+                    compiled = {
+                        b.value for b in profile.bindings() if b.how == "compile"
+                    }
                     for s in found[0]:
                         op = recording.steps[s].op
                         read = [
@@ -3317,680 +3374,795 @@ def fit(
                         f"every run",
                     )
             # Nested regions run at once beside their siblings: placed as the
-            # one region of their steps, in recorded order, as built.
+            # one region of their steps at each match, in its recorded order,
+            # as built. Each order its matches take is fitted.
+            variants = [(region, match, match)]
             if not all(isinstance(part, Member) for part in region.parts):
-                places = recording.places(found[0])
-                try:
-                    region = region.flattened(places)
-                except ValueError as e:
-                    return Fit(False, "analysis", str(e))
-                found = (tuple(s for _, s in sorted(zip(places, found[0]))), *found[1:])
-            ops = []
-            for s, m, given in zip(found[0], region.steps(), region.step_tunables()):
-                op = recording.steps[s].op
-                try:
-                    with set_current_device(device):
-                        ops.append(
-                            (op._with_tunables(**given) if given else op).resolved(
-                                device
-                            )
-                        )
-                except ValueError as e:  # unresolvable or incompatible here
-                    return Fit(False, "counts", f"{m.cls.__name__} at {given}: {e}")
-            core = {s: min(worker) for worker in region.workers for s in worker}
-            links = [
-                (core.get(e.producer, e.producer), core.get(e.consumer, e.consumer))
-                for e in region.edges
-                if e.kind is EdgeKind.CASCADE
-            ]
-            for p, c in links:
-                if p == c:
-                    return Fit(
-                        False,
-                        "counts",
-                        f"a cascade runs from one core to the next; steps "
-                        f"{p} and {c} share one",
-                    )
-            for end, side in ((0, "output"), (1, "input")):
-                ends = Counter(link[end] for link in links)
-                if ends and max(ends.values()) > 1:
-                    step, n = ends.most_common(1)[0]
-                    return Fit(
-                        False,
-                        "counts",
-                        f"a core has one cascade {side}; step {step}'s takes {n}",
-                    )
-            following = dict(links)
-            reach = cascade_cols + cascade_rows - 1
-            for first in following:
-                chain, at = [first], first
-                while at in following and following[at] not in chain:
-                    at = following[at]
-                    chain.append(at)
-                if at in following or len(chain) > reach:
-                    return Fit(
-                        False,
-                        "counts",
-                        f"a cascade chain of {len(chain)} cores"
-                        + (", closing a cycle," if at in following else "")
-                        + f" runs only east or south, through at most {reach} "
-                        f"cores of {device.resolve()}'s {cascade_cols} columns and "
-                        f"{cascade_rows} rows",
-                    )
-            # A step no other is spliced or cascaded into builds as it does
-            # alone (``Derivation``), so its cores count before the analysis;
-            # with no worker shared, none dissolves.
-            alone = None
-            if not region.workers and not links:
-                with set_current_device(device):
-                    alone = [len(BuiltArray(OperatorDesign(op)).workers) for op in ops]
-            if alone is None or region.cores(alone) <= cores_on_array:
-                if not looked:
-                    ceiling, looked = Ceiling.stored(device.name), True
-                try:
-                    derivation = Derivation(
-                        region,
-                        recording,
-                        device,
-                        values,
-                        None if ceiling is None else ceiling.mixed,
-                    )
-                except NoCoreHolds as e:
-                    return Fit(False, "analysis", str(e))
-                except NotImplementedError as e:
-                    waiting.append(str(e))
-                    continue
-                offset = [
-                    e for e, (_, word) in derivation.through.items() if word is not None
-                ]
-                if offset and (xclbin or not device.can_dispatch_full_elf):
-                    waiting.append(f"{offset[0]}: {DISSOLVED_PER_CALL_ON_XCLBIN}")
-                    continue
-                alone = [len(recorded.cores) for _, recorded in derivation.recorded]
-            needed = region.cores(alone)
-            if needed > cores_on_array:
-                return Fit(
-                    False,
-                    "counts",
-                    f"its steps take {needed} cores; {device.resolve()} has "
-                    f"{cores_on_array}",
-                )
-            plan = region.runtime
-            if plan is not None and plan.waits == "per_channel" and not plan.chained:
-                on_chip = {
-                    (p, e.output)
-                    for e, p, _ in derivation.wired
-                    if e.kind is not EdgeKind.DDR
-                } | {
-                    (c, e.input)
-                    for e, _, c in derivation.wired
-                    if e.kind is not EdgeKind.DDR
-                }
-                for s, ((_, recorded), lanes) in enumerate(
-                    zip(derivation.recorded, derivation.lanes)
+                variants, orders = [], []
+                for each in found:
+                    places = recording.places(each)
+                    order = sorted(range(len(each)), key=places.__getitem__)
+                    if order in orders:
+                        continue
+                    orders.append(order)
+                    try:
+                        flat = region.flattened(places)
+                    except Unschedulable as e:
+                        return Fit(False, "analysis", str(e))
+                    variants.append((flat, tuple(each[i] for i in order), each))
+            for region, chosen, match in variants:
+                found = (chosen,)
+                ops = []
+                for s, m, given in zip(
+                    found[0], region.steps(), region.step_tunables()
                 ):
-                    owner = {f: name for name, fifos in lanes.items() for f in fifos}
-                    tasks = Counter(
-                        t.fifo
-                        for t in recorded.transfers
-                        if t.kind == "fill" and (s, owner.get(t.fifo)) not in on_chip
+                    op = recording.steps[s].op
+                    try:
+                        with set_current_device(device):
+                            ops.append(
+                                (op._with_tunables(**given) if given else op).resolved(
+                                    device
+                                )
+                            )
+                    except ValueError as e:  # unresolvable or incompatible here
+                        return Fit(
+                            False,
+                            "counts",
+                            f"step {s} of its region over steps {list(found[0])}: "
+                            f"{m.cls.__name__}{f' at {given}' if given else ''}: {e}",
+                        )
+                core = {s: min(worker) for worker in region.workers for s in worker}
+                links = [
+                    (core.get(e.producer, e.producer), core.get(e.consumer, e.consumer))
+                    for e in region.edges
+                    if e.kind is EdgeKind.CASCADE
+                ]
+                for p, c in links:
+                    if p == c:
+                        return Fit(
+                            False,
+                            "counts",
+                            f"a cascade runs from one core to the next; steps "
+                            f"{p} and {c} share one",
+                        )
+                for end, side in ((0, "output"), (1, "input")):
+                    ends = Counter(link[end] for link in links)
+                    if ends and max(ends.values()) > 1:
+                        step, n = ends.most_common(1)[0]
+                        return Fit(
+                            False,
+                            "counts",
+                            f"a core has one cascade {side}; step {step}'s takes {n}",
+                        )
+                following = dict(links)
+                reach = cascade_cols + cascade_rows - 1
+                for first in following:
+                    chain, at = [first], first
+                    while at in following and following[at] not in chain:
+                        at = following[at]
+                        chain.append(at)
+                    if at in following or len(chain) > reach:
+                        return Fit(
+                            False,
+                            "counts",
+                            f"a cascade chain of {len(chain)} cores"
+                            + (", closing a cycle," if at in following else "")
+                            + f" runs only east or south, through at most {reach} "
+                            f"cores of {device.resolve()}'s {cascade_cols} columns and "
+                            f"{cascade_rows} rows",
+                        )
+                # A step no other is spliced or cascaded into builds as it does
+                # alone (``Derivation``), so its cores count before the analysis;
+                # with no worker shared, none dissolves.
+                alone = None
+                if not region.workers and not links:
+                    with set_current_device(device):
+                        alone = [
+                            len(BuiltArray(OperatorDesign(op)).workers) for op in ops
+                        ]
+                if alone is None or region.cores(alone) <= cores_on_array:
+                    if not looked:
+                        ceiling, looked = Ceiling.stored(device.name), True
+                    try:
+                        derivation = Derivation(
+                            region,
+                            recording,
+                            device,
+                            values,
+                            None if ceiling is None else ceiling.mixed,
+                            found[0],
+                        )
+                    except NoCoreHolds as e:
+                        return Fit(False, "analysis", str(e))
+                    except NotImplementedError as e:
+                        waiting.append(str(e))
+                        continue
+                    except Unresolvable as e:
+                        return Fit(
+                            False,
+                            "analysis",
+                            f"its region over steps {list(found[0])} does not resolve: {e}",
+                        )
+                    except Unschedulable as e:
+                        return Fit(
+                            False,
+                            "analysis",
+                            f"its region over steps {list(found[0])}: {e}",
+                        )
+                    offset = [
+                        e
+                        for e, (_, word) in derivation.through.items()
+                        if word is not None
+                    ]
+                    if offset and (xclbin or not device.can_dispatch_full_elf):
+                        waiting.append(f"{offset[0]}: {DISSOLVED_PER_CALL_ON_XCLBIN}")
+                        continue
+                    alone = [len(recorded.cores) for _, recorded in derivation.recorded]
+                needed = region.cores(alone)
+                if needed > cores_on_array:
+                    return Fit(
+                        False,
+                        "counts",
+                        f"its steps take {needed} cores; {device.resolve()} has "
+                        f"{cores_on_array}",
                     )
-                    for fifo, n in tasks.items():
-                        if n * plan.chunks > (plan.in_flight or queue):
+                plan = region.runtime
+                if (
+                    plan is not None
+                    and plan.waits == "per_channel"
+                    and not plan.chained
+                ):
+                    on_chip = {
+                        (p, e.output)
+                        for e, p, _ in derivation.wired
+                        if e.kind is not EdgeKind.DDR
+                    } | {
+                        (c, e.input)
+                        for e, _, c in derivation.wired
+                        if e.kind is not EdgeKind.DDR
+                    }
+                    for s, ((_, recorded), lanes) in enumerate(
+                        zip(derivation.recorded, derivation.lanes)
+                    ):
+                        owner = {
+                            f: name for name, fifos in lanes.items() for f in fifos
+                        }
+                        tasks = Counter(
+                            t.fifo
+                            for t in recorded.transfers
+                            if t.kind == "fill"
+                            and (s, owner.get(t.fifo)) not in on_chip
+                        )
+                        for fifo, n in tasks.items():
+                            if n * plan.chunks > (plan.in_flight or queue):
+                                return Fit(
+                                    False,
+                                    "analysis",
+                                    f"step {s} ({type(derivation.ops[s]).__name__}) "
+                                    f"fills {fifo.name} from the host in "
+                                    f"{n * plan.chunks} tasks a call, "
+                                    f"{plan.in_flight or queue} in flight, each "
+                                    f"awaited on its own channel: the channel is "
+                                    f"reused once a fill reports done, which it does "
+                                    f"before its data leaves the shim, not a sure await",
+                                )
+                position = {s: i for i, s in enumerate(found[0])}
+                # Each step's phase as the composer lifts the region's chosen ones
+                # past its memory waits and its parts' turns (``composed``).
+                phase = region.step_phases(
+                    [
+                        (position[a], position[b])
+                        for a, b in recording.memory_waits(found[0], region.edges)
+                    ]
+                    + list(turns)
+                )
+                # A lane's first on-chip reader of several objects a phase after
+                # its producer holds the producer's call, whatever depth is chosen
+                # (``compose.held_calls``, as the composer builds it): counted as
+                # built, below, not at its chosen or least depth.
+                wired = {
+                    dataclasses.replace(e, producer=p, consumer=c): (e, p, c)
+                    for e, p, c in derivation.wired
+                }
+                later = (
+                    []
+                    if phase is None
+                    else [
+                        wired[e]
+                        for e in held_calls(
+                            [
+                                e
+                                for e in region.edges
+                                if not e.across_calls
+                                and e.kind is not EdgeKind.DDR
+                                and wired[e][0] not in derivation.read_through
+                            ],
+                            sorted(range(len(found[0])), key=found[0].__getitem__),
+                            {
+                                k: array.op
+                                for k, (array, _) in enumerate(derivation.recorded)
+                            },
+                            dict(enumerate(phase)),
+                            set(keeps(recording, derivation.match, region)),
+                            {(c, name) for c, name, _ in derivation.slices},
+                        )
+                    ]
+                )
+                unplaceable = []
+                for edge, p, c in derivation.wired:
+                    if edge.depth is None or (edge, p, c) in later:
+                        continue
+                    why = _held_past(
+                        derivation, edge, (p, c), edge.depth, held_in, locks
+                    )
+                    if why is not None:
+                        return Fit(False, "counts", why)
+                # An edge with no chosen depth is built at least one object deep.
+                # A core's channels shared by packets wait at the placer, after
+                # what the analysis refuses.
+                try:
+                    why = _bds_past(
+                        derivation,
+                        {e: e.depth or 1 for e, _, _ in derivation.wired},
+                        core_bds,
+                        core_channels,
+                        model.get_local_memory_size(),
+                        (model.get_mem_tile_size(), model.get_num_bds(0, mem_row)),
+                    )
+                except NotImplementedError as e:
+                    why = None
+                    unplaceable.append(str(e))
+                # Past a core's locks is refused whatever its channels wait on.
+                why = why or _locks_past(derivation, core_locks)
+                if why is not None:
+                    return Fit(False, "counts", why)
+                for edge, p, c in derivation.wired:
+                    if edge.kind is not EdgeKind.STAGED or edge.across_calls:
+                        continue
+                    (source,) = [
+                        b
+                        for b in derivation.recorded[p][0].op.buffers
+                        if b.name == edge.output
+                    ]
+                    (sink,) = [
+                        b
+                        for b in derivation.recorded[c][0].op.buffers
+                        if b.name == edge.input
+                    ]
+                    try:
+                        with set_current_device(device):
+                            Staging(source, sink)
+                    except PastMemtile as e:
+                        return Fit(False, "counts", str(e))
+                    except Unstageable:
+                        # Staging's other refusals are the composer's, at the placer.
+                        continue
+                # Restages held in L1, on the cores their two steps share.
+                on_cores: list[tuple[Edge, int, int]] = []
+                # A region with no edge or inflow hands nothing on-chip: nothing to
+                # analyse.
+                if region.edges or region.inflows:
+                    try:
+                        analysis = derivation.analysis()
+                    except NotImplementedError as e:
+                        waiting.append(str(e))
+                        continue
+                    except Unschedulable as e:
+                        return Fit(
+                            False,
+                            "analysis",
+                            f"its region over steps {list(found[0])}: {e}",
+                        )
+                    if analysis.why is not None:
+                        return Fit(False, "analysis", analysis.why)
+                    # One image serves every call: its edges balance at each value
+                    # the recording admits, not the call's alone.
+                    unbalanced = waits = None
+                    for name in sorted(v.name for v in recording.values):
+                        admitted = recording.value_range(name)
+                        if admitted is None:
+                            continue
+                        points = derivation.balanced_at(name, *admitted)
+                        if points is None:
+                            waits = waits or (
+                                f"holding its balance over {name} in "
+                                f"{list(admitted)} takes more than {BALANCED_POINTS} "
+                                f"analyses; it waits"
+                            )
+                            continue
+                        for at in points:
+                            if values.get(name) == at:
+                                continue
+                            try:
+                                why = (
+                                    Derivation(
+                                        region,
+                                        recording,
+                                        device,
+                                        {**values, name: at},
+                                        derivation.rates,
+                                        derivation.match,
+                                    )
+                                    .analysis()
+                                    .why
+                                )
+                            except NotImplementedError as e:
+                                waits = waits or f"at {name} = {at}, {e}"
+                                continue
+                            if why is not None:
+                                unbalanced = f"at {name} = {at}, {why}"
+                                break
+                        if unbalanced is not None:
+                            break
+                    if unbalanced is not None:
+                        return Fit(False, "analysis", unbalanced)
+                    if waits is not None:
+                        waiting.append(waits)
+                        continue
+                    for edge, p, c in derivation.wired:
+                        if edge.kind not in (EdgeKind.STREAM, EdgeKind.CASCADE):
+                            continue
+                        # A broadcast's lanes meet as they are, each read by
+                        # several: a cascade's relay is one of them.
+                        shape = analysis.hand_off[edge]
+                        held = edge.kind is EdgeKind.STREAM and any(
+                            {p, c} <= set(group) for group in region.workers
+                        )
+                        # Held on one worker, a joined output's cores a reader is
+                        # not spliced into, and lanes meeting in order, object for
+                        # object, but in objects of another shape, are restaged
+                        # all the same (compose.fused_configuration).
+                        if shape in (HandOff.EQUAL, HandOff.BROADCAST):
+                            if not held or edge in derivation.spliced:
+                                continue
+                        if (
+                            shape in (HandOff.EQUAL, HandOff.BROADCAST)
+                            and (p, edge.output) not in derivation.per_core
+                        ):
+                            (made,) = [
+                                b
+                                for b in derivation.recorded[p][0].op.buffers
+                                if b.name == edge.output
+                            ]
+                            (read,) = [
+                                b
+                                for b in derivation.recorded[c][0].op.buffers
+                                if b.name == edge.input
+                            ]
+                            if (
+                                made.lanes != read.lanes
+                                or math.prod(made.obj_shape)
+                                != math.prod(read.obj_shape)
+                                or read.mismatch(made, derivation.device) is None
+                            ):
+                                continue
+                        if held:
+                            on_cores.append((edge, p, c))
+                            continue
+                        return Fit(
+                            False,
+                            "analysis",
+                            f"{edge} is a {edge.kind.value}, whose lanes meet as "
+                            f"they are; its {shape.value} hand-off needs a restage",
+                        )
+                    # Below its least depth an edge deadlocks however deep the rest.
+                    chosen = {
+                        e: e.depth
+                        for e in [
+                            *(e for e, _, _ in derivation.wired),
+                            *(i for i, _ in derivation.fed),
+                        ]
+                        if e.depth is not None
+                        and e in analysis.channels
+                        and e not in [edge for edge, _, _ in later]
+                    }
+                    below = [
+                        f"{e} is held {depth} deep, below its least depth, "
+                        f"{analysis.min_depth[e]}"
+                        for e, depth in chosen.items()
+                        if e in analysis.min_depth and depth < analysis.min_depth[e]
+                    ]
+                    if below:
+                        return Fit(
+                            False,
+                            "analysis",
+                            f"at its chosen depths, it deadlocks: {below[0]}",
+                        )
+                    why = analysis.deadlock(chosen)
+                    if why is not None:
+                        return Fit(False, "analysis", f"at its chosen depths, it {why}")
+                    # An edge with no chosen depth runs at no less than the
+                    # analysis's least: what it is built at must hold that.
+                    for edge, p, c in derivation.wired:
+                        least = analysis.min_depth.get(edge)
+                        if (
+                            edge.depth is not None
+                            or least is None
+                            or (edge, p, c) in later
+                        ):
+                            continue
+                        why = _held_past(
+                            derivation, edge, (p, c), least, held_in, locks
+                        )
+                        if why is not None:
                             return Fit(
                                 False,
                                 "analysis",
-                                f"step {s} ({type(derivation.ops[s]).__name__}) "
-                                f"fills {fifo.name} from the host in "
-                                f"{n * plan.chunks} tasks a call, "
-                                f"{plan.in_flight or queue} in flight, each "
-                                f"awaited on its own channel: the channel is "
-                                f"reused once a fill reports done, which it does "
-                                f"before its data leaves the shim, not a sure await",
+                                f"at the least depth it runs at, {why}",
                             )
-            unplaceable = []
-            for edge, p, c in derivation.wired:
-                if edge.depth is None:
-                    continue
-                why = _held_past(derivation, edge, (p, c), edge.depth, held_in, locks)
-                if why is not None:
-                    return Fit(False, "counts", why)
-            # An edge with no chosen depth is built at least one object deep.
-            # A core's channels shared by packets wait at the placer, after
-            # what the analysis refuses.
-            try:
-                why = _bds_past(
-                    derivation,
-                    {e: e.depth or 1 for e, _, _ in derivation.wired},
-                    core_bds,
-                    core_channels,
-                    model.get_local_memory_size(),
-                    (model.get_mem_tile_size(), model.get_num_bds(0, mem_row)),
-                )
-            except NotImplementedError as e:
-                why = None
-                unplaceable.append(str(e))
-            # Past a core's locks is refused whatever its channels wait on.
-            why = why or _locks_past(derivation, core_locks)
-            if why is not None:
-                return Fit(False, "counts", why)
-            for edge, p, c in derivation.wired:
-                if edge.kind is not EdgeKind.STAGED or edge.across_calls:
-                    continue
-                (source,) = [
-                    b
-                    for b in derivation.recorded[p][0].op.buffers
-                    if b.name == edge.output
-                ]
-                (sink,) = [
-                    b
-                    for b in derivation.recorded[c][0].op.buffers
-                    if b.name == edge.input
-                ]
-                try:
-                    with set_current_device(device):
-                        Staging(source, sink)
-                except PastMemtile as e:
-                    return Fit(False, "counts", str(e))
-                except ValueError:
-                    # Staging's other refusals are the composer's, at the placer.
-                    continue
-            # Restages held in L1, on the cores their two steps share.
-            on_cores: list[tuple[Edge, int, int]] = []
-            # A region with no edge or inflow hands nothing on-chip: nothing to
-            # analyse.
-            if region.edges or region.inflows:
-                try:
-                    analysis = derivation.analysis()
-                except NotImplementedError as e:
-                    waiting.append(str(e))
-                    continue
-                if analysis.why is not None:
-                    return Fit(False, "analysis", analysis.why)
-                # One image serves every call: its edges balance at each value
-                # the recording admits, not the call's alone.
-                unbalanced = waits = None
-                for name in sorted(v.name for v in recording.values):
-                    admitted = recording.value_range(name)
-                    if admitted is None:
-                        continue
-                    points = derivation.balanced_at(name, *admitted)
-                    if points is None:
-                        waits = waits or (
-                            f"holding its balance over {name} in "
-                            f"{list(admitted)} takes more than {BALANCED_POINTS} "
-                            f"analyses; it waits"
-                        )
-                        continue
-                    for at in points:
-                        if values.get(name) == at:
-                            continue
-                        try:
-                            why = (
-                                Derivation(
-                                    region,
-                                    recording,
-                                    device,
-                                    {**values, name: at},
-                                    derivation.rates,
-                                )
-                                .analysis()
-                                .why
-                            )
-                        except NotImplementedError as e:
-                            waits = waits or f"at {name} = {at}, {e}"
-                            continue
-                        if why is not None:
-                            unbalanced = f"at {name} = {at}, {why}"
-                            break
-                    if unbalanced is not None:
-                        break
-                if unbalanced is not None:
-                    return Fit(False, "analysis", unbalanced)
-                if waits is not None:
-                    waiting.append(waits)
-                    continue
-                for edge, p, c in derivation.wired:
-                    if edge.kind not in (EdgeKind.STREAM, EdgeKind.CASCADE):
-                        continue
-                    # A broadcast's lanes meet as they are, each read by
-                    # several: a cascade's relay is one of them.
-                    shape = analysis.hand_off[edge]
-                    held = edge.kind is EdgeKind.STREAM and any(
-                        {p, c} <= set(group) for group in region.workers
-                    )
-                    # Held on one worker, a joined output's cores a reader is
-                    # not spliced into, and lanes meeting in order, object for
-                    # object, but in objects of another shape, are restaged
-                    # all the same (compose.fused_configuration).
-                    if shape in (HandOff.EQUAL, HandOff.BROADCAST):
-                        if not held or edge in derivation.spliced:
-                            continue
-                    if (
-                        shape in (HandOff.EQUAL, HandOff.BROADCAST)
-                        and (p, edge.output) not in derivation.per_core
-                    ):
-                        (made,) = [
-                            b
-                            for b in derivation.recorded[p][0].op.buffers
-                            if b.name == edge.output
-                        ]
-                        (read,) = [
-                            b
-                            for b in derivation.recorded[c][0].op.buffers
-                            if b.name == edge.input
-                        ]
-                        if (
-                            made.lanes != read.lanes
-                            or math.prod(made.obj_shape) != math.prod(read.obj_shape)
-                            or read.mismatch(made, derivation.device) is None
-                        ):
-                            continue
-                    if held:
-                        on_cores.append((edge, p, c))
-                        continue
-                    return Fit(
-                        False,
-                        "analysis",
-                        f"{edge} is a {edge.kind.value}, whose lanes meet as "
-                        f"they are; its {shape.value} hand-off needs a restage",
-                    )
-                # Below its least depth an edge deadlocks however deep the rest.
-                chosen = {
-                    e: e.depth
-                    for e in [
-                        *(e for e, _, _ in derivation.wired),
-                        *(i for i, _ in derivation.fed),
-                    ]
-                    if e.depth is not None and e in analysis.channels
-                }
-                below = [
-                    f"{e} is held {depth} deep, below its least depth, "
-                    f"{analysis.min_depth[e]}"
-                    for e, depth in chosen.items()
-                    if e in analysis.min_depth and depth < analysis.min_depth[e]
-                ]
-                if below:
-                    return Fit(
-                        False,
-                        "analysis",
-                        f"at its chosen depths, it deadlocks: {below[0]}",
-                    )
-                why = analysis.deadlock(chosen)
-                if why is not None:
-                    return Fit(False, "analysis", f"at its chosen depths, it {why}")
-                # An edge with no chosen depth runs at no less than the
-                # analysis's least: what it is built at must hold that.
-                for edge, p, c in derivation.wired:
-                    least = analysis.min_depth.get(edge)
-                    if edge.depth is not None or least is None:
-                        continue
-                    why = _held_past(derivation, edge, (p, c), least, held_in, locks)
-                    if why is not None:
-                        return Fit(
-                            False, "analysis", f"at the least depth it runs at, {why}"
-                        )
-            kept = sorted(
-                {
-                    (p, edge.output)
-                    for edge, p, _ in derivation.wired
-                    if edge.kind is not EdgeKind.DDR
-                    and not edge.across_calls
-                    and (
-                        set(readers.get(derivation.refs[p][edge.output].root, []))
-                        - inside
-                        or derivation.refs[p][edge.output].root in recording.held
-                        or any(
-                            (d.producer, d.output) == (edge.producer, edge.output)
-                            and d.kind is EdgeKind.DDR
-                            for d in region.edges
-                        )
-                    )
-                }
-            )
-            # Every restage is counted: one past a core's memory, descriptors
-            # or locks is refused whatever another waits on. One past its
-            # channels is refused only where none waits: what shares a core's
-            # channel (packets, turns) is not counted yet, so that count is no
-            # lower bound to set against a wait.
-            past, unbuilt = [], []
-            for edge, p, c in on_cores:
-                try:
-                    counted = _restaged_on_cores(
-                        derivation, edge, (p, c), (p, edge.output) in kept, model
-                    )
-                except NotImplementedError as e:
-                    unbuilt.append(str(e))
-                    continue
-                if counted is not None:
-                    past.append(counted)
-            # A reader of several objects a phase after its producer holds the
-            # producer's call, whatever depth is chosen (compose.fused_
-            # configuration): counted as built. Where the lanes meet, the
-            # reader's own end on its core, filled by DMA; restaged, the
-            # memtile pools (Staging's later), each round a descriptor for
-            # each end joined in and each sent out. Past either, the call
-            # could still wait elsewhere, which the composer does not build.
-            position = {s: i for i, s in enumerate(found[0])}
-            phase = region.step_phases(
-                (position[a], position[b])
-                for a, b in recording.memory_waits(found[0], region.edges)
-            )
-            firsts: dict[tuple[int, str], Edge] = {}
-            for edge, p, c in sorted(derivation.wired, key=lambda w: w[2]):
-                firsts.setdefault((p, edge.output), edge)
-            for edge, p, c in derivation.wired:
-                if (
-                    phase is None
-                    or phase[c] <= phase[p]
-                    or edge.kind is not EdgeKind.STAGED
-                    or edge.across_calls
-                ):
-                    continue
-                (source,) = [
-                    b
-                    for b in derivation.recorded[p][0].op.buffers
-                    if b.name == edge.output
-                ]
-                (sink,) = [
-                    b
-                    for b in derivation.recorded[c][0].op.buffers
-                    if b.name == edge.input
-                ]
-                read = math.prod(sink.obj_shape)
-                if all(n <= read for n in sink.moved_per_lane(device).values()):
-                    continue
-                written = math.prod(source.obj_shape)
-                call = max(
-                    -(-n // written) for n in source.moved_per_lane(device).values()
-                )
-                item = bfp.itemsize(source.dtype)
-                if sink.mismatch(source, device) is None:
-                    depth = max(edge.depth or 0, call)
-                    where, tile = (
-                        f"its reader's end holds {depth} objects",
-                        "a core tile",
-                    )
-                    counts = [
-                        (
-                            "bytes",
-                            depth * written * item,
-                            model.get_local_memory_size(),
-                        ),
-                        ("buffer descriptors", depth, core_bds),
-                        ("objects", depth, locks),
-                    ]
-                elif firsts[(p, edge.output)] is not edge or (p, edge.output) in kept:
-                    unbuilt.append(
-                        f"{edge} is read a phase after it is written, restaged for "
-                        f"a reader not its output's first: its memtile takes the "
-                        f"call in the producer's objects at its end in; holding "
-                        f"the call elsewhere is not built yet"
-                    )
-                    continue
-                else:
+                kept = keeps(recording, derivation.match, region)
+                # Every restage is counted: one past a core's memory, descriptors
+                # or locks is refused whatever another waits on. One past its
+                # channels is refused only where none waits: what shares a core's
+                # channel (packets, turns) is not counted yet, so that count is no
+                # lower bound to set against a wait.
+                past, unbuilt = [], []
+                for edge, p, c in on_cores:
                     try:
-                        with set_current_device(derivation.device):
-                            staging = Staging(source, sink, later=True)
-                    except ValueError:
-                        continue  # fit's Staging counts and the composer refuse it
-                    pools = staging.pooled(edge.depth)
-                    holds = staging.memory(pools)
-                    descriptors = staging.descriptors(pools)
-                    where = f"its memtile pools hold {max(pools)} rounds"
-                    tile = "a memtile"
-                    counts = [
-                        ("bytes", holds, held_in[EdgeKind.STAGED][1]),
-                        (
-                            "buffer descriptors",
-                            descriptors,
-                            held_in[EdgeKind.STAGED][2],
-                        ),
-                        ("rounds", max(pools), locks),
+                        counted = _restaged_on_cores(
+                            derivation, edge, (p, c), (p, edge.output) in kept, model
+                        )
+                    except NotImplementedError as e:
+                        unbuilt.append(str(e))
+                        continue
+                    if counted is not None:
+                        past.append(counted)
+                # A reader of several objects a phase after its producer, its
+                # lane's first not kept, holds the producer's call whatever depth
+                # is chosen (``later``): counted as built. Restaged in a staged
+                # fusion, in the memtile pools (Staging's later), each round a
+                # descriptor for each end joined in and each sent out; else the
+                # reader's own end on its core, filled by DMA. Past either, the
+                # call could still wait elsewhere, which the composer does not
+                # build; nor does it build a restage read a phase later for a
+                # reader holding no call (not its output's first, or kept).
+                staged = EdgeKind.STAGED in {
+                    e.kind for e in region.edges if not e.across_calls
+                } or any(i.kind is EdgeKind.STAGED for i in region.inflows)
+                for edge, p, c in derivation.wired:
+                    (source,) = [
+                        b
+                        for b in derivation.recorded[p][0].op.buffers
+                        if b.name == edge.output
                     ]
-                over = [
-                    (
-                        f"{n} {what}; {tile} has {most}"
-                        if what in ("bytes", "buffer descriptors")
-                        else f"more {what} than a lock counts ({most})"
-                    )
-                    for what, n, most in counts
-                    if n > most
-                ]
-                if over:
-                    unbuilt.append(
-                        f"{edge} is read a phase after it is written: {where}, "
-                        f"{over[0]}; holding the call elsewhere is not built yet"
-                    )
-            firm = [why for what, why in past if not what.endswith("channels")]
-            if firm:
-                return Fit(False, "counts", firm[0])
-            if unbuilt:
-                waiting.append(unbuilt[0])
-                continue
-            if past:
-                return Fit(False, "counts", past[0][1])
-            for edge, p, c in derivation.wired:
-                made = derivation.obj_elements[p].get(edge.output)
-                taken = derivation.obj_elements[c].get(edge.input)
-                if (
-                    edge.kind not in (EdgeKind.STREAM, EdgeKind.CASCADE)
-                    or made is None
-                    or taken is None
-                    or made == taken
-                    or edge in [e for e, _, _ in on_cores]
-                    or edge in derivation.dissolved
-                ):
-                    continue
-                # One fifo delivers the producer's objects as the reader's
-                # (the dialect's asymmetric fifo), either a whole number of the
-                # other: a stream from one core to another, read nowhere else,
-                # in a region the composer streams
-                # (``compose.fused_configuration``).
-                if edge.kind is EdgeKind.CASCADE:
-                    why = "the cascade carries one object size"
-                elif made % taken and taken % made:
-                    why = (
-                        "an asymmetric fifo's ends each take a whole number of "
-                        "the other's objects"
-                    )
-                elif EdgeKind.STAGED in {e.kind for e in region.edges}:
-                    why = "beside staged edges the composer stages it too"
-                elif any({p, c} <= set(group) for group in region.workers):
-                    why = "on one worker its two ends are one buffer"
-                elif (p, edge.output) in kept or (
-                    sum(
-                        (q, e.output) == (p, edge.output)
-                        for e, q, _ in derivation.wired
-                    )
-                    > 1
-                ):
-                    why = "read elsewhere too, its fifo has one object size"
-                else:
-                    why = None
-                if why is not None:
-                    unplaceable.append(
-                        f"{edge}: a {edge.kind.value} whose ends' objects differ "
-                        f"({made} elements and {taken}) is not built yet: {why}"
-                    )
-            kinds = {e.kind for e in region.edges if not e.across_calls}
-            if "sequential" not in placements:
-                unplaceable.append(
-                    "placing with anything but the sequential placer is not built yet"
-                )
-            # The placer takes its steps as they run: an order may have moved
-            # them from the recorded order the region's indices follow.
-            position = {s: i for i, s in enumerate(found[0])}
-            running = sorted(range(len(found[0])), key=found[0].__getitem__)
-            to = {k: n for n, k in enumerate(running)}
-            # The composer's own phases, chosen ones lifted past what the
-            # region names no edge for, as its steps run, and its DDR edges'
-            # fills; a region it composes as no fusion (one step) keeps its
-            # chosen phases.
-            chosen = region.step_phases()
-            phases = None if chosen is None else tuple(chosen[k] for k in running)
-            filled: tuple[tuple[int, str, int], ...] = ()
-            # Each edge with no chosen depth at the least the build reads it at.
-            least: dict[tuple[int, str, int, str], int] = {}
-            if not unplaceable:
-                alone = Profile()
-                alone.add_entry(entry)
-                try:
-                    with set_current_device(device):
-                        _, fused = composed(recording, alone, device)
-                    for f in fused:
-                        if set(f.steps) == set(found[0]):
-                            placed.append(f)
-                            phases, filled = f.phases, f.filled
-                            least = {
-                                (
-                                    to[position[e.producer]],
-                                    e.output,
-                                    to[position[e.consumer]],
-                                    e.input,
-                                ): depth
-                                for e, depth in zip(f.edges, f.least)
-                                if depth is not None
-                            }
-                except NotImplementedError as e:
-                    unplaceable.append(str(e))
-                except ValueError as e:
-                    # One image serves every call: its depths hold at every
-                    # value it is built for, so one bounded nowhere refuses it.
-                    return Fit(False, "analysis", str(e))
-            if unplaceable:
-                waiting += unplaceable
-                continue
-            ordered = [
-                (position[a], position[b])
-                for a, b in recording.memory_waits(found[0], region.edges)
-            ] + list(turns)
-            # Within the phase a step's sequence reserves its shims' ids in,
-            # BD assignment refuses another member's task the placer puts on
-            # one of those shims. A DDR edge or a wait runs its consumer a
-            # phase later.
-            phase = dict(zip(running, phases or [0] * len(running)))
-            later = ordered + [
-                (e.producer, e.consumer)
-                for e in region.edges
-                if e.kind is EdgeKind.DDR and not e.across_calls
-            ]
-            for _ in running:
-                for a, b in later:
-                    phase[b] = max(phase[b], phase[a] + 1)
-            reserving = [k for k in running if derivation.ops[k].programs_shims]
-            beside = [
-                k for k in running for r in reserving if k != r and phase[k] == phase[r]
-            ]
-            if beside:
-                waiting.append(
-                    f"{type(derivation.ops[reserving[0]]).__name__} beside "
-                    f"{type(derivation.ops[beside[0]]).__name__} in one phase is "
-                    f"not built yet: its sequence reserves its shims' buffer "
-                    f"descriptor ids for the phase, and the placer puts the "
-                    f"other's tasks on those shims"
-                )
-                continue
-            tried = [s for s in placements if s in BUILT_PLACERS]
-            # As the composer builds it: an inflow restaged makes it staged.
-            if EdgeKind.STAGED in kinds or any(
-                i.kind is EdgeKind.STAGED for i in region.inflows
-            ):
-                placed_as = FusionKind.STAGED
-            elif kinds or ordered:
-                placed_as = FusionKind.STREAM
-            else:
-                placed_as = FusionKind.PACK if region.inflows else None
-            # Its transfers cut and burst as its plan chooses, so the
-            # composition issues them as the build does (``OperatorRuntime``).
-            plan = region.runtime or RuntimePlan()
-            access = {
-                name: value
-                for name, value in (
-                    ("transfer_bytes", plan.transfer_bytes),
-                    ("burst_length", plan.burst),
-                )
-                if value
-            }
-            with set_current_device(device):
-                try:
-                    placed_ops = [
-                        op.replace(**access).resolved(device) if access else op
-                        for op in derivation.ops
+                    (sink,) = [
+                        b
+                        for b in derivation.recorded[c][0].op.buffers
+                        if b.name == edge.input
                     ]
-                    refused = group_fit_verdict(
-                        [placed_ops[k] for k in running],
-                        kind=placed_as,
-                        # A carry across calls is filled and drained
-                        # around the call, as the composer builds it.
-                        edges=[
-                            (to[e.producer], e.output, to[e.consumer], e.input)
-                            for e in region.edges
-                            if e.kind in (EdgeKind.STREAM, EdgeKind.STAGED)
-                            and not e.across_calls
-                        ],
-                        cascades=[
-                            (to[e.producer], e.output, to[e.consumer], e.input)
-                            for e in region.edges
-                            if e.kind is EdgeKind.CASCADE and not e.across_calls
-                        ],
-                        kept=[(to[p], output) for p, output in kept],
-                        depths={
-                            (to[e.producer], e.output, to[e.consumer], e.input): (
-                                e.depth
+                    if (edge, p, c) not in later:
+                        if (
+                            phase is not None
+                            and phase[c] > phase[p]
+                            and edge.kind is EdgeKind.STAGED
+                            and not edge.across_calls
+                            and (c, edge.input)
+                            not in {(k, name) for k, name, _ in derivation.slices}
+                            and not all(
+                                n <= math.prod(sink.obj_shape)
+                                for n in sink.moved_per_lane(device).values()
                             )
-                            for e in region.edges
-                            if e.depth is not None
-                            and e.kind is not EdgeKind.DDR
-                            and not e.across_calls
-                        },
-                        waits=[
-                            *(
-                                (to[e.producer], to[e.consumer])
-                                for e in region.edges
-                                if e.kind is EdgeKind.DDR and not e.across_calls
-                            ),
-                            *((to[a], to[b]) for a, b in ordered),
-                        ],
-                        # A step alone on a worker is a step on its own cores.
-                        workers=tuple(
-                            tuple(to[s] for s in g)
-                            for g in region.workers
-                            if len(g) > 1
-                        ),
-                        phases=phases,
-                        placers=tuple(BUILT_PLACERS[s] for s in tried),
-                        slices=[(to[c], i, at) for c, i, at in derivation.slices],
-                        filled=[
-                            (to[position[s]], name, depth) for s, name, depth in filled
-                        ],
-                        inflows=[
-                            (to[first], into, to[i.consumer], i.input, i.depth)
-                            for first, into, i in region.shared_reads(ordered)
-                        ],
-                        least=least,
-                        held=kept_lanes,
-                        streams=streams,
+                            and sink.mismatch(source, device) is not None
+                        ):
+                            unbuilt.append(
+                                f"{edge} is read a phase after it is written, "
+                                f"restaged for a reader not its output's first: its "
+                                f"memtile takes the call in the producer's objects at "
+                                f"its end in; holding the call elsewhere is not built "
+                                f"yet"
+                            )
+                        continue
+                    written = math.prod(source.obj_shape)
+                    call = max(
+                        -(-n // written) for n in source.moved_per_lane(device).values()
                     )
-                except NotImplementedError as e:
-                    waiting.append(str(e))
+                    item = bfp.itemsize(source.dtype)
+                    if not staged or sink.mismatch(source, device) is None:
+                        depth = max(edge.depth or 0, call)
+                        where, tile = (
+                            f"its reader's end holds {depth} objects",
+                            "a core tile",
+                        )
+                        counts = [
+                            (
+                                "bytes",
+                                depth * written * item,
+                                model.get_local_memory_size(),
+                            ),
+                            ("buffer descriptors", depth, core_bds),
+                            ("objects", depth, locks),
+                        ]
+                    else:
+                        try:
+                            with set_current_device(derivation.device):
+                                staging = Staging(source, sink, later=True)
+                        except Unstageable:
+                            continue  # fit's Staging counts and the composer refuse it
+                        pools = staging.pooled(edge.depth)
+                        holds = staging.memory(pools)
+                        descriptors = staging.descriptors(pools)
+                        where = f"its memtile pools hold {max(pools)} rounds"
+                        tile = "a memtile"
+                        counts = [
+                            ("bytes", holds, held_in[EdgeKind.STAGED][1]),
+                            (
+                                "buffer descriptors",
+                                descriptors,
+                                held_in[EdgeKind.STAGED][2],
+                            ),
+                            ("rounds", max(pools), locks),
+                        ]
+                    over = [
+                        (
+                            f"{n} {what}; {tile} has {most}"
+                            if what in ("bytes", "buffer descriptors")
+                            else f"more {what} than a lock counts ({most})"
+                        )
+                        for what, n, most in counts
+                        if n > most
+                    ]
+                    if over:
+                        unbuilt.append(
+                            f"{edge} is read a phase after it is written: {where}, "
+                            f"{over[0]}; holding the call elsewhere is not built yet"
+                        )
+                firm = [why for what, why in past if not what.endswith("channels")]
+                if firm:
+                    return Fit(False, "counts", firm[0])
+                if unbuilt:
+                    waiting.append(unbuilt[0])
                     continue
-                except DescriptorRefused as e:
-                    return Fit(False, "placer", f"composing it: {e}")
-            if refused is None:
-                continue
-            # More memtile ends than channels: no placer places it.
-            if MEMTILE_PAST in refused:
-                return Fit(False, "counts", refused)
-            untried = [s for s in placements if s not in BUILT_PLACERS]
-            if untried:
-                waiting.append(
-                    f"the placer refuses it under {', '.join(tried)} ({refused}); "
-                    f"trying {', '.join(untried)} is not built yet: the build places "
-                    f"only as {', '.join(BUILT_PLACERS)} do"
-                )
-            else:
-                return Fit(False, "placer", refused)
+                if past:
+                    return Fit(False, "counts", past[0][1])
+                for edge, p, c in derivation.wired:
+                    made = derivation.obj_elements[p].get(edge.output)
+                    taken = derivation.obj_elements[c].get(edge.input)
+                    if (
+                        edge.kind not in (EdgeKind.STREAM, EdgeKind.CASCADE)
+                        or made is None
+                        or taken is None
+                        or made == taken
+                        or edge in [e for e, _, _ in on_cores]
+                        or edge in derivation.read_through
+                    ):
+                        continue
+                    # One fifo delivers the producer's objects as the reader's
+                    # (the dialect's asymmetric fifo), either a whole number of the
+                    # other: a stream from one core to another, read nowhere else,
+                    # in a region the composer streams
+                    # (``compose.fused_configuration``).
+                    if edge.kind is EdgeKind.CASCADE:
+                        why = "the cascade carries one object size"
+                    elif made % taken and taken % made:
+                        why = (
+                            "an asymmetric fifo's ends each take a whole number of "
+                            "the other's objects"
+                        )
+                    elif EdgeKind.STAGED in {e.kind for e in region.edges}:
+                        why = "beside staged edges the composer stages it too"
+                    elif any({p, c} <= set(group) for group in region.workers):
+                        why = "on one worker its two ends are one buffer"
+                    elif (p, edge.output) in kept or (
+                        sum(
+                            (q, e.output) == (p, edge.output)
+                            for e, q, _ in derivation.wired
+                        )
+                        > 1
+                    ):
+                        why = "read elsewhere too, its fifo has one object size"
+                    else:
+                        why = None
+                    if why is not None:
+                        unplaceable.append(
+                            f"{edge}: a {edge.kind.value} whose ends' objects differ "
+                            f"({made} elements and {taken}) is not built yet: {why}"
+                        )
+                kinds = {e.kind for e in region.edges if not e.across_calls}
+                if "sequential" not in placements:
+                    unplaceable.append(
+                        "placing with anything but the sequential placer is not built yet"
+                    )
+                # The placer takes its steps as they run: an order may have moved
+                # them from the recorded order the region's indices follow.
+                position = {s: i for i, s in enumerate(found[0])}
+                running = sorted(range(len(found[0])), key=found[0].__getitem__)
+                to = {k: n for n, k in enumerate(running)}
+                # The composer's own phases, chosen ones lifted past what the
+                # region names no edge for, as its steps run, and its DDR edges'
+                # fills; a region it composes as no fusion (one step) keeps its
+                # chosen phases.
+                chosen = region.step_phases()
+                phases = None if chosen is None else tuple(chosen[k] for k in running)
+                filled: tuple[tuple[int, str, int], ...] = ()
+                # Each edge with no chosen depth at the least the build reads it at.
+                least: dict[tuple[int, str, int, str], int] = {}
+                if not unplaceable:
+                    alone = Profile()
+                    if spanned is None:
+                        # Composed at the match fit chose, not at those another
+                        # entry takes.
+                        every = recording.occurrences(
+                            dataclasses.replace(
+                                entry,
+                                scope=dataclasses.replace(
+                                    entry.scope, occurrences=None
+                                ),
+                            )
+                        )
+                        alone.add_entry(
+                            dataclasses.replace(
+                                entry,
+                                scope=dataclasses.replace(
+                                    entry.scope, occurrences=(every.index(match),)
+                                ),
+                            )
+                        )
+                    else:
+                        alone.add_entry(entry)
+                    try:
+                        with set_current_device(device):
+                            _, fused = composed(recording, alone, device)
+                        for f in fused:
+                            if set(f.steps) == set(found[0]):
+                                placed.append(f)
+                                phases, filled = f.phases, f.filled
+                                least = {
+                                    (
+                                        to[position[e.producer]],
+                                        e.output,
+                                        to[position[e.consumer]],
+                                        e.input,
+                                    ): depth
+                                    for e, depth in zip(f.edges, f.least)
+                                    if depth is not None
+                                }
+                    except NotImplementedError as e:
+                        unplaceable.append(str(e))
+                    except ValueError as e:
+                        # One image serves every call: its depths hold at every
+                        # value it is built for, so one bounded nowhere refuses it.
+                        return Fit(False, "analysis", str(e))
+                if unplaceable:
+                    waiting += unplaceable
+                    continue
+                ordered = [
+                    (position[a], position[b])
+                    for a, b in recording.memory_waits(found[0], region.edges)
+                ] + list(turns)
+                # Within the phase a step's sequence reserves its shims' ids in,
+                # BD assignment refuses another member's task the placer puts on
+                # one of those shims. A DDR edge or a wait runs its consumer a
+                # phase later.
+                phase = dict(zip(running, phases or [0] * len(running)))
+                later = ordered + [
+                    (e.producer, e.consumer)
+                    for e in region.edges
+                    if e.kind is EdgeKind.DDR and not e.across_calls
+                ]
+                for _ in running:
+                    for a, b in later:
+                        phase[b] = max(phase[b], phase[a] + 1)
+                reserving = [k for k in running if derivation.ops[k].programs_shims]
+                beside = [
+                    k
+                    for k in running
+                    for r in reserving
+                    if k != r and phase[k] == phase[r]
+                ]
+                if beside:
+                    waiting.append(
+                        f"{type(derivation.ops[reserving[0]]).__name__} beside "
+                        f"{type(derivation.ops[beside[0]]).__name__} in one phase is "
+                        f"not built yet: its sequence reserves its shims' buffer "
+                        f"descriptor ids for the phase, and the placer puts the "
+                        f"other's tasks on those shims"
+                    )
+                    continue
+                tried = [s for s in placements if s in BUILT_PLACERS]
+                # As the composer builds it: an inflow restaged makes it staged.
+                if EdgeKind.STAGED in kinds or any(
+                    i.kind is EdgeKind.STAGED for i in region.inflows
+                ):
+                    placed_as = FusionKind.STAGED
+                elif kinds or ordered:
+                    placed_as = FusionKind.STREAM
+                else:
+                    placed_as = FusionKind.PACK if region.inflows else None
+                # Its transfers cut and burst as its plan chooses, so the
+                # composition issues them as the build does (``OperatorRuntime``).
+                plan = region.runtime or RuntimePlan()
+                access = {
+                    name: value
+                    for name, value in (
+                        ("transfer_bytes", plan.transfer_bytes),
+                        ("burst_length", plan.burst),
+                    )
+                    if value
+                }
+                with set_current_device(device):
+                    try:
+                        placed_ops = [
+                            op.replace(**access).resolved(device) if access else op
+                            for op in derivation.ops
+                        ]
+                        refused = group_fit_verdict(
+                            [placed_ops[k] for k in running],
+                            kind=placed_as,
+                            # A carry across calls is filled and drained
+                            # around the call, as the composer builds it.
+                            edges=[
+                                (to[e.producer], e.output, to[e.consumer], e.input)
+                                for e in region.edges
+                                if e.kind in (EdgeKind.STREAM, EdgeKind.STAGED)
+                                and not e.across_calls
+                            ],
+                            cascades=[
+                                (to[e.producer], e.output, to[e.consumer], e.input)
+                                for e in region.edges
+                                if e.kind is EdgeKind.CASCADE and not e.across_calls
+                            ],
+                            kept=[(to[p], output) for p, output in kept],
+                            depths={
+                                (to[e.producer], e.output, to[e.consumer], e.input): (
+                                    e.depth
+                                )
+                                for e in region.edges
+                                if e.depth is not None
+                                and e.kind is not EdgeKind.DDR
+                                and not e.across_calls
+                            },
+                            waits=[
+                                *(
+                                    (to[e.producer], to[e.consumer])
+                                    for e in region.edges
+                                    if e.kind is EdgeKind.DDR and not e.across_calls
+                                ),
+                                *((to[a], to[b]) for a, b in ordered),
+                            ],
+                            # A step alone on a worker is a step on its own cores.
+                            workers=tuple(
+                                tuple(to[s] for s in g)
+                                for g in region.workers
+                                if len(g) > 1
+                            ),
+                            phases=phases,
+                            placers=tuple(BUILT_PLACERS[s] for s in tried),
+                            slices=[(to[c], i, at) for c, i, at in derivation.slices],
+                            filled=[
+                                (to[position[s]], name, depth)
+                                for s, name, depth in filled
+                            ],
+                            inflows=[
+                                (to[first], into, to[i.consumer], i.input, i.depth)
+                                for first, into, i in region.shared_reads(ordered)
+                            ],
+                            bypassed=[
+                                (to[e.producer], e.output, to[e.consumer], e.input)
+                                for e in derivation.bypassed
+                            ],
+                            least=least,
+                            held=kept_lanes,
+                            streams=streams,
+                        )
+                    except NotImplementedError as e:
+                        waiting.append(str(e))
+                        continue
+                    except DescriptorRefused as e:
+                        return Fit(False, "placer", f"composing it: {e}")
+                if refused is None:
+                    continue
+                # More memtile ends than channels: no placer places it.
+                if MEMTILE_PAST in refused:
+                    return Fit(False, "counts", refused)
+                untried = [s for s in placements if s not in BUILT_PLACERS]
+                if untried:
+                    waiting.append(
+                        f"the placer refuses it under {', '.join(tried)} ({refused}); "
+                        f"trying {', '.join(untried)} is not built yet: the build places "
+                        f"only as {', '.join(BUILT_PLACERS)} do"
+                    )
+                else:
+                    return Fit(False, "placer", refused)
         for group, at_once in together.items():
             packed = {s for matches, _ in at_once for m in matches for s in m}
             # Their one pack gives way to a region over any of its steps.
@@ -4251,10 +4423,13 @@ def _held_past(
 
     A fifo end of ``depth`` objects starts its producer's lock at that many
     free ones, so a lock's range bounds it as a tile's memory does. A staged
-    edge's memtile pools ``Staging``'s rounds (``Staging.pooled``): the
-    rounds its chosen depth takes, else its default, which must hold the
-    ``depth`` the analysis needs. Each pool's round takes a lock count, and
-    a buffer descriptor for each end it joins in and each it sends out.
+    edge whose lanes do not meet as they are is restaged, as the composer
+    restages it (``Operand.feed``), its memtile pooling ``Staging``'s rounds
+    (``Staging.pooled``): the rounds its chosen depth takes, else its
+    default, which must hold the ``depth`` the analysis needs. Each pool's
+    round takes a lock count, and a buffer descriptor for each end it joins
+    in and each it sends out. One whose lanes meet is held at its reader's
+    end in a core tile, as a stream is.
 
     A join nested in levels (``Staging.joined``: more ends than a memtile
     takes, or read out by a walk) holds a pool at each level, each level a
@@ -4296,12 +4471,16 @@ def _held_past(
             for b in derivation.recorded[consumer][0].op.buffers
             if b.name == edge.input
         ]
-        try:
-            with set_current_device(derivation.device):
-                staging = Staging(made, taken)
-        except ValueError:
-            # Its refusals are fit's Staging counts' and the composer's.
+        if taken.mismatch(made, derivation.device) is None:
+            tile, memory, bds = held_in[EdgeKind.STREAM]
             staging = None
+        else:
+            try:
+                with set_current_device(derivation.device):
+                    staging = Staging(made, taken)
+            except Unstageable:
+                # Its refusals are fit's Staging counts' and the composer's.
+                staging = None
         if staging is not None:
             built = staging.pooled(edge.depth)
             for needs, pool in zip(staging.pooled(depth), built, strict=True):
@@ -4437,7 +4616,7 @@ def _restaged_on_cores(
                 staging = Staging(
                     source, sink, held=True, cores=source.join if joined else None
                 )
-        except ValueError as e:
+        except Unstageable as e:
             raise NotImplementedError(
                 f"{edge}: a restage held in L1 that Staging does not plan is not "
                 f"built yet: {e}"
@@ -4860,7 +5039,7 @@ def _bds_past(
         if (
             edge.kind is not EdgeKind.STREAM
             or edge.across_calls
-            or edge in derivation.dissolved
+            or edge in derivation.read_through
             or group.get(p, p) != group.get(c, c)
         ):
             continue
@@ -4921,7 +5100,7 @@ def _bds_past(
         if (
             edge.across_calls
             or edge.kind not in (EdgeKind.STREAM, EdgeKind.CASCADE)
-            or edge in derivation.dissolved
+            or edge in derivation.read_through
         ):
             continue
         made = derivation.lanes[p].get(edge.output, [])
@@ -5167,7 +5346,9 @@ def _meets_on_chip(derivation: Derivation, edge: Edge, p: int, c: int) -> bool:
     """Return whether ``edge``'s lanes may meet core to core in the fused build.
 
     A stream or cascade does, and so does a staged edge whose lanes need no
-    restage (``Operand.mismatch``).
+    restage (``Operand.mismatch``). An end streaming on no fifo of its own
+    (riding another's lanes, held whole, or on shim channels or a route)
+    meets none, as the analysis waits on it.
     """
     if edge.kind in (EdgeKind.STREAM, EdgeKind.CASCADE):
         return True
@@ -5177,6 +5358,11 @@ def _meets_on_chip(derivation: Derivation, edge: Edge, p: int, c: int) -> bool:
         b for b in derivation.recorded[p][0].op.buffers if b.name == edge.output
     ]
     (sink,) = [b for b in derivation.recorded[c][0].op.buffers if b.name == edge.input]
+    if not all(
+        b.streamed and all(isinstance(h, ObjectFifoHandle) for h in b.lane_handles)
+        for b in (source, sink)
+    ):
+        return False
     return sink.mismatch(source, derivation.device) is None
 
 
@@ -5233,7 +5419,11 @@ def _locks_past(derivation: Derivation, locks: int) -> str | None:
     on_chip: set[ObjectFifo] = set()
     read_at: set[ObjectFifo] = set()
     for edge, p, c in derivation.wired:
-        if edge.across_calls or not _meets_on_chip(derivation, edge, p, c):
+        if (
+            edge.across_calls
+            or edge in derivation.read_through
+            or not _meets_on_chip(derivation, edge, p, c)
+        ):
             continue
         made = derivation.lanes[p].get(edge.output, [])
         taken = derivation.lanes[c].get(edge.input, [])
@@ -5287,6 +5477,36 @@ def _locks_past(derivation: Derivation, locks: int) -> str | None:
     return None
 
 
+def _reconfigures(call: Timed, profile: Profile, device: Device) -> bool:
+    """Whether ``call``'s full ELF under ``profile`` configures the array at every call, as the composer decides (``Composition``).
+
+    Applied as its build applies it (``Applied.of``). Where it runs more than
+    one design or fusion, or a traced step: one is configured by the first
+    dispatch alone, so its loads neither expand nor stream.
+
+    Raises:
+        NotImplementedError: Its build waits on applying ``profile``
+            (``Recording.selected``, ``apply_profile``).
+    """
+    with set_current_device(device):
+        selected, chosen = call.recording.selected(
+            profile, call.values, [values for _, values in call.timed_points()]
+        )
+        applied, fused, _ = apply_profile(selected, chosen, device, batched=True)
+        inside = {s for fusion in fused for s in fusion.steps}
+        names = {
+            OperatorDesign(step.op).name
+            for s, step in enumerate(applied.steps)
+            if s not in inside
+        } | {
+            fusion.name(
+                [OperatorDesign(applied.steps[s].op).name for s in fusion.steps]
+            )
+            for fusion in fused
+        }
+    return len(names) > 1 or any(step.op.trace is not None for step in applied.steps)
+
+
 def _resident_lanes(
     recording: Recording, profile: Profile, device: Device
 ) -> tuple[dict[str, tuple[int, ...]], tuple[KeptLane, ...]]:
@@ -5302,14 +5522,17 @@ def _resident_lanes(
     Raises:
         NoMemtileHolds: No assignment of the lanes to memtiles holds them
             all, as the build refuses (``pinned``).
+        NotImplementedError: Pinning them runs past the search's steps.
     """
     nbytes: dict[str, list[int]] = {}
     kept: dict[str, tuple[str, tuple[int, ...], Any]] = {}
+    together: list[set[str]] = []
     for entry in profile.entries():
         root = entry.root
         found = recording.occurrences(entry)
         if not isinstance(root, Configuration) or not root.resident or not found:
             continue
+        together.append(set(root.resident))
         try:
             with set_current_device(device):
                 members = narrowed(root, found[0], recording).steps()
@@ -5335,7 +5558,7 @@ def _resident_lanes(
                         kept[buffer] = symbol, each, dtype
         except NotImplementedError:
             continue
-    pins = pinned(nbytes, device)
+    pins = pinned(nbytes, device, together)
     return pins, tuple(
         KeptLane(symbol, k, count, dtype, pins[buffer][k])
         for buffer, (symbol, counts, dtype) in kept.items()
@@ -5463,9 +5686,9 @@ def _configuration_fit(
             (
                 # aiecc's control-packet path clones a run's lock ahead of
                 # its tile until the install carries this fix.
-                "control-packet loads (OVERLAPPED), which compile only with "
+                "control-packet loads (CONTROL_PACKETS), which compile only with "
                 "mlir-aie 53f7a87c,",
-                configuration.switch is Switch.OVERLAPPED,
+                configuration.switch is Switch.CONTROL_PACKETS,
             ),
             (
                 "buffers resident on chip and regions among its parts",

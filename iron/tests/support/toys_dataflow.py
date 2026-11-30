@@ -202,6 +202,25 @@ class BoundedChain(iron.Graph):
         )
 
 
+class TwoBoundedChains(iron.Graph):
+    """``BoundedChain`` twice: ``add -> mul`` over the first ``n`` of ``a``, ``b`` and ``c``, then over the first ``m`` of ``d``, ``e`` and ``f``."""
+
+    def body(
+        self, a, b, c, d, e, f, *, n: Scratchpad[np.int32], m: Scratchpad[np.int32]
+    ):
+        outs = []
+        for x, y, z, k in ((a, b, c, n), (d, e, f, m)):
+            h = ElementwiseAdd.step(
+                x[:k], y[:k], size=1024, tile_size=128, num_aie_columns=1
+            )
+            outs.append(
+                ElementwiseMul.step(
+                    h, z[:k], size=1024, tile_size=128, num_aie_columns=1
+                )
+            )
+        return tuple(outs)
+
+
 def bounded_chain_region(recording: Recording) -> Region:
     """Return ``BoundedChain``'s steps as one stream region, the add's output feeding the multiply."""
     return Region(tuple(member(s.op) for s in recording.steps), (Edge(0, "y", 1, "a"),))

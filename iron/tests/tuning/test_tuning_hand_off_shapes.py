@@ -38,7 +38,9 @@ from iron.common.image.compose import (
 from iron.common.image.link import FullELF
 from iron.common.image.sequence import Image
 from iron.common.image.step import Edge, EdgeKind, Fusion, FusionKind, HandOff
-from iron.tests.support import toys_dataflow
+from iron.operators.relu import ReLU
+from iron.operators.silu import SiLU
+from iron.tests.support import sequences, toys_dataflow
 from iron.tests.support.tools import DEVICES
 from iron.tests.support.toys_edges import (
     broadcast_weight_to_columns,
@@ -53,6 +55,7 @@ from iron.tests.support.toys_edges import (
     join_rows_into_one,
     kept_split_beside_a_deep_join,
     layout_transpose,
+    member,
     ratio_rows,
     ratio_three_into_two,
     ratio_three_into_two_from_a_multiply,
@@ -789,7 +792,6 @@ def _core_bytes(recording, region, device) -> dict[tuple[int, int], int]:
     return held
 
 
-@pytest.mark.parametrize("device", WIDE, indirect=True)
 def _restage_bds(text: str) -> list[int]:
     """Return each memtile's descriptors moving a restage's own fifos (the ones a composition names ``fifo_*``) in lowered module ``text``, sorted."""
     memtiles = set(re.findall(r"(%\w+) = aie\.tile\(\d+, 1\)", text))
@@ -806,6 +808,7 @@ def _restage_bds(text: str) -> list[int]:
     return sorted(counts.values())
 
 
+@pytest.mark.parametrize("device", WIDE, indirect=True)
 def test_a_staged_round_whose_memtile_walk_needs_a_chain_fits_and_builds_it(device):
     """GEMM's two column lanes into RMSNorm's 128 rows through memtiles: each round is joined on one and read off another by a chain of two descriptors.
 
@@ -910,6 +913,45 @@ def test_a_ratio_pool_takes_a_descriptor_for_each_end_in_and_out_a_round(device)
     # One round deep is a pool of the two a round fits.
     assert staging.descriptors([1]) == 2 * 6
     assert staging.descriptors([4]) == 4 * 6
+
+
+@pytest.mark.parametrize("depth", [1, 2, 3])
+def test_a_direct_split_counts_the_rounds_its_lane_end_holds(depth, device):
+    """SiLU's one object a call split into ReLU's two lanes: the split's pool is the lane's end on the memtile, as deep as the edge chose.
+
+    Each round takes a descriptor for each slot in and each end out, four,
+    the lowered module's own: at depth 1, one round, not two rounds' eight.
+    """
+    silu = SiLU(size=4096, tile_size=4096, num_aie_columns=1)
+    relu = ReLU(size=4096, tile_size=64, num_aie_columns=2)
+    recording = Recording.of_steps(
+        "direct_split",
+        sequences.steps((silu, "x", "y"), (relu, "y", "z")),
+        ["x"],
+        ["z"],
+    )
+    region = Region(
+        (member(silu), member(relu)),
+        (Edge(0, "y", 1, "x", kind=EdgeKind.STAGED, depth=depth),),
+    )
+    made, read = (step.op.resolved(device) for step in recording.steps)
+    (source,) = [b for b in made.buffers if b.name == "y"]
+    (sink,) = [b for b in read.buffers if b.name == "x"]
+    staging = Staging(source, sink)
+    assert staging.direct(0)
+    text = _lowered(recording, region)
+    memtiles = set(re.findall(r"(%\w+) = aie\.tile\(\d+, 1\)", text))
+    lowered = 0
+    tile = None
+    for line in text.splitlines():
+        opened = re.search(r"aie\.memtile_dma\((%\w+)\)", line)
+        if opened:
+            tile = opened.group(1) if opened.group(1) in memtiles else None
+        elif tile is not None and "aie.dma_bd(" in line:
+            lowered += 1
+        elif line.startswith("    }"):
+            tile = None
+    assert staging.descriptors(staging.pooled(depth)) == lowered == 4 * depth
 
 
 def test_a_restage_past_a_core_is_refused_though_an_earlier_one_waits(device):

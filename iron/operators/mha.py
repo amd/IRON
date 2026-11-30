@@ -10,6 +10,7 @@ KV group's heads into a block instead.
 """
 
 import dataclasses
+import logging
 from operator import methodcaller
 from typing import ClassVar
 
@@ -44,6 +45,8 @@ from iron.operators.elementwise_mul import ElementwiseMul
 from iron.operators.gemm import GEMM
 from iron.operators.gemv import GEMV
 from iron.operators.softmax import Softmax
+
+logger = logging.getLogger(__name__)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -687,7 +690,7 @@ class MHA(Operator):
 
     def compatible(self) -> None:
         if self.pv_cores not in (1, 2) or self.pv_width * self.pv_cores != self.d:
-            raise ValueError(
+            raise Unresolvable(
                 f"MHA: P*V takes one core or two, each a pv_width ({self.pv_width}) "
                 f"share of d ({self.d}); got pv_cores={self.pv_cores}"
             )
@@ -700,31 +703,34 @@ class MHA(Operator):
             )
             for name, m in zip(dims, mac):
                 if vars(self)[name] % m:
-                    raise ValueError(
+                    raise Unresolvable(
                         f"MHA: {name} ({vars(self)[name]}) must be a multiple of "
                         f"{'P*V' if pv else 'QK^T'}'s micro-tile {mac}"
                     )
         if self.split:
             lanes = self.kv_lanes
             if self.B_q != 8 or self.split_drain() is None:
-                raise ValueError(
+                raise Unresolvable(
                     f"MHA: one query split over keys packs its group into B_q 8 "
                     f"({self.B_q}) rows one walk returns to their heads"
                 )
             if self.num_heads > 2 * self.lane_heads * self.B_kv:
-                raise ValueError(
+                raise Unresolvable(
                     f"MHA: one query split over keys rides a key block's object: "
                     f"{self.num_heads} heads past its {self.B_kv} keys"
                 )
             if self.num_KV_heads % self.lane_heads:
-                raise ValueError(
+                raise Unresolvable(
                     f"MHA: a lane's passes take {self.lane_heads} of the "
                     f"{self.num_KV_heads} KV heads each"
                 )
-            if lanes != self.column_cores * self.num_pipelines or self.kv_len % (
-                lanes * self.B_kv
-            ):
-                raise ValueError(
+            if lanes != self.column_cores * self.num_pipelines:
+                raise RuntimeError(
+                    f"MHA: kv_lanes ({lanes}) is not split_mapping's "
+                    f"{self.column_cores} a column for {self.num_pipelines} pipelines"
+                )
+            if self.kv_len % (lanes * self.B_kv):
+                raise Unresolvable(
                     f"MHA: one query split over keys takes {self.column_cores} KV "
                     f"lanes a column ({lanes} for {self.num_pipelines}), kv_len "
                     f"({self.kv_len}) whole rounds of a {self.B_kv}-key block on each"
@@ -733,68 +739,68 @@ class MHA(Operator):
         if self.fused:
             group = self.num_heads // self.num_KV_heads
             if self.B_q % 8 or self.B_q % group or 64 % self.positions:
-                raise ValueError(
+                raise Unresolvable(
                     f"MHA: B_q ({self.B_q}) must be whole groups of 8 rows and of "
                     f"{group} heads a position, and its {self.positions} positions "
                     f"must divide 64"
                 )
             if self.seq_pad % (self.positions * self.streams):
-                raise ValueError(
+                raise Unresolvable(
                     f"MHA: seq_pad ({self.seq_pad}) must be whole rounds of "
                     f"{self.streams} blocks of {self.positions} positions"
                 )
             if self.kv_len % self.B_kv or self.kv_len < self.seq_pad:
-                raise ValueError(
+                raise Unresolvable(
                     f"MHA: kv_len ({self.kv_len}) must be whole {self.B_kv}-row blocks "
                     f"and at least seq_pad ({self.seq_pad})"
                 )
             if self.num_pipelines > self.width:
-                raise ValueError(
+                raise Unresolvable(
                     f"MHA: num_pipelines ({self.num_pipelines}) is at most the "
                     f"{self.width} columns it is placed on"
                 )
             return
         if not self.packed and self.seq_pad % (64 * self.num_pipelines):
-            raise ValueError(
+            raise Unresolvable(
                 f"MHA: seq_pad ({self.seq_pad}) must be whole rounds of 64 rows on "
                 f"each of num_pipelines ({self.num_pipelines})"
             )
         if self.kv_len % self.B_kv or self.kv_len < self.seq_pad:
-            raise ValueError(
+            raise Unresolvable(
                 f"MHA: kv_len ({self.kv_len}) must be whole {self.B_kv}-row blocks and "
                 f"at least seq_pad ({self.seq_pad}): the queries are its last rows"
             )
         if self.kv_lanes != (self.num_pipelines if self.packed else 1):
-            raise ValueError(
+            raise RuntimeError(
                 f"MHA: kv_lanes ({self.kv_lanes}) is one per pipeline for one query, "
                 f"else one; resolve() sets it"
             )
         if self.num_pipelines > self.width:
-            raise ValueError(
+            raise Unresolvable(
                 f"MHA: num_pipelines ({self.num_pipelines}) is at most the "
                 f"{self.width} columns it is placed on, one pipeline a column"
             )
         if self.pv_cores > 1 and self.num_pipelines // self.q_shims > 4:
-            raise ValueError(
+            raise Unresolvable(
                 f"MHA: with P*V split, an O join serves at most 4 pipelines, not "
                 f"{self.num_pipelines // self.q_shims}: its memtile also forwards "
                 f"a pipeline's scores and P"
             )
         if self.packed:
             if self.pv_cores > 1:
-                raise ValueError(
+                raise Unresolvable(
                     "MHA: one query packed reads K and V over its pipeline's own "
                     "shim, whose two channels leave V one lane: P*V takes one core"
                 )
             group = self.num_heads // self.num_KV_heads
             if group > self.B_q:
-                raise ValueError(
+                raise Unresolvable(
                     f"MHA: one query packs a KV group's {group} heads into a block's "
                     f"B_q ({self.B_q}) rows, which must hold them"
                 )
             most = self.PACKED_PIPELINES[self.width]
             if self.num_pipelines > most or self.num_KV_heads % self.num_pipelines:
-                raise ValueError(
+                raise Unresolvable(
                     f"MHA: one query takes num_pipelines ({self.num_pipelines}) at most "
                     f"{most} dividing num_KV_heads ({self.num_KV_heads}): each pipeline "
                     f"has its own K and V lanes"
@@ -820,8 +826,11 @@ class MHA(Operator):
         ):
             try:
                 return self.resolve_fused(dev)
-            except Unresolvable:
-                pass
+            except Unresolvable as e:
+                logger.info(
+                    "MHA: one core a query block does not resolve (%s); three a block",
+                    e,
+                )
         if (
             self.f32_scores
             or self.soft_cap is not None

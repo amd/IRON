@@ -525,7 +525,7 @@ def test_an_xclbin_build_places_its_fusion_as_fit_chose(device):
         fusion, [OperatorDesign(op) for op in ops]
     )
     assert placer == ANNEALED and refused is None, refused
-    design = FusedDesign(fusion, ops)
+    design = FusedDesign(fusion, ops, device)
     module = design.module(
         **{
             f"{v.symbol}_{pos}": 1
