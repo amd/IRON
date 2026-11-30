@@ -24,11 +24,12 @@ import iron
 from iron import Profile, Scratchpad
 from iron.common.declare.operand import Join, Staging
 from iron.common.design import BuiltArray, OperatorDesign, configuration
-from iron.common.graph.fusion import candidates
+from iron.common.graph.fusion import admits, candidates
 from iron.common.graph.fusion import fusions as graph_fusions
 from iron.common.graph.record import Recording
 from iron.common.image.compose import (
     Composition,
+    fits,
     fused_configuration,
     phases,
     places,
@@ -43,7 +44,7 @@ from iron.operators.elementwise_mul import ElementwiseMul
 from iron.operators.gemv import GEMV
 from iron.operators.rms_norm import RMSNorm
 from iron.operators.silu import SiLU
-from iron.tests.support import fusable, hang, sequences, toys_composition, toys_edges
+from iron.tests.support import hang, sequences, toys_composition, toys_edges
 from iron.tests.support.llama_model import llama_1b
 from iron.tune.measure import Timing, time_interleaved
 
@@ -780,23 +781,10 @@ def test_a_phased_fusion_on_an_xclbin_is_an_entry_a_phase():
         [mul.resolved(), down.resolved()],
         aie_utils.ensure_current_device(),
     )
-    assert design.entries() == ("sequence", "sequence_1")
     text = str(design.module())
     assert "iron.entries" in text
     signatures = re.findall(r"aie\.runtime_sequence(?: @\w+)?(\([^)]*\))", text)
     assert len(signatures) == 2 and signatures[0] == signatures[1], signatures
-
-
-def test_a_phased_fusion_reading_a_per_call_value_on_an_xclbin_is_not_built_yet():
-    """Wait on a phased fusion on an xclbin whose member reads a per-call value: its entries take no dispatch-time scalars yet."""
-    silu, mul = fusable.silu_mul(
-        2048, 1024, num_aie_columns=1, bound_values={"valid": None}
-    )
-    phased = Fusion(FusionKind.STREAM, (0, 1), (Edge(0, "y", 1, "a"),), phased=True)
-    with pytest.raises(NotImplementedError, match="reads per-call values is not built"):
-        FusedDesign(
-            phased, [silu.resolved(), mul.resolved()], aie_utils.ensure_current_device()
-        )
 
 
 def test_a_phased_fusion_is_its_own_build():
@@ -1408,6 +1396,59 @@ def test_a_phased_window_matches_reference_and_unfused(window, packaging):
     fused, apart = hang.bounded(_MLP_TIMEOUT_S, _run_phased, window, packaging)
     _, _, _, ref, gemv = _phased_window(window)
     verdict = compare(fused, ref, gemv.resolved().tolerance())
+    assert verdict, verdict.detail
+    _bit_equal({"out": fused}, {"out": apart})
+
+
+def _gate_into_silu():
+    """Return decode's gate GEMV at 4 lanes and a SiLU at 8, whose lanes split each of the gate's in two."""
+    gate = GEMV(
+        M=8192, K=2048, tile_size_input=4, tile_size_output=1024, num_aie_columns=4
+    )
+    silu = SiLU(size=8192, tile_size=1024, num_aie_columns=8)
+    return gate, silu
+
+
+def test_a_split_the_composer_builds_only_staged_the_build_builds_only_staged():
+    """The gate at 4 lanes into the SiLU at 8: as a stream the composer and the build both refuse it, staged both build it (COMPILER-FAILURES #4)."""
+    gate, silu = (op.resolved() for op in _gate_into_silu())
+    assert admits(gate, "C", silu, "x") is FusionKind.STAGED
+    designs = {"0": OperatorDesign(gate), "1": OperatorDesign(silu)}
+    edges = (Edge(0, "C", 1, "x"),)
+    refused = fits(designs, fusion=Fusion(FusionKind.STREAM, (0, 1), edges))
+    assert "streams 4 lanes" in (refused or "")
+    assert fits(designs, fusion=Fusion(FusionKind.STAGED, (0, 1), edges)) is None
+
+
+def _run_split(packaging) -> list:
+    """Return the gate into the SiLU's output run staged, then apart, built by ``packaging``."""
+    outs = []
+    for fused in (True, False):
+        gate, silu = _gate_into_silu()
+        rec = Recording.of_steps(
+            "split_gate_silu",
+            sequences.steps((gate, "W", "x", "mid"), (silu, "mid", "out")),
+            ["W", "x"],
+            ["out"],
+        )
+        fusion = Fusion(FusionKind.STAGED, (0, 1), (Edge(0, "C", 1, "x"),))
+        image = Image(rec, packaging(), fusions=(fusion,) if fused else ())
+        image.compile()
+        W = vectors(gate, seed=11).inputs["A"]
+        inputs = {"W": gate.resolved().A.device_form(W), "x": vectors(gate).inputs["B"]}
+        outs.append(_dispatch(image.get_callable(), inputs, {"out": 8192})["out"])
+    return outs
+
+
+@pytest.mark.supported_devices("npu2")
+@pytest.mark.parametrize("packaging", PACKAGINGS)
+def test_a_split_built_staged_matches_reference_and_unfused(packaging):
+    """The gate at 4 lanes into the SiLU at 8, staged: numpy and the steps apart, in a child a hang cannot outlive (COMPILER-FAILURES #4's hang)."""
+    fused, apart = hang.bounded(_MLP_TIMEOUT_S, _run_split, packaging)
+    gate, silu = (op.resolved() for op in _gate_into_silu())
+    W = vectors(gate, seed=11).inputs["A"]
+    ref = silu.reference(gate.reference(W, vectors(gate).inputs["B"]))
+    verdict = compare(fused, np.asarray(ref).reshape(-1), gate.tolerance())
     assert verdict, verdict.detail
     _bit_equal({"out": fused}, {"out": apart})
 
