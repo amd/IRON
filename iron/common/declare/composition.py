@@ -120,6 +120,20 @@ class Member:
         """Return this step, the one a tree of steps names it as."""
         return (self,)
 
+    def uncoded_tunables(self) -> dict[str, Any]:
+        """Return the tunables it takes here but its coding ones (``In(coded=)``).
+
+        A coding tunable stays at the step's recorded value, as a shape entry
+        leaves it (``Profile.moved``) and the build keeps it
+        (``fusion_tunables.rebuild``): coding is decided per array before the
+        search (``Recording.code_weights``).
+        """
+        return {
+            n: v
+            for n, v in (self.tunables or {}).items()
+            if n not in coding_tunables(self.cls)
+        }
+
     def wiring(
         self, first: int = 0
     ) -> tuple[tuple[tuple[Edge, int, int], ...], tuple[tuple[Inflow, int], ...]]:
@@ -248,21 +262,11 @@ class Region:
         tunable of its inputs so: the fed input's own, and its riders' (a fed
         A streams GEMV's B as a fed B does). So does an inflow into each step
         reading its buffer, the host's fill as its readers on chip. A tunable
-        the member names stays as it names it, but a coding tunable
-        (``In(coded=)``), left at the step's recorded value as a shape entry
-        leaves it (``Profile.moved``) and the build keeps it
-        (``fusion_tunables.rebuild``): coding is decided per array before the
-        search (``Recording.code_weights``).
+        the member names stays as it names it, but a coding tunable, left at
+        the step's recorded value (``Member.uncoded_tunables``).
         """
         steps = self.steps()
-        tunables = [
-            {
-                n: v
-                for n, v in (m.tunables or {}).items()
-                if n not in coding_tunables(m.cls)
-            }
-            for m in steps
-        ]
+        tunables = [m.uncoded_tunables() for m in steps]
         fed = [
             e.consumer
             for e in self.edges

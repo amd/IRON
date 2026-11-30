@@ -1754,6 +1754,41 @@ def test_a_packed_region_member_s_coding_tunable_is_left_at_its_recorded_value()
         )
 
 
+def test_a_narrowed_configuration_member_s_coding_tunable_is_left_at_its_recorded_value():
+    """A member of a configuration narrowed to 2 columns setting ``coded_a`` illegal for its ``K`` (224) is narrowed, fitted and built as at its recorded plain value."""
+    npu2 = from_name("npu2", n_cols=4)
+    with aie_utils.set_current_device(npu2):
+        gemv = GEMV(
+            M=256, K=224, tile_size_input=4, tile_size_output=64, num_aie_columns=4
+        )
+        mul = ElementwiseMul(size=256, tile_size=64, num_aie_columns=4)
+        recording = Recording.of_steps(
+            "narrowed_coded",
+            sequences.steps((gemv, "A", "B", "C"), (mul, "C", "u", "out")),
+            ["A", "B", "u"],
+            ["out"],
+        )
+        verdicts, built = [], []
+        for tunables in ({"coded_a": True}, None):
+            part = dataclasses.replace(member(gemv), tunables=tunables)
+            profile = Profile()
+            profile.add_entry(
+                Entry(Configuration(parts=(part, member(mul)), columns=2))
+            )
+            verdicts.append(
+                fit(profile, [Timed(recording)], npu2, placements=("sequential",)).ok
+            )
+            graph, _, _ = apply_profile(recording, profile, npu2)
+            built.append(
+                [
+                    (vars(s.op).get("num_aie_columns"), vars(s.op).get("coded_a"))
+                    for s in graph.steps
+                ]
+            )
+    assert verdicts == [True, True]
+    assert built[0] == built[1] == [(2, False), (2, None)]
+
+
 @_FULL_ELF
 def test_buffers_whose_names_spell_one_symbol_are_kept_apart(device):
     """``a.b`` and ``a_b``, spelled alike as symbols, keep each its own resident data."""

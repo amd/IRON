@@ -529,7 +529,8 @@ def narrowed(
 
     Each step reading a buffer it keeps on chip is at the settings that
     keep it (``Operator.resident_settings``). A step's width is its ``num_aie_columns``, resolved on the bound device
-    with its member's tunables, which win: a member given a wider width is
+    with its member's tunables but coding ones (``Member.uncoded_tunables``),
+    which win: a member given a wider width is
     left for the counts to refuse, as is one taking no narrower width. A
     narrowed step takes the widest it resolves at, no wider than
     ``columns``. Which columns is the placer's. A setting the member gives
@@ -548,13 +549,14 @@ def narrowed(
         for m in part.steps():
             step = recording.steps[next(steps)]
             op = step.op
-            given = dict(m.tunables or {})
+            uncoded = m.uncoded_tunables()
+            given = dict(uncoded)
             for ref, b in zip(step.refs(), op.buffers):
                 if ref.root in configuration.resident:
                     for name, value in op.resident_settings(b.name).items():
                         given.setdefault(name, value)
-            if given != (m.tunables or {}):
-                m = dataclasses.replace(m, tunables=given)
+            if given != uncoded:
+                m = dataclasses.replace(m, tunables={**(m.tunables or {}), **given})
             if configuration.columns is None:
                 members.append(m)
                 continue
@@ -578,7 +580,9 @@ def narrowed(
                     op._with_tunables(**given, num_aie_columns=width).resolved()
                 except ValueError:
                     continue
-                m = dataclasses.replace(m, tunables={**given, "num_aie_columns": width})
+                m = dataclasses.replace(
+                    m, tunables={**(m.tunables or {}), "num_aie_columns": width}
+                )
                 break
             members.append(m)
         parts.append(

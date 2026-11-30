@@ -73,7 +73,6 @@ from ..common.declare.operand import (
     Unstageable,
     axis_of,
 )
-from ..common.declare.operator import coding_tunables
 from ..common.design import BuiltArray, OperatorDesign
 from ..common.graph.carried import CarriedLoop
 from ..common.graph.coded import CodedWeight, encode_all
@@ -1321,13 +1320,7 @@ def candidates(
                 with set_current_device(device):
                     for s, m in zip(at, configuration.steps()):
                         try:
-                            # Coding is decided per array before the search
-                            # (Recording.code_weights).
-                            given = {
-                                n: v
-                                for n, v in (m.tunables or {}).items()
-                                if n not in coding_tunables(m.cls)
-                            }
+                            given = m.uncoded_tunables()
                             op = (
                                 steps[s].op._with_tunables(**given).resolved(device)
                                 if given
@@ -5359,13 +5352,7 @@ def _resident_lanes(
                 members = narrowed(root, found[0], recording).steps()
                 for s, m in zip(found[0], members, strict=True):
                     op = recording.steps[s].op
-                    # Coding is decided per array before the search
-                    # (Recording.code_weights).
-                    given = {
-                        n: v
-                        for n, v in (m.tunables or {}).items()
-                        if n not in coding_tunables(m.cls)
-                    }
+                    given = m.uncoded_tunables()
                     op = (op._with_tunables(**given) if given else op).resolved(device)
                     names = {
                         b.name: ref.root
