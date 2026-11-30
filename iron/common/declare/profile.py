@@ -46,6 +46,7 @@ from .composition import (
     Variants,
     Version,
 )
+from .operator import coding_tunables
 
 if TYPE_CHECKING:
     from ..graph.record import Recording
@@ -726,12 +727,19 @@ class Profile:
         return {name: value for name, (_, value) in chosen.items()}
 
     def moved(self, op: Operator) -> dict[str, Any]:
-        """Return the tunables this profile's entries move ``op`` to: those its shape takes (``tunables_for``) that it neither pins nor already holds."""
+        """Return the tunables this profile's entries move ``op`` to: those its shape takes (``tunables_for``) that it neither pins nor already holds.
+
+        A coding tunable (``In(coded=)``) is left at its recorded value
+        everywhere, as a build does (``fusion_tunables.rebuild``): coding is
+        decided per array before the search, through
+        ``Recording.code_weights``, not by a shape entry.
+        """
         given = {n: vars(op)[n] for n in op.given}
+        coding = coding_tunables(op)
         return {
             n: v
             for n, v in self.tunables_for(type(op), given).items()
-            if n not in op.pinned and vars(op)[n] != v
+            if n not in op.pinned and n not in coding and vars(op)[n] != v
         }
 
     def as_built(self, op: Operator, given: Mapping[str, Any]) -> dict[str, Any]:
