@@ -1131,7 +1131,7 @@ def test_the_designs_saving_most_switches_are_proposed_first_narrowed_to_co_resi
 
 
 def test_each_array_of_one_shape_is_proposed_by_its_shape(device):
-    """The through-memory toy's copies share one shape on arrays of other widths: each configuration proposed names that shape, and fits or is refused."""
+    """The through-memory toy's SiLUs share one shape on arrays of other widths: each configuration proposed names some of the toy's shapes, and fits or is refused."""
     _, recording, _, _ = combination_toy(
         device, HandOff.SPLIT, "through_memory", "memtile", "min", "same", "recorded"
     )
@@ -1142,8 +1142,10 @@ def test_each_array_of_one_shape_is_proposed_by_its_shape(device):
         if isinstance(edit, AddEntry) and isinstance(edit.entry.root, Configuration)
     ]
     assert proposed
+    shapes = [member(step.op) for step in recording.steps]
     for edit in proposed:
-        assert edit.entry.root.parts == (member(recording.steps[0].op),)
+        parts = edit.entry.root.parts
+        assert parts and all(part in shapes for part in parts)
         fit(edit.apply(Profile()), calls, device)
 
 

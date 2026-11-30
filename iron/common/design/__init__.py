@@ -10,6 +10,7 @@ each ``BuiltArray`` and its sequences into one ``DeviceConfiguration``.
 
 from .design import (
     BuiltArray,
+    DissolvedArray,
     OperatorDesign,
     SplicedArray,
     configuration,
@@ -19,6 +20,7 @@ from .runtime import OperatorRuntime
 
 __all__ = [
     "BuiltArray",
+    "DissolvedArray",
     "OperatorDesign",
     "OperatorRuntime",
     "SplicedArray",
