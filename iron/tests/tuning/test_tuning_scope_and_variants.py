@@ -53,10 +53,12 @@ from iron.tune.search import (
     AddVariants,
     BindValue,
     Switches,
+    built_alike,
     candidates,
     check,
     fit,
     measure,
+    pruned,
     search,
 )
 
@@ -736,6 +738,33 @@ def test_a_design_per_range_keeps_what_the_profile_composes_at_its_capacity(devi
     assert variant.occurrences(entry) == ((0, 1),)
     full, kept = recording.selected(profile, {"rows": 1024, "valid": 256})
     assert full is recording and kept.entries() == profile.entries()
+
+
+def test_pruning_keeps_an_entry_only_an_untimed_range_composes(device):
+    """The pack named at 2048 rows, then at 256, beside the split at 256, the call timed at 128 rows alone: pruning keeps the pack at 2048, which the range above composes, and drops the one at 256.
+
+    Below the boundary the pack at 2048 is named again at 256 rows, ahead of
+    the one at 256, which composes nowhere there; above it, where no point is
+    timed, the pack at 256 matches nothing and the pack at 2048 composes.
+    """
+    recording = RangedPair(K=256, N=256).record(x=(2048, 256), w=(256, 256), y=(2048,))
+    copy = Member(
+        cls=Copy, dims={"input_buffer_size": 2048, "output_buffer_size": 2048}
+    )
+    full, low = (
+        Entry(Region(parts=(Member(cls=GEMM, dims={"M": M, "K": 256, "N": 256}), copy)))
+        for M in (2048, 256)
+    )
+    profile = Profile()
+    profile.add_entry(full)
+    profile.add_entry(low)
+    profile.add_variants(_split_at_256())
+    timed = Timed(recording, values={"rows": 128, "valid": 256})
+    kept = pruned(profile, [timed], device)
+    assert kept.entries() == [full]
+    above = Timed(recording, values={"rows": 1024, "valid": 256})
+    assert built_alike(kept, profile, [timed], device)
+    assert built_alike(kept, profile, [above], device)
 
 
 @pytest.mark.supported_devices("npu1", "npu2")

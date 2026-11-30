@@ -7015,8 +7015,37 @@ def pruned(profile: Profile, calls: Sequence[Timed], device: Device) -> Profile:
     applying here is dropped only where every part it applies on builds
     alike without it, each part's profile built here as ``fit`` fits it
     (``Profile.for_part``), and so the one a part none names builds.
+
+    Each call is built at each design its whole range runs: at its timed
+    points, and at the top of each range of each set of ``profile``'s
+    variants over its values, timed or not, as ``fit`` fits each range's
+    design (``Variants``).
     """
     parts = sorted({e.scope.device_part for e in profile.entries()} - {None}, key=str)
+    whole = [
+        dataclasses.replace(
+            call,
+            points=(
+                *(Point(weight, values) for weight, values in call.timed_points()),
+                *(
+                    Point(
+                        0.0,
+                        {
+                            **call.timed_points()[0][1],
+                            **{
+                                n: hi
+                                for n, (_, hi) in zip(variants.values, box, strict=True)
+                            },
+                        },
+                    )
+                    for variants in profile.variants()
+                    if set(variants.values) <= {v.name for v in call.recording.values}
+                    for box, _ in variants.ranges
+                ),
+            ),
+        )
+        for call in calls
+    ]
     kept = profile
     for entry in profile.for_part(attached_part()).entries():
         without = kept.copy()
@@ -7026,7 +7055,7 @@ def pruned(profile: Profile, calls: Sequence[Timed], device: Device) -> Profile:
                 built_alike(
                     without.for_part(part, unscoped=True),
                     kept.for_part(part, unscoped=True),
-                    calls,
+                    whole,
                     device,
                 )
                 for part in (None, *parts)
