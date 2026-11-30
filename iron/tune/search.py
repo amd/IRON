@@ -2386,9 +2386,7 @@ def fit(
     before it took a step of, then passes three stages in turn; one matching
     nowhere there that matches the call's steps with its own splits alone
     gives way to what the profile's other choices made of them (a step run
-    again elsewhere, split otherwise or folded). An entry built at no match
-    of any call, every one given way, is refused by the analysis. The counts
-    are
+    again elsewhere, split otherwise or folded). The counts are
     lower bounds from the target model, so they never refuse what fits: the
     cores its steps record (steps sharing a worker counted once, at the most
     any of them takes), each edge held at a chosen depth against one
@@ -2926,9 +2924,6 @@ def fit(
                 f"full-ELF dispatch",
             )
     matched: set[int] = set()
-    # The entries the composer builds somewhere, or that wait on what is not
-    # fitted yet.
-    built: set[int] = set()
     scheduled: set[int] = set()
     substituting: set[int] = set()
     placed: list[Fusion] = []
@@ -2965,7 +2960,6 @@ def fit(
             # Unrecorded, the call's steps are unknown: nothing is unmatched.
             waiting.append(str(e))
             matched |= set(range(len(profile.entries())))
-            built |= set(range(len(profile.entries())))
             scheduled |= set(range(len(profile.schedules())))
             continue
         except ValueError as e:
@@ -3223,7 +3217,6 @@ def fit(
                 # Not a fold: the composer joins its cores, counted below.
                 if folds:
                     matched.add(index)
-                    built.add(index)
                     with set_current_device(device):
                         folded = apply_folds(prefold, folds[:1]).steps[
                             folds[0].steps[0]
@@ -3243,7 +3236,6 @@ def fit(
                 spanned = recording.spanned(entry)
             except NotImplementedError as e:
                 matched.add(index)
-                built.add(index)
                 waiting.append(str(e))
                 continue
             except Unschedulable as e:
@@ -3263,7 +3255,6 @@ def fit(
                         own = single.ordered(solo, gather=False)
                 except NotImplementedError as e:
                     matched.add(index)
-                    built.add(index)
                     waiting.append(str(e))
                     continue
                 except Unschedulable as e:
@@ -3286,7 +3277,6 @@ def fit(
                 if not free:
                     continue
                 found = tuple(free)
-            built.add(index)
             match = found[0]
             inside = set(match)
             applied.append(region)
@@ -4323,20 +4313,6 @@ def fit(
     unscheduled = [s for n, s in enumerate(profile.schedules()) if n not in scheduled]
     if unscheduled:
         raise ValueError(f"{unscheduled[0]} schedules none of the calls' versions")
-    # A take can leave an entry kept before it built nowhere (a split or a
-    # fold of its steps), which search would keep.
-    idle = sorted(matched - built)
-    if idle:
-        steps = "+".join(
-            m.cls.__name__ for m in profile.entries()[idle[0]].root.steps()
-        )
-        return Fit(
-            False,
-            "analysis",
-            f"entry {idle[0]} ({steps}) is built nowhere: each of its matches "
-            f"holds a step an entry before it takes, or that the profile runs "
-            f"otherwise (again elsewhere, split or folded)",
-        )
     if waiting:
         raise NotImplementedError(waiting[0])
     return Fit(True, fused=tuple(placed))

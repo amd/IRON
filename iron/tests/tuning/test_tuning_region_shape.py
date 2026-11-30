@@ -456,11 +456,7 @@ def test_a_region_its_phases_reorder_is_composed_and_fitted(device):
 
 
 def test_a_region_over_steps_another_gathered_gives_way(device):
-    """The second window, refused alone below its least depth, after the region of both windows: it gives way unanalysed, and only that region is built.
-
-    So fit refuses the profile for naming an entry built nowhere, not for
-    the window's depth.
-    """
+    """The second window, refused alone below its least depth, after the region of both windows: it gives way, and only that region is built."""
     recording = toys.independent_regions_recording("gives_way")
     region = _reordered_windows(recording)
     gemv1, silu1 = (member(step.op) for step in recording.steps[2:])
@@ -472,8 +468,7 @@ def test_a_region_over_steps_another_gathered_gives_way(device):
     profile = Profile()
     profile.add_entry(Entry(region))
     profile.add_entry(Entry(window))
-    verdict = fit(profile, [Timed(recording)], device)
-    assert not verdict.ok and "entry 1 (GEMV+SiLU) is built nowhere" in verdict.why
+    assert fit(profile, [Timed(recording)], device).ok
     _, fused = composed(recording.ordered(profile), profile)
     assert [f.steps for f in fused] == [(0, 1, 2, 3)]
 
@@ -900,24 +895,22 @@ def test_regions_proposed_beside_a_fission_name_its_parts(device):
         assert recording.ordered(edited).occurrences(entry), entry
 
 
-def test_a_region_of_steps_a_recompute_moves_apart_is_built_nowhere(device):
-    """The SiLU and the Tanh as recorded, the SiLU run again after the Tanh: the region gives way to the schedule, so fit refuses it as built nowhere.
+def test_a_region_of_steps_a_recompute_moves_apart_gives_way(device):
+    """The SiLU and the Tanh as recorded, the SiLU run again after the Tanh: the region gives way to the schedule, built nowhere.
 
-    It names the call's steps as recorded, so it is no other graph's entry,
-    which fit would raise on.
+    It names the call's steps as recorded, so it is no other graph's entry.
     """
     recording = _silu_then_a_tanh_apart()
     profile = Profile()
     profile.add_schedule(Schedule(version=recording.version, recompute=(0,)))
     profile.add_entry(Entry(Region(tuple(member(s.op) for s in recording.steps[:2]))))
-    verdict = fit(profile, [Timed(recording)], device)
-    assert not verdict.ok and "entry 0 (SiLU+Tanh) is built nowhere" in verdict.why
+    assert fit(profile, [Timed(recording)], device).ok
     _, fused = composed(recording.ordered(profile), profile)
     assert not fused
 
 
-def test_a_split_of_steps_another_split_takes_is_built_nowhere(device):
-    """Each GEMV split in halves of its rows, then of its sum: the second split gives way to the first, so fit refuses it as built nowhere.
+def test_a_split_of_steps_another_split_takes_gives_way(device):
+    """Each GEMV split in halves of its rows, then in halves of its sum: the second split gives way to the first, as which the steps run.
 
     The first entry naming a step splits it, so the second's parts are
     nowhere; with its own split alone it matches the steps, so it is no
@@ -927,32 +920,13 @@ def test_a_split_of_steps_another_split_takes_is_built_nowhere(device):
     gemv = recording.steps[0].op
     profile = _halves(gemv, "M", M)
     profile.add_entry(_halves(gemv, "K", M).entries()[0])
-    verdict = fit(profile, [Timed(recording)], device)
-    assert not verdict.ok and "entry 1 (GEMV+GEMV) is built nowhere" in verdict.why
+    assert fit(profile, [Timed(recording)], device).ok
     parts = {step.part for step in recording.ordered(profile).steps}
     assert parts == {None, ("M", 0, M // 2), ("M", M // 2, M)}
 
 
-def test_a_region_a_later_split_takes_the_steps_of_is_built_nowhere(device):
-    """Each GEMV and its SiLU as a region, then each GEMV split in halves of its rows: the split runs, so fit refuses the region as built nowhere.
-
-    A search keeping the split after the region would keep an entry no
-    build holds.
-    """
-    recording = toys.independent_regions_recording("split_after")
-    gemv, silu = (member(step.op) for step in recording.steps[:2])
-    profile = Profile()
-    profile.add_entry(Entry(Region((gemv, silu), (Edge(0, "C", 1, "x"),))))
-    profile.add_entry(_halves(recording.steps[0].op, "M", M).entries()[0])
-    verdict = fit(profile, [Timed(recording)], device)
-    assert not verdict.ok and "entry 0 (GEMV+SiLU) is built nowhere" in verdict.why
-
-
-def test_a_region_of_a_step_a_fold_takes_is_built_nowhere(device):
-    """A GEMV and the add folded into its cores, then a region of the GEMV alone: fit refuses the region as built nowhere.
-
-    It gives way to the fold, whose step the GEMV runs in.
-    """
+def test_a_region_of_a_step_a_fold_takes_gives_way(device):
+    """A GEMV and the add folded into its cores, then a region of the GEMV alone: the region gives way to the fold, whose step the GEMV runs in."""
     recording = toys.gemv_add_recording("fold_then_region")
     calls = [Timed(recording)]
     profile = Profile()
@@ -966,8 +940,7 @@ def test_a_region_of_a_step_a_fold_takes_is_built_nowhere(device):
         )
     )
     profile.add_entry(Entry(Region((member(recording.steps[0].op),))))
-    verdict = fit(profile, calls, device)
-    assert not verdict.ok and "entry 1 (GEMV) is built nowhere" in verdict.why
+    assert fit(profile, calls, device).ok
 
 
 def test_a_schedule_running_a_part_past_a_host_step_is_refused(device):
