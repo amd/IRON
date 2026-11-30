@@ -636,12 +636,14 @@ def _restage_bds(text: str) -> list[int]:
 
 
 @pytest.mark.parametrize("device", WIDE, indirect=True)
-def test_a_staged_round_whose_memtile_walk_needs_a_chain_fits_and_builds_it(device):
-    """GEMM's two column lanes into RMSNorm's 128 rows through memtiles: each round is joined on one and read off another by a chain of two descriptors.
+def test_a_staged_round_read_by_a_memtile_walk_fits_and_builds_as_its_chain(device):
+    """GEMM's two column lanes into RMSNorm's 128 rows through memtiles: each round is joined on one and read off another by the chain its walk lowers to.
 
-    Fit counts each memtile's descriptors as the composed module lays them
-    out, its pools two rounds deep: the join's two lanes in and two slots
-    out, 8; the walk's one in and its chain of two out, 6.
+    The walk's outermost 128 rows sit in a memtile descriptor's last field,
+    so the chain is one descriptor a round. Fit counts each memtile's
+    descriptors as the composed module lays them out, its pools two rounds
+    deep: the join's two lanes in and two slots out, 8; the walk's one in
+    and its chain out, 4.
     """
     recording, region = layout_transpose(rows=128, columns=2)
     profile = Profile()
@@ -649,12 +651,18 @@ def test_a_staged_round_whose_memtile_walk_needs_a_chain_fits_and_builds_it(devi
     result = fit(profile, [Timed(recording)], device)
     assert result.ok, result.why
     text = _lowered(recording, region)
-    pieces = re.findall(r"aie\.dma_bd\([^)]*sizes = \[64, 2, 2, 32\]", text)
-    assert len(pieces) == 2 * 2
-    assert _restage_bds(text) == [6, 8]
     gemm, norm = (step.op.resolved(device) for step in recording.steps)
     (made,) = [b for b in BuiltArray(OperatorDesign(gemm)).op.buffers if b.name == "C"]
-    assert Staging(made, norm.x).descriptors([1]) == max(_restage_bds(text))
+    plan = Staging(made, norm.x)
+    ((sizes, strides),) = {(w.sizes, w.strides) for w in plan.walks}
+    walked = re.findall(
+        rf"aie\.dma_bd\([^)]*sizes = \[{', '.join(map(str, sizes))}\] "
+        rf"strides = \[{', '.join(map(str, strides))}\]",
+        text,
+    )
+    assert len(walked) == 2 * plan.round_bds[0] == 2
+    assert _restage_bds(text) == [4, 8]
+    assert plan.descriptors([1]) == max(_restage_bds(text))
 
 
 @pytest.mark.parametrize("device", WIDE, indirect=True)
@@ -662,7 +670,7 @@ def test_a_staged_round_whose_memtile_walk_needs_a_chain_fits_and_builds_it(devi
 def test_a_staged_round_read_by_a_memtile_chain_is_bit_identical_to_the_steps_run_apart(
     device,
 ):
-    """GEMM's two column lanes into RMSNorm's 128 rows, each round read off the memtile by a chain of two descriptors, match the steps run apart."""
+    """GEMM's two column lanes into RMSNorm's 128 rows, each round read off the memtile by the chain its walk lowers to, match the steps run apart."""
     recording, region = layout_transpose(rows=128, columns=2)
     profile = Profile()
     profile.add_entry(Entry(region))
