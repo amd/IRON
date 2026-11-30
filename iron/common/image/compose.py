@@ -1556,6 +1556,7 @@ def call_ends(
     on_cores: Mapping[int, int],
     beside: Collection[int],
     dev: Device,
+    fed: Collection[str] = (),
 ) -> Iterator[tuple[Operand, ObjectFifo, str, int]]:
     """Yield each of ``array``'s lane fifo ends a core's DMA channel may share a call deep: its operand, fifo, side and bytes a call.
 
@@ -1576,6 +1577,10 @@ def call_ends(
             core: in a step built alone, the lanes of an input an edge feeds
             from a step on its core.
         dev: The device whose descriptors take its lanes' transfers.
+        fed: The inputs, by name, an edge feeds from a step on other cores,
+            through a memtile or core to core, where ``array``'s step is
+            built alone: each its own lanes, as the fused build feeds them,
+            whatever cores read them.
     """
     for b in array.op.buffers:
         if b.drains:
@@ -1590,6 +1595,10 @@ def call_ends(
             fifos = b.staged
         elif isinstance(b.fed_from, Operand):
             fifos = b.fed_from.lane_fifos
+        elif b.name in fed and b.fed_from is None:
+            # Built alone, an input the fused build feeds: its lanes stand for
+            # its feed's, built plain there however its own were formed.
+            fifos = b.lane_fifos
         elif b.fills and b.fed_from is None:
             fifos = [f for f in b.lane_fifos if on_cores[id(f)] == 1]
         else:
@@ -1597,7 +1606,8 @@ def call_ends(
         if not b.drains:
             fifos = [f for f in fifos if id(f) not in beside]
         # A walk run a per-call count of times sizes no pool a call deep.
-        if not fifos or b.cascade is not None or b.formed or array.op.repeated(b):
+        formed = b.formed and b.name not in fed
+        if not fifos or b.cascade is not None or formed or array.op.repeated(b):
             continue
         try:
             moved = b.moved_per_lane(dev)

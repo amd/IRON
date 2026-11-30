@@ -448,6 +448,29 @@ def test_a_diamond_held_in_l1_shares_its_joining_core_s_input_channel(shape, dev
     assert max(shared) == 2
 
 
+@pytest.mark.parametrize("shape", [HandOff.BROADCAST, HandOff.SLICES])
+def test_a_diamond_held_in_l1_fits_as_the_build_shares_its_joining_core_s_inputs(
+    shape, device
+):
+    """The diamond held in L1, no depth chosen: fit counts the norm's broadcast and the K projection's staged lane as the build shares them, and fits it.
+
+    Built alone, each step reads both off the host, the broadcast formed
+    for several cores, which shares no channel; the fused build feeds them,
+    and its chooser places them on one input channel over packets.
+    """
+    combo = (shape, "diamond", "l1", "min", "same", "recorded")
+    _, recording, region, _ = combination_toy(device, *combo)
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    result = fit(profile, [Timed(recording)], device)
+    assert result.ok, result.why
+    _, fused = composed(recording, profile, device)
+    (fusion,) = [f for f in fused if len(f.steps) > 1]
+    designs = [OperatorDesign(recording.steps[s].op.resolved()) for s in fusion.steps]
+    _, chosen, refused = placer_and_transport(fusion, designs)
+    assert refused is None and chosen.packets, refused
+
+
 # fit's lock count on a restage held in L1, and how the composed module's
 # locks are allocated once placed: BROADCAST skip fits a core tile's 16 (15 on
 # its worst core); SPLIT chain does not (21, refused).
