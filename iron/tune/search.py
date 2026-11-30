@@ -96,7 +96,13 @@ from ..common.graph.record import (
     pinned,
     rows_apart,
 )
-from ..common.graph.sdf import BALANCED_POINTS, Analysis, Derivation, Designs, PinnedLane
+from ..common.graph.sdf import (
+    BALANCED_POINTS,
+    Analysis,
+    Derivation,
+    Designs,
+    PinnedLane,
+)
 from ..common.image.compose import (
     ANNEALED,
     DISSOLVED_PER_CALL_ON_XCLBIN,
