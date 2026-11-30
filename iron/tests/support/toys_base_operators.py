@@ -47,12 +47,16 @@ class Embedded(iron.Graph):
 
 
 class Beside(iron.Graph):
-    """The rows a call's ids name, and an add of ``x`` and ``z`` that reads none of them."""
+    """The rows a call's ids name, and an add of ``x`` and ``z`` that reads none of them, recorded after it or, ``gather_last``, before."""
 
-    def __init__(self, table: np.ndarray):
+    def __init__(self, table: np.ndarray, gather_last: bool = False):
         self.table = iron.weight(table)
+        self.gather_last = gather_last
 
     def body(self, ids, x, z):
+        if self.gather_last:
+            added = ElementwiseAdd.step(x, z)
+            return Copy.step(self.table[ids]), added
         return Copy.step(self.table[ids]), ElementwiseAdd.step(x, z)
 
 
@@ -124,10 +128,12 @@ def embedded(rows: int = 64, table_rows: int = 1024, row: int = 256) -> Recordin
     )
 
 
-def beside(rows: int = 64, table_rows: int = 1024, row: int = 256) -> Recording:
-    """Return ``Beside`` recorded for ``rows`` ids of a ``(table_rows, row)`` table."""
+def beside(
+    rows: int = 64, table_rows: int = 1024, row: int = 256, gather_last: bool = False
+) -> Recording:
+    """Return ``Beside`` recorded for ``rows`` ids of a ``(table_rows, row)`` table, the gather after the add where ``gather_last``."""
     held = np.random.default_rng(0).standard_normal((table_rows, row))
-    return Beside(held.astype(bfloat16)).record(
+    return Beside(held.astype(bfloat16), gather_last).record(
         ids=((rows,), np.int32), x=((rows, row), bfloat16), z=((rows, row), bfloat16)
     )
 

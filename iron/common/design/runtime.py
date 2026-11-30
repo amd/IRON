@@ -890,7 +890,9 @@ class MergedRuntime(Runtime):
 
         Each runs its preamble, then all their transfers go in one task group that
         finishes once (``task_group``), since an operator's input completes only once a
-        later operator drains. With ``await_fills`` (a phase of a phased fusion) the
+        later operator drains; one whose sequence reserves its shims' descriptor ids
+        (``Operator.programs_shims``) runs first, before another's task holds one, as
+        a reservation needs. With ``await_fills`` (a phase of a phased fusion) the
         group awaits the fills as well as the drains, so the next phase's sequence,
         which may take the same shim channels and descriptors, runs once they are done.
         Every transfer takes ``burst_length`` bytes a burst and is cut into
@@ -920,7 +922,9 @@ class MergedRuntime(Runtime):
                 finally:
                     active_runtime.reset(token)
             tg = TaskGroup()
-            for runtime, _ in calls:
+            for runtime, _ in sorted(
+                calls, key=lambda call: not call[0].op.programs_shims
+            ):
                 token = active_runtime.set(runtime)
                 runtime.group = tg
                 runtime.await_fills = await_fills

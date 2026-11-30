@@ -269,22 +269,28 @@ def test_an_embedding_lookup_and_its_add_as_one_configuration_fit_and_build(
     Applied.of(calls[0], profile, device).built(device)
 
 
+@pytest.mark.parametrize(
+    "gather_last", [False, True], ids=["gather_first", "add_first"]
+)
 @pytest.mark.parametrize("shape", ["pack", "concurrent"])
-def test_a_gather_beside_another_step_in_one_phase_fits_and_builds(shape, device):
-    """Gather and an add reading none of its rows, in one phase (a region with no edge, or configurations run at once): fit admits it and aiecc builds it.
+def test_a_gather_beside_another_step_in_one_phase_fits_and_builds(
+    shape, gather_last, device
+):
+    """Gather and an add reading none of its rows, in one phase (a region with no edge, or configurations run at once), either recorded first: fit admits it and aiecc builds it.
 
-    Gather's sequence releases its feed shims' descriptor ids once its last
-    feed is synced (``aiex.release_bd_ids``), so the add's tasks may take
-    them after it, within the phase.
+    Gather's sequence runs first in the phase, so it reserves its feed shims'
+    descriptor ids before another member's task holds one, and releases them
+    once its last feed is synced (``aiex.release_bd_ids``), so the add's
+    tasks may take them after it.
     """
-    recording = beside()
-    gather, add = (member(step.op) for step in recording.steps)
+    recording = beside(gather_last=gather_last)
+    members = tuple(member(step.op) for step in recording.steps)
     profile = Profile()
     if shape == "pack":
-        profile.add_entry(Entry(Region((gather, add))))
+        profile.add_entry(Entry(Region(members)))
     else:
-        profile.add_entry(Entry(Configuration((gather,), concurrent=0)))
-        profile.add_entry(Entry(Configuration((add,), concurrent=0)))
+        for m in members:
+            profile.add_entry(Entry(Configuration((m,), concurrent=0)))
     calls = [Timed(recording)]
     result = fit(profile, calls, device)
     assert result.ok, result.why

@@ -94,6 +94,7 @@ class Gather(Operator):
     )
 
     chain: ClassVar[int] = 8
+    programs_shims: ClassVar[bool] = True
     # Measured: a fifth pair of shims would gain little over four.
     max_feeds: ClassVar[int] = 4
     control_id: ClassVar[int] = 29
