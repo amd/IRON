@@ -4719,6 +4719,7 @@ def _restaged_on_cores(
                 for made, read in matched
                 if read is made or id(read) not in writes
             )
+    fed = _fed_apart(derivation)
     calls = {
         (id(fifo), side)
         for step in ends
@@ -4727,6 +4728,7 @@ def _restaged_on_cores(
             on_cores,
             beside.get(step, ()),
             derivation.device,
+            fed=fed.get(step, ()),
         )
     }
     # Per core, the channels its steps' own ends take each, and its ends a
@@ -5151,11 +5153,16 @@ def _bds_past(
                 for made, read in matched
                 if read is made or id(read) not in writes
             )
+    fed = _fed_apart(derivation)
     calls = {
         (id(fifo), side): size
         for s, (array, _) in enumerate(derivation.recorded)
         for _, fifo, side, size in call_ends(
-            array, on_cores, beside.get(s, ()), derivation.device
+            array,
+            on_cores,
+            beside.get(s, ()),
+            derivation.device,
+            fed=fed.get(s, ()),
         )
     }
     moved: dict[tuple[int, int], int] = {}
@@ -5340,6 +5347,29 @@ def _bds_past(
     if waits:
         raise NotImplementedError(f"{waits[0]} is not built yet")
     return None
+
+
+def _fed_apart(derivation: Derivation) -> dict[int, set[str]]:
+    """Return each step's inputs, by name, an edge feeds from a step on other cores (``compose.call_ends``'s ``fed``).
+
+    A stream or staged edge between steps of different workers, through a
+    memtile or core to core; not a slice's reader, fed the slice's own fifo,
+    nor an edge read through a member's walk or carried across calls.
+    """
+    region = derivation.region
+    group = {s: min(worker) for worker in region.workers for s in worker}
+    sliced = {(c, name) for c, name, _ in derivation.slices}
+    fed: dict[int, set[str]] = {}
+    for e, p, c in derivation.wired:
+        if (
+            e.kind in (EdgeKind.STREAM, EdgeKind.STAGED)
+            and not e.across_calls
+            and e not in derivation.read_through
+            and group.get(p, p) != group.get(c, c)
+            and (c, e.input) not in sliced
+        ):
+            fed.setdefault(c, set()).add(e.input)
+    return fed
 
 
 def _meets_on_chip(derivation: Derivation, edge: Edge, p: int, c: int) -> bool:
