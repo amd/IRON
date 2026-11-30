@@ -767,6 +767,65 @@ def test_pruning_keeps_an_entry_only_an_untimed_range_composes(device):
     assert built_alike(kept, profile, [above], device)
 
 
+class _TwoBounds(iron.Graph):
+    """Two projections, ``rows`` bounding the first's input rows and ``cols`` the second's."""
+
+    def body(
+        self, x, w, z, v, *, rows: Scratchpad[np.int32], cols: Scratchpad[np.int32]
+    ):
+        a = GEMM.step(x[:rows], w, b_col_maj=True, precision=Precision.MEDIUM)
+        b = GEMM.step(z[:cols], v, b_col_maj=True, precision=Precision.MEDIUM)
+        return a, b
+
+
+@pytest.mark.parametrize("second_rows", [1024, 512])
+def test_pruning_keeps_a_pack_only_a_combination_of_two_sets_ranges_composes(
+    device, second_rows
+):
+    """Rows split at 256 and 1024, cols at 256 and 512, the call timed at (128, 128): pruning keeps the pack of both projections named in their middle ranges, at 1024 rows and ``second_rows``.
+
+    At 1024 the pack composes where the cols set's top range meets the rows
+    set's middle one; at 512 only where both middle ranges meet, a design no
+    one set's ranges reach with the other value at its top or its timed point.
+    """
+    recording = _TwoBounds().record(
+        x=(2048, 256), w=(256, 256), z=(1024, 512), v=(256, 512)
+    )
+
+    def first(m):
+        return Member(cls=GEMM, dims={"M": m, "K": 256, "N": 256})
+
+    def second(m):
+        return Member(cls=GEMM, dims={"M": m, "K": 512, "N": 256})
+
+    pack = Entry(Region(parts=(first(1024), second(second_rows))))
+    profile = Profile()
+    profile.add_entry(pack)
+    profile.add_variants(
+        Variants(
+            values=("rows",),
+            ranges=tuple(
+                (((lo, hi),), Entry(first(hi)))
+                for lo, hi in ((0, 256), (257, 1024), (1025, 2048))
+            ),
+        )
+    )
+    profile.add_variants(
+        Variants(
+            values=("cols",),
+            ranges=tuple(
+                (((lo, hi),), Entry(second(hi)))
+                for lo, hi in ((0, 256), (257, 512), (513, 1024))
+            ),
+        )
+    )
+    timed = Timed(recording, values={"rows": 128, "cols": 128})
+    kept = pruned(profile, [timed], device)
+    assert pack in kept.entries()
+    middle = Timed(recording, values={"rows": 800, "cols": second_rows - 112})
+    assert built_alike(kept, profile, [middle], device)
+
+
 @pytest.mark.supported_devices("npu1", "npu2")
 def test_a_pack_and_a_split_are_bit_identical_on_each_design(device):
     """The pack beside the split at 256, a call at 128 and at 1024: each point on its design, the pack named at that design's capacity."""

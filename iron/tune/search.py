@@ -7017,35 +7017,51 @@ def pruned(profile: Profile, calls: Sequence[Timed], device: Device) -> Profile:
     (``Profile.for_part``), and so the one a part none names builds.
 
     Each call is built at each design its whole range runs: at its timed
-    points, and at the top of each range of each set of ``profile``'s
-    variants over its values, timed or not, as ``fit`` fits each range's
-    design (``Variants``).
+    points, and, timed or not, at the top of each combination of one range
+    from each set of ``profile``'s variants over its values, every other
+    value at the top of its range, as the build picks each set's range at
+    once (``Recording.ranges_at``).
     """
     parts = sorted({e.scope.device_part for e in profile.entries()} - {None}, key=str)
-    whole = [
-        dataclasses.replace(
-            call,
-            points=(
-                *(Point(weight, values) for weight, values in call.timed_points()),
-                *(
-                    Point(
-                        0.0,
-                        {
-                            **call.timed_points()[0][1],
-                            **{
-                                n: hi
-                                for n, (_, hi) in zip(variants.values, box, strict=True)
+    whole = []
+    for call in calls:
+        recording = call.recording
+        names = {v.name for v in recording.values}
+        sets = [v for v in profile.variants() if set(v.values) <= names]
+        top = {
+            **call.timed_points()[0][1],
+            **{
+                v.name: span[1]
+                for v in recording.values
+                if (span := recording.value_range(v.name)) is not None
+            },
+        }
+        whole.append(
+            dataclasses.replace(
+                call,
+                points=(
+                    *(Point(weight, values) for weight, values in call.timed_points()),
+                    *(
+                        Point(
+                            0.0,
+                            {
+                                **top,
+                                **{
+                                    n: hi
+                                    for variants, (box, _) in zip(sets, combination)
+                                    for n, (_, hi) in zip(
+                                        variants.values, box, strict=True
+                                    )
+                                },
                             },
-                        },
-                    )
-                    for variants in profile.variants()
-                    if set(variants.values) <= {v.name for v in call.recording.values}
-                    for box, _ in variants.ranges
+                        )
+                        for combination in (
+                            itertools.product(*(v.ranges for v in sets)) if sets else ()
+                        )
+                    ),
                 ),
-            ),
+            )
         )
-        for call in calls
-    ]
     kept = profile
     for entry in profile.for_part(attached_part()).entries():
         without = kept.copy()
