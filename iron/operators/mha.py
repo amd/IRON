@@ -1197,8 +1197,7 @@ class MHA(Operator):
                 + 2 * partial  # the partial it accumulates, two deep
                 + 16 * B_q  # the online state
             )
-            + 2 * self.num_heads * d  # every query head, flat
-            + (2 * self.num_heads * d if self.feed_q else 0)  # Q's own object, fed
+            + 2 * self.num_heads * d  # every query head flat, or fed, Q's object
             + 2 * 2 * B_q * B_kv  # S and P
             + 12  # the block index
             + 4 * 5  # the core's words
@@ -1927,10 +1926,12 @@ class MHA(Operator):
 
         A lane takes ``lane_heads`` KV heads a pass, a key block's object
         holding each key's rows of every one. A call's first object holds
-        every query head flat, riding as a key block, or, fed (``feed_q``),
-        Q streams on a fifo of its own every lane reads whole; each pass
-        packs its KV heads' groups out of them. Two memtiles join half the lanes' partials
-        each, which the last core folds in lane order.
+        every query head flat, riding as a key block, which ``keep_q``
+        untiles; or, fed (``feed_q``), Q streams flat on a fifo of its own,
+        every lane holding its one object for the call and reading it in
+        place. Each pass packs its KV heads' groups out of them. Two memtiles
+        join half the lanes' partials each, which the last core folds in lane
+        order.
         """
         dtype = bfloat16
         B_q, B_kv, d, lanes = self.B_q, self.B_kv, self.d, self.kv_lanes
@@ -1955,11 +1956,13 @@ class MHA(Operator):
             [q_ty, kv_ty, part_ty, s_ty, s_ty, state_ty, idx_ty, dtype]
             + [np.int32] * 3,
         )
-        # Fed, Q's own object; unfed, the first of each KV lane's.
-        keep_q = obj.bind(
-            "keep_q", [self.Q.obj_type if self.feed_q else kv_ty, flat_ty, np.int32]
+        # Unfed, every query head flat out of the first of each KV lane's
+        # objects, tiled as a key block; fed, Q's own object already is.
+        keep_q = obj.bind("keep_q", [kv_ty, flat_ty, np.int32])
+        take_q = obj.bind(
+            "take_q",
+            [self.Q.obj_type if self.feed_q else flat_ty, q_ty, np.int32, np.int32],
         )
-        take_q = obj.bind("take_q", [flat_ty, q_ty, np.int32, np.int32])
         open_partial = obj.bind("open_partial", [part_ty, state_ty])
         close_partial = obj.bind("close_partial", [state_ty, part_ty])
         merge = obj.bind(
@@ -2001,13 +2004,16 @@ class MHA(Operator):
         ):
             first, rtp, s, p, idx, q_flat, *rest = args
             q, state = rest[:heads], rest[heads : 2 * heads]
-            of_q = rest[2 * heads] if self.feed_q else of_kv
             words = rtp.read()
             passes, s_q, s_kv, q_start, blocks = (words[v] for v in values)
             idx[1] = q_start
             idx[2] = 0
-            keep_q(of_q.acquire(1), q_flat, flat)
-            of_q.release(1)
+            if self.feed_q:
+                of_q = q_flat
+                q_flat = of_q.acquire(1)
+            else:
+                keep_q(of_kv.acquire(1), q_flat, flat)
+                of_kv.release(1)
             for n in range_(passes):
                 for h in range(heads):
                     take_q(q_flat, q[h], n * heads + h, g)
@@ -2037,6 +2043,8 @@ class MHA(Operator):
                 for h in range(heads):
                     close_partial(state[h], accs[h])
                 of_part.release(heads)
+            if self.feed_q:
+                of_q.release(1)
 
         def merged(of_a, of_b, of_o, open_partial, merge, rescale, *args):
             rtp, acc, state, idx = args
@@ -2067,10 +2075,9 @@ class MHA(Operator):
                     Buffer(s_ty),
                     Buffer(s_ty),
                     Buffer(initial_value=np.zeros(3, np.int32)),
-                    Buffer(flat_ty),
+                    q_ends[c] if self.feed_q else Buffer(flat_ty),
                     *(Buffer(q_ty) for _ in range(heads)),
                     *(Buffer(state_ty) for _ in range(heads)),
-                    *([q_ends[c]] if self.feed_q else []),
                 ],
                 tile=AnyComputeTile,
             )
