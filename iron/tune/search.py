@@ -4573,6 +4573,19 @@ def _held_past(
     return None
 
 
+def _takes_turns(handle: ObjectFifoHandle) -> bool:
+    """Return whether ``handle``'s end may take turns on one of its core's channels with others, as the placer gives them.
+
+    Its peer is a memtile link and the dialect lets its fifo take turns
+    (``object_fifo_can_take_turns``).
+    """
+    producer, *consumers = handle.all_of_endpoints()
+    peer = producer if handle.handle_type == "cons" else consumers[0]
+    return isinstance(peer, ObjectFifoLink) and object_fifo_can_take_turns(
+        handle.object_fifo.op.operation
+    )
+
+
 def _spliced_on_cores(
     derivation: Derivation, edge: Edge, model
 ) -> tuple[str, str] | None:
@@ -4581,9 +4594,12 @@ def _spliced_on_cores(
     Each core runs its producer's body and the spliced step's stage
     (``Derivation.spliced``): a fifo with an end off the array or in a
     memtile takes a channel on it, one both ends of which it holds none.
-    Past a core's channels by its producer's own fifos, it is refused; past
-    them only with the stage's, it waits: the stage's fifos may share a
-    channel with them over packets or by turns, which is not counted yet.
+    Ends that may take turns (``_takes_turns``) hold one channel between
+    them, as ``_bds_past`` counts ends of several steps' programs on one
+    core, the placer stage deciding. Past a core's channels by its
+    producer's own fifos, it is refused; past them only with the stage's,
+    it waits: the stage's fifos may share a channel with them over packets,
+    which is not counted yet.
 
     Args:
         derivation: The region's derivation.
@@ -4615,14 +4631,15 @@ def _spliced_on_cores(
     for k, (writer, stage, _) in enumerate(derivation.spliced[edge]):
         handles = [*writer.fifos, *stage.fifos]
         here = Counter(h.object_fifo for h in handles)
-        taken, own = (
-            Counter(
-                h.handle_type
-                for h in side
-                if h.object_fifo in off and here[h.object_fifo] == 1
-            )
-            for side in (handles, writer.fifos)
-        )
+        taken, own = Counter(), Counter()
+        for side, count in ((handles, taken), (writer.fifos, own)):
+            ends = [
+                h for h in side if h.object_fifo in off and here[h.object_fifo] == 1
+            ]
+            for kind in ("cons", "prod"):
+                of_kind = [h for h in ends if h.handle_type == kind]
+                turning = sum(_takes_turns(h) for h in of_kind)
+                count[kind] = len(of_kind) - max(turning - 1, 0)
         for kind, what in (("cons", "input channels"), ("prod", "output channels")):
             if own[kind] > most[kind]:
                 return what, (
@@ -4635,7 +4652,7 @@ def _spliced_on_cores(
                     f"{edge}, spliced into its producer's cores, takes "
                     f"{taken[kind]} {what} on core {k} of its steps' worker, of "
                     f"{most[kind]}: its stage's sharing one of its producer's "
-                    f"over packets or by turns is not built yet"
+                    f"over packets is not built yet"
                 )
     return None
 
@@ -5192,14 +5209,7 @@ def _bds_past(
                             else None
                         )
                     )
-                producer, *consumers = h.all_of_endpoints()
-                peer = producer if h.handle_type == "cons" else consumers[0]
-                turns = (
-                    worker
-                    if isinstance(peer, ObjectFifoLink)
-                    and object_fifo_can_take_turns(fifo.op.operation)
-                    else None
-                )
+                turns = worker if _takes_turns(h) else None
                 item = bfp.itemsize(h.dtype)
                 pool = max(h.depth, -(-(count or 0) // math.prod(h.shape)))
                 ends.setdefault((key, h.handle_type), []).append(
