@@ -11,7 +11,7 @@ from typing import Any, ClassVar
 
 import numpy as np
 from aie.dialects.aie import DMAChannelDir, WireBundle
-from aie.dialects.aiex import reserve_bd_ids, shim_dims
+from aie.dialects.aiex import release_bd_ids, reserve_bd_ids, shim_dims
 from aie.helpers.taplib import Affine, TensorAccessPattern
 from aie.iron import (
     DmaEndpoint,
@@ -298,6 +298,10 @@ class Gather(Operator):
                 pushes[k].sync()
             for task in pending[k]:
                 task.free()
+        # Every feed's batches synced, the descriptors its packets wrote are
+        # idle: another member's tasks in the phase may take them.
+        for push in pushes:
+            release_bd_ids(push.tile.op, list(range(2 * chain)))
         rt.await_tasks(drained)
 
     def lane_transfers(self, operand, dev):

@@ -102,6 +102,7 @@ from ..common.graph.sdf import (
     Derivation,
     Designs,
     PinnedLane,
+    Unbounded,
 )
 from ..common.image.compose import (
     ANNEALED,
@@ -2401,6 +2402,7 @@ def fit(
     device: Device,
     placements: Sequence[str] = PLACEMENTS,
     max_images: int | None = None,
+    unbatched: dict[str, Fit] | None = None,
     designed: Designs | None = None,
 ) -> Fit:
     """Decide whether ``profile``'s compositions fit ``device``, before any build.
@@ -2529,6 +2531,9 @@ def fit(
         device: The device.
         placements: The placer's settings a fit may try.
         max_images: The images the host may hold loaded at once; None for no limit.
+        unbatched: The call-a-command fits already made for these calls on
+            ``device``, by their profile (``Profile.dumps``), which this one
+            reads and adds to; None to keep none.
         designed: The member designs its analyses build alone, shared with
             the search's (``Designs``); None builds them for this fit.
 
@@ -2570,7 +2575,9 @@ def fit(
                         ),
                     )
             try:
-                fitted = fit(applied, calls, device, placements, max_images, designed)
+                fitted = fit(
+                    applied, calls, device, placements, max_images, designed=designed
+                )
             except NotImplementedError as e:
                 waits.append(str(e))
                 continue
@@ -2604,11 +2611,27 @@ def fit(
                 and not any(t.recording.occurrences(entry) for t in calls)
             ):
                 alone.remove_entry(entry)
-        unbatched = fit(alone, calls, device, placements, max_images, designed)
-        if not unbatched.ok:
+        # A profile its operators' catalog does not name keeps no record.
+        try:
+            key = alone.dumps()
+        except ValueError:
+            key = None
+        once = None if unbatched is None or key is None else unbatched.get(key)
+        if once is None:
+            once = fit(
+                alone,
+                calls,
+                device,
+                placements,
+                max_images,
+                unbatched=unbatched,
+                designed=designed,
+            )
+            if unbatched is not None and key is not None:
+                unbatched[key] = once
+        if not once.ok:
             return dataclasses.replace(
-                unbatched,
-                why=f"a call a command, as Graph.compile builds it: {unbatched.why}",
+                once, why=f"a call a command, as Graph.compile builds it: {once.why}"
             )
     # Each wait's reason, or the wait itself where it names its edge.
     waiting: list[str | NotImplementedError] = [
@@ -3559,6 +3582,9 @@ def fit(
                         "analysis",
                         f"its region over steps {list(found[0])}: {e}",
                     )
+                except Unbounded as e:
+                    # Named: the region is analysed at no value of it.
+                    return Fit(False, "analysis", str(e))
                 needed = region.cores(alone)
                 if needed > cores_on_array:
                     return Fit(
@@ -4098,35 +4124,6 @@ def fit(
                     (position[a], position[b])
                     for a, b in recording.memory_waits(found[0], region.edges)
                 ] + list(turns)
-                # Within the phase a step's sequence reserves its shims' ids in,
-                # BD assignment refuses another member's task the placer puts on
-                # one of those shims. A DDR edge or a wait runs its consumer a
-                # phase later.
-                phase = dict(zip(running, phases or [0] * len(running)))
-                later = ordered + [
-                    (e.producer, e.consumer)
-                    for e in region.edges
-                    if e.kind is EdgeKind.DDR and not e.across_calls
-                ]
-                for _ in running:
-                    for a, b in later:
-                        phase[b] = max(phase[b], phase[a] + 1)
-                reserving = [k for k in running if derivation.ops[k].programs_shims]
-                beside = [
-                    k
-                    for k in running
-                    for r in reserving
-                    if k != r and phase[k] == phase[r]
-                ]
-                if beside:
-                    waiting.append(
-                        f"{type(derivation.ops[reserving[0]]).__name__} beside "
-                        f"{type(derivation.ops[beside[0]]).__name__} in one phase is "
-                        f"not built yet: its sequence reserves its shims' buffer "
-                        f"descriptor ids for the phase, and the placer puts the "
-                        f"other's tasks on those shims"
-                    )
-                    continue
                 tried = [s for s in placements if s in BUILT_PLACERS]
                 refusals: list[str] = []
                 # As the composer builds it: an inflow restaged makes it staged.
@@ -4259,18 +4256,6 @@ def fit(
             packed = {s for matches, _ in at_once for m in matches for s in m}
             # Their one pack gives way to a region over any of its steps.
             if gathered & packed:
-                continue
-            reserving = [
-                s for s in sorted(packed) if recording.steps[s].op.programs_shims
-            ]
-            if reserving and len(packed) > 1:
-                waiting.append(
-                    f"configurations concurrent as {group} with "
-                    f"{type(recording.steps[reserving[0]].op).__name__} are not "
-                    f"built yet: its sequence reserves its shims' buffer "
-                    f"descriptor ids for their one phase, and the placer puts the "
-                    f"others' tasks on those shims"
-                )
                 continue
             # Every step of every match runs at once in it.
             refused = _independent(
@@ -6829,6 +6814,8 @@ def search(
     while budget_s is None or time.perf_counter() - begun < budget_s:
         base = incumbent
         priced: list[tuple[float, Edit]] = []
+        # A round's edits share their call-a-command profiles (``fit``).
+        unbatched: dict[str, Fit] = {}
         edits = candidates(calls, base, device, designed=designed)
         # A region refused or waited on is a stepping stone: its held forms
         # are fitted in the same round, before the next edit.
@@ -6851,7 +6838,9 @@ def search(
             tried.add(repr(edit))
             edited = edit.apply(base)
             try:
-                fitted = fit(edited, calls, device, designed=designed)
+                fitted = fit(
+                    edited, calls, device, unbatched=unbatched, designed=designed
+                )
             except NotImplementedError as e:
                 logger.info("search: %s waits: %s", edit, e)
                 # A wait naming its edge is held only at that edge's role.
@@ -6908,7 +6897,9 @@ def search(
             # Priced against the round's base, it joins what the takes before
             # it left, which may not fit with it.
             try:
-                fitted = fit(edited, calls, device, designed=designed)
+                fitted = fit(
+                    edited, calls, device, unbatched=unbatched, designed=designed
+                )
             except NotImplementedError as e:
                 logger.info("search: %s waits on what it joins: %s", edit, e)
                 continue

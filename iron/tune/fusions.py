@@ -50,7 +50,7 @@ from iron.common.declare import Operator, Profile
 from iron.common.declare.composition import Switch
 from iron.common.declare.operand import DescriptorRefused, PastMemtile
 from iron.common.declare.profile import Version
-from iron.common.design import BuiltArray, OperatorDesign, configuration
+from iron.common.design import OperatorDesign, configuration
 from iron.common.graph.compiled import (
     CompiledGraph,
     _step_words,
@@ -68,6 +68,7 @@ from iron.common.image.compose import (
     Packing,
     fused_configuration,
     hold,
+    packed_arrays,
     transports,
     unvalued,
 )
@@ -373,7 +374,7 @@ def _composed_module(
     """
     unvalued(designs)
     if kind is None:
-        arrays = {n: BuiltArray(d) for n, d in designs.items()}
+        arrays = packed_arrays(designs, packets=packets)
         configured = configuration(next(iter(arrays)), arrays)
     else:
         fusion = Fusion(
@@ -588,11 +589,14 @@ def group_fit_verdict(
     refusal = None
     # A fusion short of shim channels is retried as its build would be
     # (``compose.transports``), and refused for why the last try is.
-    tries = (
-        transports([OperatorDesign(op.resolved()) for op in ops])
-        if kind is not None and packet_fills
-        else iter([(False, 1)])
-    )
+    if kind is not None and packet_fills:
+        tries = transports([OperatorDesign(op.resolved()) for op in ops])
+    elif packet_fills and len(ops) > 1:
+        # A pack short of the shims' channels shares its members' host fills
+        # over packet flows (``compose.packed_arrays``).
+        tries = iter([(False, 1), (True, 1)])
+    else:
+        tries = iter([(False, 1)])
     for packets, drains in tries:
         found = _fit_record(
             ops,

@@ -9,10 +9,11 @@ projected by ``F.linear``.
 """
 
 import dataclasses
+import inspect
 import math
 from collections.abc import Hashable
 from functools import partial
-from typing import Any
+from typing import Annotated, Any
 
 import numpy as np
 from aie.helpers.taplib import TensorAccessPattern
@@ -20,7 +21,7 @@ from ml_dtypes import bfloat16
 
 import iron
 import iron.functional as F
-from iron import Precision, Scratchpad
+from iron import Precision, Range, Scratchpad
 from iron.common.graph import Handle
 from iron.common.graph.compiled import walk
 from iron.common.image.packaging import require_device
@@ -181,6 +182,33 @@ class ImagePatches(iron.Graph):
             pool=k,
             positions=positions,
             cores=cores,
+        )
+
+    def signature(self) -> inspect.Signature:
+        """Return ``body``'s parameters, each size a call gives in the range one image buffer takes.
+
+        Every size ``pack`` accepts: each up to the most ``Resample`` takes
+        of it (``Resample.largest``), a resized side up to ``patches``
+        patches along it, the other one patch.
+        """
+        signature = super().signature()
+        largest = self.resample.largest()
+        resized = self.patches * SIDE
+        ranges = {
+            "height": Range(1, largest["height"]),
+            "width": Range(1, largest["width"]),
+            "out_height": Range(SIDE, min(largest["out_height"], resized)),
+            "out_width": Range(SIDE, min(largest["out_width"], resized)),
+        }
+        return signature.replace(
+            parameters=[
+                (
+                    p.replace(annotation=Annotated[p.annotation, ranges[p.name]])
+                    if p.name in ranges
+                    else p
+                )
+                for p in signature.parameters.values()
+            ]
         )
 
     def body(

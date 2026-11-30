@@ -30,6 +30,19 @@ Scratchpad = Annotated[T, Kind.SCRATCHPAD.value]
 call, works under full ELF, cannot change a DMA size or stride; 30 bits at most.
 """
 
+
+@dataclasses.dataclass(frozen=True)
+class Range:
+    """The values a per-call value takes, ``lo`` to ``hi`` inclusive, marked on its annotation: ``Annotated[Scratchpad[np.int32], Range(1, 640)]``.
+
+    The recording holds every call to it (``Recording.check_limits``), and an
+    image is analysed over it (``Recording.value_range``).
+    """
+
+    lo: int
+    hi: int
+
+
 Carried = Annotated[T, Kind.CARRIED.value]
 """A scratchpad value a graph computes for its next call and returns last with
 ``iron.carry(name=...)``: an expression of its values (``position + 1``) or a

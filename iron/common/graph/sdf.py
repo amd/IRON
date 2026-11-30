@@ -41,7 +41,7 @@ from aie.utils import bfp, set_current_device
 
 from ..declare import Operator, Value
 from ..declare.composition import EdgeWaits, Entry, Inflow, Region, Unschedulable
-from ..declare.operand import concrete, sized_transfers
+from ..declare.operand import SizedTransfer, concrete, sized_transfers
 from ..declare.profile import Profile
 from ..design import BuiltArray, OperatorDesign, configuration
 from ..elementwise import Elementwise
@@ -60,6 +60,10 @@ BALANCED_POINTS = 512
 
 class PinnedLane(NotImplementedError):
     """A lane its build pins to shim channels (a ``DmaEndpoint``) on an edge or inflow kept on chip: no object fifo carries it, which the analysis does not model."""
+
+
+class Unbounded(ValueError):
+    """A per-call value the call does not give and no limit of the recording bounds: no call's largest is known to analyse at."""
 
 
 @dataclass(frozen=True)
@@ -750,9 +754,10 @@ class Derivation:
             objects settle.
         Unresolvable: A member's tunables do not resolve.
         Unschedulable: An edge's two ends are not one buffer.
+        Unbounded: A per-call value the call does not give is bounded by no
+            limit of the recording.
         ValueError: The region matches none of the recording's steps, or
-            not ``match``, or a per-call value the call does not give is
-            bounded by no limit of the recording: an error in its caller.
+            not ``match``: an error in its caller.
     """
 
     def __init__(
@@ -984,7 +989,9 @@ class Derivation:
         )
         # Each transfer a sequence sizes per call by a value of its own choosing
         # (not a lane's declared length), as it issues them.
-        issued: list[tuple[ObjectFifo, Value, int]] = []
+        issued: list[SizedTransfer] = []
+        # Each transfer a step's own sequence sizes per call (``settling``).
+        self.issued = issued
         part = {i: frozenset([i]) for i in range(len(self.recorded))}
         for p, c in [(p, c) for c, (p, _) in spliced_into.items()] + [
             (p, c) for _, p, c in relayed
@@ -1175,9 +1182,13 @@ class Derivation:
                 # A sequence of its own sizes its transfers by values it names.
                 declared = set(sized)
                 own = {f for fifos in lanes.values() for f in fifos}
-                for fifo, value, unit in issued:
-                    if fifo in own and fifo not in declared and value.symbol in words:
-                        sized.setdefault(fifo, []).append(words[value.symbol] * unit)
+                for transfer in issued:
+                    fifo = transfer.fifo
+                    if fifo not in own or fifo in declared:
+                        continue
+                    elements = transfer.elements(words)
+                    if elements is not None:
+                        sized.setdefault(fifo, []).append(elements)
                 # A lane's transfers stream into its objects in turn, one transfer
                 # finishing the object the one before began.
                 moved: dict[ObjectFifo, int] = {}
@@ -1304,15 +1315,15 @@ class Derivation:
         """Return graph ``expression`` at this call: its value as the call gives it, else the largest every limit of the recording on it admits.
 
         Raises:
-            ValueError: The call does not give the value and no limit of the
-                recording bounds it, or the limits admit none
-                (``Recording.value_range``).
+            Unbounded: The call does not give the value and no limit of the
+                recording bounds it.
+            ValueError: The limits admit none (``Recording.value_range``).
         """
         name = expression.value.name
         if name not in self.values:
             admitted = recording.value_range(name)
             if admitted is None:
-                raise ValueError(
+                raise Unbounded(
                     f"{recording.name}: the call does not give {name}, and no limit "
                     f"of the recording bounds it"
                 )
@@ -1390,11 +1401,38 @@ class Derivation:
                 for b in array.op.buffers:
                     if not b.streamed or not b.lane_handles:
                         continue
-                    for _, _, length, unit in b.transfers(self.device):
+                    # One its own sequence moves in no declared order follows
+                    # the words above.
+                    try:
+                        described = b.transfers(self.device)
+                    except ValueError:
+                        described = []
+                    for _, _, length, unit in described:
                         if length is not None and length.name in words:
                             row.append(
                                 -(-words[length.name] * unit // math.prod(b.obj_shape))
                             )
+                # Each transfer its own sequence sizes per call, in objects of
+                # its fifo: a unit that is no whole number of them sets a
+                # longer period.
+                # A word's symbol names the device it is written on.
+                with set_current_device(self.device):
+                    symbols = {
+                        v.symbol: words[v.name] for v in op.values if v.name in words
+                    }
+                own = {
+                    h.object_fifo
+                    for b in array.op.buffers
+                    for h in b.lane_handles or ()
+                    if isinstance(h, ObjectFifoHandle)
+                }
+                for transfer in self.issued:
+                    if transfer.fifo not in own:
+                        continue
+                    with set_current_device(self.device):
+                        elements = transfer.elements(symbols)
+                    if elements is not None:
+                        row.append(-(-elements // math.prod(transfer.fifo.shape)))
                 rows.append(row)
             series += [list(column) for column in zip(*rows)]
         settled, period = 0, 1

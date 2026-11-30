@@ -13,7 +13,7 @@ import re
 import subprocess
 import sys
 from types import SimpleNamespace
-from typing import Any
+from typing import Annotated, Any
 
 import aie.utils as aie_utils
 import numpy as np
@@ -25,7 +25,7 @@ from ml_dtypes import bfloat16
 
 import iron
 import iron.functional as F
-from iron import Carried, Precision, Profile, Scratchpad
+from iron import Carried, Precision, Profile, Range, Scratchpad
 from iron.common.declare.composition import Schedule
 from iron.common.graph import Handle
 from iron.common.graph.handle import Dense
@@ -1931,3 +1931,19 @@ def test_a_graph_changed_since_its_recording_is_not_recorded_again():
     graph.a = iron.param(np.ones((256, 256), dtype=bfloat16))
     with pytest.raises(ValueError, match="changed since it was recorded"):
         recording.split(2)
+
+
+class _RangedScale(iron.Graph):
+    """A copy of the first ``n`` of 64 elements, ``n`` declared in ``[1, 8]``."""
+
+    def body(self, x, *, n: Annotated[Scratchpad[np.int32], Range(1, 8)]):
+        return Copy.step(x[:n])
+
+
+def test_a_value_s_declared_range_bounds_it_in_the_recording():
+    """A per-call value declared ``Range(1, 8)`` on its annotation: the recording admits it in ``[1, 8]`` and refuses a call outside, naming the range."""
+    recording = _RangedScale().record(x=(64,))
+    assert recording.value_range("n") == (1, 8)
+    recording.check_limits({"n": 8})
+    with pytest.raises(IndexError, match="n's range"):
+        recording.check_limits({"n": 9})
