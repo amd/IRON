@@ -897,6 +897,32 @@ def test_regions_proposed_beside_a_fission_name_its_parts(device):
         assert recording.ordered(edited).occurrences(entry), entry
 
 
+def test_a_region_over_a_split_s_part_takes_its_scope_revisions(device):
+    """A region over a GEMV's second half and its SiLU, kept beside the split: ``candidates`` offers it each other scope, as it does the region unsplit.
+
+    Its matches are of the steps the split runs, which the call as recorded
+    does not hold.
+    """
+    recording = toys.independent_regions_recording("chosen_parts")
+    profile = _halves(recording.steps[0].op, "M", M)
+    calls = [Timed(recording)]
+    over = next(
+        edit.entry
+        for edit in candidates(calls, profile, device)
+        if isinstance(edit, AddEntry)
+        and isinstance(edit.entry.root, Region)
+        and [m.part is None for m in edit.entry.root.steps()] == [False, True]
+    )
+    profile.add_entry(over)
+    scopes = {
+        edit.entry.scope
+        for edit in candidates(calls, profile, device)
+        if isinstance(edit, AddEntry) and edit.replaces == over
+    }
+    assert Scope(occurrences=(0,)) in scopes
+    assert Scope(versions=frozenset({recording.version})) in scopes
+
+
 def test_a_region_of_steps_a_recompute_moves_apart_gives_way(device):
     """The SiLU and the Tanh as recorded, the SiLU run again after the Tanh: the region gives way to the schedule, built nowhere.
 

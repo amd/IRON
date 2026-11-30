@@ -1854,7 +1854,7 @@ def candidates(
                 if repr((version, "order", value)) not in planned:
                     planned.add(repr((version, "order", value)))
                     yield ScheduleVersion(version, "order", value, every)
-    yield from _chosen(calls, profile, device)
+    yield from _chosen(calls, profile, device, as_run)
 
 
 def _host_lanes(
@@ -1921,10 +1921,17 @@ def _laid_fit(
     return None
 
 
-def _chosen(calls: Sequence[Timed], profile: Profile, device: Device) -> Iterator[Edit]:
+def _chosen(
+    calls: Sequence[Timed],
+    profile: Profile,
+    device: Device,
+    as_run: Sequence[tuple[Recording, Recording]],
+) -> Iterator[Edit]:
     """Yield the edits of what ``profile`` holds beyond its regions' edges and plans, and of its choices beside its entries, as ``candidates`` orders them last.
 
-    For each entry a call's recording runs: its root at each other scope
+    For each entry a call's recording runs, on its steps as the schedule
+    runs them again and splits them (``as_run``, as ``candidates``
+    proposes over them): its root at each other scope
     (``AddEntry`` in its place): every run, the call's version, the first
     and the last of several runs (a region or configuration of several
     steps: a shape's tunables apply to every run), and the attached part
@@ -1969,8 +1976,9 @@ def _chosen(calls: Sequence[Timed], profile: Profile, device: Device) -> Iterato
     held_bindings = {b.value: b for b in profile.bindings()}
     entries = profile.entries()
     offered: list[tuple] = []
-    for timed in calls:
-        recording = timed.recording
+    # Its entries are matched on the steps fit matches them on (``candidates``'
+    # ``as_run``); its values and states on each call as recorded.
+    for timed, (_, recording) in zip(calls, as_run, strict=True):
         steps = recording.steps
         readers, writers = recording.users()
         # Each step's later readers of what it writes, root by root.
@@ -2268,6 +2276,10 @@ def _chosen(calls: Sequence[Timed], profile: Profile, device: Device) -> Iterato
                     continue
                 offered.append((entry, "burst", value))
                 yield PlanRegion(entry, "burst", value, touches)
+    for timed in calls:
+        recording = timed.recording
+        steps = recording.steps
+        readers, writers = recording.users()
         for value in recording.values:
             name = value.name
             held = held_bindings.get(name)
