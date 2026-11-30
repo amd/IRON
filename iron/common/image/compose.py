@@ -96,6 +96,10 @@ DISSOLVED_PER_CALL_ON_XCLBIN = (
 # routes it, by its designs' identities or the fusion's symbol.
 _placed: dict[Hashable, tuple[str, str | None]] = {}
 
+# Whether a plain pack's host fills ride packet flows, by its designs'
+# identities, shared words and overlay: deciding it places the pack twice.
+_packeted: dict[Hashable, bool] = {}
+
 
 class CoResidenceError(ValueError):
     """The designs cannot share one device configuration."""
@@ -1872,14 +1876,21 @@ class Composition:
                 # A pack short of the shims' DMA channels shares its members'
                 # host fills over packet flows, as a fusion's transports do.
                 pack = {m: self.designs[m] for m in members}
+                key = (
+                    *((m, d.identity) for m, d in pack.items()),
+                    tuple(sorted(words.items())),
+                    self.streams,
+                )
                 if len(members) > 1:
-                    refused = fits(pack, words, streams=self.streams)
-                    if (
-                        refused is not None
-                        and SHIM_SHORT in refused
-                        and fits(pack, words, streams=self.streams, packets=True)
-                        is None
-                    ):
+                    if key not in _packeted:
+                        refused = fits(pack, words, streams=self.streams)
+                        _packeted[key] = (
+                            refused is not None
+                            and SHIM_SHORT in refused
+                            and fits(pack, words, streams=self.streams, packets=True)
+                            is None
+                        )
+                    if _packeted[key]:
                         arrays.update(packed_arrays(pack, words, packets=True))
                 configured = configuration(
                     symbol, {m: arrays[m] for m in members}, device=device
