@@ -4,7 +4,7 @@ Benchmarks that moved by at least 5% and by more than 2x the spread the runs mea
 
 | Operator | Parametrization | Metric | Previous | Current | Change |
 |---|---|---|---|---|---|
-| `llama` | `llama_3.2_3b-prompt_1024_tokens_1` | `TTFT` | 2.85 s | 3.01 s | 🔴 +5.67% |
-| `llama` | `llama_3.2_3b-prompt_13_tokens_1` | `TTFT` | 1.71 s | 1.86 s | 🔴 +8.97% |
-| `llama` | `llama_3.2_3b-prompt_13_tokens_40` | `TTFT` | 1.57 s | 1.95 s | 🔴 +24.01% |
+| `embedding_gemma2` | `past_the_window` | `Latency` | 3042424.88 µs | 2867967.13 µs | 🟢 -5.73% |
+| `llama` | `llama_3.2_3b-prompt_13_tokens_1` | `TTFT` | 1.86 s | 1.65 s | 🟢 -11.31% |
+| `llama` | `llama_3.2_3b-prompt_13_tokens_40` | `TTFT` | 1.95 s | 1.81 s | 🟢 -7.27% |
 
