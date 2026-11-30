@@ -26,6 +26,7 @@ from iron.common.declare.composition import (
     RuntimePlan,
     Schedule,
     Scope,
+    Substitution,
 )
 from iron.common.declare.operand import Staging, Unstageable
 from iron.common.declare.profile import Profile
@@ -102,7 +103,9 @@ def test_recomputation_round_trips_in_a_schedule(tmp_path, device):
     """A schedule running a step again inside a later part round-trips and is proposed."""
     recording = toys.qkv_among_rope_recording("qkv_recompute")
     entry = Entry(root=_qkv_region())
-    schedule = Schedule(version=recording.version, recompute=(0,))
+    schedule = Schedule(
+        version=recording.version, recompute=(recording.steps[0].outputs[0].ref().root,)
+    )
     profile = Profile()
     profile.add_entry(entry)
     profile.add_schedule(schedule)
@@ -701,7 +704,12 @@ def test_a_recomputed_step_is_bit_identical(device):
     """A SiLU two steps read, run again right before each: bit-identical to the recorded order."""
     recording = toys.shared_read_recording("recompute")
     profile, base = Profile(), Profile()
-    profile.add_schedule(Schedule(version=recording.version, recompute=(0,)))
+    profile.add_schedule(
+        Schedule(
+            version=recording.version,
+            recompute=(recording.steps[0].outputs[0].ref().root,),
+        )
+    )
     assert len(recording.ordered(profile).steps) == 4
     result = check(profile, base, [Timed(recording)], device, Refinement.EXACT)
     assert result.ok, result.why
@@ -934,7 +942,12 @@ def test_a_step_run_again_before_a_host_step_is_bit_identical(device):
     """The SiLU run again for each reader, the host then copying the ReLU's output into a state: bit-identical, that state too."""
     recording = toys.SharedReadThenHost().record(x=(M,))
     profile = Profile()
-    profile.add_schedule(Schedule(version=recording.version, recompute=(0,)))
+    profile.add_schedule(
+        Schedule(
+            version=recording.version,
+            recompute=(recording.steps[0].outputs[0].ref().root,),
+        )
+    )
     result = check(profile, Profile(), [Timed(recording)], device, Refinement.EXACT)
     assert result.ok, result.why
 
@@ -960,6 +973,40 @@ def _silu_then_a_tanh_apart() -> Recording:
     return Recording.of_steps("moved_by_a_recompute", steps, ["x", "y"], ["t", "r"])
 
 
+def test_a_step_run_again_stays_run_again_once_an_earlier_step_runs_as_its_graph(
+    device,
+):
+    """A SiLU run again where read, after a fused decode MHA, then the MHA run as its graph: the schedule still runs the SiLU again, and fit admits both.
+
+    The graph's four steps come before the SiLU, so a schedule naming it by
+    its place would name the graph's GEMV, whose input another step writes.
+    """
+    mha = toys.decode_attention_operator(128, 64, 32)
+    silu, tanh, relu = (op(size=M, tile_size=32) for op in (SiLU, Tanh, ReLU))
+    steps = sequences.steps(
+        (mha, "Q", "K", "V", "out"),
+        (silu, "x", "s"),
+        (tanh, "s", "t"),
+        (relu, "s", "r"),
+    )
+    recording = Recording.of_steps(
+        "graph_before_a_recompute", steps, ["Q", "K", "V", "x"], ["out", "t", "r"]
+    )
+    calls = [Timed(recording)]
+    (recompute,) = [
+        edit
+        for edit in candidates(calls, Profile(), device)
+        if isinstance(edit, ScheduleVersion) and edit.field == "recompute"
+    ]
+    profile = recompute.apply(Profile())
+    profile.add_substitution(Substitution(member(mha), "graph"))
+    verdict = fit(profile, calls, device)
+    assert verdict.ok, verdict.why
+    with set_current_device(device):
+        run = recording.substituted(profile).ordered(profile)
+    assert [type(step.op) for step in run.steps].count(SiLU) == 2
+
+
 def test_regions_proposed_after_a_recompute_match_the_steps_run_again(device):
     """The SiLU run again before the ReLU, after the Tanh: each region ``candidates`` then proposes matches the steps as they run.
 
@@ -969,7 +1016,12 @@ def test_regions_proposed_after_a_recompute_match_the_steps_run_again(device):
     """
     recording = _silu_then_a_tanh_apart()
     profile = Profile()
-    profile.add_schedule(Schedule(version=recording.version, recompute=(0,)))
+    profile.add_schedule(
+        Schedule(
+            version=recording.version,
+            recompute=(recording.steps[0].outputs[0].ref().root,),
+        )
+    )
     calls = [Timed(recording)]
     regions = [
         edit.entry
@@ -1073,7 +1125,12 @@ def test_a_region_of_steps_a_recompute_moves_apart_gives_way(device):
     """
     recording = _silu_then_a_tanh_apart()
     profile = Profile()
-    profile.add_schedule(Schedule(version=recording.version, recompute=(0,)))
+    profile.add_schedule(
+        Schedule(
+            version=recording.version,
+            recompute=(recording.steps[0].outputs[0].ref().root,),
+        )
+    )
     profile.add_entry(Entry(Region(tuple(member(s.op) for s in recording.steps[:2]))))
     assert fit(profile, [Timed(recording)], device).ok
     _, fused = composed(recording.ordered(profile), profile)
@@ -1139,7 +1196,9 @@ def test_a_region_a_recompute_moves_apart_is_pruned_and_the_build_is_unchanged(d
     recording = _silu_then_a_tanh_apart()
     profile = Profile()
     profile.add_entry(Entry(Region(tuple(member(s.op) for s in recording.steps[:2]))))
-    schedule = Schedule(version=recording.version, recompute=(0,))
+    schedule = Schedule(
+        version=recording.version, recompute=(recording.steps[0].outputs[0].ref().root,)
+    )
     profile.add_schedule(schedule)
     calls = [Timed(recording)]
     kept = pruned(profile, calls, device)

@@ -756,7 +756,9 @@ class Schedule:
     Attributes:
         version: The version it schedules.
         order: A partial order between top-level parts beyond their dependences.
-        recompute: Steps run again inside a later part.
+        recompute: The steps run again where each is read, each named by a
+            buffer it writes whole, which no substitution, split or gather of
+            other steps renames.
         calls_per_command: Calls dispatched in one command.
         calls_overlapped: Calls in flight inside one command.
         commands_in_flight: Commands submitted before the previous completes.
@@ -769,7 +771,7 @@ class Schedule:
 
     version: Version
     order: tuple[tuple[int, int], ...] = ()
-    recompute: tuple[int, ...] = ()
+    recompute: tuple[str, ...] = ()
     calls_per_command: int = 1
     calls_overlapped: int = 0
     commands_in_flight: int = 1

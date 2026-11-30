@@ -657,8 +657,9 @@ def candidates(
     as any others, and as its schedule then runs them again and splits them,
     each at its recorded place (``Recording.ordered``, not gathered): the
     steps ``fit`` and the composer match entries on, a part of a step split
-    by fission named by its step and its share. A schedule's recomputes are
-    of the steps as substituted, which it indexes.
+    by fission named by its step and its share. A schedule names a step it
+    recomputes by its first output, which no other step's substitution,
+    split or gather renames.
 
     Before the schedules, after the configurations, each per-call value a
     call takes and ``profile`` does not vary yet, split in two ranges at each
@@ -1850,7 +1851,7 @@ def candidates(
     # only what no step writes (nor a host step after it), read whole by a
     # later step, run again where it is read; and each two parts of different
     # entries no path joins nor a host step parts, the later run first. A step
-    # recomputed is the substituted recording's; a part, the steps it runs.
+    # recomputed is named by its first output; a part, by the steps it runs.
     for recording, rerun in as_run:
         version = recording.version
         held = [s for s in profile.schedules() if s.version == version]
@@ -1861,7 +1862,7 @@ def candidates(
             reads, writes = step.roots()
             later = {r for root in writes for r in readers.get(root, []) if r > s}
             if (
-                s in schedule.recompute
+                set(writes) & set(schedule.recompute)
                 or not later
                 or set(writes) & recording.held
                 or any(set(writers.get(root, [])) - {-1} for root in reads)
@@ -1878,7 +1879,7 @@ def candidates(
                 )
             ):
                 continue
-            value = tuple(sorted((*schedule.recompute, s)))
+            value = tuple(sorted((*schedule.recompute, step.outputs[0].ref().root)))
             if repr((version, "recompute", value)) not in planned:
                 planned.add(repr((version, "recompute", value)))
                 yield ScheduleVersion(version, "recompute", value, every)
