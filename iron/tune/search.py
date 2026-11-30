@@ -82,6 +82,7 @@ from ..common.graph.compiled import (
     apply_profile,
     image_recording,
     packaged,
+    profile_folds,
 )
 from ..common.graph.fold import apply_folds, composed_folds, fold_candidates
 from ..common.graph.fusion import NoCoreHolds, composed, in_turn, keeps, narrowed
@@ -653,7 +654,12 @@ def candidates(
     only where the step's own operator does not resolve on the device. Every
     other edit is of the calls as the profile's substitutions record them
     (``Recording.substituted``), so a later round composes a graph's steps
-    as any others.
+    as any others, and as its schedule then runs them again and splits them,
+    each at its recorded place (``Recording.ordered``, not gathered): the
+    steps ``fit`` and the composer match entries on, a part of a step split
+    by fission named by its step and its share. A schedule names a step it
+    recomputes by its first output, which no other step's substitution,
+    split or gather renames.
 
     Before the schedules, after the configurations, each per-call value a
     call takes and ``profile`` does not vary yet, split in two ranges at each
@@ -729,16 +735,25 @@ def candidates(
     # Read once a region is analysed: it asks the NPU for its power mode.
     ceiling: Ceiling | None = None
     looked = False
+    # Each call as the profile's substitutions record it, which its schedule
+    # recomputes by index, and its steps then run again and split, each at its
+    # recorded place: the steps fit and the composer match entries on.
+    as_run: list[tuple[Recording, Recording]] = []
     for timed in calls:
-        # The steps the profile's substitutions record, which its entries
-        # name, each as its shape's entries tune it, as fit and the build
-        # take it before a region's own tunables.
         try:
             with set_current_device(device):
-                recording = timed.recording.substituted(profile)
+                substituted = timed.recording.substituted(profile)
         except (NotImplementedError, ValueError):
-            recording = timed.recording  # fit refuses it or waits
-        recording = profile.tuned(recording)
+            substituted = timed.recording  # fit refuses it or waits
+        try:
+            with set_current_device(device):
+                rerun = substituted.ordered(profile, gather=False)
+        except (NotImplementedError, ValueError):
+            rerun = substituted  # fit refuses it or waits
+        # Each step as its shape's entries tune it, as fit and the build take
+        # it before a region's own tunables.
+        as_run.append((profile.tuned(substituted), profile.tuned(rerun)))
+    for timed, (substituted, recording) in zip(calls, as_run):
         for entry in profile.entries():
             root = entry.root
             if not isinstance(root, Region):
@@ -839,7 +854,8 @@ def candidates(
                     continue
                 depths = [max(leasts) << k for k in range(1, DEPTH_DOUBLINGS + 1)]
                 try:
-                    depths.append(max(a.knee_depth[flat] for flat, a in flats))
+                    with set_current_device(device):
+                        depths.append(max(a.knee_depth[flat] for flat, a in flats))
                 except (NotImplementedError, KeyError):
                     pass  # no knee yet: the doublings alone
                 for depth in sorted(set(depths)):
@@ -858,7 +874,8 @@ def candidates(
                     continue
                 depths = [max(leasts) << k for k in range(DEPTH_DOUBLINGS + 1)]
                 try:
-                    depths.append(max(a.knee_depth[flat] for flat, a in flats))
+                    with set_current_device(device):
+                        depths.append(max(a.knee_depth[flat] for flat, a in flats))
                 except (NotImplementedError, KeyError):
                     pass  # no knee yet: the doublings alone
                 for depth in sorted(set(depths)):
@@ -870,10 +887,21 @@ def candidates(
         steps = recording.steps
         _, writers = recording.users()
         held = recording.held
-        members = [
-            Member(type(step.op), Profile.dims(type(step.op), vars(step.op)))
-            for step in steps
-        ]
+        # A step a kept fold takes runs as the fold's: no other entry names it.
+        try:
+            with set_current_device(device):
+                folded = {s for f in profile_folds(recording, profile) for s in f.steps}
+        except Unresolvable:
+            folded = set()  # fit refuses the fold
+        # A part of a step split by fission is named by its step and its share.
+        members = []
+        for step in steps:
+            whole = step.op if step.whole is None else step.whole
+            members.append(
+                Member(
+                    type(whole), Profile.dims(type(whole), vars(whole)), part=step.part
+                )
+            )
         kinds: dict[tuple[int, str, int, str], EdgeKind | None] = {}
         columns = []
         recorded = []
@@ -987,7 +1015,7 @@ def candidates(
 
         for lo in range(len(steps)):
             for hi in range(lo + 1, min(lo + cores, len(steps))):
-                if recording.crosses_host(lo, hi):
+                if recording.crosses_host(lo, hi) or {lo, hi} & folded:
                     break
                 edges = edges_among(list(range(lo, hi + 1)))
                 entry = Entry(Region(tuple(members[lo : hi + 1]), tuple(edges)))
@@ -1073,9 +1101,11 @@ def candidates(
             }
             grown = {g for g in grown if len(g) + len(between[g]) <= CONNECTED_STEPS}
             for group in sorted(sorted(g) for g in grown if not between[g]):
-                if group == list(
-                    range(group[0], group[-1] + 1)
-                ) or recording.crosses_host(group[0], group[-1]):
+                if (
+                    group == list(range(group[0], group[-1] + 1))
+                    or recording.crosses_host(group[0], group[-1])
+                    or folded & set(group)
+                ):
                     continue
                 entry = Entry(
                     Region(tuple(members[s] for s in group), tuple(edges_among(group)))
@@ -1086,7 +1116,7 @@ def candidates(
         # Each buffer's readers independent of one another, run at once.
         for reading in readers.values():
             together: list[int] = []
-            for s in dict.fromkeys(r for r in reading if r >= 0):
+            for s in dict.fromkeys(r for r in reading if r >= 0 and r not in folded):
                 if len(together) < cores and all(
                     (t, s) not in dependences for t in together
                 ):
@@ -1104,6 +1134,8 @@ def candidates(
         with set_current_device(device):
             folds = fold_candidates(recording)
         for fold in folds:
+            if folded & set(fold.steps):
+                continue
             lo = fold.steps[0]
             entry = Entry(
                 Region(
@@ -1123,6 +1155,8 @@ def candidates(
             first = next(k for k in range(i + 1) if members[k] == m)
             shapes.setdefault(first, []).append(i)
         for first, at in shapes.items():
+            if set(at) <= folded:
+                continue
             with set_current_device(device):
                 try:
                     found = settings(steps[first].op, device)
@@ -1158,7 +1192,7 @@ def candidates(
             Member(type(step.op), Profile.dims(type(step.op), vars(step.op)))
             for step in timed.recording.steps
         ]
-        running = {id(step.op) for step in recording.steps}
+        running = {id(step.op) for step in substituted.steps}
         kept = {id(step.op) for step in timed.recording.steps}
         for i, m in enumerate(named):
             if (
@@ -1187,11 +1221,11 @@ def candidates(
                 alone = Profile()
                 alone.add_substitution(substitution)
                 recorded = [
-                    k for k, step in enumerate(recording.steps) if id(step.op) in kept
+                    k for k, step in enumerate(substituted.steps) if id(step.op) in kept
                 ]
                 try:
                     with set_current_device(device):
-                        graph = recording.substituted(alone, recorded)
+                        graph = substituted.substituted(alone, recorded)
                 except (NotImplementedError, ValueError):
                     yield Substitute(substitution, at, refined)  # for fit to say
                     continue
@@ -1378,6 +1412,8 @@ def candidates(
             offers.append((predicted[0] - predicted[1], configuration, touches))
         for _, configuration, touches in sorted(offers, key=lambda o: -o[0]):
             entry = Entry(configuration)
+            if touches & folded:
+                continue
             if repr(entry) not in proposed:
                 proposed.add(repr(entry))
                 yield AddEntry(entry, touches)
@@ -1413,6 +1449,8 @@ def candidates(
                         ([list(p) for p in parts], frozenset(range(lo, hi + 1)))
                     )
         for parts, touches in nests:
+            if touches & folded:
+                continue
             entry = Entry(
                 Region(
                     tuple(
@@ -1531,7 +1569,7 @@ def candidates(
         # it restaged.
         for root, reading in readers.items():
             through: dict[int, tuple[str, tuple, tuple]] = {}
-            for s in dict.fromkeys(r for r in reading if r >= 0):
+            for s in dict.fromkeys(r for r in reading if r >= 0 and r not in folded):
                 named = [
                     (b.name, ref)
                     for b, ref in zip(steps[s].op.buffers, steps[s].refs())
@@ -1812,9 +1850,9 @@ def candidates(
     # A schedule's recomputed steps and its order (#18): each step that reads
     # only what no step writes (nor a host step after it), read whole by a
     # later step, run again where it is read; and each two parts of different
-    # entries no path joins nor a host step parts, the later run first.
-    for timed in calls:
-        recording = timed.recording
+    # entries no path joins nor a host step parts, the later run first. A step
+    # recomputed is named by its first output; a part, by the steps it runs.
+    for recording, rerun in as_run:
         version = recording.version
         held = [s for s in profile.schedules() if s.version == version]
         schedule = held[0] if held else Schedule(version)
@@ -1824,7 +1862,7 @@ def candidates(
             reads, writes = step.roots()
             later = {r for root in writes for r in readers.get(root, []) if r > s}
             if (
-                s in schedule.recompute
+                set(writes) & set(schedule.recompute)
                 or not later
                 or set(writes) & recording.held
                 or any(set(writers.get(root, [])) - {-1} for root in reads)
@@ -1841,18 +1879,18 @@ def candidates(
                 )
             ):
                 continue
-            value = tuple(sorted((*schedule.recompute, s)))
+            value = tuple(sorted((*schedule.recompute, step.outputs[0].ref().root)))
             if repr((version, "recompute", value)) not in planned:
                 planned.add(repr((version, "recompute", value)))
                 yield ScheduleVersion(version, "recompute", value, every)
-        parts = recording.parts(profile)
+        parts = rerun.parts(profile)
         if len(parts) < 2:
             continue
         succeeding: dict[int, set[int]] = {}
-        for i, j in recording.dependences():
+        for i, j in rerun.dependences():
             succeeding.setdefault(i, set()).add(j)
-        reach: list[set[int]] = [set() for _ in recording.steps]
-        for i in reversed(range(len(recording.steps))):
+        reach: list[set[int]] = [set() for _ in rerun.steps]
+        for i in reversed(range(len(rerun.steps))):
             for j in succeeding.get(i, ()):
                 reach[i] |= reach[j] | {j}
         for a, (k, first) in enumerate(parts):
@@ -1860,7 +1898,7 @@ def candidates(
                 if (
                     k == n
                     or min(first) >= min(second)
-                    or recording.crosses_host(min(first), max(second))
+                    or rerun.crosses_host(min(first), max(second))
                     or any(set(second) & reach[i] for i in first)
                     or any(set(first) & reach[j] for j in second)
                 ):
@@ -1869,7 +1907,7 @@ def candidates(
                 if repr((version, "order", value)) not in planned:
                     planned.add(repr((version, "order", value)))
                     yield ScheduleVersion(version, "order", value, every)
-    yield from _chosen(calls, profile, device, designed)
+    yield from _chosen(calls, profile, device, as_run, designed)
 
 
 def _host_lanes(
@@ -1940,11 +1978,14 @@ def _chosen(
     calls: Sequence[Timed],
     profile: Profile,
     device: Device,
+    as_run: Sequence[tuple[Recording, Recording]],
     designed: Designs | None = None,
 ) -> Iterator[Edit]:
     """Yield the edits of what ``profile`` holds beyond its regions' edges and plans, and of its choices beside its entries, as ``candidates`` orders them last.
 
-    For each entry a call's recording runs: its root at each other scope
+    For each entry a call's recording runs, on its steps as the schedule
+    runs them again and splits them (``as_run``, as ``candidates``
+    proposes over them): its root at each other scope
     (``AddEntry`` in its place): every run, the call's version, the first
     and the last of several runs (a region or configuration of several
     steps: a shape's tunables apply to every run), and the attached part
@@ -1991,10 +2032,10 @@ def _chosen(
     held_bindings = {b.value: b for b in profile.bindings()}
     entries = profile.entries()
     offered: list[tuple] = []
-    for timed in calls:
-        # Each step as the profile's shape entries tune it, as fit and the
-        # build take it.
-        recording = profile.tuned(timed.recording)
+    # Its entries are matched on the steps fit matches them on (``candidates``'
+    # ``as_run``, each step as its shape's entries tune it); its values and
+    # states on each call as recorded, so tuned.
+    for timed, (_, recording) in zip(calls, as_run, strict=True):
         steps = recording.steps
         readers, writers = recording.users()
         # Each step's later readers of what it writes, root by root.
@@ -2160,7 +2201,8 @@ def _chosen(
                         match,
                         designs=designed,
                     ).analysis()
-                    period: Fraction | None = held.period
+                    with set_current_device(device):
+                        period: Fraction | None = held.period
                 except (NotImplementedError, Unresolvable, Unschedulable):
                     period = None
                 for i in range(len(members)):
@@ -2246,20 +2288,21 @@ def _chosen(
                                 continue
                             if period is not None:
                                 try:
-                                    faster = (
-                                        Derivation(
-                                            revised.root,
-                                            recording,
-                                            device,
-                                            timed.values,
-                                            mixed,
-                                            match,
-                                            designs=designed,
+                                    with set_current_device(device):
+                                        faster = (
+                                            Derivation(
+                                                revised.root,
+                                                recording,
+                                                device,
+                                                timed.values,
+                                                mixed,
+                                                match,
+                                                designs=designed,
+                                            )
+                                            .analysis()
+                                            .period
+                                            < period
                                         )
-                                        .analysis()
-                                        .period
-                                        < period
-                                    )
                                 except NotImplementedError:
                                     faster = True  # not priced: the search times it
                                 except (Unresolvable, Unschedulable):
@@ -2302,6 +2345,10 @@ def _chosen(
                     continue
                 offered.append((entry, "burst", value))
                 yield PlanRegion(entry, "burst", value, touches)
+    for timed in calls:
+        recording = profile.tuned(timed.recording)
+        steps = recording.steps
+        readers, writers = recording.users()
         for value in recording.values:
             name = value.name
             held = held_bindings.get(name)
@@ -2418,8 +2465,11 @@ def fit(
     one, composed and placed as built.
     A region whose steps share one worker is IRON's fold of them
     (``composed_folds``), placed as the one operator it folds into. Each other
-    region entry, at its first match in each call's recording, then passes
-    three stages in turn. The counts are
+    region entry, at its first match in each call's recording no entry
+    before it took a step of, then passes three stages in turn; one matching
+    nowhere there that matches the call's steps with its own splits alone
+    gives way to what the profile's other choices made of them (a step run
+    again elsewhere, split otherwise or folded). The counts are
     lower bounds from the target model, so they never refuse what fits: the
     cores its steps record (steps sharing a worker counted once, at the most
     any of them takes), each edge held at a chosen depth against one
@@ -2538,11 +2588,12 @@ def fit(
             the search's (``Designs``); None builds them for this fit.
 
     Raises:
-        ValueError: An entry or a substitution matches none of the calls'
-            steps, a schedule none of their versions, a region names other
-            than a phase per edge, a binding or a set of variants names a
-            value no call gives, a state layout a buffer no call holds as
-            state, or one the calls hold at two shapes.
+        ValueError: An entry (with its own splits alone) or a substitution
+            matches none of the calls' steps, a schedule none of their
+            versions, a region names other than a phase per edge, a binding
+            or a set of variants names a value no call gives, a state layout
+            a buffer no call holds as state, or one the calls hold at two
+            shapes.
         NotImplementedError: What is not fitted yet, where nothing refuses:
             a state laid out other than as recorded,
             a schedule's choices past its packaging, a range's design at a
@@ -2564,16 +2615,7 @@ def fit(
         # applies their union. A refusal on any wins over a wait on another.
         waits: list[str] = []
         for part in (None, *parts):
-            applied = profile.for_part(part)
-            for entry in applied.entries():
-                if entry.scope.device_part is not None:
-                    applied.replace_entry(
-                        entry,
-                        dataclasses.replace(
-                            entry,
-                            scope=dataclasses.replace(entry.scope, device_part=None),
-                        ),
-                    )
+            applied = profile.for_part(part, unscoped=True)
             try:
                 fitted = fit(
                     applied, calls, device, placements, max_images, designed=designed
@@ -3316,16 +3358,21 @@ def fit(
             else:
                 found = recording.occurrences(entry)
             if not found:
-                # Named whole where another entry splits its steps by fission:
-                # it gives way.
-                split = {
-                    id(step.whole) for step in prefold.steps if step.whole is not None
-                }
-                as_recorded = single.occurrences(entry)
-                if as_recorded and all(
-                    any(id(single.steps[s].op) in split for s in match)
-                    for match in as_recorded
-                ):
+                # Matching the call's steps as its own splits make them, it
+                # gives way to what the profile's other choices made of them:
+                # a step run again elsewhere, split otherwise, or folded.
+                solo = Profile()
+                solo.add_entry(entry)
+                try:
+                    with set_current_device(device):
+                        own = single.ordered(solo, gather=False)
+                except NotImplementedError as e:
+                    matched.add(index)
+                    waiting.append(str(e))
+                    continue
+                except Unschedulable as e:
+                    return Fit(False, "analysis", str(e))
+                if own.occurrences(entry):
                     matched.add(index)
                 continue
             matched.add(index)
@@ -6780,8 +6827,9 @@ def search(
     checked by its refinement (``check``), one held ``NO_WORSE`` against
     ``start`` and one held ``EXACT`` against the latest ``NO_WORSE`` take
     (``start`` before one), and measured against the profile so far, and
-    kept where it still gains; one whose check is not built yet is passed
-    over. The next
+    kept where it still gains, without each entry it leaves composing
+    nowhere (``pruned``: a region whose steps it splits, folds or runs
+    again); one whose check is not built yet is passed over. The next
     round's ``candidates`` reach what composes on a take (a hold of an edge
     of a region it adds); an edit an earlier round priced is not priced
     again. The search ends at a round that keeps nothing, or at
@@ -6857,14 +6905,7 @@ def search(
                     stones += held.forms(edit, base)
                 continue
             try:
-                with set_current_device(device):
-                    same = all(
-                        Applied.of(c, edited, device).fingerprint(device)
-                        == Applied.of(c, base, device).fingerprint(device)
-                        for call in calls
-                        for c in _by_design(call, (base, edited))
-                    )
-                if same:
+                if built_alike(edited, base, calls, device):
                     continue  # it builds what its base builds
                 ratio = measure(
                     edited,
@@ -6911,14 +6952,7 @@ def search(
                     fitted.why,
                 )
                 continue
-            with set_current_device(device):
-                same = all(
-                    Applied.of(c, edited, device).fingerprint(device)
-                    == Applied.of(c, incumbent, device).fingerprint(device)
-                    for call in calls
-                    for c in _by_design(call, (incumbent, edited))
-                )
-            if same:
+            if built_alike(edited, incumbent, calls, device):
                 continue  # an earlier take decides what it names
             against = moved if edit.refinement is Refinement.EXACT else start
             try:
@@ -6940,9 +6974,110 @@ def search(
             logger.info("search: %.3f on what it joins for %s", ratio, edit)
             if ratio >= GAINS:
                 continue
-            incumbent = edited
+            # What it displaces (a region whose steps it splits, folds or
+            # runs again) composes nowhere now: the profile drops it.
+            incumbent = pruned(edited, calls, device)
             if edit.refinement is not Refinement.EXACT:
-                moved = edited
+                moved = incumbent
         if incumbent is base:
             break
     return incumbent
+
+
+def built_alike(
+    first: Profile, second: Profile, calls: Sequence[Timed], device: Device
+) -> bool:
+    """Return whether ``first`` and ``second`` build one image and dispatch it alike for every call (``Applied.fingerprint``).
+
+    Each design the call's timed points select under either is compared
+    apart (``_by_design``).
+    """
+    with set_current_device(device):
+        return all(
+            Applied.of(c, first, device).fingerprint(device)
+            == Applied.of(c, second, device).fingerprint(device)
+            for call in calls
+            for c in _by_design(call, (first, second))
+        )
+
+
+def pruned(profile: Profile, calls: Sequence[Timed], device: Device) -> Profile:
+    """Return ``profile`` without each entry it builds alike without (``built_alike``).
+
+    So without each entry composing nowhere, as the composer decides it: the
+    first entry naming a step builds it, and a split, a fold or a run again
+    of its steps takes them from an entry naming them as recorded. Each is
+    dropped in turn from what the ones before left, where that still builds
+    as ``profile`` does; one whose profile does not build without it stays.
+
+    An entry is dropped only where every device part it applies on builds
+    alike without it, each part's profile built here as ``fit`` fits it
+    (``Profile.for_part``), and so the one a part none names builds: an
+    entry scoped to another part than this host's is pruned as one scoped
+    here.
+
+    Each call is built at each design its whole range runs: at its timed
+    points, and, timed or not, at the top of each combination of one range
+    from each set of ``profile``'s variants over its values, every other
+    value at the top of its range, as the build picks each set's range at
+    once (``Recording.ranges_at``).
+    """
+    parts = sorted({e.scope.device_part for e in profile.entries()} - {None}, key=str)
+    whole = []
+    for call in calls:
+        recording = call.recording
+        names = {v.name for v in recording.values}
+        sets = [v for v in profile.variants() if set(v.values) <= names]
+        top = {
+            **call.timed_points()[0][1],
+            **{
+                v.name: span[1]
+                for v in recording.values
+                if (span := recording.value_range(v.name)) is not None
+            },
+        }
+        whole.append(
+            dataclasses.replace(
+                call,
+                points=(
+                    *(Point(weight, values) for weight, values in call.timed_points()),
+                    *(
+                        Point(
+                            0.0,
+                            {
+                                **top,
+                                **{
+                                    n: hi
+                                    for variants, (box, _) in zip(sets, combination)
+                                    for n, (_, hi) in zip(
+                                        variants.values, box, strict=True
+                                    )
+                                },
+                            },
+                        )
+                        for combination in (
+                            itertools.product(*(v.ranges for v in sets)) if sets else ()
+                        )
+                    ),
+                ),
+            )
+        )
+    kept = profile
+    for entry in profile.entries():
+        without = kept.copy()
+        without.remove_entry(entry)
+        try:
+            if all(
+                built_alike(
+                    without.for_part(part, unscoped=True),
+                    kept.for_part(part, unscoped=True),
+                    whole,
+                    device,
+                )
+                for part in (None, *parts)
+                if entry.scope.device_part in (None, part)
+            ):
+                kept = without
+        except (NotImplementedError, ValueError):
+            continue
+    return kept

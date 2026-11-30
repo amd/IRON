@@ -876,6 +876,22 @@ class Graph:
         return profile
 
 
+def profile_folds(recording: Recording, profile: Profile) -> tuple[Fusion, ...]:
+    """Return the folds ``profile`` applies to ``recording``, as its image does.
+
+    Its folds chosen (``chosen_folds``), then each its entries compose
+    (``composed_folds``) over steps none of those takes.
+
+    Raises:
+        Unresolvable: A fold an entry composes does not resolve.
+    """
+    folds = chosen_folds(recording, profile)
+    folded = {s for f in folds for s in f.steps}
+    return folds + tuple(
+        f for f in composed_folds(recording, profile) if not folded & set(f.steps)
+    )
+
+
 def image_recording(
     recording: Recording, profile: Profile, batched: bool = False
 ) -> Recording:
@@ -898,11 +914,7 @@ def image_recording(
     profile = profile.for_part(attached_part())
     recording = recording.substituted(profile)
     recording = recording.scheduled(profile) if batched else recording.ordered(profile)
-    folds = chosen_folds(recording, profile)
-    folded = {s for f in folds for s in f.steps}
-    folds += tuple(
-        f for f in composed_folds(recording, profile) if not folded & set(f.steps)
-    )
+    folds = profile_folds(recording, profile)
     if folds:
         recording = apply_folds(recording, folds)
     return recording
