@@ -495,6 +495,48 @@ def placer_and_transport(
     return placer, dataclasses.replace(fusion, packets=packets, drains=drains), None
 
 
+def held_calls(
+    edges: Sequence[Edge],
+    order: Sequence[int],
+    ops: Mapping[int, Operator],
+    phase: Mapping[int, int],
+    kept: Collection[tuple[int, str]],
+    sliced: Collection[tuple[int, str]],
+) -> list[Edge]:
+    """Return each lane's first on-chip reader of several objects run a phase after its producer: it holds the producer's call, whatever depth is chosen.
+
+    At its own end where the lanes meet, else in a restage's memtile pools
+    (``Staging``'s ``later``). None of an output the host keeps, a slice's
+    (its memtile holds the whole output already), or a cascade's.
+
+    Args:
+        edges: The on-chip edges.
+        order: The steps in the order they run: a lane's first reader runs
+            first.
+        ops: Each step's operator.
+        phase: Each step's phase.
+        kept: Each ``(step, output)`` the host keeps (``Fusion.kept``).
+        sliced: Each ``(step, input)`` reading a slice (``Fusion.slices``).
+    """
+    first_reader: dict[tuple[int, str], Edge] = {}
+    for e in sorted(edges, key=lambda e: order.index(e.consumer)):
+        first_reader.setdefault((e.producer, e.output), e)
+    found = []
+    for (p, output), e in first_reader.items():
+        if (
+            (p, output) in kept
+            or e.kind is EdgeKind.CASCADE
+            or phase[e.consumer] <= phase[p]
+            or (e.consumer, e.input) in sliced
+        ):
+            continue
+        (sink,) = [b for b in ops[e.consumer].buffers if b.name == e.input]
+        per_object = math.prod(sink.obj_shape)
+        if not all(n <= per_object for n in sink.moved_per_lane(sink.op.dev).values()):
+            found.append(e)
+    return found
+
+
 def fused_configuration(
     name: str,
     fusion: Fusion,
@@ -521,14 +563,19 @@ def fused_configuration(
     None leaves it to ``short_channels`` where ``fusion.packets`` is set, else none.
     A member dissolved into its neighbour's DMA (``Fusion.dissolved``) builds
     nothing and runs no sequence: its neighbour's operand moves the member's
-    other buffer, its lanes' fifos at the edge's chosen depth.
+    other buffer, its lanes' fifos at the edge's chosen depth. A ``bypassed``
+    edge's reader moves its member's source so too, the member still
+    building for its other readers.
 
     Raises:
         NotImplementedError: A dissolved member's buffers another edge or the
             host also reads.
     """
     through = fusion.dissolved([d.op for d in designs])
+    read = fusion.read_through([d.op for d in designs])
     for e, j in through.items():
+        if e in fusion.bypassed:
+            continue  # its member read by none but its reader, on no other edge
         neighbour = (e.producer, e.output) if j == e.consumer else (e.consumer, e.input)
         if (e.producer, e.output) in fusion.kept or any(
             d != e
@@ -546,10 +593,23 @@ def fused_configuration(
     whole = fusion
     fusion = dataclasses.replace(
         fusion,
-        edges=tuple(e for e in fusion.edges if e not in through),
-        least=tuple(
-            depth for e, depth in zip(fusion.edges, fusion.least) if e not in through
+        edges=tuple(e for e in fusion.edges if e not in read),
+        least=(
+            tuple(
+                d
+                for e, d in zip(fusion.edges, fusion.least, strict=True)
+                if e not in read
+            )
+            if fusion.least
+            else ()
         ),
+        # A bypassed member's output, read on chip by none, drains as a step's.
+        kept=tuple(
+            k
+            for k in fusion.kept
+            if any((e.producer, e.output) == k for e in fusion.edges if e not in read)
+        ),
+        bypassed=(),
         workers=tuple(
             rest
             for group in fusion.workers
@@ -601,26 +661,24 @@ def fused_configuration(
     phase = dict(
         zip(fusion.steps, fusion.phases or [0] * len(fusion.steps), strict=True)
     )
-    for (p, output), e in first_reader.items():
-        if (
-            (p, output) in kept
-            or phase[e.consumer] <= phase[p]
-            or (e.consumer, e.input) in {(c, name) for c, name, _ in fusion.slices}
-        ):
-            continue
+    for e in held_calls(
+        fusion.edges,
+        fusion.steps,
+        {j: designs[fusion.steps.index(j)].op for j in fusion.steps},
+        phase,
+        kept,
+        {(c, name) for c, name, _ in fusion.slices},
+    ):
         (source,) = [
-            b for b in designs[fusion.steps.index(p)].op.buffers if b.name == output
+            b
+            for b in designs[fusion.steps.index(e.producer)].op.buffers
+            if b.name == e.output
         ]
         (sink,) = [
             b
             for b in designs[fusion.steps.index(e.consumer)].op.buffers
             if b.name == e.input
         ]
-        per_object = math.prod(sink.obj_shape)
-        if e.kind is EdgeKind.CASCADE or all(
-            n <= per_object for n in sink.moved_per_lane(sink.op.dev).values()
-        ):
-            continue
         # Whatever depth is chosen: a restage's pools hold the call, as the
         # lanes' end does where they meet.
         if (
@@ -799,7 +857,7 @@ def fused_configuration(
                 # A dissolved read's chosen depth is its reader's fill's.
                 **{
                     e.input: e.depth
-                    for e in through
+                    for e in read
                     if e.consumer == j and e.depth is not None
                 },
                 # A delivered stream's depth counts the producer's objects;
@@ -1040,8 +1098,9 @@ def fused_configuration(
             )
     for send, receive in relays:
         CascadeFlow(joined[id(send)], joined[id(receive)])
-    # The neighbour's operand moves through the dissolved step's walk.
-    for e, j in through.items():
+    # The neighbour's operand moves through the dissolved or bypassed step's
+    # walk.
+    for e, j in read.items():
         neighbour, name = (
             (e.producer, e.output) if j == e.consumer else (e.consumer, e.input)
         )
@@ -1806,10 +1865,13 @@ def phases(fusion: Fusion, ops: Mapping[int, Operator]) -> dict[int, int]:
                 f"on-chip is not built yet"
             )
     # A step dissolved into its neighbour's DMA runs in its neighbour's phase,
-    # what host memory orders it by its neighbour's.
-    through = fusion.dissolved([ops[j] for j in fusion.steps])
+    # what host memory orders it by its neighbour's; a bypassed edge is no
+    # hand-off on chip.
+    members = [ops[j] for j in fusion.steps]
+    through = fusion.read_through(members)
     alias = {
-        j: e.producer if j == e.consumer else e.consumer for e, j in through.items()
+        j: e.producer if j == e.consumer else e.consumer
+        for e, j in fusion.dissolved(members).items()
     }
     waits = [(alias.get(p, p), alias.get(c, c)) for p, c in fusion.waits]
     seen: set[tuple[int, str]] = set()
@@ -1889,7 +1951,7 @@ def phases(fusion: Fusion, ops: Mapping[int, Operator]) -> dict[int, int]:
         )
     # A phase with no host transfer (each buffer ``Fusion.on_chip``) holds no shim
     # channel: it runs in the latest hosted phase before it, else the first.
-    on_chip = fusion.on_chip
+    on_chip = fusion.on_chip(members)
     hosted = sorted(
         {
             phase[j]
@@ -1917,9 +1979,15 @@ def fits(
     its members are ``designs`` keyed by their step index (``str``), built fused
     (``fused_configuration``); any other key of ``designs`` packs beside it, its own
     sequence in the same configuration. Where ``streams``, the control
-    overlay is placed and routed beside them (``places``).
+    overlay is placed and routed beside them (``places``). An exported design
+    (another tool's) is a device of its own, which packs with no other.
     """
     exported = [n for n, d in designs.items() if d.op.exported_design() is not None]
+    if exported and len(designs) > 1:
+        return (
+            f"{exported[0]} is exported by another tool, a device of its own, so "
+            f"it packs with none of {list(designs)}"
+        )
     try:
         unvalued(designs)
         if exported:
@@ -2000,16 +2068,16 @@ class Composition:
         # than one design: one design is configured by the first dispatch
         # alone, as the firmware skips an unexpanded load of the PDI it has
         # loaded, unless the build is traced or asks to reconfigure. Its loads
-        # expand into writes, or stream as control packets (OVERLAPPED).
+        # expand into writes, or stream as control packets (CONTROL_PACKETS).
         reconfigures = (
             len(self.designs) + len(self.fusions) > 1
             or seq.traced
             or full_elf.reconfigure
         )
-        self.streams = reconfigures and full_elf.switch is Switch.OVERLAPPED
+        self.streams = reconfigures and full_elf.switch is Switch.CONTROL_PACKETS
         self.expands = reconfigures and full_elf.switch not in (
             Switch.RELOAD,
-            Switch.OVERLAPPED,
+            Switch.CONTROL_PACKETS,
         )
         # aiecc tears a configuration down only where its loads expand or stream.
         self.teardown = full_elf.teardown and (self.expands or self.streams)
@@ -2340,6 +2408,9 @@ class Composition:
         fills: dict[str, Runtime] = {}
         model = get_target_model(device.resolve())
         row = next(r for r in range(device.rows) if model.is_mem_tile(0, r))
+        # One flow into each pinned memtile, its lanes filled over it in turn:
+        # one receiving channel a memtile, however many lanes it keeps.
+        into_memtile: dict[int, tuple[Flow, Tile]] = {}
         for symbol, (view_type, walks, obj_type, counts, columns) in kept.items():
             dtype = np_ndarray_type_get_dtype(obj_type)
             lanes = []
@@ -2347,14 +2418,20 @@ class Composition:
                 lane_type = np.ndarray[(count,), np.dtype[dtype]]
                 # The memtile each reader's lane is pinned to, so the fill
                 # writes where the reader sends from.
-                memtile = (
-                    Tile(columns[k], row, tile_type=AIETileType.MemTile)
-                    if columns
-                    else Tile(tile_type=AIETileType.MemTile)
-                )
+                if columns:
+                    if columns[k] not in into_memtile:
+                        memtile = Tile(columns[k], row, tile_type=AIETileType.MemTile)
+                        into_memtile[columns[k]] = (
+                            Flow(Tile(tile_type=AIETileType.ShimNOCTile), memtile),
+                            memtile,
+                        )
+                    into, memtile = into_memtile[columns[k]]
+                else:
+                    memtile = Tile(tile_type=AIETileType.MemTile)
+                    into = Flow(Tile(tile_type=AIETileType.ShimNOCTile), memtile)
                 lanes.append(
                     (
-                        Flow(Tile(tile_type=AIETileType.ShimNOCTile), memtile),
+                        into,
                         memtile,
                         Buffer(
                             lane_type,

@@ -495,7 +495,7 @@ def test_a_dissolve_at_a_per_call_offset_waits_on_an_xclbin_per_step(device):
     image = Image(recording, PerStep(), fusions=(fusion,))
     image._prepare()
     with pytest.raises(NotImplementedError, match="per-call offset on an xclbin"):
-        FusedDesign(fusion, [image.steps[j].op for j in fusion.steps])
+        FusedDesign(fusion, [image.steps[j].op for j in fusion.steps], device)
 
 
 @pytest.mark.parametrize("position", sorted(POSITIONS))

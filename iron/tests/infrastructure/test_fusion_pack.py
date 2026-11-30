@@ -15,9 +15,12 @@ import numpy as np
 import pytest
 from aie import ir
 from aie.dialects.aie import WireBundle, get_target_model
+from aie.iron import In, Out
+from aie.utils.compile.jit.params import param
 from aie.utils.verify import compare
 
 from iron import Profile
+from iron.common import Operator
 from iron.common.design import OperatorDesign
 from iron.common.graph.compiled import apply_profile
 from iron.common.graph.fusion import candidates
@@ -463,6 +466,26 @@ def test_each_merge_of_llama_s_npu2_packing_places():
             str(j): OperatorDesign(recording.steps[j].op.resolved(dev)) for j in steps
         }
         assert fits(designs, fusion=Fusion(FusionKind.MERGE, steps)) is None, f.steps
+
+
+class _Exported(Operator):
+    """Another tool's design over one flat buffer each way."""
+
+    n: int = param()
+    x = In(n)
+    y = Out(n)
+
+    def exported_design(self):
+        return lambda: "module {}"
+
+
+def test_an_exported_design_packed_beside_another_is_refused_by_name():
+    """An exported design is a device of its own: packed beside a derived one, the placement check says so."""
+    designs = {
+        "exported": OperatorDesign(_Exported(n=1024).resolved()),
+        "add": OperatorDesign(ElementwiseAdd(size=1024, tile_size=256).resolved()),
+    }
+    assert "exported by another tool, a device of its own" in (fits(designs) or "")
 
 
 def test_pack_candidates_on_llama_1b_header():

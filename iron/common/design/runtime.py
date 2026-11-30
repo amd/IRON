@@ -828,17 +828,24 @@ class SplicedRuntime(OperatorRuntime):
 
 
 class OtherPhase(Runtime):
-    """A step another phase of a fusion runs, in a phase's sequence: its host buffers, taken and left alone.
+    """A step another phase of a fusion runs, in a phase's sequence: its host buffers and per-call values, taken and left alone.
 
-    Each phase's sequence takes every step's host buffers, so the phases take
-    one argument list, as the entries of an xclbin do.
+    Each phase's sequence takes every step's host buffers and per-call
+    values, so the phases take one argument list, as the entries of an
+    xclbin do: one kernel, whose every stream reads the same arguments.
 
     Args:
         op: The step's resolved operator, its array built.
     """
 
     def __init__(self, op: Operator) -> None:
-        super().__init__(self.body, [b.flat_type for b in op.buffers if not b.on_chip])
+        super().__init__(
+            self.body,
+            [
+                *(b.flat_type for b in op.buffers if not b.on_chip),
+                *(v.param for v in op.values),
+            ],
+        )
 
     def body(self, *args) -> None:
         """Run nothing: the step's own phase runs it."""

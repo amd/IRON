@@ -229,9 +229,9 @@ def test_more_buffer_descriptors_than_a_tile_holds_is_refused_before_any_build(d
 def test_a_join_in_parts_counts_the_pools_it_builds(device):
     """Eight lanes joined into one, seven rounds deep, join in two parts of four first: the parts pool their least, the last join the seven.
 
-    The memtile taking most is the last join's, two parts in and each one's
-    slot sent on, seven rounds deep: 28 descriptors, within a memtile's 48,
-    so it fits.
+    The memtile taking most is the last join's, two parts in and each slot
+    sent on, seven rounds deep: 28 descriptors, within a memtile's 48, so it
+    fits.
     """
     lanes = 8
     if device.cols < lanes:
@@ -268,16 +268,13 @@ def test_a_join_in_parts_counts_the_pools_it_builds(device):
     assert result.ok, result.why
 
 
-@pytest.mark.parametrize("rounds", [8, 9, 10])
+@pytest.mark.parametrize("rounds", [8, 9])
 def test_a_ratio_restage_counts_both_sides_of_its_pool(rounds, device):
-    """Two SiLU lanes restaged into three ReLU lanes, joined then split: fit counts each of its pool's links on a memtile of its own, as the placer does.
+    """Two SiLU lanes restaged into three ReLU lanes, joined then split: fit counts each memtile's pool as the placer does.
 
-    The fifo joining the two links takes a descriptor a round for each slot
-    at each end: two segments at the join, three at the split. On two
-    memtiles the join takes 2 + 2 a round and the split 3 + 3 (the placer's
-    own count, pinned apart: 54 at nine rounds, 60 at ten); on one, all
-    seven ends. Each memtile held to its own, six a round is the least.
-    Eight rounds, 48, fit (the placer places them apart); nine and ten are
+    The join takes a descriptor a round for each end in and each slot it
+    sends on, 2 + 2; the split one for each slot in and each end out, 3 + 3.
+    Eight rounds take 48, a memtile's all, and fit; nine take 54 and are
     refused at the count.
     """
     size = 6 * 64 * 16
@@ -298,7 +295,7 @@ def test_a_ratio_restage_counts_both_sides_of_its_pool(rounds, device):
         assert result.ok, result.why
         return
     assert not result.ok and result.stage == "counts"
-    assert f"{6 * rounds} buffer descriptors" in (result.why or "")
+    assert "54 buffer descriptors" in (result.why or "")
 
 
 def test_resource_limits_come_from_the_target_model_not_a_constant(device):

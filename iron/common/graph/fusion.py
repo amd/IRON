@@ -302,6 +302,121 @@ def dissolves(
     return found
 
 
+def keeps(
+    recording: Recording, match: Sequence[int], region: Region
+) -> list[tuple[int, str]]:
+    """Return each ``(member, output)`` of ``region``'s on-chip edges, at ``match``, that the host keeps (``Fusion.kept``, by member).
+
+    One a step outside the region reads, the host holds, or a DDR edge of
+    the region reads through host memory. Its members are its whole tree's,
+    each edge's ends as ``Region.wiring`` numbers them.
+    """
+    readers, _ = recording.users()
+    wired, _ = region.wiring()
+    found: list[tuple[int, str]] = []
+    for e, p, _ in wired:
+        if e.across_calls or e.kind is EdgeKind.DDR or (p, e.output) in found:
+            continue
+        step = recording.steps[match[p]]
+        (root,) = [
+            ref.root
+            for ref, b in zip(step.refs(), step.op.buffers)
+            if b.name == e.output
+        ]
+        if (
+            set(readers.get(root, [])) - set(match)
+            or root in recording.held
+            or any(
+                d.kind is EdgeKind.DDR
+                and not d.across_calls
+                and (q, d.output) == (p, e.output)
+                for d, q, _ in wired
+            )
+        ):
+            found.append((p, e.output))
+    return found
+
+
+def bypasses(recording: Recording, match: Sequence[int], region: Region) -> list[Edge]:
+    """Return each of ``region``'s stream edges, at ``match``, whose reader reads its producer's source through its walk (``Fusion.bypassed``).
+
+    The stream is built as no lanes.
+
+    A stream out of a step that passes through (``Operator.moved_through``,
+    a Copy) to a reader on cores apart, reading the whole of its output on
+    lanes of its own, which the composer builds as no lanes of the two
+    (``admits``): the reader's fill reads what the producer reads, as its
+    walk moves it, at its per-call offset. The producer still runs where
+    another step or the host reads its output; else it builds nothing
+    (``Fusion.dissolved``, ``step.unread``). The region's step tunables
+    resolve each end, with the device bound.
+
+    Raises:
+        NotImplementedError: A step between the two writes the producer's
+            source, so the reader would read other values than it copied;
+            or a step of the region writes it, whose lifetime on chip the
+            read is not shown to fall within.
+    """
+    given = region.step_tunables()
+    steps = region.steps()
+    _, writers = recording.users()
+    within = set(match)
+    found = []
+    for e in region.edges:
+        if (
+            e.kind is not EdgeKind.STREAM
+            or e.across_calls
+            or any({e.producer, e.consumer} <= set(group) for group in region.workers)
+        ):
+            continue
+        made, taken = (
+            {
+                b.name: (ref.start, ref.nbytes)
+                for ref, b in zip(step.refs(), step.op.buffers)
+            }[name]
+            for step, name in (
+                (recording.steps[match[e.producer]], e.output),
+                (recording.steps[match[e.consumer]], e.input),
+            )
+        )
+        if made != taken:
+            continue
+        copy, reader = (
+            recording.steps[match[i]].op._with_tunables(**given[i]).resolved()
+            for i in (e.producer, e.consumer)
+        )
+        (read,) = [b for b in reader.buffers if b.name == e.input]
+        # An operand riding another's lanes has no fill of its own to land.
+        if (
+            not read.streamed
+            or copy.moved_through(read) is None
+            or admits(copy, e.output, reader, e.input) is FusionKind.STREAM
+        ):
+            continue
+        (source,) = [
+            ref.root
+            for ref, b in zip(recording.steps[match[e.producer]].refs(), copy.buffers)
+            if b.name != e.output
+        ]
+        first, last = match[e.producer], match[e.consumer]
+        if any(first < w < last for w in writers.get(source, [])):
+            raise NotImplementedError(
+                f"{e}: {steps[e.consumer].cls.__name__} reading {source} through "
+                f"{steps[e.producer].cls.__name__}'s walk, which a step between "
+                f"them writes, is not built yet: it would read other values than "
+                f"were copied"
+            )
+        if within & set(writers.get(source, [])):
+            raise NotImplementedError(
+                f"{e}: {steps[e.consumer].cls.__name__} reading {source} through "
+                f"{steps[e.producer].cls.__name__}'s walk, a step of the region "
+                f"writing it, is not built yet: the read is not shown to fall "
+                f"within its lifetime on chip"
+            )
+        found.append(e)
+    return found
+
+
 def _pack_runs(recording: Recording) -> list[Fusion]:
     """Every maximal run of consecutive, pairwise independent steps.
 
@@ -581,7 +696,7 @@ def composed(
             a design per value; one bound at run time or per range builds as
             recorded, the variants choosing the design per range),
             steps run at once that are not consecutive, a
-            configuration switched overlapped with compute, holding regions
+            configuration holding regions
             or at a partial width over a step that declares no column count
             (``narrowed``), a runtime plan other than one task
             group, chosen phases a fusion's demands do not meet
@@ -630,7 +745,7 @@ def composed(
     tunables: dict[int, dict[str, Any]] = {}
     fused: list[Fusion] = []
     taken: set[int] = set()
-    leasts: dict[str, tuple[int | None, ...]] = {}
+    leasts: dict[tuple[str, tuple[int, ...]], tuple[int | None, ...]] = {}
     readers, _ = recording.users()
     # The steps of the configurations concurrent under each id, run as one pack.
     at_once: dict[int, set[int]] = {}
@@ -769,7 +884,8 @@ def composed(
                         f"reads {sorted(read)}: a carry across calls is a buffer "
                         f"the recording carries, read where it was written"
                     )
-            dissolves(recording, match, root)
+            dissolves(recording, match, region)
+            bypass = bypasses(recording, match, region)
             ordered = (
                 *recording.memory_waits(match, region.edges),
                 *((match[a], match[b]) for a, b in turns),
@@ -786,7 +902,7 @@ def composed(
                     (match.index(a), match.index(b)) for a, b in ordered
                 )
             )
-            kept: list[tuple[int, str]] = []
+            kept = [(match[m], output) for m, output in keeps(recording, match, region)]
             slices: list[tuple[int, str, int]] = []
             sliced: dict[tuple[int, str, bool], list[tuple[Operator, str, int]]] = {}
             for e in on_chip:
@@ -804,16 +920,6 @@ def composed(
                     )
                     if b.name == e.input
                 ]
-                root_name = made_ref.root
-                if (
-                    set(readers.get(root_name, [])) - set(match)
-                    or root_name in recording.held
-                    or any(
-                        (d.producer, d.output) == (e.producer, e.output)
-                        for d in through_memory
-                    )
-                ) and (match[e.producer], e.output) not in kept:
-                    kept.append((match[e.producer], e.output))
                 # Each as the region builds it, its tunables there.
                 p, c = (
                     recording.steps[match[i]].op._with_tunables(**given[i]).resolved()
@@ -848,15 +954,20 @@ def composed(
                         (c, e.input, at)
                     )
                     continue
+                # A bypassed stream builds no lanes to meet.
                 if (
-                    e.kind is EdgeKind.STREAM
-                    and any(
-                        {e.producer, e.consumer} <= set(group)
-                        for group in region.workers
+                    e in bypass
+                    or (
+                        e.kind is EdgeKind.STREAM
+                        and any(
+                            {e.producer, e.consumer} <= set(group)
+                            for group in region.workers
+                        )
                     )
-                ) or (
-                    e.kind is EdgeKind.CASCADE
-                    and bool({e.producer, e.consumer} & grouped)
+                    or (
+                        e.kind is EdgeKind.CASCADE
+                        and bool({e.producer, e.consumer} & grouped)
+                    )
                 ):
                     continue
                 built = admits(p, e.output, c, e.input)
@@ -902,15 +1013,16 @@ def composed(
             for s, named in zip(match, given):
                 for name, value in named.items():
                     tunables.setdefault(s, {}).setdefault(name, value)
-            # Each match's alike: the analysis reads the region's first.
-            key = repr(region)
+            # Each match analysed where it is built; alike ones are kept once
+            # (``least_depths``).
+            key = (repr(region), tuple(match))
             if key not in leasts:
                 leasts[key] = ()
                 if device is not None and any(e.depth is None for e in on_chip):
                     # sdf imports this module's composed: a cycle.
                     from .sdf import least_depths
 
-                    least = least_depths(region, recording, device)
+                    least = least_depths(region, recording, device, match)
                     leasts[key] = tuple(least.get(e) for e in on_chip)
             if len(match) > 1:
                 fused.append(
@@ -942,6 +1054,16 @@ def composed(
                         ),
                         phased=phased or bool(ordered),
                         kept=tuple(kept),
+                        bypassed=tuple(
+                            Edge(
+                                match[e.producer],
+                                e.output,
+                                match[e.consumer],
+                                e.input,
+                                depth=e.depth,
+                            )
+                            for e in bypass
+                        ),
                         waits=(
                             *(
                                 (match[e.producer], match[e.consumer])
