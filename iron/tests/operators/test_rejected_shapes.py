@@ -21,6 +21,7 @@ from ml_dtypes import bfloat16
 import iron
 from iron import Scratchpad
 from iron.common import Precision, Unresolvable
+from iron.common.design import OperatorDesign
 from iron.operators.clamp import Clamp
 from iron.operators.copy import Copy, Gather
 from iron.operators.decode import Decode
@@ -116,6 +117,30 @@ def test_transfer_size_not_dividing_a_bounded_row_is_rejected(npu2):
     with pytest.raises(ValueError, match="one row of the bounded axis"):
         copy(tile_size=1024)  # every tunable given
     assert copy().resolved(npu2).tile_size == G * D
+
+
+def test_a_bound_landing_on_the_descriptors_iteration_is_refused(npu2):
+    """A 4-D walk bounded on its outermost axis, the three below it not merging: refused by name.
+
+    The bound would land on the descriptor's iteration, whose passes a
+    per-call length does not count: the copy would move its iterations'
+    rows each per row its reference moves.
+    """
+    copy = Copy(
+        input_buffer_size=8 * 6 * 10 * 128,
+        src=TensorAccessPattern(
+            (8, 6, 10, 128), 0, [8, 3, 5, 64], [7680, 2560, 256, 1]
+        ),
+        dst=TensorAccessPattern((8, 960), 0, [8, 960], [960, 1]),
+        src_bound=0,
+        dst_bound=0,
+        dtype=bfloat16,
+    )
+    resolved = copy.resolved(npu2)
+    with pytest.raises(Unresolvable, match="lands on the descriptor's iteration"):
+        resolved.x.transfers(npu2)
+    with pytest.raises(Unresolvable, match="lands on the descriptor's iteration"):
+        OperatorDesign(resolved).module()
 
 
 def test_channels_not_dividing_the_shared_run_are_rejected():

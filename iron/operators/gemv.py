@@ -69,7 +69,16 @@ def coded_head_copy_ref(head, at, n, *, elements: int):
         at: Where in B's bytes the copy lands.
         n: The bytes copied, rounded up to whole vectors as the kernel stores them.
         elements: B's length.
+
+    Raises:
+        ValueError: ``at`` is not a multiple of 64: the kernel stores whole
+            aligned 64-byte vectors at ``b + at``.
     """
+    if at % 64:
+        raise ValueError(
+            f"coded_head_copy: at ({at}) is not a multiple of 64, where its "
+            f"64-byte vector stores land"
+        )
     head = np.asarray(head, np.uint8).reshape(len(head), -1)
     b = np.zeros((len(head), 2 * elements), np.uint8)
     whole = -(-n // 64) * 64
