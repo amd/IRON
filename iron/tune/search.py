@@ -3256,11 +3256,11 @@ def fit(
                 # Matching the call's steps as its own splits make them, it
                 # gives way to what the profile's other choices made of them:
                 # a step run again elsewhere, split otherwise, or folded.
-                alone = Profile()
-                alone.add_entry(entry)
+                solo = Profile()
+                solo.add_entry(entry)
                 try:
                     with set_current_device(device):
-                        own = single.ordered(alone, gather=False)
+                        own = single.ordered(solo, gather=False)
                 except NotImplementedError as e:
                     matched.add(index)
                     built.add(index)
