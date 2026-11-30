@@ -12,15 +12,16 @@ from aie.dialects.aie import get_target_model
 
 from iron.common.declare.composition import Edge, Entry, Hold, Refinement, Region
 from iron.common.declare.profile import Profile
+from iron.common.graph.compiled import apply_profile
 from iron.common.graph.record import Recording
 from iron.common.graph.sdf import Derivation, Designs, analyze
-from iron.common.image.step import EdgeKind, HandOff
-from iron.operators import MHA
+from iron.common.image.step import EdgeKind, FusionKind, HandOff
+from iron.operators import MHA, RoPE
 from iron.tests.support import sequences, toys_composition, toys_edges
 from iron.tests.support import toys_dataflow as toys
 from iron.tests.support.llama_model import small
 from iron.tests.support.toys_edges import member
-from iron.tune.autotune import Timed
+from iron.tune.autotune import Timed, settings
 from iron.tune.search import AddEntry, candidates, check, fit
 
 pytestmark = pytest.mark.usefixtures("device")
@@ -223,11 +224,54 @@ def test_an_output_its_lane_writes_twice_waits_to_be_restaged(device):
         Derivation(region, recording, device).analysis()
 
 
-@pytest.mark.parametrize("place", [Hold.MEMTILE, Hold.L1])
-def test_an_input_riding_another_s_lanes_waits_staged_or_on_one_worker(place, device):
-    """The small decode's RoPE into split MHA's ``Q``, which rides ``KV``'s lanes: staged, or the two on one worker, the edge waits by name."""
+def test_a_query_an_edge_feeds_streams_on_its_own_into_a_split_mha(device):
+    """The small decode's query RoPE into its split MHA's Q: the edge feeds Q on a fifo of its own (``feed_q``).
+
+    Unfed, Q rides each KV lane's first object from the host, which a fed
+    input cannot. The region, through the K RoPE and the two cache writes,
+    sets ``feed_q`` as GEMV's ``feed_b``; every KV lane's core reads Q
+    whole, and the analysis hands the RoPE's lanes to Q's.
+    """
     if device.resolve().name != "npu2":
         pytest.skip("the small model's profile splits MHA on npu2 only")
+    model = small()
+    decode, _ = model.shapes()
+    recording = model.record(**decode)
+    at = next(i for i, s in enumerate(recording.steps) if isinstance(s.op, MHA))
+    mha = recording.steps[at].op
+    rope = max(
+        i
+        for i, s in enumerate(recording.steps[:at])
+        if isinstance(s.op, RoPE) and s.op.rows == mha.num_heads
+    )
+    parts = tuple(member(s.op) for s in recording.steps[rope : at + 1])
+    edge = Edge(0, "y", len(parts) - 1, "Q", kind=EdgeKind.STAGED)
+    region = Region(parts, (edge,))
+    assert mha.resolved(device).split and not mha.resolved(device).Q.streamed
+    derivation = Derivation(region, recording, device)
+    assert edge in derivation.analysis().hand_off
+    fed = derivation.ops[-1]
+    assert fed.split and fed.Q.streamed and fed.feed_q
+
+
+def test_a_split_mha_s_feed_q_is_no_setting_the_tuner_tries(device):
+    """The small decode's split MHA: no setting the tuner tries moves ``feed_q``.
+
+    An edge into Q sets it (``streamed_flags``), and unsplit, resolve does;
+    tried alone it would build the unsplit layout twice.
+    """
+    if device.resolve().name != "npu2":
+        pytest.skip("the small model's profile splits MHA on npu2 only")
+    model = small()
+    decode, _ = model.shapes()
+    recording = model.record(**decode)
+    mha = next(s.op for s in recording.steps if isinstance(s.op, MHA))
+    tried = settings(mha, device)
+    assert tried and not any("feed_q" in setting for setting in tried)
+
+
+def _rope_into_split_q(device, place: Hold) -> tuple[Recording, Profile]:
+    """Return the small decode and a profile of its query RoPE into its split MHA's ``Q``, staged and held at ``place``."""
     model = small()
     decode, _ = model.shapes()
     recording = model.record(**decode)
@@ -242,8 +286,36 @@ def test_an_input_riding_another_s_lanes_waits_staged_or_on_one_worker(place, de
         (member(rope.op), member(mha.op)),
         (Edge(0, "y", 1, "Q", kind=EdgeKind.STAGED),),
     ).held(0, place)
-    with pytest.raises(NotImplementedError, match="streams on no fifo of its own"):
-        Derivation(region, recording, device).analysis()
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    return recording, profile
+
+
+def test_an_edge_into_a_split_mha_s_q_at_the_memtile_fits_and_is_built_staged(device):
+    """The small decode's RoPE into split MHA's ``Q``, held at the memtile: fit admits it, and the build composes it staged.
+
+    The edge feeds ``Q`` on a fifo of its own (``feed_q``); aiecc builds it
+    too, device-free.
+    """
+    if device.resolve().name != "npu2":
+        pytest.skip("the small model's profile splits MHA on npu2 only")
+    recording, profile = _rope_into_split_q(device, Hold.MEMTILE)
+    verdict = fit(profile, [Timed(recording)], device)
+    assert verdict.ok, verdict.why
+    with aie_utils.set_current_device(device):
+        _, fused, _ = apply_profile(recording, profile, device)
+    assert fused and all(f.kind is FusionKind.STAGED for f in fused)
+
+
+def test_an_edge_into_a_split_mha_s_q_in_l1_is_refused_by_its_core_s_descriptors(
+    device,
+):
+    """The small decode's RoPE into split MHA's ``Q``, held in L1: fit refuses it by a core's buffer descriptors, which the composer does not build either."""
+    if device.resolve().name != "npu2":
+        pytest.skip("the small model's profile splits MHA on npu2 only")
+    recording, profile = _rope_into_split_q(device, Hold.L1)
+    verdict = fit(profile, [Timed(recording)], device)
+    assert not verdict.ok and "a buffer descriptor each" in (verdict.why or "")
 
 
 def test_a_lane_moves_the_objects_its_transfers_fill_in_turn(device):
@@ -469,7 +541,9 @@ def test_a_searchs_shared_designs_fit_each_proposal_as_fresh_ones_do(stride, dev
         assert verdicts[0] == verdicts[1], repr(edit)
         if isinstance(edit, AddEntry) and isinstance(edit.entry.root, Region):
             analyses = [
-                _said_analysis(edit.entry.root, recording, calls[0].values, device, designed)
+                _said_analysis(
+                    edit.entry.root, recording, calls[0].values, device, designed
+                )
                 for designed in (None, shared)
             ]
             assert analyses[0] == analyses[1], repr(edit)

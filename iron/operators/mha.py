@@ -419,8 +419,13 @@ class MHA(Operator):
     # group's; else 1.
     group: int = tunable(repr=False, init=False)
     # Fused, one query: a KV lane a core, each every kv_lanes-th key block from
-    # its own, a core merging their partials; Q rides each KV lane.
+    # its own, a core merging their partials; Q rides each KV lane, or streams
+    # on its own (feed_q).
     split: bool = tunable(default=False, repr=False, init=False)
+    # Q on a fifo of its own: unsplit, always (resolve sets it); split, only
+    # where a region's edge feeds it on chip (``streamed_flags``), else it
+    # rides each KV lane's first object.
+    feed_q: bool = tunable(default=False)
     # Fused, the KV heads a KV object carries: split, two at d=64, so a DMA
     # run is a position's 512 bytes of them; else 1.
     lane_heads: int = tunable(repr=False, init=False)
@@ -444,7 +449,7 @@ class MHA(Operator):
             (seq_pad, num_heads, d),
             (num_heads, seq_pad, d),
         ),
-        obj_shape=Select(split, None, (join_rows, d)),
+        obj_shape=Select(feed_q, (Select(split, (num_heads,), (join_rows,)), d), None),
         per=(q_shims,),
     )
     K = In(
@@ -903,6 +908,7 @@ class MHA(Operator):
             query_heads=0,
             f32_scores=False,
             kv_depth=2,
+            feed_q=True,
         )
 
     # Fused, the key block per head dimension, as today's pipeline takes it
@@ -1020,6 +1026,7 @@ class MHA(Operator):
             )
         return self.replace(
             **mapping,
+            feed_q=self.feed_q or not mapping["split"],
             kv_streams=1,
             width=max(w for w in self.PACKED_PIPELINES if w <= dev.cols),
             pv_cores=1,
@@ -1190,7 +1197,7 @@ class MHA(Operator):
                 + 2 * partial  # the partial it accumulates, two deep
                 + 16 * B_q  # the online state
             )
-            + 2 * self.num_heads * d  # every query head, flat
+            + 2 * self.num_heads * d  # every query head flat, or fed, Q's object
             + 2 * 2 * B_q * B_kv  # S and P
             + 12  # the block index
             + 4 * 5  # the core's words
@@ -1919,9 +1926,12 @@ class MHA(Operator):
 
         A lane takes ``lane_heads`` KV heads a pass, a key block's object
         holding each key's rows of every one. A call's first object holds
-        every query head flat, riding as a key block; each pass packs its KV
-        heads' groups out of them. Two memtiles join half the lanes' partials
-        each, which the last core folds in lane order.
+        every query head flat, riding as a key block, which ``keep_q``
+        untiles; or, fed (``feed_q``), Q streams flat on a fifo of its own,
+        every lane holding its one object for the call and reading it in
+        place. Each pass packs its KV heads' groups out of them. Two memtiles
+        join half the lanes' partials each, which the last core folds in lane
+        order.
         """
         dtype = bfloat16
         B_q, B_kv, d, lanes = self.B_q, self.B_kv, self.d, self.kv_lanes
@@ -1946,8 +1956,13 @@ class MHA(Operator):
             [q_ty, kv_ty, part_ty, s_ty, s_ty, state_ty, idx_ty, dtype]
             + [np.int32] * 3,
         )
+        # Unfed, every query head flat out of the first of each KV lane's
+        # objects, tiled as a key block; fed, Q's own object already is.
         keep_q = obj.bind("keep_q", [kv_ty, flat_ty, np.int32])
-        take_q = obj.bind("take_q", [flat_ty, q_ty, np.int32, np.int32])
+        take_q = obj.bind(
+            "take_q",
+            [self.Q.obj_type if self.feed_q else flat_ty, q_ty, np.int32, np.int32],
+        )
         open_partial = obj.bind("open_partial", [part_ty, state_ty])
         close_partial = obj.bind("close_partial", [state_ty, part_ty])
         merge = obj.bind(
@@ -1979,6 +1994,8 @@ class MHA(Operator):
         (outO,) = memO.prod().join(
             offsets=[0], obj_types=[o_ty], depths=[1], tile=AnyMemTile
         )
+        # Fed, one fifo every lane reads all of: a reader end each.
+        (q_ends,) = self.Q.fifos(1, readers=lanes) if self.feed_q else ([],)
 
         values = [self.heads, self.s_q, self.s_kv, self.q_start, self.lane_blocks]
 
@@ -1986,13 +2003,17 @@ class MHA(Operator):
             of_kv, of_part, attend, keep_q, take_q, open_partial, close_partial, *args
         ):
             first, rtp, s, p, idx, q_flat, *rest = args
-            q, state = rest[:heads], rest[heads:]
+            q, state = rest[:heads], rest[heads : 2 * heads]
             words = rtp.read()
             passes, s_q, s_kv, q_start, blocks = (words[v] for v in values)
             idx[1] = q_start
             idx[2] = 0
-            keep_q(of_kv.acquire(1), q_flat, flat)
-            of_kv.release(1)
+            if self.feed_q:
+                of_q = q_flat
+                q_flat = of_q.acquire(1)
+            else:
+                keep_q(of_kv.acquire(1), q_flat, flat)
+                of_kv.release(1)
             for n in range_(passes):
                 for h in range(heads):
                     take_q(q_flat, q[h], n * heads + h, g)
@@ -2022,6 +2043,8 @@ class MHA(Operator):
                 for h in range(heads):
                     close_partial(state[h], accs[h])
                 of_part.release(heads)
+            if self.feed_q:
+                of_q.release(1)
 
         def merged(of_a, of_b, of_o, open_partial, merge, rescale, *args):
             rtp, acc, state, idx = args
@@ -2052,7 +2075,7 @@ class MHA(Operator):
                     Buffer(s_ty),
                     Buffer(s_ty),
                     Buffer(initial_value=np.zeros(3, np.int32)),
-                    Buffer(flat_ty),
+                    q_ends[c] if self.feed_q else Buffer(flat_ty),
                     *(Buffer(q_ty) for _ in range(heads)),
                     *(Buffer(state_ty) for _ in range(heads)),
                 ],
@@ -2319,7 +2342,7 @@ class MHA(Operator):
         return TensorAccessPattern(self.O.shape, kv_head * g * self.d, *walk)
 
     def split_q(self) -> TensorAccessPattern:
-        """Split, every query head flat, leading each lane's first object."""
+        """Split, every query head flat: leading each lane's first object, or fed, Q's own."""
         return TensorAccessPattern(self.Q.shape, 0, [self.num_heads * self.d], [1])
 
     def split_pad(self) -> TensorAccessPattern:
@@ -2353,9 +2376,12 @@ class MHA(Operator):
             unit = 2 * self.lane_heads * self.B_kv * self.d
             tg = rt.task_group()
             # Every lane's before O's drains: a drain waits on them.
+            if self.feed_q:
+                self.Q.fill(self.split_q(), group=tg)
             for lane in range(self.kv_lanes):
-                self.KV.fill(self.split_q(), lane=lane, group=tg, source=self.Q)
-                self.KV.fill(self.split_pad(), lane=lane, group=tg)
+                if not self.feed_q:
+                    self.KV.fill(self.split_q(), lane=lane, group=tg, source=self.Q)
+                    self.KV.fill(self.split_pad(), lane=lane, group=tg)
                 self.KV.fill(
                     self.split_keys(lane),
                     lane=lane,
@@ -2529,7 +2555,8 @@ class MHA(Operator):
             return None
         if self.split:
             if operand.name == "Q":
-                return None  # it rides KV's lanes: no stream of its own
+                # Unfed, it rides KV's lanes: no stream of its own.
+                return [(0, self.split_q(), None, None)] if self.feed_q else None
             if operand.name == "KV":
                 length = self.lane_blocks if self.lane_blocks.per_call else None
                 unit = 2 * self.lane_heads * self.B_kv * self.d
@@ -2537,7 +2564,11 @@ class MHA(Operator):
                     transfer
                     for lane in range(self.kv_lanes)
                     for transfer in (
-                        (lane, self.split_pad(), None, None),
+                        *(
+                            []
+                            if self.feed_q
+                            else [(lane, self.split_pad(), None, None)]
+                        ),
                         (lane, self.split_keys(lane), length, unit),
                     )
                 ]
