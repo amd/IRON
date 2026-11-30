@@ -355,6 +355,29 @@ def test_a_kept_design_whose_workers_changed_is_refused_when_reused(device):
         designs.alone(op, device)
 
 
+def test_a_kept_design_whose_resolve_raises_is_dropped_and_built_fresh(device):
+    """A kept design whose ``resolve_program`` raises is dropped from ``Designs``: a derivation of the same key next builds and resolves a fresh one, not the half-resolved array.
+
+    A worker's ``core_fn`` cleared after it is kept alone (but before it is
+    resolved) is real breakage caught only once resolving traces it, not at
+    build.
+    """
+    pair_fn, recording_fn, _, _ = toys_composition.PAIR_TOYS["gemv_silu"]
+    producer, consumer = pair_fn()
+    recording = recording_fn("resolve_raises", producer, consumer)
+    op = producer.resolved(device)
+    designs = Designs()
+    alone = designs.alone(op, device)
+    alone.array.workers[0].core_fn = None
+    with pytest.raises(TypeError, match="not callable"):
+        Derivation(Region((member(producer),)), recording, device, designs=designs)
+    assert alone.key not in designs.kept
+    Derivation(Region((member(producer),)), recording, device, designs=designs)
+    rebuilt = designs.kept[alone.key]
+    assert rebuilt is not alone
+    assert rebuilt.program is not None
+
+
 @pytest.mark.parametrize(
     "stride",
     [

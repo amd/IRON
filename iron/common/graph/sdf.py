@@ -569,6 +569,8 @@ class Alone:
         array: Its array, built from its operator's design.
         built: What building it recorded.
         workers: Its array's workers as built: no derivation adds any.
+        key: Its ``Designs.kept`` key, read back to drop it where resolving
+            it raises.
         program: Once a derivation asks (``resolve``), its program resolved,
             what resolving it recorded and the transfers it sized per call.
     """
@@ -576,6 +578,7 @@ class Alone:
     array: BuiltArray
     built: Recorded
     workers: tuple[Worker, ...]
+    key: Hashable
     program: tuple[ir.Module, Recorded, list[tuple[ObjectFifo, Value, int]]] | None = (
         None
     )
@@ -640,7 +643,7 @@ class Designs:
         if found is None:
             with set_current_device(device), record() as built:
                 array = BuiltArray(OperatorDesign(op))
-            found = Alone(array, built, tuple(array.workers))
+            found = Alone(array, built, tuple(array.workers), key)
             self.kept[key] = found
             if len(self.kept) > self.size:
                 self.kept.popitem(last=False)
@@ -657,6 +660,10 @@ class Designs:
     def cores(self, op: Operator, device: Device) -> int:
         """Return the cores ``op``'s design built alone on ``device`` takes: a worker each."""
         return len(self.alone(op, device).workers)
+
+    def drop(self, alone: Alone) -> None:
+        """Remove ``alone`` from ``kept``, where resolving it left it half-resolved: the next derivation of its key builds fresh."""
+        self.kept.pop(alone.key, None)
 
 
 def _bits(kind: ir.Type) -> int | None:
@@ -983,7 +990,14 @@ class Derivation:
                     arrays[p].workers += staged
                     owner |= {id(w): c for w in staged}
             if len(steps) == 1 and steps[0] in held:
-                module, resolved, sized_alone = held[steps[0]].resolve(device)
+                alone = held[steps[0]]
+                try:
+                    module, resolved, sized_alone = alone.resolve(device)
+                except Exception:
+                    # Its array may be half-resolved: the next derivation of
+                    # this key builds fresh rather than retrying it.
+                    designs.drop(alone)
+                    raise
                 issued += sized_alone
             else:
                 listened = sized_transfers.set(issued)
