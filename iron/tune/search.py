@@ -6753,6 +6753,80 @@ class _Held:
         return flat.cores([alone[first.get(s, s)] for s in range(len(alone))])
 
 
+def partition(
+    profile: Profile, calls: Sequence[Timed], device: Device
+) -> tuple[Profile, Profile]:
+    """Return ``profile`` as what ``calls`` may run and the rest, two profiles.
+
+    The rest is what no call runs: another graph's in a profile several
+    share, or another version's. A composition entry is the rest where its
+    scope names none of the calls' versions, or one of its steps names a
+    shape no call records, as recorded or as the profile's substitutions
+    record it (``Recording.substituted``); a substitution where no call
+    records its shape; a schedule where it schedules none of their versions;
+    a set of variants or a binding where it names a value no call takes; a
+    state layout where no call holds its buffer as state. Shape entries
+    (``Profile.add``), and fusion and packing entries, stay with what the
+    calls run: one no step matches gives nothing.
+
+    Args:
+        profile: The profile split.
+        calls: The graph's calls.
+        device: The device the substitutions record on.
+    """
+    versions = {timed.recording.version for timed in calls}
+    given = {v.name for timed in calls for v in timed.recording.values}
+    states = {h.name for timed in calls for _, h in timed.recording.states.values()}
+    recorded: list[tuple[type, dict[str, Any]]] = []
+    every: list[tuple[type, dict[str, Any]]] = []
+    for timed in calls:
+        steps = list(timed.recording.steps)
+        recorded += [(type(s.op), Profile.dims(type(s.op), vars(s.op))) for s in steps]
+        try:
+            with set_current_device(device):
+                steps += timed.recording.substituted(profile).steps
+        except (NotImplementedError, ValueError):
+            pass  # fit refuses its substitutions or waits on them
+        every += [
+            (type(op), Profile.dims(type(op), vars(op)))
+            for op in (s.op if s.whole is None else s.whole for s in steps)
+        ]
+    running, rest = profile.copy(), Profile()
+    for entry in profile.entries():
+        scope = entry.scope.versions
+        if (scope is None or scope & versions) and all(
+            any(issubclass(c, m.cls) and Profile.matches(m.dims, d) for c, d in every)
+            for m in entry.root.steps()
+        ):
+            continue
+        running.remove_entry(entry)
+        rest.add_entry(entry)
+    for substitution in profile.substitutions():
+        m = substitution.member
+        if not any(
+            issubclass(c, m.cls) and Profile.matches(m.dims, d) for c, d in recorded
+        ):
+            running.remove_substitution(substitution)
+            rest.add_substitution(substitution)
+    for schedule in profile.schedules():
+        if schedule.version not in versions:
+            running.remove_schedule(schedule)
+            rest.add_schedule(schedule)
+    for variants in profile.variants():
+        if not set(variants.values) <= given:
+            running.remove_variants(variants)
+            rest.add_variants(variants)
+    for binding in profile.bindings():
+        if binding.value not in given:
+            running.remove_binding(binding)
+            rest.add_binding(binding)
+    for layout in profile.state_layouts():
+        if layout.buffer not in states:
+            running.remove_state_layout(layout)
+            rest.add_state_layout(layout)
+    return running, rest
+
+
 def search(
     calls: Sequence[Timed],
     start: Profile,
@@ -6785,7 +6859,10 @@ def search(
     round's ``candidates`` reach what composes on a take (a hold of an edge
     of a region it adds); an edit an earlier round priced is not priced
     again. The search ends at a round that keeps nothing, or at
-    ``budget_s``.
+    ``budget_s``. What of ``start`` no call runs (``partition``: another
+    graph's entries, or another version's) is searched over by none and
+    returned as it is, after what the search keeps; ``start`` itself where
+    it keeps nothing.
 
     Args:
         calls: The graph's calls, every version.
@@ -6803,12 +6880,14 @@ def search(
             "counting the images a profile loads is not built yet"
         )
     begun = time.perf_counter()
-    incumbent = start
+    # What no call runs is kept as it is: fit holds every entry to a call.
+    running, rest = partition(start, calls, device)
+    incumbent = running
     # Every round's analyses build each member design alone once.
     designed = Designs()
     # What exact takes match bit for bit: start, until a NO_WORSE take moves
     # the outputs off it.
-    moved = start
+    moved = running
     tried: set[str] = set()
     held = _Held(calls, device)
     while budget_s is None or time.perf_counter() - begun < budget_s:
@@ -6920,7 +6999,7 @@ def search(
                 )
             if same:
                 continue  # an earlier take decides what it names
-            against = moved if edit.refinement is Refinement.EXACT else start
+            against = moved if edit.refinement is Refinement.EXACT else running
             try:
                 checked = check(edited, against, calls, device, edit.refinement)
             except NotImplementedError as e:
@@ -6945,4 +7024,19 @@ def search(
                 moved = edited
         if incumbent is base:
             break
-    return incumbent
+    if incumbent is running:
+        return start
+    found = incumbent.copy()
+    for entry in rest.entries():
+        found.add_entry(entry)
+    for substitution in rest.substitutions():
+        found.add_substitution(substitution)
+    for schedule in rest.schedules():
+        found.add_schedule(schedule)
+    for variants in rest.variants():
+        found.add_variants(variants)
+    for binding in rest.bindings():
+        found.add_binding(binding)
+    for layout in rest.state_layouts():
+        found.add_state_layout(layout)
+    return found

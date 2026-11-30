@@ -24,6 +24,7 @@ from iron.common.declare.composition import (
     Schedule,
     Scope,
     Variants,
+    Version,
 )
 from iron.common.graph.fusion import composed
 from iron.common.graph.record import Recording
@@ -57,6 +58,7 @@ from iron.tune.search import (
     check,
     fit,
     measure,
+    partition,
     search,
 )
 
@@ -114,6 +116,34 @@ def test_scope_entries_round_trip_by_version_occurrence_and_device_part(
         and by_version in e.apply(loaded).entries()
         for e in found
     )
+
+
+def test_what_no_call_runs_is_searched_over_by_none_and_kept_as_it_is(device):
+    """Another graph's entry, another version's and a value no call takes are set apart and returned after what the search keeps.
+
+    A profile several graphs share (a model's 1B and 3B) holds them; ``fit``
+    holds every entry to a call, so the search fits only what the calls run.
+    """
+    calls = [Timed(_gemv_decode(device))]
+    other: Version = (("ids", (2048,), "int32"),)
+    own = Entry(root=Region((Member(cls=GEMV, dims={"M": 2048, "K": 2048}),)))
+    shape = Entry(root=Region((Member(cls=GEMV, dims={"M": 3072, "K": 3072}),)))
+    scoped = dataclasses.replace(own, scope=Scope(versions=frozenset({other})))
+    profile = Profile()
+    for entry in (shape, own, scoped):
+        profile.add_entry(entry)
+    with pytest.raises(ValueError, match="matches none of the calls' steps"):
+        fit(profile, calls, device)
+    profile.add_schedule(Schedule(other, calls_per_command=2))
+    profile.add_binding(Binding("rows", "runtime"))
+    running, rest = partition(profile, calls, device)
+    assert running.entries() == [own]
+    assert not running.schedules() and not running.bindings()
+    assert rest.entries() == [shape, scoped]
+    assert rest.schedules() == profile.schedules()
+    assert rest.bindings() == profile.bindings()
+    assert fit(running, calls, device).ok
+    assert search(calls, profile, device, budget_s=0.0) is profile
 
 
 def test_two_revisions_of_one_entry_in_a_round_give_way_to_the_first(device):

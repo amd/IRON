@@ -459,6 +459,14 @@ class Profile:
         """Return the steps run as equivalent graphs."""
         return list(self._substitutions)
 
+    def remove_substitution(self, substitution: Substitution) -> None:
+        """Remove the substitution ``substitution``.
+
+        Raises:
+            ValueError: ``substitution`` is not one of its substitutions.
+        """
+        self._substitutions.remove(substitution)
+
     def remove_state_layout(self, layout: StateLayout) -> None:
         """Remove the state layout ``layout``.
 
