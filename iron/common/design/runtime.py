@@ -36,6 +36,7 @@ from ..declare import Built, Operator, Value
 from ..declare.operand import (
     DescriptorRefused,
     Operand,
+    SizedTransfer,
     active_runtime,
     concrete,
     lane_streams,
@@ -409,7 +410,11 @@ class OperatorRuntime(Runtime):
         for buf in self.op.inputs:
             for lane, tap, word, unit in buf.transfers(self.op.dev):
                 buf.fill(
-                    tap, lane=lane, group=tg, length_parameter=word, length_unit=unit
+                    tap,
+                    lane=lane,
+                    group=tg,
+                    length_parameter=word,
+                    length_unit=unit,
                 )
         for buf in self.op.outputs:
             for lane, tap, word, unit in buf.transfers(self.op.dev):
@@ -450,6 +455,24 @@ class OperatorRuntime(Runtime):
             lane = 0
         buffer = operand if source is None else source
         tap = buffer.tap if tap is None else tap
+        # Its data, ``source``'s too, moved through a dissolved step's walk of
+        # another buffer, at its offset.
+        if buffer.through is not None:
+            far, word = buffer.through
+            # Through its own buffer whole, only the walk's offset is the walk's.
+            if far == TensorAccessPattern.full(far.tensor_dims):
+                conflicting = [offset_parameter] if word is not None else []
+            else:
+                conflicting = [offset_parameter, length_parameter, repeat_parameter]
+            if any(v is not None for v in conflicting):
+                raise NotImplementedError(
+                    f"{type(self.op).__name__}.{buffer.name}: a transfer offset, "
+                    f"sized or repeated per call, moved through a dissolved step's "
+                    f"view, is not built yet"
+                )
+            tap = buffer.land(tap, buffer.through)
+            if word is not None:
+                offset_parameter = word
         laid = {name: (layout, shape) for name, layout, shape in self.op.relaid}
         if buffer.name in laid:
             # Placed per call, the word the host writes is the place so laid out
@@ -588,8 +611,24 @@ class OperatorRuntime(Runtime):
             common = dict(wait=wait or settled, managed=False)
         common["burst_length"] = self.burst_length
         listening = sized_transfers.get()
-        if listening is not None and length_parameter is not None and not pinned:
-            listening.append((handle.object_fifo, length_parameter, length_unit))
+        sized = length_parameter is not None or repeat_parameter is not None
+        if listening is not None and sized and not pinned:
+            # The descriptor's iterations, each a run of everything below
+            # them; a per-call length patches dimension ``dim`` of that run.
+            listening.append(
+                SizedTransfer(
+                    handle.object_fifo,
+                    length_parameter,
+                    (
+                        prod(static_sizes[1:dim]) * (length_unit or 1)
+                        if dim is not None
+                        else 0
+                    ),
+                    repeat_parameter,
+                    prod(static_sizes[1:]),
+                    static_sizes[0],
+                )
+            )
         on_channel = self.on_channel.get(symbol, 0)
         if self.transfer_bytes and not pinned:
             # Cut into tasks, every task on a lane's channel is this runtime's,
@@ -785,17 +824,24 @@ class SplicedRuntime(OperatorRuntime):
 
 
 class OtherPhase(Runtime):
-    """A step another phase of a fusion runs, in a phase's sequence: its host buffers, taken and left alone.
+    """A step another phase of a fusion runs, in a phase's sequence: its host buffers and per-call values, taken and left alone.
 
-    Each phase's sequence takes every step's host buffers, so the phases take
-    one argument list, as the entries of an xclbin do.
+    Each phase's sequence takes every step's host buffers and per-call
+    values, so the phases take one argument list, as the entries of an
+    xclbin do: one kernel, whose every stream reads the same arguments.
 
     Args:
         op: The step's resolved operator, its array built.
     """
 
     def __init__(self, op: Operator) -> None:
-        super().__init__(self.body, [b.flat_type for b in op.buffers if not b.on_chip])
+        super().__init__(
+            self.body,
+            [
+                *(b.flat_type for b in op.buffers if not b.on_chip),
+                *(v.param for v in op.values),
+            ],
+        )
 
     def body(self, *args) -> None:
         """Run nothing: the step's own phase runs it."""
@@ -844,7 +890,9 @@ class MergedRuntime(Runtime):
 
         Each runs its preamble, then all their transfers go in one task group that
         finishes once (``task_group``), since an operator's input completes only once a
-        later operator drains. With ``await_fills`` (a phase of a phased fusion) the
+        later operator drains; one whose sequence reserves its shims' descriptor ids
+        (``Operator.programs_shims``) runs first, before another's task holds one, as
+        a reservation needs. With ``await_fills`` (a phase of a phased fusion) the
         group awaits the fills as well as the drains, so the next phase's sequence,
         which may take the same shim channels and descriptors, runs once they are done.
         Every transfer takes ``burst_length`` bytes a burst and is cut into
@@ -874,7 +922,9 @@ class MergedRuntime(Runtime):
                 finally:
                     active_runtime.reset(token)
             tg = TaskGroup()
-            for runtime, _ in calls:
+            for runtime, _ in sorted(
+                calls, key=lambda call: not call[0].op.programs_shims
+            ):
                 token = active_runtime.set(runtime)
                 runtime.group = tg
                 runtime.await_fills = await_fills

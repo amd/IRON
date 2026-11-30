@@ -50,7 +50,7 @@ from iron.common.declare import Operator, Profile
 from iron.common.declare.composition import Switch
 from iron.common.declare.operand import DescriptorRefused, PastMemtile
 from iron.common.declare.profile import Version
-from iron.common.design import BuiltArray, OperatorDesign, configuration
+from iron.common.design import OperatorDesign, configuration
 from iron.common.graph.compiled import (
     CompiledGraph,
     _step_words,
@@ -68,6 +68,7 @@ from iron.common.image.compose import (
     Packing,
     fused_configuration,
     hold,
+    packed_arrays,
     transports,
     unvalued,
 )
@@ -347,6 +348,7 @@ def _composed_module(
     slices: Sequence[tuple[int, str, int]] = (),
     filled: Sequence[tuple[int, str, int]] = (),
     inflows: Sequence[tuple[int, str, int, str]] = (),
+    bypassed: Sequence[tuple[int, str, int, str]] = (),
     least: Mapping[tuple[int, str, int, str], int] | None = None,
     held: Sequence[KeptLane] = (),
 ) -> ir.Module:
@@ -358,8 +360,9 @@ def _composed_module(
     chosen ``phases``, each of ``slices`` read off a memtile (``Fusion.slices``),
     each of ``filled`` filled from host memory that deep (``Fusion.filled``),
     each of ``inflows`` reading another member's host fill (``Fusion.inflows``),
-    each edge ``least`` names read at least that deep (``Fusion.least``),
-    its host fills packet flows given ``packets`` and its
+    each of ``bypassed`` (among ``edges``) read through its producer's walk
+    (``Fusion.bypassed``), each edge ``least`` names read at least that deep
+    (``Fusion.least``), its host fills packet flows given ``packets`` and its
     drains joined in runs of ``drains`` (``fused_configuration``,
     which also tells a pack's or a stream's own array per member, fuse=True, from a
     merge's shared one), and a placeholder of each lane of ``held`` its
@@ -371,7 +374,7 @@ def _composed_module(
     """
     unvalued(designs)
     if kind is None:
-        arrays = {n: BuiltArray(d) for n, d in designs.items()}
+        arrays = packed_arrays(designs, packets=packets)
         configured = configuration(next(iter(arrays)), arrays)
     else:
         fusion = Fusion(
@@ -395,6 +398,10 @@ def _composed_module(
             slices=tuple(slices),
             filled=tuple(filled),
             inflows=tuple(inflows),
+            bypassed=tuple(
+                Edge(p, out, c, inp, depth=(depths or {}).get((p, out, c, inp)))
+                for p, out, c, inp in bypassed
+            ),
             least=(
                 tuple((least or {}).get(e) for e in (*edges, *cascades))
                 if least
@@ -538,6 +545,7 @@ def group_fit_verdict(
     slices: Sequence[tuple[int, str, int]] = (),
     filled: Sequence[tuple[int, str, int]] = (),
     inflows: Sequence[tuple[int, str, int, str]] = (),
+    bypassed: Sequence[tuple[int, str, int, str]] = (),
     least: Mapping[tuple[int, str, int, str], int] | None = None,
     held: Sequence[KeptLane] = (),
     streams: bool = False,
@@ -557,10 +565,12 @@ def group_fit_verdict(
     phases (``Fusion.phases``), each of ``slices`` reads part of an output
     off a memtile (``Fusion.slices``), each of ``filled`` fills its input
     from host memory that deep (``Fusion.filled``), each of ``inflows``
-    reads another member's host fill (``Fusion.inflows``), and each edge
-    ``least`` names is read at least that deep (``Fusion.least``). The
-    configuration holds a placeholder of each lane of ``held`` its steps do
-    not read, on its pinned memtile, as every configuration of its image
+    reads another member's host fill (``Fusion.inflows``), each of
+    ``bypassed`` is read through its producer's walk (``Fusion.bypassed``),
+    and each edge ``least`` names is read at least that deep
+    (``Fusion.least``). The configuration holds a placeholder of each lane
+    of ``held`` its steps do not read, on its pinned memtile, as every
+    configuration of its image
     does (``compose.hold``). Where ``streams``, its image loads each
     configuration as control packets: the placer reserves each shim's
     overlay channel and the router routes the overlay beside it
@@ -579,11 +589,14 @@ def group_fit_verdict(
     refusal = None
     # A fusion short of shim channels is retried as its build would be
     # (``compose.transports``), and refused for why the last try is.
-    tries = (
-        transports([OperatorDesign(op.resolved()) for op in ops])
-        if kind is not None and packet_fills
-        else iter([(False, 1)])
-    )
+    if kind is not None and packet_fills:
+        tries = transports([OperatorDesign(op.resolved()) for op in ops])
+    elif packet_fills and len(ops) > 1:
+        # A pack short of the shims' channels shares its members' host fills
+        # over packet flows (``compose.packed_arrays``).
+        tries = iter([(False, 1), (True, 1)])
+    else:
+        tries = iter([(False, 1)])
     for packets, drains in tries:
         found = _fit_record(
             ops,
@@ -601,6 +614,7 @@ def group_fit_verdict(
             slices,
             filled,
             inflows,
+            bypassed,
             least,
             held,
         )
@@ -675,6 +689,7 @@ def _fit_record(
     slices: Sequence[tuple[int, str, int]] = (),
     filled: Sequence[tuple[int, str, int]] = (),
     inflows: Sequence[tuple[int, str, int, str]] = (),
+    bypassed: Sequence[tuple[int, str, int, str]] = (),
     least: Mapping[tuple[int, str, int, str], int] | None = None,
     held: Sequence[KeptLane] = (),
 ) -> tuple[str, Path] | str:
@@ -705,6 +720,7 @@ def _fit_record(
             slices,
             filled,
             inflows,
+            bypassed,
             least,
             held,
         )

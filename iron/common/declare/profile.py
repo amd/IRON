@@ -46,8 +46,10 @@ from .composition import (
     Variants,
     Version,
 )
+from .operator import coding_tunables
 
 if TYPE_CHECKING:
+    from ..graph.record import Recording
     from .operator import Operator
 
 _Op = TypeVar("_Op", bound="Operator")
@@ -341,15 +343,28 @@ class Profile:
         """Return the composition entries, in the order they were added."""
         return list(self._compositions)
 
-    def for_part(self, part: str | None) -> Profile:
+    def for_part(self, part: str | None, *, unscoped: bool = False) -> Profile:
         """Return a copy holding only the composition entries that apply on device part ``part``.
 
         An entry scoped to another part is left out; ``part`` None (no
         runtime reads one) leaves out every entry scoped to a part.
+
+        Args:
+            part: The device part.
+            unscoped: Clear the part of each entry kept, so the copy builds
+                on any host as ``part`` builds it.
         """
         kept = self.copy()
         kept._compositions = [
-            e for e in self._compositions if e.scope.device_part in (None, part)
+            (
+                dataclasses.replace(
+                    e, scope=dataclasses.replace(e.scope, device_part=None)
+                )
+                if unscoped
+                else e
+            )
+            for e in self._compositions
+            if e.scope.device_part in (None, part)
         ]
         return kept
 
@@ -724,6 +739,47 @@ class Profile:
                     )
         return {name: value for name, (_, value) in chosen.items()}
 
+    def moved(self, op: Operator) -> dict[str, Any]:
+        """Return the tunables this profile's entries move ``op`` to: those its shape takes (``tunables_for``) that it neither pins nor already holds.
+
+        A coding tunable (``In(coded=)``) is left at its recorded value
+        everywhere, as a build does (``fusion_tunables.rebuild``): coding is
+        decided per array before the search, through
+        ``Recording.code_weights``, not by a shape entry.
+        """
+        given = {n: vars(op)[n] for n in op.given}
+        coding = coding_tunables(op)
+        return {
+            n: v
+            for n, v in self.tunables_for(type(op), given).items()
+            if n not in op.pinned and n not in coding and vars(op)[n] != v
+        }
+
+    def as_built(self, op: Operator, given: Mapping[str, Any]) -> dict[str, Any]:
+        """Return the tunables a build gives ``op``, a step as recorded: its shape's entries' (``moved``), then ``given`` over them.
+
+        ``given`` is a region's for it. Taken on the recorded operator,
+        unresolved, so a tunable resolved at the entries' widths resolves
+        again at the region's.
+        """
+        return {**self.moved(op), **given}
+
+    def tuned(self, recording: Recording) -> Recording:
+        """Return ``recording`` with each step at its shape's entries' tunables (``moved``), unresolved, as a build takes it before a region's own."""
+        steps = list(recording.steps)
+        replaced: dict[int, list[Operator]] = {}
+        for i, step in enumerate(steps):
+            moved = self.moved(step.op)
+            if moved:
+                op = step.op._with_tunables(**moved)
+                replaced.setdefault(id(step.op), []).append(op)
+                steps[i] = dataclasses.replace(step, op=op)
+        if not replaced:
+            return recording
+        tuned = dataclasses.replace(recording, steps=steps)
+        tuned.rebind(replaced)
+        return tuned
+
     @staticmethod
     def dims(kind: type, given: Mapping[str, Any]) -> dict[str, Any]:
         """Collect every dimension (``param()``) a ``kind`` call with ``given`` makes.
@@ -857,7 +913,18 @@ class Profile:
         return profile
 
     def save(self, path: str | Path) -> None:
-        """Write the profile as JSON, one entry to a line, then its fusions, packings and compositions where there are any.
+        """Write the profile as JSON (``dumps``).
+
+        Raises:
+            ValueError: An entry's or a fusion step's operator is not in
+                ``iron.operators.CATALOG``.
+            ValueError: Two state layouts name one buffer.
+        """
+        with open(path, "w") as f:
+            f.write(self.dumps())
+
+    def dumps(self) -> str:
+        """Return the profile as JSON, one entry to a line, then its fusions, packings and compositions where there are any.
 
         Raises:
             ValueError: An entry's or a fusion step's operator is not in
@@ -933,8 +1000,7 @@ class Profile:
                 ]
                 body += f',\n"{key}": [' + ",".join(f"\n  {s}" for s in rows)
                 body += "\n]"
-        with open(path, "w") as f:
-            f.write(body + "}\n")
+        return body + "}\n"
 
     def __iter__(self) -> Iterator[tuple[type, dict[str, Any], dict[str, Any]]]:
         return iter(self._entries)

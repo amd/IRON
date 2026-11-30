@@ -53,10 +53,12 @@ from iron.tune.search import (
     AddVariants,
     BindValue,
     Switches,
+    built_alike,
     candidates,
     check,
     fit,
     measure,
+    pruned,
     search,
 )
 
@@ -626,6 +628,36 @@ def _norms_split_at(top: int) -> tuple[Recording, Profile]:
     return recording, profile
 
 
+def test_a_shape_entry_every_range_overrides_is_fitted_as_the_ranges_designs(device):
+    """The second norm's shape entry at three columns, which its rows do not split, under each range's pick: fit takes each range's design, as the build does.
+
+    Each range picks one or two columns. A call its variants range over runs
+    only its ranges' designs, each at its pick; the entry alone is never
+    built.
+    """
+    recording = _NormThenNorm().record(x=(8, 256))
+    below, full = (
+        Profile.dims(LayerNorm, vars(r.steps[1].op))
+        for r in (recording.at_capacity({"n": 3}), recording)
+    )
+    profile = Profile()
+    profile.add(LayerNorm, num_aie_columns=3)
+    profile.add_variants(
+        Variants(
+            values=("n",),
+            ranges=(
+                (((0, 3),), Entry(Member(LayerNorm, below, {"num_aie_columns": 1}))),
+                (((4, 8),), Entry(Member(LayerNorm, full, {"num_aie_columns": 2}))),
+            ),
+        )
+    )
+    for n, widths in ((3, [1, 1]), (8, [1, 2])):
+        result = fit(profile, [Timed(recording, {"n": n})], device)
+        assert result.ok, result.why
+        built = Applied.of(Timed(recording, {"n": n}), profile, device).recording
+        assert [s.op.resolved(device).num_aie_columns for s in built.steps] == widths
+
+
 def test_a_ranges_design_balances_only_at_its_own_values(device):
     """Split at 8 rows: the top design's second norm on two lanes balances only at an even ``n``, and runs at 8 alone.
 
@@ -684,6 +716,8 @@ def test_a_ranges_design_takes_an_entry_another_call_names_where_its_capacity_ma
     assert not result.ok
     assert "its range ((0, 256),)" in (result.why or "")
     assert "which a pack does not carry" in (result.why or "")
+    # Its steps alone are refused: no hold of its edges is a stepping stone.
+    assert not result.held
 
 
 def _packed(recording) -> Entry:
@@ -704,6 +738,92 @@ def test_a_design_per_range_keeps_what_the_profile_composes_at_its_capacity(devi
     assert variant.occurrences(entry) == ((0, 1),)
     full, kept = recording.selected(profile, {"rows": 1024, "valid": 256})
     assert full is recording and kept.entries() == profile.entries()
+
+
+def test_pruning_keeps_an_entry_only_an_untimed_range_composes(device):
+    """The pack named at 2048 rows, then at 256, beside the split at 256, the call timed at 128 rows alone: pruning keeps the pack at 2048, which the range above composes, and drops the one at 256.
+
+    Below the boundary the pack at 2048 is named again at 256 rows, ahead of
+    the one at 256, which composes nowhere there; above it, where no point is
+    timed, the pack at 256 matches nothing and the pack at 2048 composes.
+    """
+    recording = RangedPair(K=256, N=256).record(x=(2048, 256), w=(256, 256), y=(2048,))
+    copy = Member(
+        cls=Copy, dims={"input_buffer_size": 2048, "output_buffer_size": 2048}
+    )
+    full, low = (
+        Entry(Region(parts=(Member(cls=GEMM, dims={"M": M, "K": 256, "N": 256}), copy)))
+        for M in (2048, 256)
+    )
+    profile = Profile()
+    profile.add_entry(full)
+    profile.add_entry(low)
+    profile.add_variants(_split_at_256())
+    timed = Timed(recording, values={"rows": 128, "valid": 256})
+    kept = pruned(profile, [timed], device)
+    assert kept.entries() == [full]
+    above = Timed(recording, values={"rows": 1024, "valid": 256})
+    assert built_alike(kept, profile, [timed], device)
+    assert built_alike(kept, profile, [above], device)
+
+
+class _TwoBounds(iron.Graph):
+    """Two projections, ``rows`` bounding the first's input rows and ``cols`` the second's."""
+
+    def body(
+        self, x, w, z, v, *, rows: Scratchpad[np.int32], cols: Scratchpad[np.int32]
+    ):
+        a = GEMM.step(x[:rows], w, b_col_maj=True, precision=Precision.MEDIUM)
+        b = GEMM.step(z[:cols], v, b_col_maj=True, precision=Precision.MEDIUM)
+        return a, b
+
+
+@pytest.mark.parametrize("second_rows", [1024, 512])
+def test_pruning_keeps_a_pack_only_a_combination_of_two_sets_ranges_composes(
+    device, second_rows
+):
+    """Rows split at 256 and 1024, cols at 256 and 512, the call timed at (128, 128): pruning keeps the pack of both projections named in their middle ranges, at 1024 rows and ``second_rows``.
+
+    At 1024 the pack composes where the cols set's top range meets the rows
+    set's middle one; at 512 only where both middle ranges meet, a design no
+    one set's ranges reach with the other value at its top or its timed point.
+    """
+    recording = _TwoBounds().record(
+        x=(2048, 256), w=(256, 256), z=(1024, 512), v=(256, 512)
+    )
+
+    def first(m):
+        return Member(cls=GEMM, dims={"M": m, "K": 256, "N": 256})
+
+    def second(m):
+        return Member(cls=GEMM, dims={"M": m, "K": 512, "N": 256})
+
+    pack = Entry(Region(parts=(first(1024), second(second_rows))))
+    profile = Profile()
+    profile.add_entry(pack)
+    profile.add_variants(
+        Variants(
+            values=("rows",),
+            ranges=tuple(
+                (((lo, hi),), Entry(first(hi)))
+                for lo, hi in ((0, 256), (257, 1024), (1025, 2048))
+            ),
+        )
+    )
+    profile.add_variants(
+        Variants(
+            values=("cols",),
+            ranges=tuple(
+                (((lo, hi),), Entry(second(hi)))
+                for lo, hi in ((0, 256), (257, 512), (513, 1024))
+            ),
+        )
+    )
+    timed = Timed(recording, values={"rows": 128, "cols": 128})
+    kept = pruned(profile, [timed], device)
+    assert pack in kept.entries()
+    middle = Timed(recording, values={"rows": 800, "cols": second_rows - 112})
+    assert built_alike(kept, profile, [middle], device)
 
 
 @pytest.mark.supported_devices("npu1", "npu2")

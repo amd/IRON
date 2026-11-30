@@ -3,22 +3,26 @@
 
 """The SDF analysis on textbook graphs with known exact answers, resolved for a real device."""
 
+import re
+
+import aie.utils as aie_utils
 import pytest
 from aie import ir
 from aie.dialects.aie import get_target_model
 
-from iron.common.declare.composition import Edge, Entry, Refinement, Region
+from iron.common.declare.composition import Edge, Entry, Hold, Refinement, Region
 from iron.common.declare.profile import Profile
+from iron.common.graph.compiled import apply_profile
 from iron.common.graph.record import Recording
-from iron.common.graph.sdf import Derivation, analyze
-from iron.common.image.step import EdgeKind, HandOff
-from iron.operators import MHA
+from iron.common.graph.sdf import Derivation, Designs, analyze
+from iron.common.image.step import EdgeKind, FusionKind, HandOff
+from iron.operators import MHA, RoPE
 from iron.tests.support import sequences, toys_composition, toys_edges
 from iron.tests.support import toys_dataflow as toys
 from iron.tests.support.llama_model import small
 from iron.tests.support.toys_edges import member
-from iron.tune.autotune import Timed
-from iron.tune.search import check, fit
+from iron.tune.autotune import Timed, settings
+from iron.tune.search import AddEntry, candidates, check, fit
 
 pytestmark = pytest.mark.usefixtures("device")
 
@@ -220,6 +224,100 @@ def test_an_output_its_lane_writes_twice_waits_to_be_restaged(device):
         Derivation(region, recording, device).analysis()
 
 
+def test_a_query_an_edge_feeds_streams_on_its_own_into_a_split_mha(device):
+    """The small decode's query RoPE into its split MHA's Q: the edge feeds Q on a fifo of its own (``feed_q``).
+
+    Unfed, Q rides each KV lane's first object from the host, which a fed
+    input cannot. The region, through the K RoPE and the two cache writes,
+    sets ``feed_q`` as GEMV's ``feed_b``; every KV lane's core reads Q
+    whole, and the analysis hands the RoPE's lanes to Q's.
+    """
+    if device.resolve().name != "npu2":
+        pytest.skip("the small model's profile splits MHA on npu2 only")
+    model = small()
+    decode, _ = model.shapes()
+    recording = model.record(**decode)
+    at = next(i for i, s in enumerate(recording.steps) if isinstance(s.op, MHA))
+    mha = recording.steps[at].op
+    rope = max(
+        i
+        for i, s in enumerate(recording.steps[:at])
+        if isinstance(s.op, RoPE) and s.op.rows == mha.num_heads
+    )
+    parts = tuple(member(s.op) for s in recording.steps[rope : at + 1])
+    edge = Edge(0, "y", len(parts) - 1, "Q", kind=EdgeKind.STAGED)
+    region = Region(parts, (edge,))
+    assert mha.resolved(device).split and not mha.resolved(device).Q.streamed
+    derivation = Derivation(region, recording, device)
+    assert edge in derivation.analysis().hand_off
+    fed = derivation.ops[-1]
+    assert fed.split and fed.Q.streamed and fed.feed_q
+
+
+def test_a_split_mha_s_feed_q_is_no_setting_the_tuner_tries(device):
+    """The small decode's split MHA: no setting the tuner tries moves ``feed_q``.
+
+    An edge into Q sets it (``streamed_flags``), and unsplit, resolve does;
+    tried alone it would build the unsplit layout twice.
+    """
+    if device.resolve().name != "npu2":
+        pytest.skip("the small model's profile splits MHA on npu2 only")
+    model = small()
+    decode, _ = model.shapes()
+    recording = model.record(**decode)
+    mha = next(s.op for s in recording.steps if isinstance(s.op, MHA))
+    tried = settings(mha, device)
+    assert tried and not any("feed_q" in setting for setting in tried)
+
+
+def _rope_into_split_q(device, place: Hold) -> tuple[Recording, Profile]:
+    """Return the small decode and a profile of its query RoPE into its split MHA's ``Q``, staged and held at ``place``."""
+    model = small()
+    decode, _ = model.shapes()
+    recording = model.record(**decode)
+    mha = next(s for s in recording.steps if isinstance(s.op, MHA))
+    (q,) = [r.root for b, r in zip(mha.op.buffers, mha.refs()) if b.name == "Q"]
+    rope = next(
+        s
+        for s in recording.steps
+        if any(r.root == q for r in s.refs()) and s is not mha
+    )
+    region = Region(
+        (member(rope.op), member(mha.op)),
+        (Edge(0, "y", 1, "Q", kind=EdgeKind.STAGED),),
+    ).held(0, place)
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    return recording, profile
+
+
+def test_an_edge_into_a_split_mha_s_q_at_the_memtile_fits_and_is_built_staged(device):
+    """The small decode's RoPE into split MHA's ``Q``, held at the memtile: fit admits it, and the build composes it staged.
+
+    The edge feeds ``Q`` on a fifo of its own (``feed_q``); aiecc builds it
+    too, device-free.
+    """
+    if device.resolve().name != "npu2":
+        pytest.skip("the small model's profile splits MHA on npu2 only")
+    recording, profile = _rope_into_split_q(device, Hold.MEMTILE)
+    verdict = fit(profile, [Timed(recording)], device)
+    assert verdict.ok, verdict.why
+    with aie_utils.set_current_device(device):
+        _, fused, _ = apply_profile(recording, profile, device)
+    assert fused and all(f.kind is FusionKind.STAGED for f in fused)
+
+
+def test_an_edge_into_a_split_mha_s_q_in_l1_is_refused_by_its_core_s_descriptors(
+    device,
+):
+    """The small decode's RoPE into split MHA's ``Q``, held in L1: fit refuses it by a core's buffer descriptors, which the composer does not build either."""
+    if device.resolve().name != "npu2":
+        pytest.skip("the small model's profile splits MHA on npu2 only")
+    recording, profile = _rope_into_split_q(device, Hold.L1)
+    verdict = fit(profile, [Timed(recording)], device)
+    assert not verdict.ok and "a buffer descriptor each" in (verdict.why or "")
+
+
 def test_a_lane_moves_the_objects_its_transfers_fill_in_turn(device):
     """The small decode's MHA: a KV lane's query and its padding fill one object between them, and its keys move their blocks at each descriptor iteration.
 
@@ -317,3 +415,137 @@ def test_a_core_s_word_is_its_buffer_s_initial_value_only_where_nothing_writes_i
             name: Derivation._word(load.result, written, {})
             for name, load in loads.items()
         } == {"rows": 9, "filled": None, "scale": None}
+
+
+def test_a_design_kept_alone_is_unchanged_by_a_region_that_joins_its_step(device):
+    """GEMV into SiLU on one core, between derivations of each alone sharing ``Designs``: each step's design kept alone is reused unchanged.
+
+    The joined region builds arrays of its own, which it splices; the
+    designs kept alone keep their workers as built.
+    """
+    pair_fn, recording_fn, output, input = toys_composition.PAIR_TOYS["gemv_silu"]
+    producer, consumer = pair_fn()
+    recording = recording_fn("kept_alone", producer, consumer)
+    parts = (member(producer), member(consumer))
+    joined = Region(parts, (Edge(0, output, 1, input),), workers=((0, 1),))
+    designs = Designs()
+    for part in parts:
+        Derivation(Region((part,)), recording, device, designs=designs)
+    kept = list(designs.kept.values())
+    Derivation(joined, recording, device, designs=designs)
+    for part in parts:
+        Derivation(Region((part,)), recording, device, designs=designs)
+    assert list(designs.kept.values()) == kept
+    assert all(tuple(alone.array.workers) == alone.workers for alone in kept)
+
+
+def test_a_kept_design_whose_workers_changed_is_refused_when_reused(device):
+    """A design ``Designs`` keeps whose array gained a worker after it was kept (as splicing into it would add one): reusing it raises, naming the change."""
+    pair_fn, _, _, _ = toys_composition.PAIR_TOYS["gemv_silu"]
+    producer, _ = pair_fn()
+    op = producer.resolved(device)
+    designs = Designs()
+    alone = designs.alone(op, device)
+    alone.array.workers.append(alone.array.workers[0])
+    with pytest.raises(RuntimeError, match="changed after it was kept"):
+        designs.alone(op, device)
+
+
+def test_a_kept_design_whose_resolve_raises_is_dropped_and_built_fresh(device):
+    """A kept design whose ``resolve_program`` raises is dropped from ``Designs``: a derivation of the same key next builds and resolves a fresh one, not the half-resolved array.
+
+    A worker's ``core_fn`` cleared after it is kept alone (but before it is
+    resolved) is real breakage caught only once resolving traces it, not at
+    build.
+    """
+    pair_fn, recording_fn, _, _ = toys_composition.PAIR_TOYS["gemv_silu"]
+    producer, consumer = pair_fn()
+    recording = recording_fn("resolve_raises", producer, consumer)
+    op = producer.resolved(device)
+    designs = Designs()
+    alone = designs.alone(op, device)
+    alone.array.workers[0].core_fn = None
+    with pytest.raises(TypeError, match="not callable"):
+        Derivation(Region((member(producer),)), recording, device, designs=designs)
+    assert alone.key not in designs.kept
+    Derivation(Region((member(producer),)), recording, device, designs=designs)
+    rebuilt = designs.kept[alone.key]
+    assert rebuilt is not alone
+    assert rebuilt.program is not None
+
+
+def _said_fit(profile, calls, device, designed):
+    """Return ``fit``'s verdict on ``profile``, a placer's temporary file name normalised away."""
+    try:
+        fitted = fit(profile, calls, device, designed=designed)
+        said = (fitted.ok, fitted.stage, fitted.why)
+    except (NotImplementedError, ValueError) as e:
+        said = (type(e).__name__, str(e))
+    return re.sub(r"/tmp/\S+\.mlir", "<module>", repr(said))
+
+
+def _said_analysis(region, recording, values, device, designed):
+    """Return a region's analysis: why, each member's cores and transfers, min_depth, hand_off and the objects a derivation reads."""
+    try:
+        with aie_utils.set_current_device(device):
+            derivation = Derivation(region, recording, device, values, designs=designed)
+            analysis = derivation.analysis()
+        return repr(
+            (
+                analysis.why,
+                sorted(len(r.cores) for _, r in derivation.recorded),
+                sorted(len(r.transfers) for _, r in derivation.recorded),
+                sorted((repr(k), v) for k, v in analysis.min_depth.items()),
+                sorted((repr(k), repr(v)) for k, v in analysis.hand_off.items()),
+                sorted(derivation.objects.values()),
+            )
+        )
+    except (NotImplementedError, ValueError) as e:
+        return repr((type(e).__name__, str(e)))
+
+
+@pytest.mark.parametrize(
+    "stride",
+    [
+        pytest.param(100, id="sampled"),
+        pytest.param(1, id="every", marks=pytest.mark.extensive),
+    ],
+)
+def test_a_searchs_shared_designs_fit_each_proposal_as_fresh_ones_do(stride, device):
+    """The small decode's round-one proposals, every ``stride``-th: fit and a region's analysis with one ``Designs`` the search shares give each the verdict a fresh ``Designs`` gives."""
+    model = small()
+    model.profile = Profile()
+    decode, _ = model.shapes()
+    recording = model.record(**decode)
+    calls = [Timed(recording)]
+    shared = Designs()
+    seen = set()
+    compared = 0
+    edits = candidates(calls, Profile(), device)
+    while True:
+        try:
+            edit = next(edits)
+        except StopIteration:
+            break
+        except NotImplementedError:
+            break
+        if repr(edit) in seen:
+            continue
+        seen.add(repr(edit))
+        if (len(seen) - 1) % stride:
+            continue
+        verdicts = [
+            _said_fit(edit.apply(Profile()), calls, device, designed)
+            for designed in (None, shared)
+        ]
+        assert verdicts[0] == verdicts[1], repr(edit)
+        if isinstance(edit, AddEntry) and isinstance(edit.entry.root, Region):
+            analyses = [
+                _said_analysis(
+                    edit.entry.root, recording, calls[0].values, device, designed
+                )
+                for designed in (None, shared)
+            ]
+            assert analyses[0] == analyses[1], repr(edit)
+        compared += 1
+    assert compared

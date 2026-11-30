@@ -13,14 +13,16 @@ from aie.helpers.taplib import TensorAccessPattern
 import iron
 from iron import Scratchpad
 from iron.common.declare import Profile
-from iron.common.declare.composition import Refinement, StateLayout
+from iron.common.declare.composition import Entry, Refinement, Region, StateLayout
 from iron.common.design.runtime import laid_out
 from iron.common.graph.compiled import unbuilt_image
 from iron.common.image.compose import Composition
 from iron.common.image.packaging import Plan
 from iron.operators.copy import Copy
+from iron.operators.softmax import Softmax
 from iron.tests.support.build import generated_sequence
 from iron.tests.support.tools import DEVICES
+from iron.tests.support.toys_edges import member
 from iron.tests.support.toys_settings import (
     kv_rows,
     mirrored_cache,
@@ -338,6 +340,25 @@ def test_a_sequence_bug_walking_a_laid_state_escapes_fit(device):
     )
     with pytest.raises(ValueError, match="name a lane"):
         fit(profile, [Timed(recording, values={"pos": 0, "n": 8})], device)
+
+
+def test_a_copy_bounded_below_a_descriptor_wrap_is_refused_not_raised(device):
+    """A region over a copy into a cache, its source bounded per call below a descriptor dimension of 1-element units, is a refusal (``DescriptorRefused``), not an escape."""
+    cache = iron.state((16, 4, 256), name="cache")
+
+    class G(iron.Graph):
+        def body(self, x, *, n: Scratchpad[np.int32], pos: Scratchpad[np.int32]):
+            Copy.step(Softmax.step(x[:, :n]), cache[:, pos])
+
+    recording = G().record(x=(16, 256))
+    (copy,) = [s.op for s in recording.steps if isinstance(s.op, Copy)]
+    profile = Profile()
+    profile.add_entry(Entry(Region((member(copy),))))
+    result = fit(profile, [Timed(recording, values={"n": 100, "pos": 0})], device)
+    assert not result.ok and result.stage == "analysis"
+    assert "has no descriptor dimension of 1-element units below the iteration" in (
+        result.why or ""
+    )
 
 
 def test_a_walk_of_runs_of_positions_sized_per_call_waits_in_either_packaging(device):

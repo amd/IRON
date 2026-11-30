@@ -330,8 +330,9 @@ def test_a_coded_gemvs_head_copy_contract_is_its_kernels_bytes(npu2):
     """A coded GEMV's head copy, by its contract: whole 64-byte vectors from byte ``at`` of a zeroed B, B compared by its bits.
 
     A byte count not a whole vector copies the vector it starts, as the
-    kernel's stores do, and B's layout keeps a NaN's payload and a -0 as
-    their bits, so exact is equal bits.
+    kernel's stores do; an ``at`` off a vector's start is refused, its
+    stores aligned; and B's layout keeps a NaN's payload and a -0 as their
+    bits, so exact is equal bits.
     """
     op = GEMV(M=1536, K=1536, tile_size_input=1, feed_b=False, coded_a=True)
     built = BuiltArray(OperatorDesign(op.resolved(npu2)))
@@ -347,6 +348,8 @@ def test_a_coded_gemvs_head_copy_contract_is_its_kernels_bytes(npu2):
     copied = bits.view(np.uint8)
     assert (copied[:, 64:192] == head[:, :128]).all()
     assert not copied[:, :64].any() and not copied[:, 192:].any()
+    with pytest.raises(ValueError, match="not a multiple of 64"):
+        contract.reference(head, 32, 64)
     layout = contract.layouts[1]
     signs = np.array([[0x8000, 0x7FC1, 0x0000]], np.uint16).view(np.int16)
     assert np.array_equal(layout.unpack(layout.pack(signs)), signs)

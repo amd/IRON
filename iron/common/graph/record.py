@@ -99,10 +99,10 @@ class Step:
         """Return the buffer roots this step fills and those it drains, a root once per buffer naming it."""
         return SequenceStep(self.op, self.refs()).roots()
 
-    def conflicts(self, other: Step) -> bool:
-        """Whether one of the two steps writes bytes the other reads or writes (``SequenceStep.conflicts``)."""
+    def conflicts(self, other: Step, apart: Collection[tuple[str, str]] = ()) -> bool:
+        """Whether one of the two steps writes bytes the other reads or writes, but for ``apart``'s pairs of their buffer names (``SequenceStep.conflicts``)."""
         return SequenceStep(self.op, self.refs()).conflicts(
-            SequenceStep(other.op, other.refs())
+            SequenceStep(other.op, other.refs()), apart
         )
 
 
@@ -2511,11 +2511,12 @@ class Recording:
                     at += len(part.steps())
         return found
 
-    def ordered(self, profile: Profile) -> Recording:
+    def ordered(self, profile: Profile, gather: bool = True) -> Recording:
         """Return this recording as ``profile``'s schedule orders it, each region the composer builds running its steps together.
 
-        First each step its schedule recomputes is run again where it is
-        read (``recomputed``), and each step an entry splits by fission run
+        First each step its schedule recomputes (by a buffer it writes) is run
+        again where it is read (``recomputed``), and each step an entry splits
+        by fission run
         as its parts (``fissioned``). The regions are then the composer's matches
         of ``profile``'s region
         entries: each entry's in turn, each but those overlapping one before
@@ -2533,19 +2534,37 @@ class Recording:
         place in recorded order (``places``), where entries match as they do
         here.
 
+        Args:
+            profile: The profile whose schedule and entries order it.
+            gather: Whether its regions' steps are gathered; False returns
+                its steps run again and split, each at its recorded place,
+                where entries match the steps they do gathered.
+
         Raises:
             Unschedulable: Two regions each depend on the other through their
                 steps, so their contraction is cyclic and no order runs each
                 one's steps together; or so do two parts of a region (a
                 region's parts, contracted, are a partial order); the
                 schedule runs a part before one whose output it reads, or
-                names a part the entries do not; or ``recomputed`` refuses
-                a step it runs again, or ``fissioned`` a split.
+                names a part the entries do not; it runs again the writer of
+                a buffer no step writes; or ``recomputed`` refuses a step it
+                runs again, or ``fissioned`` a split.
             NotImplementedError: ``fissioned`` does not build a split yet.
         """
         schedules = [s for s in profile.schedules() if s.version == self.version]
-        again = sorted({s for schedule in schedules for s in schedule.recompute})
+        named = {root for schedule in schedules for root in schedule.recompute}
+        again = sorted(
+            s for s, step in enumerate(self.steps) if named & set(step.roots()[1])
+        )
+        unwritten = named - {root for s in again for root in self.steps[s].roots()[1]}
+        if unwritten:
+            raise Unschedulable(
+                f"{self.name}: its schedule runs again the step writing "
+                f"{sorted(unwritten)[0]}, which no step writes"
+            )
         recording = (self.recomputed(again) if again else self).fissioned(profile)
+        if not gather:
+            return recording
         return recording._gathered(
             profile, [pair for schedule in schedules for pair in schedule.order]
         )
@@ -3291,10 +3310,12 @@ class Recording:
         """Each pair of a region's steps that depend through host memory with no edge between them.
 
         Two steps depend where one writes bytes of a host buffer the other
-        reads or writes too (``Step.conflicts``). With no edge of the region
-        joining them, the later in recorded order runs a phase after the
-        earlier (``Fusion.waits``), so a reader sees the write landed and a
-        writer does not overwrite what is still to be read.
+        reads or writes too (``Step.conflicts``), but for the buffers an
+        edge of the region joining them carries on chip: there the later in
+        recorded order runs a phase after the earlier (``Fusion.waits``), so a
+        reader sees the write landed and a writer does not overwrite what is
+        still to be read. An edge orders only its own buffer: its consumer
+        overwriting another the producer reads (in place) waits all the same.
 
         Args:
             match: The region's steps, as indices into ``steps``.
@@ -3303,11 +3324,15 @@ class Recording:
         Returns:
             Each such pair ``(earlier, later)``, as indices into ``steps``.
         """
-        joined = {(match[e.producer], match[e.consumer]) for e in edges}
+        carried: dict[tuple[int, int], set[tuple[str, str]]] = {}
+        for e in edges:
+            carried.setdefault((match[e.producer], match[e.consumer]), set()).add(
+                (e.output, e.input)
+            )
         return tuple(
             (a, b)
             for a, b in itertools.combinations(sorted(match), 2)
-            if (a, b) not in joined and self.steps[a].conflicts(self.steps[b])
+            if self.steps[a].conflicts(self.steps[b], carried.get((a, b), ()))
         )
 
     def dependences(self) -> set[tuple[int, int]]:

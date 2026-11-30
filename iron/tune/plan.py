@@ -15,8 +15,9 @@ from collections.abc import Callable, Hashable, Sequence
 from typing import Any
 
 from iron.common.declare import Profile
+from iron.common.declare.operator import coding_tunables
 
-from .autotune import Shape, Timed, coding_tunables, merged, replacing
+from .autotune import Shape, Timed, merged, replacing
 from .packings import MIN_SWITCH_SHARE
 from .survey import Survey
 

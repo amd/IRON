@@ -24,12 +24,14 @@ from iron.common.declare.composition import (
     Region,
     Schedule,
 )
+from iron.common.graph.sdf import least_depths
 from iron.common.image.step import EdgeKind
 from iron.operators import SiLU
 from iron.operators.flm.gemm.design import compute_rows
 from iron.tests.support.llama_model import small
 from iron.tests.support.toys_base_operators import (
     beside,
+    beside_chain,
     embedded,
     embedded_after_an_activation,
     pair,
@@ -81,7 +83,12 @@ def test_a_lookup_held_in_ddr_after_a_step_run_again_is_offered_no_hold_on_chip(
     recording = embedded_after_an_activation()
     gather, add = (recording.steps[s].op for s in (1, 2))
     profile = Profile()
-    profile.add_schedule(Schedule(version=recording.version, recompute=(0,)))
+    profile.add_schedule(
+        Schedule(
+            version=recording.version,
+            recompute=(recording.steps[0].outputs[0].ref().root,),
+        )
+    )
     entry = Entry(
         Region(
             (member(gather), member(add)), (Edge(0, "y", 1, "a", kind=EdgeKind.DDR),)
@@ -140,6 +147,67 @@ def test_the_tuner_proposes_a_narrowed_projection_into_its_activation_that_fits(
     ).apply(narrowed)
     result = fit(held, calls, device)
     assert result.ok, result.why
+
+
+# npu1's four columns hold the projection alone, and two of them too few of
+# its A forwards (refused by the counts).
+@pytest.mark.parametrize(
+    "device", [pytest.param("npu2", id="device_npu2")], indirect=True
+)
+def test_prefill_s_norm_into_its_projection_held_in_ddr_fits_and_builds(device):
+    """Prefill's RMSNorm into its first projection, at four columns, the norm's rows held in host memory: fit admits it and aiecc builds it.
+
+    The projection's sequence repeats each lane's fill of A over the row
+    blocks a call's row bound reaches, a per-call repeat count, which the
+    analysis counts as the fill's walk once more than the count.
+    """
+    model = small()
+    model.profile = Profile()
+    _, prefill = model.shapes()
+    recording = model.record(**prefill)
+    width = {"num_aie_columns": 4}
+    norm, gemm = (
+        dataclasses.replace(member(recording.steps[k].op), tunables=width)
+        for k in (2, 3)
+    )
+    profile = Profile()
+    profile.add_entry(
+        Entry(
+            Region((norm, gemm), (Edge(0, "y", 1, "A", kind=EdgeKind.STAGED),)).held(
+                0, Hold.DDR
+            )
+        )
+    )
+    calls = [Timed(recording)]
+    result = fit(profile, calls, device)
+    assert result.ok, result.why
+    built = Applied.of(calls[0], profile, device).built(device)
+    assert built.sequence.fusions
+
+
+# npu1's columns hold the projection alone at the width both members take.
+@pytest.mark.parametrize(
+    "device", [pytest.param("npu2", id="device_npu2")], indirect=True
+)
+def test_a_projection_cascaded_into_its_activation_waits_on_the_layout_its_join_restores(
+    device,
+):
+    """The projection's C on the cascade into its SiLU, both at four columns: fit waits, naming the layout the projection's join restores (``Join.from_streams``), which no receiving core reads."""
+    recording = projected()
+    width = {"num_aie_columns": 4}
+    gemm, silu = (
+        dataclasses.replace(member(step.op), tunables=width) for step in recording.steps
+    )
+    profile = Profile()
+    profile.add_entry(
+        Entry(
+            Region((gemm, silu), (Edge(0, "C", 1, "x", kind=EdgeKind.STAGED),)).held(
+                0, Hold.CASCADE
+            )
+        )
+    )
+    with pytest.raises(NotImplementedError, match="a cascade from cores whose join"):
+        fit(profile, [Timed(recording)], device)
 
 
 def test_a_projection_s_norm_held_on_its_cores_waits_on_the_layout_its_join_restores(
@@ -206,36 +274,85 @@ def test_an_embedding_lookup_held_in_ddr_into_its_add_fits_and_builds(device):
     assert built.sequence.fusions
 
 
-@pytest.mark.parametrize("shape", ["pack", "concurrent"])
-def test_a_gather_beside_another_step_in_one_phase_waits(shape, device):
-    """Gather and an add reading none of its rows, in one phase (a region with no edge, or configurations run at once): fit waits.
+@pytest.mark.parametrize(
+    "rows, table_rows, row",
+    [
+        pytest.param(64, 1024, 256, id="four_pairs"),
+        pytest.param(2048, 2048, 2048, id="prompt_chunk"),
+    ],
+)
+def test_an_embedding_lookup_and_its_add_as_one_configuration_fit_and_build(
+    rows, table_rows, row, device
+):
+    """Gather's pinned sends and its add's fills as one configuration: past the shims' output channels as circuits, the add's fills ride packet flows, and fit and aiecc's build both take it.
 
-    Gather's sequence reserves its feed shims' descriptor ids for the phase,
-    and the placer puts the add's tasks on those shims, which aiecc refuses.
+    A pack short of the shims' channels shares its members' host fills
+    over packet flows, as a fusion's transports do.
     """
-    recording = beside()
+    recording = embedded(rows, table_rows, row)
     gather, add = (member(step.op) for step in recording.steps)
     profile = Profile()
+    profile.add_entry(Entry(Configuration((gather, add))))
+    calls = [Timed(recording)]
+    result = fit(profile, calls, device)
+    assert result.ok, result.why
+    Applied.of(calls[0], profile, device).built(device)
+
+
+@pytest.mark.parametrize(
+    "gather_last", [False, True], ids=["gather_first", "add_first"]
+)
+@pytest.mark.parametrize("shape", ["pack", "concurrent"])
+def test_a_gather_beside_another_step_in_one_phase_fits_and_builds(
+    shape, gather_last, device
+):
+    """Gather and an add reading none of its rows, in one phase (a region with no edge, or configurations run at once), either recorded first: fit admits it and aiecc builds it.
+
+    Gather's sequence runs first in the phase, so it reserves its feed shims'
+    descriptor ids before another member's task holds one, and releases them
+    once its last feed is synced (``aiex.release_bd_ids``), so the add's
+    tasks may take them after it.
+    """
+    recording = beside(gather_last=gather_last)
+    members = tuple(member(step.op) for step in recording.steps)
+    profile = Profile()
     if shape == "pack":
-        profile.add_entry(Entry(Region((gather, add))))
+        profile.add_entry(Entry(Region(members)))
     else:
-        profile.add_entry(Entry(Configuration((gather,), concurrent=0)))
-        profile.add_entry(Entry(Configuration((add,), concurrent=0)))
-    with pytest.raises(NotImplementedError, match="reserves its shims' buffer"):
-        fit(profile, [Timed(recording)], device)
+        for m in members:
+            profile.add_entry(Entry(Configuration((m,), concurrent=0)))
+    calls = [Timed(recording)]
+    result = fit(profile, calls, device)
+    assert result.ok, result.why
+    Applied.of(calls[0], profile, device).built(device)
+
+
+def test_gather_s_host_lanes_gate_no_edge_of_a_phased_region(device):
+    """Gather in the first phase beside an add whose rows a multiply reads a phase later: the edge's least depth is the add's alone.
+
+    Gather's lanes are shim channels only the host reads or writes, no actor
+    of the analysis. A phase waiting on them only waits longer; no edge's
+    producer writes more for it, so no least depth changes.
+    """
+    recording = beside_chain()
+    gather, add, mul = (member(step.op) for step in recording.steps)
+    joined = Region(
+        (gather, add, mul), (Edge(1, "y", 2, "a", kind=EdgeKind.STAGED),)
+    ).held(0, Hold.LATER_PHASE)
+    alone = Region((add, mul), (Edge(0, "y", 1, "a", kind=EdgeKind.STAGED),)).held(
+        0, Hold.LATER_PHASE
+    )
+    beside = list(least_depths(joined, recording, device).values())
+    assert beside == list(least_depths(alone, recording, device).values())
+    assert beside and beside[0] > 1
 
 
 @pytest.mark.parametrize("norm", [False, True], ids=["beside_its_copy", "and_its_norm"])
-def test_prefill_s_lookup_beside_the_rotary_table_s_copy_waits_on_the_phase_s_reservation(
-    norm, device
-):
-    """Prefill's embedding lookup beside the rotary table's copy, which reads none of its rows (and its norm a phase later, through host memory): fit waits on the same-phase reservation.
+def test_prefill_s_lookup_beside_the_rotary_table_s_copy_fits(norm, device):
+    """Prefill's embedding lookup beside the rotary table's copy, which reads none of its rows (and its norm a phase later, through host memory): fit admits it.
 
-    COMPILER-FAILURES #23 (mlir-fixes): within the phase Gather's sequence
-    reserves its feed shims' ids, the placer puts the copy's tasks on those
-    shims. This flips to fitting when the placer keeps them off. On npu1,
-    whose phases are an xclbin's entries, the phased region with its norm
-    waits first on the per-call values the xclbin's entries cannot take.
+    Gather releases its feed shims' descriptor ids once its feeds are synced
+    (COMPILER-FAILURES #23).
     """
     model = small()
     model.profile = Profile()
@@ -250,13 +367,8 @@ def test_prefill_s_lookup_beside_the_rotary_table_s_copy_waits_on_the_phase_s_re
     else:
         region = Region((gather, copy))
     profile.add_entry(Entry(region))
-    waits = (
-        "phased region on an xclbin per step"
-        if norm and not device.can_dispatch_full_elf
-        else "Gather beside Copy in one phase"
-    )
-    with pytest.raises(NotImplementedError, match=waits):
-        fit(profile, [Timed(recording)], device)
+    result = fit(profile, [Timed(recording)], device)
+    assert result.ok, result.why
 
 
 @pytest.mark.xfail(

@@ -319,3 +319,33 @@ def test_projection_gemm_m_chunk_refuses_a_bound_before_building():
     op.use_value("valid", PerCall("n", Kind.SCRATCHPAD, np.int32).affine())
     with pytest.raises(ValueError, match=r"m_chunk \(2\)"):
         op.resolved(NPU2)
+
+
+def test_lanes_meet_only_where_every_transfer_of_each_agrees():
+    """Split decode MHAs of 16 and 8 query heads over 4 KV heads: each ``KV`` lane moves a pad past the queries, then the same key blocks.
+
+    The key blocks, each lane's last transfer, agree, but the pads do not,
+    so the lanes do not meet as they are (``Operand.mismatch``).
+    """
+    shape = dict(
+        num_KV_heads=4,
+        seq_pad=1,
+        kv_len=256,
+        d=64,
+        heads_interleaved=True,
+        kv_paired=True,
+        kv_apart=False,
+    )
+    wide, narrow = (MHA(num_heads=h, **shape).resolved(NPU2) for h in (16, 8))
+    assert wide.split and narrow.split
+    pads, keys = (
+        [
+            [tap for k, tap, _, _ in op.KV.transfers(NPU2) if k == 0][i]
+            for op in (wide, narrow)
+        ]
+        for i in (0, 1)
+    )
+    assert keys[0].compare_access_orders(keys[1])
+    assert not pads[0].compare_access_orders(pads[1])
+    assert "disagree on lane 0" in (wide.KV.mismatch(narrow.KV, NPU2) or "")
+    assert wide.KV.mismatch(wide.KV, NPU2) is None

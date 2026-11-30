@@ -155,12 +155,7 @@ def test_a_carry_no_caller_starts_is_bit_identical_from_each_end_of_its_range(
 
 
 def test_a_carry_with_no_recorded_range_is_refused_by_name(device):
-    """A call checked apart that carries a value no caller starts and no recorded range bounds is not checked: nothing says where a first call starts it.
-
-    On a device with no full ELF, its phased window, whose copies read
-    per-call offsets, waits first: an xclbin's entries take no dispatch-time
-    scalar yet.
-    """
+    """A call checked apart that carries a value no caller starts and no recorded range bounds is not checked: nothing says where a first call starts it."""
     recording, region = cross_call_trail()
     unbounded = dataclasses.replace(
         recording,
@@ -170,14 +165,7 @@ def test_a_carry_with_no_recorded_range_is_refused_by_name(device):
     )
     profile = Profile()
     profile.add_entry(Entry(region))
-    with pytest.raises(
-        NotImplementedError,
-        match=(
-            "no recorded range"
-            if device.can_dispatch_full_elf
-            else "per-call values is not built yet"
-        ),
-    ):
+    with pytest.raises(NotImplementedError, match="no recorded range"):
         check(profile, Profile(), [Timed(unbounded)], device, Refinement.EXACT)
 
 
@@ -282,20 +270,25 @@ def test_a_malformed_entry_carrying_across_calls_raises(device):
         fit(profile, [Timed(recording)], device)
 
 
+@pytest.mark.xfail(
+    strict=True,
+    raises=AssertionError,
+    reason="the composer shares a core's channel by packets on packets-ir "
+    "(148f0410..8b9d9f56); on this branch alone the placer refuses the circuits",
+)
 def test_a_carry_kept_in_one_core_across_calls_takes_each_call_s_inputs_there(device):
-    """Two calls a command, the carry kept in one core's memory, put both calls' adds on that core: the placer refuses it before any build.
+    """Two calls a command, the carry kept in one core's memory, put both calls' adds on that core, which fits.
 
     Each call's add brings its own input stream to the one core: three
-    streams into a core tile's two input channels, which neither the
-    sequential placer nor the annealing one places.
+    streams into a core tile's two input channels, two of them sharing one
+    by packets, each fifo holding a call, which is not built yet.
     """
     recording, region = _accumulator_into_mul()
     profile = Profile()
     profile.add_entry(Entry(region.held(0, Hold.L1)))
     profile.add_schedule(Schedule(version=recording.version, calls_per_command=2))
     verdict = fit(profile, [Timed(recording)], device, placements=tuple(BUILT_PLACERS))
-    assert not verdict.ok and verdict.stage == "placer"
-    assert "DMA budget" in (verdict.why or "")
+    assert verdict.ok, verdict.why
 
 
 def test_a_carry_on_a_step_sharing_its_core_gets_a_verdict(device):

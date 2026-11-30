@@ -17,7 +17,8 @@ from ml_dtypes import bfloat16
 
 from iron import Profile
 from iron.applications.llama import Llama
-from iron.common.graph.fusion import candidates
+from iron.common.declare.composition import Entry, Region
+from iron.common.graph.fusion import candidates, composed
 from iron.common.graph.record import Recording
 from iron.common.image.callable import PerStepCallable
 from iron.common.image.link import FusedDesign, PerStep
@@ -32,6 +33,7 @@ from iron.operators.silu import SiLU
 from iron.tests.support import fusable, sequences
 from iron.tests.support.graphs import Chain
 from iron.tests.support.llama_model import llama_1b
+from iron.tests.support.toys_edges import kv_write_then_read
 
 LLAMA_1B_WEIGHTS = Path("/scratch/ehunhoff/iron-next/weights-220/llama3.2-1b")
 
@@ -437,6 +439,27 @@ def test_a_phased_fusion_builds_one_xclbin_and_a_stream_a_phase_on_npu1(npu1):
     assert later.kernel_name == link.kernel.kernel_name
     first, second = (Path(k.insts_path).read_bytes() for k in (link.kernel, later))
     assert first and second and first != second
+
+
+def test_a_phased_fusion_reading_per_call_values_builds_a_library_a_phase_on_npu1(npu1):
+    """The cache write then its read, copies at per-call offsets, a phase each, on one xclbin.
+
+    Each phase's stream is generated per call by a dispatch library of its own.
+    """
+    recording, members = kv_write_then_read(4, table_rows=8)
+    profile = Profile()
+    profile.add_entry(Entry(Region(members, ())))
+    ordered = recording.ordered(profile)
+    _, fused = composed(ordered, profile)
+    assert [f.phased for f in fused] == [True]
+    img = Image(ordered, PerStep(), fusions=fused)
+    img.compile()
+    link = img.packaging.step_links[fused[0].steps[0]]
+    (later,) = link.phases
+    assert later.xclbin_path == link.kernel.xclbin_path
+    assert later.insts_path is None and link.kernel.dispatch_params
+    assert later.dispatch_params == link.kernel.dispatch_params
+    assert later.dispatch_lib_path != link.kernel.dispatch_lib_path
 
 
 # ---------------------------------------------------------------------------

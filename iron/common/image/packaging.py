@@ -45,7 +45,7 @@ class Plan:
     teardown: bool = False
     # How a full ELF enters each configuration: None (or CHANGED_CORES, which
     # its teardown builds) expands each load into writes, RELOAD leaves each
-    # PDI to the firmware, OVERLAPPED streams it as control packets.
+    # PDI to the firmware, CONTROL_PACKETS streams it as control packets.
     switch: Switch | None = None
 
     def idle(self, steps, values) -> frozenset[int]:
@@ -171,7 +171,7 @@ def plan(
             f"{recording.name}: a firmware reload resets the array before each "
             f"configuration, which teardown=True undoes instead; choose one"
         )
-    if switch is Switch.OVERLAPPED and not full_elf:
+    if switch is Switch.CONTROL_PACKETS and not full_elf:
         raise ValueError(
             f"{recording.name}: control packets load a full ELF's configurations; "
             f"an xclbin per step loads none"
@@ -180,10 +180,10 @@ def plan(
         reasons.append(
             "switch=RELOAD: each configuration loaded by the firmware as a PDI"
         )
-    if switch is Switch.OVERLAPPED:
+    if switch is Switch.CONTROL_PACKETS:
         reasons.append(
-            "switch=OVERLAPPED: each configuration streamed as control packets "
-            "by a DMA once the one before has run"
+            "switch=CONTROL_PACKETS: each configuration streamed as control "
+            "packets by a DMA once the one before has run"
         )
     if teardown:
         reasons.append(

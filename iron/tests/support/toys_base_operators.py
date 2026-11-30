@@ -19,7 +19,7 @@ from iron.common.declare import Profile
 from iron.common.declare.composition import Edge, Entry, Region
 from iron.common.graph.record import Recording
 from iron.common.image.step import EdgeKind
-from iron.operators import ElementwiseAdd, ReLU, RMSNorm, SiLU
+from iron.operators import ElementwiseAdd, ElementwiseMul, ReLU, RMSNorm, SiLU
 from iron.operators.copy import Copy, Gather
 from iron.operators.flm.gemm.design import Epilogue
 from iron.operators.flm.gemm.op import ProjectionGEMM
@@ -58,13 +58,29 @@ class EmbeddedAfterAnActivation(iron.Graph):
 
 
 class Beside(iron.Graph):
-    """The rows a call's ids name, and an add of ``x`` and ``z`` that reads none of them."""
+    """The rows a call's ids name, and an add of ``x`` and ``z`` that reads none of them, recorded after it or, ``gather_last``, before."""
+
+    def __init__(self, table: np.ndarray, gather_last: bool = False):
+        self.table = iron.weight(table)
+        self.gather_last = gather_last
+
+    def body(self, ids, x, z):
+        if self.gather_last:
+            added = ElementwiseAdd.step(x, z)
+            return Copy.step(self.table[ids]), added
+        return Copy.step(self.table[ids]), ElementwiseAdd.step(x, z)
+
+
+class BesideChain(iron.Graph):
+    """The rows a call's ids name, beside an add of ``x`` and ``z`` multiplied by ``w``, which read none of them."""
 
     def __init__(self, table: np.ndarray):
         self.table = iron.weight(table)
 
-    def body(self, ids, x, z):
-        return Copy.step(self.table[ids]), ElementwiseAdd.step(x, z)
+    def body(self, ids, x, z, w):
+        return Copy.step(self.table[ids]), ElementwiseMul.step(
+            ElementwiseAdd.step(x, z), w
+        )
 
 
 class Projected(iron.Graph):
@@ -135,11 +151,22 @@ def embedded_after_an_activation(
     )
 
 
-def beside(rows: int = 64, table_rows: int = 1024, row: int = 256) -> Recording:
-    """Return ``Beside`` recorded for ``rows`` ids of a ``(table_rows, row)`` table."""
+def beside(
+    rows: int = 64, table_rows: int = 1024, row: int = 256, gather_last: bool = False
+) -> Recording:
+    """Return ``Beside`` recorded for ``rows`` ids of a ``(table_rows, row)`` table, the gather after the add where ``gather_last``."""
     held = np.random.default_rng(0).standard_normal((table_rows, row))
-    return Beside(held.astype(bfloat16)).record(
+    return Beside(held.astype(bfloat16), gather_last).record(
         ids=((rows,), np.int32), x=((rows, row), bfloat16), z=((rows, row), bfloat16)
+    )
+
+
+def beside_chain(rows: int = 64, table_rows: int = 1024, row: int = 256) -> Recording:
+    """Return ``BesideChain`` recorded for ``rows`` ids of a ``(table_rows, row)`` table."""
+    held = np.random.default_rng(0).standard_normal((table_rows, row))
+    shape = ((rows, row), bfloat16)
+    return BesideChain(held.astype(bfloat16)).record(
+        ids=((rows,), np.int32), x=shape, z=shape, w=shape
     )
 
 

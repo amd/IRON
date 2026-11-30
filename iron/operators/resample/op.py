@@ -676,6 +676,25 @@ class Resample(Operator):
         """The widest filter window a chunk of `words` holds 16 of."""
         return 2 * ((self.words - HEADER) // SIDE - 2) - 1
 
+    def largest(self) -> dict[str, int]:
+        """Return the most of each size a call may give this array: what its checks admit of that size, each other at its least.
+
+        A resized side up to the patches its chunks and cores hold, its bands
+        up to those its cores decode; an image side up to the scale a chunk's
+        widest window reaches from that, and up to what ``image_chunks``
+        holds, a line of one chunk.
+        """
+        strips = min(self.width_chunks, self.patch_columns * self.cores - 1)
+        bands = min(self.height_chunks, self.patch_rows // self.cores, 16 * CODE_WORDS)
+        # A window reads ceil(2 * scale) * 2 + 1 samples.
+        scale = (self.window_cap - 1) // 2
+        return dict(
+            out_width=strips * SIDE,
+            out_height=bands * SIDE,
+            width=min(scale * strips * SIDE // 2, self.image_chunks * self.chunk // 3),
+            height=min(scale * bands * SIDE // 2, self.image_chunks),
+        )
+
     def held(self, dev) -> int:
         """Core memory a core of `dev` holds at `patch_columns`."""
         cols, win = self.patch_columns, self.window_cap

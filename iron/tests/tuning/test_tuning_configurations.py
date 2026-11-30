@@ -29,6 +29,7 @@ from iron.common.declare.composition import (
     Member,
     Refinement,
     Region,
+    RuntimePlan,
     Schedule,
     Switch,
     Variants,
@@ -57,7 +58,7 @@ from iron.operators.gelu import GELU
 from iron.operators.relu import ReLU
 from iron.operators.sigmoid import Sigmoid
 from iron.operators.tanh import Tanh
-from iron.tests.support import sequences, toys_schedule
+from iron.tests.support import sequences, toys_edges, toys_schedule
 from iron.tests.support.fusable import gemv_silu_mul, gemv_silu_mul_recording
 from iron.tests.support.tools import DEVICES
 from iron.tests.support.toys_composition import independent_regions_recording
@@ -464,8 +465,8 @@ def test_a_reload_is_offered_where_not_torn_down_and_control_packets_either_way(
     configuration, recording = _alternating_configuration(device)
     calls = [Timed(recording)]
     for teardown, offered in (
-        (True, [Switch.OVERLAPPED]),
-        (False, [Switch.RELOAD, Switch.OVERLAPPED]),
+        (True, [Switch.CONTROL_PACKETS]),
+        (False, [Switch.RELOAD, Switch.CONTROL_PACKETS]),
     ):
         profile = Profile()
         profile.add_entry(
@@ -481,7 +482,7 @@ def test_a_reload_is_offered_where_not_torn_down_and_control_packets_either_way(
             edited = ConfigureEntries(
                 tuple(profile.entries()), "switch", switch, frozenset()
             ).apply(profile)
-            if switch is Switch.OVERLAPPED:
+            if switch is Switch.CONTROL_PACKETS:
                 with pytest.raises(NotImplementedError, match="53f7a87c"):
                     fit(edited, calls, device)
             else:
@@ -724,15 +725,13 @@ def test_changed_cores_sharing_a_program_are_bit_identical(device, record_proper
 
 @_FULL_ELF
 @pytest.mark.parametrize("teardown", [None, True], ids=["kept", "torn_down"])
-def test_an_overlapped_switch_streams_each_configuration_as_control_packets(
-    teardown, device
-):
+def test_a_control_packets_switch_streams_each_configuration(teardown, device):
     """Two configurations entered as control packets compose one image whose loads stream, not expand, torn down only where asked.
 
     aiecc tears control-packet loads down unless told not to, so an image not
     torn down says so.
     """
-    recording, profile = _two_adds(Switch.OVERLAPPED, teardown)
+    recording, profile = _two_adds(Switch.CONTROL_PACKETS, teardown)
     with aie_utils.set_current_device(device):
         applied, fused, packing = apply_profile(recording, profile, device)
         _, torn, entered = packaged(applied, profile)
@@ -764,7 +763,7 @@ def test_a_switch_one_entry_names_enters_every_configuration(device):
     mixed = Profile()
     mixed.add_entry(
         dataclasses.replace(
-            first, root=dataclasses.replace(first.root, switch=Switch.OVERLAPPED)
+            first, root=dataclasses.replace(first.root, switch=Switch.CONTROL_PACKETS)
         )
     )
     mixed.add_entry(second)
@@ -785,7 +784,7 @@ def test_a_switch_one_entry_names_enters_every_configuration(device):
                 packing=packing,
             )
         )
-    assert entered is Switch.OVERLAPPED and composition.streams
+    assert entered is Switch.CONTROL_PACKETS and composition.streams
     assert len(re.findall(r"aiex\.configure @", composition.text())) == 2
 
 
@@ -803,11 +802,11 @@ def test_fit_streams_loads_only_where_the_image_reconfigures(device):
         )
         profile = Profile()
         profile.add_entry(
-            Entry(Configuration(parts=(member(relu),), switch=Switch.OVERLAPPED))
+            Entry(Configuration(parts=(member(relu),), switch=Switch.CONTROL_PACKETS))
         )
         with aie_utils.set_current_device(None):
             assert _reconfigures(Timed(alone), profile, device) is reconfigures
-    recording, two = _two_adds(Switch.OVERLAPPED, None)
+    recording, two = _two_adds(Switch.CONTROL_PACKETS, None)
     with aie_utils.set_current_device(None):
         assert _reconfigures(Timed(recording), two, device)
         with pytest.raises(NotImplementedError, match="53f7a87c"):
@@ -817,7 +816,7 @@ def test_fit_streams_loads_only_where_the_image_reconfigures(device):
 @_FULL_ELF
 def test_fit_waits_where_applying_the_profile_to_stream_its_loads_waits(device):
     """Two adds entered as control packets, their calls overlapped in a command: fit waits on applying it, as the build does, to read whether it streams."""
-    recording, profile = _two_adds(Switch.OVERLAPPED, None)
+    recording, profile = _two_adds(Switch.CONTROL_PACKETS, None)
     profile.add_schedule(Schedule(version=recording.version, calls_overlapped=1))
     with pytest.raises(NotImplementedError, match="schedules beyond their order"):
         fit(profile, [Timed(recording)], device)
@@ -826,7 +825,7 @@ def test_fit_waits_where_applying_the_profile_to_stream_its_loads_waits(device):
 @_FULL_ELF
 def test_whether_an_image_streams_is_read_on_the_design_its_build_selects(device):
     """Another call's variants, which applying the profile does not build, are selected away first, as the build selects them: two adds still stream."""
-    recording, profile = _two_adds(Switch.OVERLAPPED, None)
+    recording, profile = _two_adds(Switch.CONTROL_PACKETS, None)
     small = recording.steps[0].op
     profile.add_variants(
         Variants(values=("n",), ranges=((((0, 2),), Entry(root=member(small))),))
@@ -838,12 +837,12 @@ def test_whether_an_image_streams_is_read_on_the_design_its_build_selects(device
 
 
 @pytest.mark.parametrize("packaging", [None, "xclbin"])
-def test_an_overlapped_switch_without_a_full_elf_is_refused(packaging, device):
+def test_a_control_packets_switch_without_a_full_elf_is_refused(packaging, device):
     """Control packets load a full ELF's configurations: refused before any build where none is built (npu1, or an xclbin per step).
 
     Where one is, fit waits until the install carries mlir-aie's 53f7a87c.
     """
-    recording, profile = _two_adds(Switch.OVERLAPPED, None)
+    recording, profile = _two_adds(Switch.CONTROL_PACKETS, None)
     profile.add_schedule(Schedule(version=recording.version, packaging=packaging))
     if device.can_dispatch_full_elf and packaging is None:
         with pytest.raises(NotImplementedError, match="53f7a87c"):
@@ -873,9 +872,9 @@ _WAITS_ON_CONTROL_PACKETS = pytest.mark.xfail(
 
 @_FULL_ELF
 @_LOCK_AHEAD_OF_ITS_TILE
-def test_an_overlapped_switch_compiles(device):
+def test_a_control_packets_switch_compiles(device):
     """Two configurations entered as control packets compile into one full ELF, without a device."""
-    recording, profile = _two_adds(Switch.OVERLAPPED, None)
+    recording, profile = _two_adds(Switch.CONTROL_PACKETS, None)
     with aie_utils.set_current_device(device):
         applied, fused, packing = apply_profile(recording, profile, device)
         _, torn, entered = packaged(applied, profile)
@@ -902,9 +901,9 @@ def test_an_overlapped_switch_compiles(device):
 @_FULL_ELF
 @_WAITS_ON_CONTROL_PACKETS
 @pytest.mark.supported_devices("npu2")
-def test_an_overlapped_switch_is_bit_identical_to_a_reload(device):
+def test_a_control_packets_switch_is_bit_identical_to_a_reload(device):
     """Two configurations entered as control packets are bit-identical to each reloaded whole."""
-    recording, profile = _two_adds(Switch.OVERLAPPED, None)
+    recording, profile = _two_adds(Switch.CONTROL_PACKETS, None)
     _, base = _two_adds(Switch.RELOAD, None)
     try:
         result = check(profile, base, [Timed(recording)], device, Refinement.EXACT)
@@ -947,13 +946,13 @@ def test_a_reload_beside_a_teardown_is_refused(device):
 @unbuilt
 @pytest.mark.supported_devices("npu1", "npu2")
 def test_switch_kinds_are_bit_identical_and_priced_per_core(device):
-    """Every ``Switch`` kind (RELOAD, CHANGED_CORES, OVERLAPPED) is bit-identical; (c) the tuner prices the switch per core and keeps what pays."""
+    """Every ``Switch`` kind (RELOAD, CHANGED_CORES, CONTROL_PACKETS) is bit-identical; (c) the tuner prices the switch per core and keeps what pays."""
     configuration, recording = _alternating_configuration(device)
     base = Profile()
     base.add_entry(
         Entry(root=Configuration(parts=configuration.parts, switch=Switch.RELOAD))
     )
-    for switch in (Switch.CHANGED_CORES, Switch.OVERLAPPED):
+    for switch in (Switch.CHANGED_CORES, Switch.CONTROL_PACKETS):
         profile = Profile()
         # Changed cores keep what the configuration before leaves: torn down.
         profile.add_entry(
@@ -1004,8 +1003,8 @@ def test_teardown_true_and_false_are_bit_identical(device):
         # Control packets load only a full ELF's configurations.
         pytest.param(
             "npu2",
-            Switch.OVERLAPPED,
-            id="device_npu2-overlapped",
+            Switch.CONTROL_PACKETS,
+            id="device_npu2-control_packets",
             marks=_WAITS_ON_CONTROL_PACKETS,
         ),
     ],
@@ -1048,7 +1047,7 @@ def test_residency_keeps_a_buffer_on_chip_and_is_bit_identical(device, switch):
     try:
         result = check(profile, base, [Timed(recording)], device, Refinement.EXACT)
     except NotImplementedError as e:
-        if switch is Switch.OVERLAPPED and "53f7a87c" not in str(e):
+        if switch is Switch.CONTROL_PACKETS and "53f7a87c" not in str(e):
             pytest.fail(str(e))
         raise
     assert result.ok, result.why
@@ -1133,7 +1132,7 @@ def test_the_designs_saving_most_switches_are_proposed_first_narrowed_to_co_resi
 
 
 def test_each_array_of_one_shape_is_proposed_by_its_shape(device):
-    """The through-memory toy's copies share one shape on arrays of other widths: each configuration proposed names that shape, and fits or is refused."""
+    """The through-memory toy's SiLUs share one shape on arrays of other widths: each configuration proposed names some of the toy's shapes, and fits or is refused."""
     _, recording, _, _ = combination_toy(
         device, HandOff.SPLIT, "through_memory", "memtile", "min", "same", "recorded"
     )
@@ -1144,8 +1143,10 @@ def test_each_array_of_one_shape_is_proposed_by_its_shape(device):
         if isinstance(edit, AddEntry) and isinstance(edit.entry.root, Configuration)
     ]
     assert proposed
+    shapes = [member(step.op) for step in recording.steps]
     for edit in proposed:
-        assert edit.entry.root.parts == (member(recording.steps[0].op),)
+        parts = edit.entry.root.parts
+        assert parts and all(part in shapes for part in parts)
         fit(edit.apply(Profile()), calls, device)
 
 
@@ -1215,6 +1216,31 @@ def test_a_member_given_more_columns_than_its_configuration_is_refused(device):
     assert not result.ok
     assert result.stage == "counts"
     assert "columns" in (result.why or "")
+
+
+def test_a_part_whose_regions_choose_two_runtime_plans_is_refused(device):
+    """A configuration's part nesting ``mul`` beside ``add -> norm``, each region choosing its own tasks in flight, is refused.
+
+    One region of steps runs one plan.
+    """
+    recording, _ = toys_edges.chain()
+    add, norm, mul = (step.op for step in recording.steps)
+    part = Region(
+        (
+            Region(
+                (member(add), member(norm)),
+                (CompositionEdge(0, "y", 1, "x"),),
+                runtime=RuntimePlan(in_flight=1),
+            ),
+            Region((member(mul),), runtime=RuntimePlan(in_flight=2)),
+        )
+    )
+    profile = Profile()
+    profile.add_entry(Entry(root=Configuration(parts=(part,))))
+    result = fit(profile, [Timed(recording)], device)
+    assert not result.ok
+    assert result.stage == "analysis"
+    assert "one region of steps runs one plan" in (result.why or "")
 
 
 def _kept_through_a_teardown(gemv, mul) -> Profile:
