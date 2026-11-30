@@ -347,6 +347,7 @@ def _composed_module(
     slices: Sequence[tuple[int, str, int]] = (),
     filled: Sequence[tuple[int, str, int]] = (),
     inflows: Sequence[tuple[int, str, int, str]] = (),
+    bypassed: Sequence[tuple[int, str, int, str]] = (),
     least: Mapping[tuple[int, str, int, str], int] | None = None,
     held: Sequence[KeptLane] = (),
 ) -> ir.Module:
@@ -358,8 +359,9 @@ def _composed_module(
     chosen ``phases``, each of ``slices`` read off a memtile (``Fusion.slices``),
     each of ``filled`` filled from host memory that deep (``Fusion.filled``),
     each of ``inflows`` reading another member's host fill (``Fusion.inflows``),
-    each edge ``least`` names read at least that deep (``Fusion.least``),
-    its host fills packet flows given ``packets`` and its
+    each of ``bypassed`` (among ``edges``) read through its producer's walk
+    (``Fusion.bypassed``), each edge ``least`` names read at least that deep
+    (``Fusion.least``), its host fills packet flows given ``packets`` and its
     drains joined in runs of ``drains`` (``fused_configuration``,
     which also tells a pack's or a stream's own array per member, fuse=True, from a
     merge's shared one), and a placeholder of each lane of ``held`` its
@@ -395,6 +397,10 @@ def _composed_module(
             slices=tuple(slices),
             filled=tuple(filled),
             inflows=tuple(inflows),
+            bypassed=tuple(
+                Edge(p, out, c, inp, depth=(depths or {}).get((p, out, c, inp)))
+                for p, out, c, inp in bypassed
+            ),
             least=(
                 tuple((least or {}).get(e) for e in (*edges, *cascades))
                 if least
@@ -538,6 +544,7 @@ def group_fit_verdict(
     slices: Sequence[tuple[int, str, int]] = (),
     filled: Sequence[tuple[int, str, int]] = (),
     inflows: Sequence[tuple[int, str, int, str]] = (),
+    bypassed: Sequence[tuple[int, str, int, str]] = (),
     least: Mapping[tuple[int, str, int, str], int] | None = None,
     held: Sequence[KeptLane] = (),
     streams: bool = False,
@@ -557,10 +564,12 @@ def group_fit_verdict(
     phases (``Fusion.phases``), each of ``slices`` reads part of an output
     off a memtile (``Fusion.slices``), each of ``filled`` fills its input
     from host memory that deep (``Fusion.filled``), each of ``inflows``
-    reads another member's host fill (``Fusion.inflows``), and each edge
-    ``least`` names is read at least that deep (``Fusion.least``). The
-    configuration holds a placeholder of each lane of ``held`` its steps do
-    not read, on its pinned memtile, as every configuration of its image
+    reads another member's host fill (``Fusion.inflows``), each of
+    ``bypassed`` is read through its producer's walk (``Fusion.bypassed``),
+    and each edge ``least`` names is read at least that deep
+    (``Fusion.least``). The configuration holds a placeholder of each lane
+    of ``held`` its steps do not read, on its pinned memtile, as every
+    configuration of its image
     does (``compose.hold``). Where ``streams``, its image loads each
     configuration as control packets: the placer reserves each shim's
     overlay channel and the router routes the overlay beside it
@@ -601,6 +610,7 @@ def group_fit_verdict(
             slices,
             filled,
             inflows,
+            bypassed,
             least,
             held,
         )
@@ -626,6 +636,7 @@ def group_fit_verdict(
                         + ", ".join(type(op).__name__ for op in ops)
                         + " in one device",
                         module=text,
+                        streams=streams,
                     )
                 diagnostic = (
                     f"the compiler hung: {diagnostic}"
@@ -674,6 +685,7 @@ def _fit_record(
     slices: Sequence[tuple[int, str, int]] = (),
     filled: Sequence[tuple[int, str, int]] = (),
     inflows: Sequence[tuple[int, str, int, str]] = (),
+    bypassed: Sequence[tuple[int, str, int, str]] = (),
     least: Mapping[tuple[int, str, int, str], int] | None = None,
     held: Sequence[KeptLane] = (),
 ) -> tuple[str, Path] | str:
@@ -704,6 +716,7 @@ def _fit_record(
             slices,
             filled,
             inflows,
+            bypassed,
             least,
             held,
         )

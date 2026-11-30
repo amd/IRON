@@ -24,6 +24,7 @@ from iron.common.declare.composition import (
     Region,
 )
 from iron.common.declare.profile import Profile
+from iron.common.graph.fold import composed_folds
 from iron.common.graph.record import Recording
 from iron.operators import (
     GEMV,
@@ -93,6 +94,31 @@ def test_a_fold_reads_its_producers_tile_in_its_type(device):
     assert np.dtype(folded.outputs[0].dtype) == np.dtype(bfloat16)
     silu = SiLU(size=2048, tile_size=256, num_aie_columns=1).resolved(device)
     assert silu.fold(convert, 0) is None
+
+
+def test_a_float32_sum_folds_no_sum_its_tile_would_carry(device):
+    """A second float32 sum's other input would ride the first's tile, which a finish reads as bf16: no fold, so the composer joins their cores."""
+    first, second = (
+        ElementwiseAdd(
+            size=1024,
+            dtype=np.float32,
+            tile_size=1024,
+            num_aie_columns=1,
+            num_channels=1,
+        )
+        for _ in range(2)
+    )
+    assert first.resolved(device).fold(second, 0) is None
+    recording = Recording.of_steps(
+        "float32_sums",
+        sequences.steps((first, "a", "b", "s"), (second, "s", "c", "t")),
+        ["a", "b", "c"],
+        ["t"],
+    )
+    profile = Profile()
+    profile.add_entry(Entry(_joined_region(member(first), member(second), "y", "a")))
+    with set_current_device(device):
+        assert composed_folds(recording, profile) == ()
 
 
 @pytest.mark.parametrize("name", toys.PAIR_TOYS)
@@ -284,13 +310,20 @@ def test_mismatched_tile_sizes_are_refused(device):
     )
 
 
-def test_more_than_a_core_s_two_input_channels_is_refused(device):
-    """A consumer on its producer's core needing more input channels than the core has is refused by the placer, before any build.
+@pytest.mark.xfail(
+    strict=True,
+    raises=AssertionError,
+    reason="the composer shares a core's channel by packets on packets-ir "
+    "(148f0410..8b9d9f56); on this branch alone the placer refuses the circuits",
+)
+def test_more_than_a_core_s_two_input_channels_share_one_by_packets(device):
+    """A consumer on its producer's core needing more input channels than the core has fits, two of its inputs sharing one channel by packets.
 
     RoPE has no fold hook, so a second RoPE on its core runs as an actor of
     its own there: the first reads ``x`` and ``angles``, and the second its
-    own angles, one input more than the target model gives a core. Each on a
-    core of its own, the pair fits.
+    own angles, one input more than the target model gives a core; each
+    holds a call within the core, so two share one channel out of order,
+    which is not built yet. Each on a core of its own, the pair fits.
     """
     model = get_target_model(device.resolve())
     row = next(r for r in range(model.rows()) if model.is_core_tile(0, r))
@@ -323,8 +356,7 @@ def test_more_than_a_core_s_two_input_channels_is_refused(device):
         Entry(root=_joined_region(member(producer), member(consumer), "y", "x"))
     )
     verdict = fit(joined, calls, device, placements=tuple(BUILT_PLACERS))
-    assert not verdict.ok and verdict.stage == "placer"
-    assert "DMA channels" in (verdict.why or "")
+    assert verdict.ok, verdict.why
 
 
 @pytest.mark.supported_devices("npu2")
@@ -376,6 +408,59 @@ def test_a_consumer_on_a_repeating_gemv_s_cores_is_bit_identical(device):
 def test_a_consumer_spliced_into_a_gemms_cores_is_bit_identical(device):
     """A SiLU spliced into a GEMM's cores, each core running it on its own tiles before the memtile joins them, is bit-identical to the two steps run apart."""
     recording, region = toys.gemm_silu_splice("gemm_silu_splice")
+    profile = Profile()
+    profile.add_entry(Entry(root=region))
+    result = check(profile, Profile(), [Timed(recording)], device, Refinement.EXACT)
+    assert result.ok, result.why
+
+
+@pytest.mark.parametrize(
+    "size,refused",
+    [(24576, None), (40960, "81920 bytes at the least")],
+    ids=["one_call_held", "one_call_past"],
+)
+def test_three_outputs_past_a_core_s_two_channels_hold_one_call_at_the_least(
+    size, refused, device
+):
+    """A chain on one core drains three outputs where it has two channels: two share one, only one of them holding its call.
+
+    Two of the outputs are read on chip and kept. That one call within the
+    core's memory, sharing them waits (not built yet); past it, the core is
+    refused, naming that one call.
+    """
+    recording, region = toys.kept_outputs_on_one_core("kept_chain", size, False)
+    profile = Profile()
+    profile.add_entry(Entry(root=region))
+    if refused is None:
+        with pytest.raises(NotImplementedError, match="an output read on chip or kept"):
+            fit(profile, [Timed(recording)], device)
+        return
+    verdict = fit(profile, [Timed(recording)], device)
+    assert not verdict.ok and verdict.stage == "counts"
+    assert refused in (verdict.why or "")
+
+
+def test_a_consumer_of_two_producers_on_one_worker_counts_all_three_on_its_core(
+    device,
+):
+    """An add reading a SiLU and a ReLU, the three on one worker, runs on one core: its ends are counted there, past its channels, and sharing them waits."""
+    recording, region = toys.kept_outputs_on_one_core("kept_fan_in", 24576, True)
+    profile = Profile()
+    profile.add_entry(Entry(root=region))
+    with pytest.raises(NotImplementedError, match=r"2 \(ElementwiseAdd\)'s core"):
+        fit(profile, [Timed(recording)], device)
+
+
+@pytest.mark.supported_devices("npu2")
+def test_a_residual_add_spliced_into_a_gemm_s_core_takes_turns_and_is_bit_identical(
+    device,
+):
+    """A residual add spliced into a one-core GEMM reads three inputs from memtiles on a core with two channels: two take turns on one, and it is bit-identical.
+
+    Fit counts the add's residual on the GEMM's core, and credits the turns
+    the placer gives, so it does not wait.
+    """
+    recording, region = toys.gemm_residual_splice("gemm_residual_splice")
     profile = Profile()
     profile.add_entry(Entry(root=region))
     result = check(profile, Profile(), [Timed(recording)], device, Refinement.EXACT)

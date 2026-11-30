@@ -326,6 +326,26 @@ def test_on_an_xclbin_a_copy_bounded_on_its_innermost_axis_sizes_it(npu2):
     ]
 
 
+def test_in_a_full_elf_a_copy_bounded_below_its_rows_is_refused(npu2):
+    """The copy above in a full ELF: refused by name.
+
+    A per-call length patched into its descriptor cuts the descriptor's
+    length, not the innermost axis's wrap, so it would bound the first of
+    the 16 rows alone. An xclbin's stream, regenerated per call, sizes the
+    innermost axis itself (the test above).
+    """
+    cache = iron.state((16, 4, 256), name="cache")
+
+    class G(iron.Graph):
+        def body(self, x, *, n: Scratchpad[np.int32], pos: Scratchpad[np.int32]):
+            Copy.step(Softmax.step(x[:, :n]), cache[:, pos])
+
+    t = G().record(x=(16, 256))
+    (op,) = [o for o in t.operators if isinstance(o, Copy)]
+    with pytest.raises(ValueError, match="below the iteration, outermost"):
+        generated_sequence(op.resolved(), full_elf=True)
+
+
 @pytest.mark.parametrize(
     "length, error, match",
     [

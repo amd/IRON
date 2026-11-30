@@ -704,6 +704,80 @@ def gemm_silu_splice(
     return recording, region
 
 
+def gemm_residual_splice(name: str) -> tuple[Recording, Region]:
+    """Return a one-core ``GEMM`` into a residual ``ElementwiseAdd`` spliced into its core, and its region.
+
+    The core reads the GEMM's A and B and the add's residual, each from a
+    memtile: three input ends where a core has two channels, two of them
+    taking turns on one.
+    """
+    gemm = GEMM(
+        M=32,
+        K=64,
+        N=128,
+        tile_m=32,
+        tile_n=32,
+        num_aie_columns=1,
+        b_col_maj=True,
+        precision=Precision.MEDIUM,
+    )
+    add = ElementwiseAdd(size=32 * 128, tile_size=32 * 32)
+    recording = Recording.of_steps(
+        name,
+        sequences.steps((gemm, "A", "B", "c"), (add, "c", "r", "out")),
+        ["A", "B", "r"],
+        ["out"],
+    )
+    region = Region(
+        (member(gemm), member(add)),
+        (CompositionEdge(0, "C", 1, "a"),),
+        workers=((0, 1),),
+    )
+    return recording, region
+
+
+def kept_outputs_on_one_core(
+    name: str, size: int, fan_in: bool
+) -> tuple[Recording, Region]:
+    """Return three unary-or-add steps on one worker writing three outputs, two of them read on chip and outside the region too.
+
+    A chain ``SiLU -> ReLU -> Tanh``, or (``fan_in``) a ``SiLU`` and a
+    ``ReLU`` both read by an ``ElementwiseAdd``; a step outside reads the
+    first two outputs. One core then drains three outputs where it has two
+    channels, two of them read on chip and kept, ``size`` elements a call
+    each.
+    """
+    silu = SiLU(size=size, tile_size=1024, num_aie_columns=1)
+    relu = ReLU(size=size, tile_size=1024, num_aie_columns=1)
+    last = (
+        ElementwiseAdd(size=size, tile_size=1024, num_aie_columns=1)
+        if fan_in
+        else Tanh(size=size, tile_size=1024, num_aie_columns=1)
+    )
+    outside = ElementwiseMul(size=size, tile_size=1024, num_aie_columns=1)
+    recording = Recording.of_steps(
+        name,
+        sequences.steps(
+            (silu, "x", "y"),
+            (relu, "u" if fan_in else "y", "z"),
+            (last, *(("y", "z") if fan_in else ("z",)), "w"),
+            (outside, "y", "z", "out"),
+        ),
+        ["x", "u"] if fan_in else ["x"],
+        ["w", "out"],
+    )
+    region = Region(
+        (member(silu), member(relu), member(last)),
+        (
+            (CompositionEdge(0, "y", 2, "a"), CompositionEdge(1, "y", 2, "b"))
+            if fan_in
+            else (CompositionEdge(0, "y", 1, "x"), CompositionEdge(1, "y", 2, "x"))
+        ),
+        workers=((0, 1, 2),),
+    )
+    return recording, region
+
+
 # ----------------------------------------------------------------- region shape and schedule
 
 

@@ -26,7 +26,7 @@ from aie.utils.compile.jit.params import param, per_call, tunable, widths
 from aie.utils.verify import Tolerance
 from ml_dtypes import bfloat16
 
-from iron.common import Built, Operator, Rtp
+from iron.common import Built, Operator, Rtp, Unresolvable
 from iron.common.testing import Case, Testing
 
 HEADER = 4
@@ -311,13 +311,13 @@ class ResampleTaps(Operator):
 
     def compatible(self) -> None:
         if self.chunks % self.cores:
-            raise ValueError(
+            raise Unresolvable(
                 f"ResampleTaps: chunks ({self.chunks}) must be a multiple of the "
                 f"{self.cores} cores"
             )
         per = self.per_chunk(self.in_size, self.out_size)
         if per < 1 or per * self.chunks < self.out_size:
-            raise ValueError(
+            raise Unresolvable(
                 f"ResampleTaps: {self.chunks} chunks of {self.words} words do not "
                 f"hold {self.out_size} outputs of a "
                 f"{window(self.in_size, self.out_size)}-tap window"
@@ -635,7 +635,15 @@ class Resample(Operator):
             self.num_channels,
             fits=lambda c: self.patch_rows % (c * self.num_channels) == 0,
         )
-        return self.replace(num_aie_columns=cols)
+        resolved = self.replace(num_aie_columns=cols)
+        if dev is not None and resolved.held(dev) > dev.core_memory_bytes:
+            raise Unresolvable(
+                f"Resample: {resolved.patch_columns} patch columns of "
+                f"{resolved.words}-word chunks and {resolved.chunk}-byte rows hold "
+                f"{resolved.held(dev)} bytes a core, past its "
+                f"{dev.core_memory_bytes}"
+            )
+        return resolved
 
     def compatible(self) -> None:
         cap = self.window_cap
@@ -645,25 +653,17 @@ class Resample(Operator):
         ):
             taps_window = window(n_in, n_out)
             if taps_window > cap:
-                raise ValueError(
+                raise Unresolvable(
                     f"Resample: {n_in} -> {n_out} samples is a "
                     f"{taps_window}-tap window; {self.words}-word chunks hold {cap}"
                 )
         strips, bands = self.out_width // SIDE, self.out_height // SIDE
         nmax = strips // self.cores + 1
         if nmax > self.patch_columns:
-            raise ValueError(
+            raise Unresolvable(
                 f"Resample: {strips} patch columns over {self.cores} cores is "
                 f"{nmax} a core; a core holds {self.patch_columns}"
             )
-        if (dev := self.dev) is not None:
-            held = self.held(dev)
-            if held > dev.core_memory_bytes:
-                raise ValueError(
-                    f"Resample: {self.patch_columns} patch columns of "
-                    f"{self.words}-word chunks and {self.chunk}-byte rows hold "
-                    f"{held} bytes a core, past its {dev.core_memory_bytes}"
-                )
         for name, have, need in (
             (
                 "image_chunks",
@@ -675,7 +675,7 @@ class Resample(Operator):
             ("patch_rows", self.patch_rows, bands * nmax * self.cores),
         ):
             if have < need:
-                raise ValueError(f"Resample: {name} ({have}) must be at least {need}")
+                raise Unresolvable(f"Resample: {name} ({have}) must be at least {need}")
 
     def ops(self) -> int:
         return 0  # integer filters, not bf16 arithmetic: its figure is latency
@@ -889,7 +889,7 @@ class PatchPositions(Operator):
 
     def compatible(self) -> None:
         if self.rows % self.block:
-            raise ValueError(
+            raise Unresolvable(
                 f"PatchPositions: rows ({self.rows}) are not whole "
                 f"{self.block}-row blocks"
             )

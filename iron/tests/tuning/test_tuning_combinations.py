@@ -89,8 +89,28 @@ _BUILT_COMBOS = {
         (HandOff.EQUAL, "through_memory", "ddr", "more", "same", "recorded"),
         (HandOff.RATIO, "diamond", "ddr", "min_minus_one", "same", "recorded"),
         (HandOff.LAYOUT, "chain", "ddr", "min_minus_one", "same", "recorded"),
-        (HandOff.RATIO, "fan_out", "later_phase", "min_minus_one", "same", "recorded"),
         (HandOff.SPLIT, "through_memory", "memtile", "min", "same", "recorded"),
+        # The cache write held in L1 dissolves into its producer's drain, the
+        # read into its consumer's fill.
+        *(
+            (shape, "through_memory", "l1", "min_minus_one", "same", "recorded")
+            for shape in (
+                HandOff.BROADCAST,
+                HandOff.JOIN,
+                HandOff.LAYOUT,
+                HandOff.RATIO,
+                HandOff.SLICES,
+            )
+        ),
+        (
+            HandOff.LAYOUT,
+            "through_memory",
+            "later_phase",
+            "min_minus_one",
+            "same",
+            "recorded",
+        ),
+        (HandOff.LAYOUT, "through_memory", "l1", "knee", "different", "smaller"),
         (HandOff.LAYOUT, "feedback", "memtile", "min", "same", "recorded"),
         (HandOff.EQUAL, "chain", "l1", "min_minus_one", "same", "recorded"),
         (HandOff.EQUAL, "fan_in", "l1", "min_minus_one", "same", "recorded"),
@@ -117,12 +137,21 @@ _BUILT_COMBOS = {
     },
 }
 
+# A norm and the two GEMVs reading it on one core: the norm's input and both
+# weights, three input channels where a core has two. Two share one, each
+# holding its call on a memtile as the composer pools it: a call of weights,
+# past a memtile's memory.
+_PAST_A_CORE = {
+    (HandOff.RATIO, "fan_out", "later_phase", "min_minus_one", "same", "recorded")
+}
+
 # Each device's combos fit refuses at every depth before any build, however
 # placed: a restage held in L1 past a core tile's channels, even with its
-# pieces sharing one by packets.
+# pieces sharing one by packets, or a core's own ends past them.
 _REFUSED_COMBOS = {
-    "npu1": set(),
+    "npu1": _PAST_A_CORE,
     "npu2": {
+        *_PAST_A_CORE,
         (HandOff.SPLIT, "skip", "l1", "min", "same", "recorded"),
         (HandOff.BROADCAST, "skip", "l1", "knee", "same", "recorded"),
         (HandOff.SPLIT, "chain", "later_phase", "more", "same", "recorded"),
@@ -308,6 +337,14 @@ def test_each_toy_is_bit_identical_or_refused_below_the_minimum_depth(
         None if ceiling is None else ceiling.mixed,
     )
     edge = region.edges[index]
+    if refused:
+        profile = Profile()
+        profile.add_entry(Entry(region))
+        verdict = fit(profile, [call], device)
+        assert not verdict.ok
+        assert verdict.stage == "counts"
+        assert "input channels" in (verdict.why or "")
+        return
     if edge not in analysis.min_depth:
         # No depth the region runs at: refused at every one.
         profile = Profile()
@@ -326,11 +363,6 @@ def test_each_toy_is_bit_identical_or_refused_below_the_minimum_depth(
         assert not verdict.ok
         assert verdict.stage == "analysis"
         assert f"below its least depth, {least}" in (verdict.why or "")
-        return
-    if refused:
-        assert not verdict.ok
-        assert verdict.stage == "counts"
-        assert "restaged in L1" in (verdict.why or "")
         return
     assert verdict.ok, verdict.why
     base = Profile()

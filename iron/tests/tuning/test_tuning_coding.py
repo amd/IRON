@@ -113,7 +113,6 @@ def test_coding_legality_depends_on_the_weights_own_values(device):
         decode_consumer.code_weights()
 
 
-@unbuilt
 def test_coding_is_proposed_wherever_capacity_holds_at_that_width(tmp_path, device):
     """Coding round-trips as a ``Region`` whose ``Decode`` and its consumer share a worker, and is proposed wherever capacity holds."""
     decode, gemv = coded_consumer(M=128, K=128, rows=1, num_aie_columns=1)
@@ -288,7 +287,6 @@ def test_a_gemv_a_decode_feeds_streams_its_vector_on_its_own(device):
     assert region.step_tunables()[1]["feed_b"] is True
 
 
-@unbuilt
 def test_lossy_coding_is_never_proposed(device):
     """Coding is lossless by declaration (``Decode.tolerance`` is exact); a lossy encoding is never among the candidates."""
     decode, gemv = coded_consumer(M=128, K=128, rows=1, num_aie_columns=1)
@@ -347,6 +345,5 @@ def test_candidates_generate_from_a_gemv_setting_a_later_round_adds(tunables, de
     dims = Profile.dims(GEMV, vars(gemv))
     profile = Profile()
     profile.add_entry(Entry(Region(tuple(Member(GEMV, dims, t) for t in tunables))))
-    with pytest.raises(NotImplementedError, match="does not generate yet"):
-        for _ in candidates([call], profile, device):
-            pass
+    for _ in candidates([call], profile, device):
+        pass

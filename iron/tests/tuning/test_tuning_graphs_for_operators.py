@@ -251,17 +251,6 @@ def test_the_fused_mha_is_proposed_as_its_graph(which, tmp_path, device):
     assert fit(profile, calls, device).ok
 
 
-def _proposed(calls, profile, device) -> list:
-    """Return every edit ``candidates`` yields, up to the kinds it does not generate yet."""
-    found = []
-    try:
-        for edit in candidates(calls, profile, device):
-            found.append(edit)
-    except NotImplementedError:
-        pass  # raised after every edit it does generate
-    return found
-
-
 class _BoundedDecode(iron.Graph):
     """Decode's fused MHA over the keys a per-call bound ``n`` keeps."""
 
@@ -279,7 +268,7 @@ def test_an_mha_its_call_bounds_is_not_run_as_its_graph(device):
     calls = [Timed(recording, values={"n": KV_LEN // 2})]
     assert not [
         edit
-        for edit in _proposed(calls, Profile(), device)
+        for edit in candidates(calls, Profile(), device)
         if isinstance(edit, Substitute)
     ]
 
@@ -289,7 +278,7 @@ def test_a_region_and_a_substitution_of_its_step_are_refused_together(device):
     qk, softmax, pv = toys.decode_attention_ops(KV_LEN, HEAD_DIM, ROWS)
     recording = toys.decode_attention_recording("decode_both", qk, softmax, pv)
     calls = [Timed(recording)]
-    blank = _proposed(calls, Profile(), device)
+    blank = list(candidates(calls, Profile(), device))
     (region,) = [
         edit
         for edit in blank
@@ -308,7 +297,7 @@ def test_a_region_and_a_substitution_of_its_step_are_refused_together(device):
     assert "which a substitution runs as" in (verdict.why or "")
     assert not any(
         isinstance(edit, Substitute)
-        for edit in _proposed(calls, region.apply(Profile()), device)
+        for edit in candidates(calls, region.apply(Profile()), device)
     )
 
 
@@ -328,7 +317,7 @@ def test_a_later_shape_s_graph_is_proposed_beside_an_earlier_substitution(device
     profile.add_substitution(Substitution(member(decode), "graph"))
     composed = [
         edit
-        for edit in _proposed([Timed(recording)], profile, device)
+        for edit in candidates([Timed(recording)], profile, device)
         if isinstance(edit, Substitute)
         and edit.substitution.member == member(prefill)
         and edit.entries
@@ -363,7 +352,7 @@ def test_a_shape_an_earlier_graph_also_makes_is_proposed_as_its_own_graph(device
     )
     proposed = [
         edit
-        for edit in _proposed([Timed(recording)], alone, device)
+        for edit in candidates([Timed(recording)], alone, device)
         if isinstance(edit, Substitute)
     ]
     assert Substitution(member(twin), "gemm") in [e.substitution for e in proposed]
@@ -378,7 +367,7 @@ def test_the_graph_composed_is_no_worse_than_the_graph_alone(device):
     substitution = Substitution(member(mha), "graph")
     composed = next(
         edit
-        for edit in _proposed(calls, Profile(), device)
+        for edit in candidates(calls, Profile(), device)
         if isinstance(edit, Substitute)
         and edit.substitution == substitution
         and edit.entries

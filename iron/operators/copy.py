@@ -12,7 +12,7 @@ from typing import Any, ClassVar
 import numpy as np
 from aie.dialects.aie import DMAChannelDir, WireBundle
 from aie.dialects.aiex import reserve_bd_ids, shim_dims
-from aie.helpers.taplib import TensorAccessPattern
+from aie.helpers.taplib import Affine, TensorAccessPattern
 from aie.iron import (
     DmaEndpoint,
     ExternalFunction,
@@ -31,6 +31,7 @@ from ml_dtypes import bfloat16
 
 from iron.common import Built, Operand, Operator, Rtp, Unresolvable
 from iron.common.declare.operand import DescriptorRefused, concrete
+from iron.common.declare.value import Value
 from iron.common.testing import Case, Testing
 
 # kDDRAIEAddrOffset (TxnEncoding.h)
@@ -184,13 +185,13 @@ class Gather(Operator):
             "valid_rows" in self.bound_extents
             and self.row * np.dtype(self.dtype).itemsize % 16
         ):
-            raise ValueError(
+            raise Unresolvable(
                 f"Gather: a row of {self.row} {np.dtype(self.dtype).name} is not whole "
                 f"16-byte units, which a bounded drain's length counts"
             )
         pairs = -(-len(self.batches) // 2)
         if self.feeds > pairs:
-            raise ValueError(
+            raise Unresolvable(
                 f"Gather: {self.rows} rows are {pairs} pairs of batches of {self.chain}, "
                 f"and a feed streams whole pairs, so {self.feeds} feeds leave "
                 f"{self.feeds - pairs} idle"
@@ -786,7 +787,7 @@ class Copy(Operator):
             *(concrete(tap.sizes, tap)[-1] for walk in self.walks() for tap in walk)
         )
         if step % channels:
-            raise ValueError(
+            raise Unresolvable(
                 f"Copy: the innermost axes of {self.src} and {self.dst} have a common "
                 f"run of {step} elements, which num_channels ({channels}) must divide"
             )
@@ -795,7 +796,7 @@ class Copy(Operator):
                 sizes = concrete(tap.sizes, tap)
                 per_channel = prod(sizes) // channels
                 if per_channel % self.tile_size:
-                    raise ValueError(
+                    raise Unresolvable(
                         f"Copy: tile_size ({self.tile_size}) must divide the per-channel "
                         f"transfer {per_channel} (= {prod(sizes)} / {channels} "
                         f"channels)"
@@ -803,17 +804,74 @@ class Copy(Operator):
         item = np.dtype(self.dtype).itemsize
         for row in self._row_shares():
             if row % self.tile_size:
-                raise ValueError(
+                raise Unresolvable(
                     f"Copy: tile_size ({self.tile_size}) must divide the {row} elements "
                     f"per channel one row of the bounded axis moves: a call "
                     f"moves any number of rows"
                 )
             if row * item % 16:
-                raise ValueError(
+                raise Unresolvable(
                     f"Copy: one row of the bounded axis moves {row * item} bytes per "
                     f"channel over {self.num_channels} channels; a per-call length "
                     f"counts whole 16-byte units"
                 )
+
+    def moved_through(
+        self, neighbour: Operand
+    ) -> tuple[TensorAccessPattern, Value | None] | None:
+        """Return the walk of its other buffer this copy moves ``neighbour``'s elements along, and the per-call value offsetting it; else None.
+
+        The side ``neighbour`` meets walks its whole buffer in order at no
+        per-call offset; the other side is one pattern, at a per-call offset
+        where a view gave one; no repeat. Bounded per call, by one graph
+        value, as ``neighbour`` is (the rows of the bounded axis the
+        elements ``neighbour``'s bound moves, the other side whole), or
+        neither bounded. Away from its whole buffer in order, or at a
+        per-call offset, neither is bounded. Whoever writes ``neighbour``'s
+        sequence, its fills and drains land through the walk
+        (``Operand.land``).
+
+        Args:
+            neighbour: The operand of the step beside it that its edge joins.
+        """
+        near, far, near_offset, far_offset = (
+            (self.src, self.dst, self.in_offset, self.out_offset)
+            if neighbour.drains
+            else (self.dst, self.src, self.out_offset, self.in_offset)
+        )
+        if (
+            not isinstance(near, TensorAccessPattern)
+            or not isinstance(far, TensorAccessPattern)
+            or near != TensorAccessPattern.full(near.tensor_dims)
+            or prod(concrete(near.sizes, near)) != prod(concrete(far.sizes, far))
+            or self.src_bound != self.dst_bound
+            or self.src_repeat
+            or near_offset.per_call
+        ):
+            return None
+        offset = far_offset if far_offset.per_call else None
+        whole = far == TensorAccessPattern.full(far.tensor_dims)
+        if (not whole or offset is not None) and self.src_bound is not None:
+            return None
+        try:
+            bounded = neighbour.bounded
+        except ValueError:  # its own sequence moves it, by words no bound names
+            return None
+        if self.src_bound is None or bounded is None:
+            return (far, offset) if self.src_bound is None and bounded is None else None
+        extent, axis, _ = bounded
+        ours = self.bound_values.get("src_valid")
+        theirs = neighbour.op.bound_values.get(extent.name)
+        if (
+            isinstance(ours, Affine)
+            and isinstance(theirs, Affine)
+            and ours.linear
+            and theirs.linear
+            and ours * prod(concrete(self.src.sizes, self.src)[self.src_bound + 1 :])
+            == theirs * prod(neighbour.shape[axis + 1 :])
+        ):
+            return far, offset
+        return None
 
     def _row_shares(self) -> list[int]:
         """Per bounded pattern, the elements per channel one bounded row moves."""
@@ -857,7 +915,9 @@ class Copy(Operator):
 
         Raises:
             ValueError: The bound is on a channel-split innermost axis.
-            DescriptorRefused: A bounded share fits no one descriptor.
+            DescriptorRefused: A bounded share fits no one descriptor, or its
+                bounded axis lands on the descriptor's iteration, whose passes
+                a per-call length does not count.
         """
         shares = self._shares(tap)
         if bound is None:
@@ -917,6 +977,14 @@ class Copy(Operator):
                 raise DescriptorRefused(
                     f"Copy: {tap} does not fit one descriptor per channel, which a "
                     f"bounded axis needs (its size is patched in place)"
+                )
+            # A per-call length counts passes of the dimensions below the
+            # iteration, at each of its iterations (DMATask).
+            if not on_d2 and dim == 0:
+                raise DescriptorRefused(
+                    f"Copy: {tap} bounded on axis {bound} lands on the descriptor's "
+                    f"iteration, whose passes a per-call length does not count; bound "
+                    f"an axis with at most two below it that do not merge"
                 )
             _, raw_sizes, _ = shim_dims(placed)
             sizes = concrete(raw_sizes, placed)
