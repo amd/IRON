@@ -560,6 +560,19 @@ def _unsplit(
     )
 
 
+def _match_shape(part: Region | Member) -> tuple:
+    """Return what ``occurrences`` matches ``part`` by: its class and dims per member, in its nesting shape, not its tunables.
+
+    Two parts of this shape have the same candidate recorded steps
+    (``Recording.occurrences``'s ``fits``), so swapping them is only ever
+    ruled out by their wiring, not by a tunable an entry sets rather than
+    matches.
+    """
+    if isinstance(part, Member):
+        return (part.cls, tuple(sorted(part.dims.items())), part.part)
+    return (Region, tuple(_match_shape(p) for p in part.parts))
+
+
 def _in_recorded_order(
     part: Configuration | Region | Member,
     wiring: tuple[Counter, Counter],
@@ -586,8 +599,9 @@ def _in_recorded_order(
         starts.append(at)
         at += len(sub.steps())
     edges, inflows = wiring
+    shapes = [_match_shape(p) for p in part.parts]
     for (i, a), (j, b) in itertools.combinations(enumerate(part.parts), 2):
-        if repr(a) != repr(b):
+        if shapes[i] != shapes[j]:
             continue
         size = len(a.steps())
         swap = {starts[i] + k: starts[j] + k for k in range(size)}
