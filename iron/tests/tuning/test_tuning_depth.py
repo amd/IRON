@@ -26,7 +26,14 @@ from iron.common.declare.composition import (
 from iron.common.design import OperatorDesign
 from iron.common.graph.fusion import composed
 from iron.common.graph.record import Recording
-from iron.common.graph.sdf import BALANCED_POINTS, _class_least, analyze, least_depths
+from iron.common.graph.sdf import (
+    BALANCED_POINTS,
+    Derivation,
+    Unbounded,
+    _class_least,
+    analyze,
+    least_depths,
+)
 from iron.common.image.compose import fused_configuration
 from iron.common.image.step import EdgeKind, FusionKind, HandOff
 from iron.operators import ElementwiseAdd, ElementwiseMul, RMSNorm
@@ -534,6 +541,16 @@ def test_a_call_giving_no_value_a_region_reads_is_refused_at_fit_naming_it(devic
     assert not result.ok
     assert result.stage == "analysis"
     assert "does not give n" in (result.why or "")
+
+
+def test_a_value_bound_nowhere_is_the_analysis_own_error(device):
+    """The add and multiply over a value no limit bounds, the call giving none: the analysis raises ``Unbounded``, the one error of its own fit refuses."""
+    recording = _UnboundedValid().record(a=(1024,), b=(1024,), c=(1024,))
+    region = Region(
+        tuple(member(s.op) for s in recording.steps), (Edge(0, "y", 1, "a"),)
+    )
+    with pytest.raises(Unbounded, match="does not give n"):
+        Derivation(region, recording, device)
 
 
 def test_two_calls_a_command_are_fitted_as_the_call_a_command_compile_builds(device):

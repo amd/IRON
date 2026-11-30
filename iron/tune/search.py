@@ -95,7 +95,13 @@ from ..common.graph.record import (
     pinned,
     rows_apart,
 )
-from ..common.graph.sdf import BALANCED_POINTS, Analysis, Derivation, PinnedLane
+from ..common.graph.sdf import (
+    BALANCED_POINTS,
+    Analysis,
+    Derivation,
+    PinnedLane,
+    Unbounded,
+)
 from ..common.image.compose import (
     ANNEALED,
     DISSOLVED_PER_CALL_ON_XCLBIN,
@@ -3497,9 +3503,8 @@ def fit(
                             "analysis",
                             f"its region over steps {list(found[0])}: {e}",
                         )
-                    except ValueError as e:
-                        # A value the call does not give and no limit bounds,
-                        # named: the region is analysed nowhere.
+                    except Unbounded as e:
+                        # Named: the region is analysed at no value of it.
                         return Fit(False, "analysis", str(e))
                     offset = [
                         e

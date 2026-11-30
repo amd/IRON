@@ -62,6 +62,10 @@ class PinnedLane(NotImplementedError):
     """A lane its build pins to shim channels (a ``DmaEndpoint``) on an edge or inflow kept on chip: no object fifo carries it, which the analysis does not model."""
 
 
+class Unbounded(ValueError):
+    """A per-call value the call does not give and no limit of the recording bounds: no call's largest is known to analyse at."""
+
+
 @dataclass(frozen=True)
 class Event:
     """One objectFIFO acquire or release an actor makes, in program order.
@@ -642,9 +646,10 @@ class Derivation:
             objects settle.
         Unresolvable: A member's tunables do not resolve.
         Unschedulable: An edge's two ends are not one buffer.
+        Unbounded: A per-call value the call does not give is bounded by no
+            limit of the recording.
         ValueError: The region matches none of the recording's steps, or
-            not ``match``, or a per-call value the call does not give is
-            bounded by no limit of the recording: an error in its caller.
+            not ``match``: an error in its caller.
     """
 
     def __init__(
@@ -1155,15 +1160,15 @@ class Derivation:
         """Return graph ``expression`` at this call: its value as the call gives it, else the largest every limit of the recording on it admits.
 
         Raises:
-            ValueError: The call does not give the value and no limit of the
-                recording bounds it, or the limits admit none
-                (``Recording.value_range``).
+            Unbounded: The call does not give the value and no limit of the
+                recording bounds it.
+            ValueError: The limits admit none (``Recording.value_range``).
         """
         name = expression.value.name
         if name not in self.values:
             admitted = recording.value_range(name)
             if admitted is None:
-                raise ValueError(
+                raise Unbounded(
                     f"{recording.name}: the call does not give {name}, and no limit "
                     f"of the recording bounds it"
                 )
