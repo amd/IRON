@@ -242,7 +242,7 @@ def test_packed_members_of_one_design_take_their_own_dispatch_parameters(npu2):
     """Two Copies of one design share their per-call symbol, so a fused xclbin gives each member its own, written from it."""
     k, v = _cache_write().resolved(), _cache_write().resolved()
     (symbol,) = {val.symbol for op in (k, v) for val in op.values}
-    design = FusedDesign(Fusion(FusionKind.PACK, (0, 1)), [k, v])
+    design = FusedDesign(Fusion(FusionKind.PACK, (0, 1)), [k, v], npu2)
     assert design.symbols == {f"{symbol}_0": symbol, f"{symbol}_1": symbol}
     design.module(**{name: 0 for name in design.symbols})
 
@@ -262,7 +262,7 @@ def test_a_pack_of_projections_on_a_shared_xclbin_builds_per_step(npu2):
     )
     ops = [prompt.steps[i].op.resolved() for i in pack.steps]
     assert all(op.xclbin_operator() is not op for op in ops)
-    design = FusedDesign(Fusion(FusionKind.PACK, (0, 1, 2)), ops)
+    design = FusedDesign(Fusion(FusionKind.PACK, (0, 1, 2)), ops, npu2)
     design.module(**{name: 0 for name in design.symbols})
 
 

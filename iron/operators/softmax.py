@@ -101,8 +101,9 @@ class Softmax(Operator):
                 dict(rows=4096, cols=512, num_aie_columns=2, num_channels=2),
                 bench=True,
             ),
-            # The float32 input path: a plain row, then EG2 audio's own
-            # combination (a soft cap, a band and a pre-cap addend).
+            # The float32 input path: a plain row, one past a core streamed in
+            # blocks, then EG2 audio's own combination (a soft cap, a band
+            # and a pre-cap addend).
             Case(
                 dict(
                     rows=32,
@@ -111,6 +112,17 @@ class Softmax(Operator):
                     num_channels=2,
                     input_dtype=np.float32,
                 ),
+                lower=True,
+            ),
+            Case(
+                dict(
+                    rows=16,
+                    cols=32704,
+                    num_aie_columns=2,
+                    num_channels=2,
+                    input_dtype=np.float32,
+                ),
+                id="f32_streamed",
                 lower=True,
             ),
             _banded_case,
@@ -197,9 +209,40 @@ class Softmax(Operator):
             fits=lambda c: self.rows % (c * self.num_channels) == 0,
         )
         if np.dtype(self.input_dtype) == np.dtype(np.float32):
-            if self.streamed:
-                raise ValueError("Softmax: the float32 input path does not stream")
-            return self.replace(num_aie_columns=cols, block=self.cols, streamed=False)
+            # A plain row streams its blocks (softmax_{max,sum,scale}_f32);
+            # a capped, added-to or banded one is held whole.
+            plain = (
+                self.soft_cap is None and not self.has_addend and self.window is None
+            )
+            if self.streamed and not plain:
+                raise ValueError(
+                    "Softmax: the float32 input path streams only a plain row "
+                    "(no soft cap, addend or band)"
+                )
+            new = self.replace(num_aie_columns=cols, block=self.cols, streamed=False)
+            held = (
+                new.x.depth * self.cols * 4
+                + new.y.depth * self.cols * np.dtype(ml_dtypes.bfloat16).itemsize
+                + (new.addend.depth * self.cols * 4 if self.has_addend else 0)
+                + dev.default_core_stack_bytes
+            )
+            if not self.streamed and held <= dev.core_memory_bytes:
+                return new
+            if not plain or self.streamed is False:
+                raise ValueError(
+                    f"Softmax: the float32 input path holds a row of {self.cols} "
+                    f"cols whole: a core holds {held} bytes, past its "
+                    f"{dev.core_memory_bytes}"
+                )
+            block = self.block or max(
+                (
+                    b
+                    for b in range(_VECTOR_STEP, _BLOCK + 1, _VECTOR_STEP)
+                    if self.cols % b == 0
+                ),
+                default=min(self.cols, _BLOCK),
+            )
+            return self.replace(num_aie_columns=cols, block=block, streamed=True)
         block = self.block
         if block is None:
             bounded = "length" in self.bound_extents
@@ -264,6 +307,8 @@ class Softmax(Operator):
         if np.dtype(self.input_dtype) == np.dtype(np.float32):
             if self.window is not None:
                 return self._build_f32_banded(n_cores, rows_per_core, block)
+            if self.streamed:
+                return self._build_f32_streamed(n_cores, rows_per_core, block)
             return self._build_f32(n_cores, rows_per_core, block)
         tile_ty = self.x.obj_type
         softmax_k = _kernel(self, block)
@@ -402,6 +447,59 @@ class Softmax(Operator):
             for k in range(n_cores)
         ]
         return Built(workers)
+
+    def _build_f32_streamed(
+        self, n_cores: int, rows_per_core: int, block: int
+    ) -> Built:
+        """Build the float32 input path over a plain row no core holds: its blocks read thrice, through ``softmax_{max,sum,scale}_f32``.
+
+        A state a row (its lanes' sums and its maximum) is carried between
+        a row's blocks; the passes round as ``softmax_f32_bf16`` on the whole
+        row does.
+        """
+        obj = _kernel(self, block).object_file
+        x_ty, y_ty = self.x.obj_type, self.y.obj_type
+        state_ty = np.ndarray[(_STATE,), np.dtype[np.float32]]
+        kernels = [
+            obj.bind("softmax_max_f32", [x_ty, state_ty, np.int32, np.int32]),
+            obj.bind("softmax_sum_f32", [x_ty, state_ty, np.int32]),
+            obj.bind("softmax_scale_f32", [x_ty, y_ty, state_ty, np.int32]),
+        ]
+        x_ins = self.x.fifos(self.x.depth)
+        y_outs = self.y.fifos(self.y.depth)
+        rtps = [Rtp([self.blocks]) for _ in range(n_cores)]
+
+        def streamed(of_in, of_out, row_max, row_sum, row_scale, rtp, *states):
+            i32 = np_dtype_to_mlir_type(np.int32)
+            blocks = rtp.read()[self.blocks]
+            for step in range(3):
+                for b in range_(blocks):
+                    first = arith.extui(
+                        i32,
+                        arith.index_cast(b, to=i32)
+                        == 0,  # pyright: ignore[reportArgumentType]
+                    )
+                    for state in states:
+                        elem_in = of_in.acquire(1)
+                        if step == 0:
+                            row_max(elem_in, state, first, block)
+                        elif step == 1:
+                            row_sum(elem_in, state, block)
+                        else:
+                            elem_out = of_out.acquire(1)
+                            row_scale(elem_in, elem_out, state, block)
+                            of_out.release(1)
+                        of_in.release(1)
+
+        workers = [
+            Worker(
+                streamed,
+                [x_ins[k], y_outs[k], *kernels, rtps[k]]
+                + [Buffer(state_ty) for _ in range(rows_per_core)],
+            )
+            for k in range(n_cores)
+        ]
+        return Built(workers, rtps)
 
     def _build_f32_banded(self, n_cores: int, rows_per_core: int, block: int) -> Built:
         """Build the float32 banded path: one row a call, a real device loop.

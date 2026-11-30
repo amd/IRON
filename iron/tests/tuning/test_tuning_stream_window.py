@@ -26,12 +26,13 @@ from iron.common.graph.record import Recording
 from iron.common.graph.sdf import Derivation
 from iron.common.image import compose
 from iron.common.image.compose import SHIM_SHORT, fits, transported
-from iron.common.image.step import Edge, Fusion, FusionKind
+from iron.common.image.step import Edge, EdgeKind, Fusion, FusionKind
 from iron.operators.copy import Copy
 from iron.tests.support import sequences
 from iron.tests.support import toys_composition as toys
 from iron.tests.support.llama_model import small
 from iron.tests.support.tools import DEVICES
+from iron.tests.support.toys_base_operators import embedded, pair
 from iron.tests.support.toys_edges import (
     add_into_clamp,
     chain,
@@ -344,13 +345,20 @@ def test_a_data_mover_with_no_compute_core_still_counts_shim_channels(device):
     assert "ShimNOCTile" in (result.why or "")
 
 
-def test_a_lane_pinned_to_shim_channels_waits_in_the_analysis(device):
-    """A gather's output lanes are shim channels its build places itself (``DmaEndpoint``): the analysis waits, naming the operand."""
+def test_a_lane_pinned_to_shim_channels_waits_in_the_analysis_only_on_chip(device):
+    """A gather's output lanes are shim channels its build places itself (``DmaEndpoint``): kept on chip, the analysis waits, naming them.
+
+    Moved only by the host, they carry no edge's objects, and the analysis
+    leaves them out, as it does a lane over a flow.
+    """
     table = np.arange(64 * 256).astype(bfloat16).reshape(64, 256)
     recording = toys.Lookup(table).record(ids=((16,), np.int32))
     (gather,) = [step.op for step in recording.steps if step.gather is not None]
+    Derivation(Region((member(gather),)), recording, device)
+    looked_up = embedded()
+    staged = pair(looked_up, "y", "a", EdgeKind.STAGED)
     with pytest.raises(NotImplementedError, match="DmaEndpoint its build places"):
-        Derivation(Region((member(gather),)), recording, device)
+        Derivation(staged.root, looked_up, device)
 
 
 def test_a_sequence_draining_its_own_lanes_waits_under_a_drain_join(device):
@@ -376,16 +384,17 @@ def _small_prompt():
     return model.record(**prefill)
 
 
-def test_a_lane_over_a_flow_waits_in_the_analysis(device):
-    """A prompt projection's ``B`` moves over flows its build routes itself, no object fifo: the analysis waits, naming them."""
+def test_a_prompt_projection_waits_on_its_bounded_fill_not_its_flows(device):
+    """A prompt projection's ``B`` flows carry no edge and are left out; its ``A``, which its own sequence moves per call, waits."""
     recording = _small_prompt()
     projection = next(
         step.op
         for step in recording.steps
         if type(step.op).__name__ == "ProjectionGEMM"
     )
-    with pytest.raises(NotImplementedError, match="Flow its build places"):
+    with pytest.raises(NotImplementedError, match="is sized per call") as waited:
         Derivation(Region((member(projection),)), recording, device)
+    assert "Flow" not in str(waited.value)
 
 
 @pytest.mark.extensive
@@ -395,7 +404,4 @@ def test_candidates_finish_a_prompt(device):
     Its projections' flows wait, and their ``A``, moved by their own
     sequence, shares no read.
     """
-    edits = []
-    with pytest.raises(NotImplementedError, match="does not generate yet"):
-        edits.extend(candidates([Timed(_small_prompt())], Profile(), device))
-    assert edits
+    assert list(candidates([Timed(_small_prompt())], Profile(), device))

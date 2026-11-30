@@ -183,7 +183,7 @@ def plan(
     if switch is Switch.OVERLAPPED:
         reasons.append(
             "switch=OVERLAPPED: each configuration streamed as control packets "
-            "by a DMA, beside compute"
+            "by a DMA once the one before has run"
         )
     if teardown:
         reasons.append(

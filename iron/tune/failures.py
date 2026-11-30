@@ -165,6 +165,8 @@ class Entry:
     status: str = "open"
     fixed_by: str | None = None
     issue: str | None = None
+    # The repro was placed loading its configurations as control packets.
+    streams: bool = False
 
 
 class Ledger:
@@ -200,13 +202,33 @@ class Ledger:
         diagnostic: str,
         context: str,
         module: str | None = None,
+        streams: bool = False,
     ) -> Entry:
-        """Return the entry for this failure, added if its signature is new; a fixed one seen again is reopened."""
+        """Return the entry for this failure, added if its signature is new; a fixed one seen again is reopened.
+
+        Args:
+            kind: What failed.
+            device: The device it failed on.
+            diagnostic: The failure's text, its signature's source.
+            context: What was being built.
+            module: The composed module that reproduces it, kept beside the
+                ledger.
+            streams: ``module`` was placed loading its configurations as
+                control packets (``place``), as its recheck replays it: an
+                entry of its own beside one placed plainly.
+
+        Returns:
+            The entry, new or seen before.
+        """
         sig = signature(kind, diagnostic)
         with self._locked():
             entries = self.entries()
             for entry in entries:
-                if entry.signature == sig and entry.device == device:
+                if (
+                    entry.signature == sig
+                    and entry.device == device
+                    and entry.streams == streams
+                ):
                     if entry.status != "open":
                         entry.status, entry.fixed_by = "open", None
                         self._write(entries)
@@ -225,6 +247,7 @@ class Ledger:
                 context=context,
                 diagnostic=diagnostic[-2000:],
                 repro=repro,
+                streams=streams,
             )
             entries.append(entry)
             self._write(entries)
@@ -244,7 +267,9 @@ class Ledger:
                 if entry.kind not in (Kind.CRASH.value, Kind.BUILD.value):
                     continue
                 path = self.directory / entry.repro
-                verdict, _ = place(gzip.decompress(path.read_bytes()).decode())
+                verdict, _ = place(
+                    gzip.decompress(path.read_bytes()).decode(), streams=entry.streams
+                )
                 if verdict not in ("crash", "hang") and entry.kind == Kind.CRASH.value:
                     entry.status, entry.fixed_by = "fixed", toolchain()
                 out.append((entry, verdict))

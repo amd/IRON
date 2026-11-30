@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import dataclasses
 import logging
+import random
 import re
 import struct
 from collections import Counter
@@ -18,6 +19,7 @@ import pytest
 from aie.dialects.aie import get_target_model
 from aie.iron.device import from_name
 from aie.utils import txn_trace
+from aie.utils.trace import TraceConfig
 
 import iron
 from iron.common.declare import Operator
@@ -29,6 +31,7 @@ from iron.common.declare.composition import (
     Region,
     Schedule,
     Switch,
+    Variants,
 )
 from iron.common.declare.composition import (
     Edge as CompositionEdge,
@@ -67,6 +70,7 @@ from iron.tune.measure import Timing
 from iron.tune.search import (
     AddEntry,
     ConfigureEntries,
+    _reconfigures,
     candidates,
     check,
     fit,
@@ -467,13 +471,11 @@ def test_a_reload_is_offered_where_not_torn_down_and_control_packets_either_way(
         profile.add_entry(
             Entry(root=Configuration(parts=configuration.parts, teardown=teardown))
         )
-        switches = []
-        try:
-            for edit in candidates(calls, profile, device):
-                if isinstance(edit, ConfigureEntries) and edit.field == "switch":
-                    switches.append(edit.value)
-        except NotImplementedError:
-            pass  # raised after every edit: the kinds it does not generate yet
+        switches = [
+            edit.value
+            for edit in candidates(calls, profile, device)
+            if isinstance(edit, ConfigureEntries) and edit.field == "switch"
+        ]
         assert switches == offered
         for switch in switches:
             edited = ConfigureEntries(
@@ -787,6 +789,54 @@ def test_a_switch_one_entry_names_enters_every_configuration(device):
     assert len(re.findall(r"aiex\.configure @", composition.text())) == 2
 
 
+@_FULL_ELF
+def test_fit_streams_loads_only_where_the_image_reconfigures(device):
+    """The control overlay is placed only where the composer streams loads: two adds' image does, one design's does not, unless traced.
+
+    An image of one design is configured by its first dispatch alone. Read
+    on the device fitted, whatever is bound (none, here).
+    """
+    for traced, reconfigures in ((None, False), (TraceConfig(8192), True)):
+        relu = ReLU(size=2048, tile_size=256, num_aie_columns=1, trace=traced)
+        alone = Recording.of_steps(
+            "config_one_design", sequences.steps((relu, "x", "y")), ["x"], ["y"]
+        )
+        profile = Profile()
+        profile.add_entry(
+            Entry(Configuration(parts=(member(relu),), switch=Switch.OVERLAPPED))
+        )
+        with aie_utils.set_current_device(None):
+            assert _reconfigures(Timed(alone), profile, device) is reconfigures
+    recording, two = _two_adds(Switch.OVERLAPPED, None)
+    with aie_utils.set_current_device(None):
+        assert _reconfigures(Timed(recording), two, device)
+        with pytest.raises(NotImplementedError, match="53f7a87c"):
+            fit(two, [Timed(recording)], device)
+
+
+@_FULL_ELF
+def test_fit_waits_where_applying_the_profile_to_stream_its_loads_waits(device):
+    """Two adds entered as control packets, their calls overlapped in a command: fit waits on applying it, as the build does, to read whether it streams."""
+    recording, profile = _two_adds(Switch.OVERLAPPED, None)
+    profile.add_schedule(Schedule(version=recording.version, calls_overlapped=1))
+    with pytest.raises(NotImplementedError, match="schedules beyond their order"):
+        fit(profile, [Timed(recording)], device)
+
+
+@_FULL_ELF
+def test_whether_an_image_streams_is_read_on_the_design_its_build_selects(device):
+    """Another call's variants, which applying the profile does not build, are selected away first, as the build selects them: two adds still stream."""
+    recording, profile = _two_adds(Switch.OVERLAPPED, None)
+    small = recording.steps[0].op
+    profile.add_variants(
+        Variants(values=("n",), ranges=((((0, 2),), Entry(root=member(small))),))
+    )
+    with aie_utils.set_current_device(device):
+        with pytest.raises(NotImplementedError, match="variants"):
+            apply_profile(recording, profile, device)
+    assert _reconfigures(Timed(recording), profile, device)
+
+
 @pytest.mark.parametrize("packaging", [None, "xclbin"])
 def test_an_overlapped_switch_without_a_full_elf_is_refused(packaging, device):
     """Control packets load a full ELF's configurations: refused before any build where none is built (npu1, or an xclbin per step).
@@ -815,8 +865,9 @@ _LOCK_AHEAD_OF_ITS_TILE = pytest.mark.xfail(
 _WAITS_ON_CONTROL_PACKETS = pytest.mark.xfail(
     strict=True,
     raises=NotImplementedError,
-    reason="fit waits on control-packet loads until the install carries mlir-aie "
-    "53f7a87c",
+    reason="fit's own wait on control-packet loads: once the compile test XPASSes "
+    "(an install carrying mlir-aie 53f7a87c), delete the wait and both markers in "
+    "one commit",
 )
 
 
@@ -1087,15 +1138,11 @@ def test_each_array_of_one_shape_is_proposed_by_its_shape(device):
         device, HandOff.SPLIT, "through_memory", "memtile", "min", "same", "recorded"
     )
     calls = [Timed(recording)]
-    proposed = []
-    try:
-        for edit in candidates(calls, Profile(), device):
-            if isinstance(edit, AddEntry) and isinstance(
-                edit.entry.root, Configuration
-            ):
-                proposed.append(edit)
-    except NotImplementedError:
-        pass
+    proposed = [
+        edit
+        for edit in candidates(calls, Profile(), device)
+        if isinstance(edit, AddEntry) and isinstance(edit.entry.root, Configuration)
+    ]
     assert proposed
     for edit in proposed:
         assert edit.entry.root.parts == (member(recording.steps[0].op),)
@@ -1276,8 +1323,8 @@ def test_a_buffer_kept_on_chip_is_filled_before_its_reader_each_command(device):
     assert reader.feed_b
     ((name, symbol, counts, columns),) = reader.resident
     assert (name, counts) == ("A", (16384,) * 4) and symbol.startswith("kept_A_")
-    # The four 32 KiB lanes share a memtile, leaving the others whole.
-    assert columns == (0, 0, 0, 0)
+    # Each 32 KiB lane on its own column's memtile.
+    assert columns == (0, 1, 2, 3)
     configured = re.findall(r"aiex\.configure @(\w+)", text)
     assert configured[:2] == [Composition.kept_device, composition.steps[0][0]]
     assert f"@{symbol}_3" in text and "@A_0" not in text
@@ -1288,9 +1335,9 @@ def test_a_buffer_kept_on_chip_is_filled_before_its_reader_each_command(device):
             r"(?ms)^  aie\.device\(\w+\) @(\w+) \{(.*?)^  \}", text
         )
     }
-    pinned_at = [(str(c), "1") for c in columns]
-    assert memtiles[Composition.kept_device] == pinned_at
-    assert memtiles[composition.steps[0][0]] == pinned_at
+    pinned_at = {(str(c), "1") for c in columns}
+    assert set(memtiles[Composition.kept_device]) == pinned_at
+    assert set(memtiles[composition.steps[0][0]]) == pinned_at
 
 
 @pytest.mark.parametrize("entered", [False, True], ids=["alone", "configured"])
@@ -1376,31 +1423,195 @@ def test_a_staged_edge_is_held_in_what_a_kept_lane_leaves_of_its_memtile():
     assert "a memtile beside the lanes kept on chip holds 131072" in (result.why or "")
 
 
-def test_kept_lanes_share_memtiles_wherever_an_assignment_holds_them():
-    """``pinned`` finds an assignment wherever one exists, filling memtiles so others stay whole.
+def test_kept_lanes_spread_one_to_a_column_and_share_only_where_they_must():
+    """``pinned`` puts each lane on its own column's memtile, or the one with the most room, and packs only where spreading cannot hold them.
 
-    Eight 256 KiB lanes and four of 300 KiB on npu2's eight memtiles: two
-    of 256 on four, one of 300 on each other. Five of 300 leave room for
-    only six of 256; seven lanes on one memtile need more channels than it
-    has each way.
+    A GEMV's four lanes take a column each; three buffers' four lanes take
+    a memtile each. Eight 256 KiB lanes and four of 300 KiB on npu2's eight
+    memtiles do not spread one to a memtile: the 300s keep their columns
+    and the 256s pair on the others. Five 300s leave room for only six
+    256s; a memtile sends one configuration as many lanes as it has
+    channels; each lane counts at its aligned size; and a search no
+    assignment ends returns at once. A buffer's two 300 KiB lanes and one
+    of 100 KiB on two columns: the 300s take a column each, though the
+    first's own column is the last.
     """
     npu2 = from_name("npu2", n_cols=8)
+    four = from_name("npu2", n_cols=4)
+    two = from_name("npu2", n_cols=2)
+    one = from_name("npu2", n_cols=1)
     model = get_target_model(npu2.resolve())
+    assert pinned({"A": [32 << 10] * 4}, four) == {"A": (0, 1, 2, 3)}
+    pins = pinned({"v": [256 << 10, 256 << 10, 64 << 10], "w": [384 << 10]}, four)
+    assert sorted(c for columns in pins.values() for c in columns) == [0, 1, 2, 3]
     lanes = {"a": [256 << 10] * 8, "b": [300 << 10] * 4}
     pins = pinned(lanes, npu2)
     held = Counter()
     for root, columns in pins.items():
         for k, column in enumerate(columns):
             held[column] += lanes[root][k]
-    assert len(held) == 8 and max(held.values()) <= model.get_mem_tile_size()
-    pins = pinned(
-        {"v": [256 << 10, 256 << 10, 64 << 10], "w": [384 << 10]},
-        from_name("npu2", n_cols=4),
-    )
-    assert {c for columns in pins.values() for c in columns} == {0, 1}
-    for refused in ({"a": [256 << 10] * 8, "b": [300 << 10] * 5}, {"c": [1024] * 7}):
+    assert pins["b"] == (0, 1, 2, 3)
+    assert max(held.values()) <= model.get_mem_tile_size()
+    assert pinned({"A": [1024] * 4, "B": [1024] * 4}, one, [{"A"}, {"B"}])
+    assert pinned({"A": [(256 << 10) - 64, (256 << 10) + 64]}, one)
+    _, *wide = pinned({"B": [100 << 10, 300 << 10, 300 << 10]}, two)["B"]
+    assert sorted(wide) == [0, 1]
+    tight = {f"b{j}": [(175 + j * 7 % 16) << 10] for j in range(17)}
+    # Near full, many lanes of few sizes: a buffer's lanes searched in one
+    # order pin at once; past its steps, the search waits.
+    many = {
+        f"w{j}": [kib << 10] * n
+        for j, (n, kib) in enumerate(
+            [(2, 170), (8, 108), (8, 167), (4, 73), (8, 114), (2, 146)]
+        )
+    }
+    assert sorted(len(columns) for columns in pinned(many, npu2).values()) == [
+        2,
+        2,
+        4,
+        8,
+        8,
+        8,
+    ]
+    rng = random.Random(4)
+    sizes = [rng.uniform(0.5, 1.5) for _ in range(24)]
+    full = {
+        f"b{j}": [int(r * 0.97 * (512 << 10) * 8 / sum(sizes)) // 64 * 64]
+        for j, r in enumerate(sizes)
+    }
+    with pytest.raises(NotImplementedError, match="not searched further yet"):
+        pinned(full, npu2)
+    for refused, device, together in (
+        ({"a": [256 << 10] * 8, "b": [300 << 10] * 5}, npu2, ()),
+        ({"A": [1024] * 4, "B": [1024] * 4}, one, [{"A", "B"}]),
+        ({"A": [(256 << 10) - 32, (256 << 10) + 32]}, one, ()),
+        (tight, npu2, ()),
+    ):
         with pytest.raises(NoMemtileHolds, match="no memtile assignment holds"):
-            pinned(refused, from_name("npu2", n_cols=8 if "a" in refused else 1))
+            pinned(refused, device, together)
+
+
+def test_lanes_sharing_a_memtile_fill_over_one_route():
+    """Two GEMVs on npu2's one column each keep a 128 KiB ``A``, read by configurations of their own: both on its memtile, filled over one route.
+
+    The lanes fill in turn. Each configuration reads one lane, well within the memtile's sending
+    channels, so fit admits it.
+    """
+    npu2 = from_name("npu2", n_cols=1)
+    tall, wide = (
+        GEMV(
+            M=m,
+            K=k,
+            tile_size_input=4,
+            tile_size_output=64,
+            num_aie_columns=1,
+            feed_b=True,
+        )
+        for m, k in ((256, 256), (128, 512))
+    )
+    recording = Recording.of_steps(
+        "config_kept_shared_memtile",
+        sequences.steps((tall, "A", "B", "C"), (wide, "D", "E", "F")),
+        ["A", "B", "D", "E"],
+        ["C", "F"],
+    )
+    profile = Profile()
+    for op, kept in ((tall, "A"), (wide, "D")):
+        profile.add_entry(Entry(Configuration(parts=(member(op),), resident=(kept,))))
+    assert fit(profile, [Timed(recording)], npu2, placements=("sequential",)).ok
+    with aie_utils.set_current_device(npu2):
+        applied, fused, packing = apply_profile(recording, profile, npu2)
+        text = Composition(
+            Image(applied, FullELF(packing=packing), fusions=fused).prepare()
+        ).text()
+    assert [s.op.resident[0][3] for s in applied.steps] == [(0,), (0,)]
+    (fill,) = re.findall(
+        rf"(?ms)^  aie\.device\(\w+\) @{Composition.kept_device} \{{(.*?)^  \}}",
+        text,
+    )
+    assert len(re.findall(r"aie\.route from", fill)) == 1
+    assert len(re.findall(r"_fill = aie\.buffer", fill)) == 2
+
+
+def _kept_gemvs(sharing: str) -> tuple[Recording, Profile, Profile]:
+    """Return GEMVs keeping their ``A`` on npu2's memtiles, more lanes than memtiles, with the profile keeping them and one reading them from host memory.
+
+    ``"runtimes"``: two 8-column GEMVs, a lane of each on every memtile,
+    their two fills over each memtile's route. ``"lanes"``: one GEMV on 7
+    columns x 2 channels, two of its 14 lanes on each of six memtiles, one
+    fill over each route.
+    """
+    if sharing == "runtimes":
+        ops = [
+            GEMV(
+                M=512,
+                K=k,
+                tile_size_input=4,
+                tile_size_output=64,
+                num_aie_columns=8,
+                feed_b=True,
+            )
+            for k in (512, 256)
+        ]
+        steps = sequences.steps((ops[0], "A", "B", "C"), (ops[1], "D", "E", "F"))
+        recording = Recording.of_steps(
+            "config_kept_runtimes", steps, ["A", "B", "D", "E"], ["C", "F"]
+        )
+        kept = ("A", "D")
+    else:
+        ops = [
+            GEMV(
+                M=896,
+                K=256,
+                tile_size_input=4,
+                tile_size_output=64,
+                num_aie_columns=7,
+                num_channels=2,
+                feed_b=True,
+            )
+        ]
+        steps = sequences.steps((ops[0], "A", "B", "C"))
+        recording = Recording.of_steps("config_kept_lanes", steps, ["A", "B"], ["C"])
+        kept = ("A",)
+    profile, base = Profile(), Profile()
+    for op, buffer in zip(ops, kept, strict=True):
+        profile.add_entry(Entry(Configuration(parts=(member(op),), resident=(buffer,))))
+        base.add_entry(Entry(Configuration(parts=(member(op),))))
+    return recording, profile, base
+
+
+@_FULL_ELF
+@pytest.mark.parametrize(
+    ("sharing", "stashes", "runtimes"), [("runtimes", 16, 2), ("lanes", 14, 1)]
+)
+def test_lanes_past_the_memtiles_share_each_memtiles_one_route(
+    sharing, stashes, runtimes, device
+):
+    """More lanes kept than memtiles: each memtile's lanes fill over its one route, from one fill per buffer."""
+    recording, profile, _ = _kept_gemvs(sharing)
+    assert fit(profile, [Timed(recording)], device).ok
+    with aie_utils.set_current_device(device):
+        applied, fused, packing = apply_profile(recording, profile, device)
+        text = Composition(
+            Image(applied, FullELF(packing=packing), fusions=fused).prepare()
+        ).text()
+    (fill,) = re.findall(
+        rf"(?ms)^  aie\.device\(\w+\) @{Composition.kept_device} \{{(.*?)^  \}}",
+        text,
+    )
+    assert len(re.findall(r"aie\.route from", fill)) == device.cols
+    assert len(re.findall(r"_fill = aie\.buffer", fill)) == stashes
+    assert len(re.findall(r"aie\.runtime_sequence", fill)) == runtimes
+
+
+@_FULL_ELF
+@pytest.mark.parametrize("sharing", ["runtimes", "lanes"])
+@pytest.mark.supported_devices("npu2")
+def test_lanes_sharing_a_route_are_bit_identical(sharing, device):
+    """GEMVs keeping more lanes of ``A`` than npu2 has memtiles are bit-identical to reading ``A`` from host memory."""
+    recording, profile, base = _kept_gemvs(sharing)
+    result = check(profile, base, [Timed(recording)], device, Refinement.EXACT)
+    assert result.ok, result.why
 
 
 def test_lanes_no_memtile_assignment_holds_are_refused_by_fit_and_the_build():
@@ -1484,14 +1695,11 @@ def test_a_buffer_kept_on_chip_that_a_step_writes_waits(device):
 
 def _kept_edits(calls, profile, device) -> list[ConfigureEntries]:
     """Return the edits ``candidates`` yields keeping a buffer on chip."""
-    kept = []
-    try:
-        for edit in candidates(calls, profile, device):
-            if isinstance(edit, ConfigureEntries) and edit.field == "resident":
-                kept.append(edit)
-    except NotImplementedError:
-        pass  # raised after every edit: the kinds it does not generate yet
-    return kept
+    return [
+        edit
+        for edit in candidates(calls, profile, device)
+        if isinstance(edit, ConfigureEntries) and edit.field == "resident"
+    ]
 
 
 class _Projection(iron.Graph):

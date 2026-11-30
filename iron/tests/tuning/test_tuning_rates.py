@@ -25,9 +25,10 @@ from iron.tests.support import sequences, toys_edges
 from iron.tests.support import toys_dataflow as toys
 from iron.tests.support.declare import Coded, Ramp, Triangle
 from iron.tests.support.tools import DEVICES
+from iron.tests.support.toys_settings import BoundRows
 from iron.tests.support.tuning import unbuilt
 from iron.tune.autotune import Timed
-from iron.tune.search import _balanced_at, candidates, check, fit, search
+from iron.tune.search import BindValue, candidates, check, fit, search
 
 pytestmark = pytest.mark.usefixtures("device")
 
@@ -511,9 +512,7 @@ def test_balance_is_held_at_three_of_every_residue_of_the_bounds_period(device):
         ),
         (Edge(0, "C", 1, "x"),),
     )
-    points = _balanced_at(
-        Derivation(region, recording, device), recording, "n", 0, 1024
-    )
+    points = Derivation(region, recording, device).balanced_at("n", 0, 1024)
     assert points == [*range(64), *range(512, 576), *range(961, 1025)]
     profile = Profile()
     profile.add_entry(Entry(root=region))
@@ -531,23 +530,31 @@ def test_a_region_s_balance_is_read_at_the_match_it_analyses(device):
     )
     first, second = recording.occurrences(Entry(region))
     alone = toys.BoundedChain().record(a=(1024,), b=(1024,), c=(1024,))
-    expected = _balanced_at(
-        Derivation(toys.bounded_chain_region(alone), alone, device),
-        alone,
-        "n",
-        0,
-        1024,
+    expected = Derivation(toys.bounded_chain_region(alone), alone, device).balanced_at(
+        "n", 0, 1024
     )
     derivation = Derivation(region, recording, device, match=second)
     assert derivation.match == second != first
-    assert _balanced_at(derivation, recording, "m", 0, 1024) == expected
+    assert derivation.balanced_at("m", 0, 1024) == expected
 
 
 def test_candidates_size_no_capacity_of_a_derived_version(device):
     """``BoundedChain`` two calls a command, a derived version: nothing records it again at another capacity, so candidates sizes none and does not raise."""
     recording = toys.BoundedChain().record(a=(1024,), b=(1024,), c=(1024,)).repeated(2)
-    with pytest.raises(NotImplementedError, match="does not generate yet"):
-        list(candidates([Timed(recording)], Profile(), device))
+    list(candidates([Timed(recording)], Profile(), device))
+
+
+def test_candidates_offer_no_compile_binding_of_a_derived_version(device):
+    """``BoundRows`` two calls a command, a derived version: no image a value is offered, and candidates does not raise.
+
+    Nothing records a derived version again at another capacity.
+    """
+    recording = BoundRows().record(x=(2, 256), b=(2, 256)).repeated(2)
+    edits = list(candidates([Timed(recording)], Profile(), device))
+    assert not any(
+        isinstance(e, BindValue) and e.binding.how == "compile" and e.variants
+        for e in edits
+    )
 
 
 def test_counts_that_settle_past_a_bounds_first_value_are_held_at_four_values(device):
@@ -561,7 +568,7 @@ def test_counts_that_settle_past_a_bounds_first_value_are_held_at_four_values(de
         device, HandOff.EQUAL, "chain", "memtile", "min", "same", "smaller"
     )
     derivation = Derivation(region, recording, device)
-    assert _balanced_at(derivation, recording, "n", 0, 1536) == [0, 1, 769, 1536]
+    assert derivation.balanced_at("n", 0, 1536) == [0, 1, 769, 1536]
 
 
 @pytest.mark.parametrize(

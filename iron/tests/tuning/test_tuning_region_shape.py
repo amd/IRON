@@ -178,7 +178,6 @@ def test_a_partial_order_of_independent_regions_round_trips(tmp_path, device):
     )
 
 
-@unbuilt
 @pytest.mark.extensive
 def test_a_whole_graph_partition_drops_no_step(device):
     """Every step of a small decoder layer is in exactly one region or alone; a recomputed copy is the only duplicate."""
@@ -256,9 +255,7 @@ def test_the_regions_proposed_on_a_decode_are_its_convex_joined_sets(device):
                 frontier.append(j)
         return seen == group
 
-    edits = []
-    with pytest.raises(NotImplementedError, match="does not generate yet"):
-        edits.extend(candidates([Timed(recording)], Profile(), device))
+    edits = list(candidates([Timed(recording)], Profile(), device))
     regions = [
         e
         for e in edits
@@ -326,7 +323,7 @@ def test_an_inflow_s_source_sent_as_packets_feeds_its_readers_too(device):
     )
     profile = Profile()
     profile.add_entry(Entry(root=region))
-    built, (fusion,), _ = apply_profile(recording.ordered(profile), profile, device)
+    built, (fusion,), _ = apply_profile(recording, profile, device)
     inputs = drawn_inputs(built, 0)
     outputs = []
     for fusions in ((dataclasses.replace(fusion, packets=True),), ()):
@@ -844,9 +841,7 @@ def test_a_step_reading_what_a_later_host_step_writes_is_not_run_again(device):
     recording = StagedAfterARead().record(x=(M,))
     with pytest.raises(ValueError, match="a host step after it writes"):
         recording.recomputed([0])
-    edits = []
-    with pytest.raises(NotImplementedError, match="does not generate yet"):
-        edits.extend(candidates([Timed(recording)], Profile(), device))
+    edits = list(candidates([Timed(recording)], Profile(), device))
     assert not any(
         isinstance(e, ScheduleVersion) and e.field == "recompute" for e in edits
     )
@@ -870,9 +865,7 @@ def test_a_schedule_running_a_part_past_a_host_step_is_refused(device):
     between = dataclasses.replace(recording, host=[HostStep(2, print, (), ())])
     with pytest.raises(ValueError, match="past a host step"):
         between.ordered(ordered)
-    edits = []
-    with pytest.raises(NotImplementedError, match="does not generate yet"):
-        edits.extend(candidates([Timed(between)], start, device))
+    edits = list(candidates([Timed(between)], start, device))
     assert not any(isinstance(e, ScheduleVersion) and e.field == "order" for e in edits)
 
 
@@ -930,9 +923,7 @@ def test_a_part_naming_fewer_bytes_than_its_operator_declares_is_refused(device)
 
 def _fissions(recording, device) -> list[Entry]:
     """Return the entries ``candidates`` proposes from an empty profile whose members name a share."""
-    edits = []
-    with pytest.raises(NotImplementedError, match="does not generate yet"):
-        edits.extend(candidates([Timed(recording)], Profile(), device))
+    edits = list(candidates([Timed(recording)], Profile(), device))
     return [
         e.entry
         for e in edits
@@ -1356,9 +1347,7 @@ def test_each_match_an_entry_is_built_at_is_fitted_and_analysed(lanes, swapped, 
     profile = Profile()
     profile.add_entry(entry)
     verdict = fit(profile, [Timed(recording)], device)
-    proposed = []
-    with pytest.raises(NotImplementedError, match="does not generate yet"):
-        proposed.extend(candidates([Timed(recording)], profile, device))
+    proposed = list(candidates([Timed(recording)], profile, device))
     deeper = [e for e in proposed if isinstance(e, DepthEdge) and e.entry == entry]
     if lanes == 1:
         assert verdict.ok, verdict.why

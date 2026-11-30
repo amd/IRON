@@ -4,6 +4,7 @@
 """The SDF analysis on textbook graphs with known exact answers, resolved for a real device."""
 
 import pytest
+from aie import ir
 from aie.dialects.aie import get_target_model
 
 from iron.common.declare.composition import Edge, Entry, Refinement, Region
@@ -219,6 +220,33 @@ def test_an_output_its_lane_writes_twice_waits_to_be_restaged(device):
         Derivation(region, recording, device).analysis()
 
 
+def test_a_lane_moves_the_objects_its_transfers_fill_in_turn(device):
+    """The small decode's MHA: a KV lane's query and its padding fill one object between them, and its keys move their blocks at each descriptor iteration.
+
+    So each lane moves the query object and, a pass for each pair of KV
+    heads it takes, its blocks, as its cores read their passes and blocks
+    off the call's words, and the analysis settles every loop. npu1's key
+    fill is sized per call otherwise (the test above).
+    """
+    model = small()
+    model.profile = Profile()
+    decode, _ = model.shapes()
+    recording = model.record(**decode)
+    op = next(s.op for s in recording.steps if isinstance(s.op, MHA))
+    region = Region((member(op),))
+    if device.resolve().name == "npu1":
+        with pytest.raises(NotImplementedError, match="sized per call"):
+            Derivation(region, recording, device)
+        return
+    derivation = Derivation(region, recording, device)
+    resolved = derivation.ops[0]
+    passes = resolved.num_KV_heads // resolved.lane_heads
+    blocks = -(-resolved.kv_len // (resolved.B_kv * resolved.kv_lanes))
+    kv = [derivation.objects[f] for f in derivation.lanes[0]["KV"]]
+    assert kv == [1 + passes * blocks] * resolved.kv_lanes
+    assert derivation.analysis().consistent
+
+
 def test_each_channel_runs_in_the_phase_its_reader_runs_in(device):
     """Every channel is read in the phase its reader runs in, as the composer groups them.
 
@@ -244,3 +272,48 @@ def test_each_channel_runs_in_the_phase_its_reader_runs_in(device):
     assert [c.phase for c in flow.channels] == [
         flow.phases[c.consumer] for c in flow.channels
     ]
+
+
+_CORE_WORDS = """
+module {
+  aie.device(npu2) {
+    %t = aie.tile(0, 2)
+    %rows = aie.buffer(%t) {sym_name = "rows"} : memref<4xi32> = dense<[8, 9, 10, 11]>
+    %filled = aie.buffer(%t) {sym_name = "filled"} : memref<4xi32> = dense<[8, 9, 10, 11]>
+    %scale = aie.buffer(%t) {sym_name = "scale"} : memref<4xf32> = dense<[1.0, 2.0, 3.0, 4.0]>
+    func.func private @fill(memref<4xi32>)
+    %core = aie.core(%t) {
+      %c1 = arith.constant 1 : index
+      func.call @fill(%filled) : (memref<4xi32>) -> ()
+      %a = memref.load %rows[%c1] : memref<4xi32>
+      %b = memref.load %filled[%c1] : memref<4xi32>
+      %f = memref.load %scale[%c1] : memref<4xf32>
+      aie.end
+    }
+  }
+}
+"""
+
+
+def test_a_core_s_word_is_its_buffer_s_initial_value_only_where_nothing_writes_it():
+    """A word a core loads is its buffer's integer initial value where only loads use the buffer; a kernel writing it, or a float value, leaves it unknown."""
+    with ir.Context(), ir.Location.unknown():
+        module = ir.Module.parse(_CORE_WORDS)
+        written = Derivation._written(module, {})
+        loads = {}
+        stack = [module.operation]
+        while stack:
+            operation = stack.pop()
+            if operation.name == "memref.load":
+                buffer = operation.operands[0].owner.operation
+                loads[ir.StringAttr(buffer.attributes["sym_name"]).value] = operation
+            stack += [
+                inner.operation
+                for region in operation.regions
+                for block in region.blocks
+                for inner in block.operations
+            ]
+        assert {
+            name: Derivation._word(load.result, written, {})
+            for name, load in loads.items()
+        } == {"rows": 9, "filled": None, "scale": None}

@@ -890,7 +890,12 @@ class UnaryElementwise(Elementwise):
         }
         return self.replace(size=elements, tile_size=line, bound_values={}, **one)
 
-    def merged(self, calls: int) -> Self:
+    def merged(self, calls: int, kept: frozenset[str]) -> Self:
+        if kept:
+            raise NotImplementedError(
+                f"{type(self).__name__}: {calls} calls merged into one, each "
+                f"reading {sorted(kept)} as one, are not built yet"
+            )
         return self.replace(size=self.size * calls)
 
 
