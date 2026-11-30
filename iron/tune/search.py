@@ -76,6 +76,7 @@ from ..common.graph.compiled import (
     apply_profile,
     image_recording,
     packaged,
+    profile_folds,
 )
 from ..common.graph.fold import apply_folds, composed_folds, fold_candidates
 from ..common.graph.fusion import composed, in_turn, narrowed
@@ -852,6 +853,12 @@ def candidates(
         steps = recording.steps
         _, writers = recording.users()
         held = recording.held
+        # A step a kept fold takes runs as the fold's: no other entry names it.
+        try:
+            with set_current_device(device):
+                folded = {s for f in profile_folds(recording, profile) for s in f.steps}
+        except Unresolvable:
+            folded = set()  # fit refuses the fold
         # A part of a step split by fission is named by its step and its share.
         members = []
         for step in steps:
@@ -973,7 +980,7 @@ def candidates(
 
         for lo in range(len(steps)):
             for hi in range(lo + 1, min(lo + cores, len(steps))):
-                if recording.crosses_host(lo, hi):
+                if recording.crosses_host(lo, hi) or {lo, hi} & folded:
                     break
                 edges = edges_among(list(range(lo, hi + 1)))
                 entry = Entry(Region(tuple(members[lo : hi + 1]), tuple(edges)))
@@ -1059,9 +1066,11 @@ def candidates(
             }
             grown = {g for g in grown if len(g) + len(between[g]) <= CONNECTED_STEPS}
             for group in sorted(sorted(g) for g in grown if not between[g]):
-                if group == list(
-                    range(group[0], group[-1] + 1)
-                ) or recording.crosses_host(group[0], group[-1]):
+                if (
+                    group == list(range(group[0], group[-1] + 1))
+                    or recording.crosses_host(group[0], group[-1])
+                    or folded & set(group)
+                ):
                     continue
                 entry = Entry(
                     Region(tuple(members[s] for s in group), tuple(edges_among(group)))
@@ -1072,7 +1081,7 @@ def candidates(
         # Each buffer's readers independent of one another, run at once.
         for reading in readers.values():
             together: list[int] = []
-            for s in dict.fromkeys(r for r in reading if r >= 0):
+            for s in dict.fromkeys(r for r in reading if r >= 0 and r not in folded):
                 if len(together) < cores and all(
                     (t, s) not in dependences for t in together
                 ):
@@ -1090,6 +1099,8 @@ def candidates(
         with set_current_device(device):
             folds = fold_candidates(recording)
         for fold in folds:
+            if folded & set(fold.steps):
+                continue
             lo = fold.steps[0]
             entry = Entry(
                 Region(
@@ -1109,6 +1120,8 @@ def candidates(
             first = next(k for k in range(i + 1) if members[k] == m)
             shapes.setdefault(first, []).append(i)
         for first, at in shapes.items():
+            if set(at) <= folded:
+                continue
             with set_current_device(device):
                 try:
                     found = settings(steps[first].op, device)
@@ -1363,6 +1376,8 @@ def candidates(
             offers.append((predicted[0] - predicted[1], configuration, touches))
         for _, configuration, touches in sorted(offers, key=lambda o: -o[0]):
             entry = Entry(configuration)
+            if touches & folded:
+                continue
             if repr(entry) not in proposed:
                 proposed.add(repr(entry))
                 yield AddEntry(entry, touches)
@@ -1398,6 +1413,8 @@ def candidates(
                         ([list(p) for p in parts], frozenset(range(lo, hi + 1)))
                     )
         for parts, touches in nests:
+            if touches & folded:
+                continue
             entry = Entry(
                 Region(
                     tuple(
@@ -1516,7 +1533,7 @@ def candidates(
         # it restaged.
         for root, reading in readers.items():
             through: dict[int, tuple[str, tuple, tuple]] = {}
-            for s in dict.fromkeys(r for r in reading if r >= 0):
+            for s in dict.fromkeys(r for r in reading if r >= 0 and r not in folded):
                 named = [
                     (b.name, ref)
                     for b, ref in zip(steps[s].op.buffers, steps[s].refs())

@@ -29,7 +29,7 @@ from iron.common.declare.composition import (
 from iron.common.declare.operand import Staging, Unstageable
 from iron.common.declare.profile import Profile
 from iron.common.elementwise import FinishStep
-from iron.common.graph.compiled import apply_profile
+from iron.common.graph.compiled import apply_profile, image_recording
 from iron.common.graph.fusion import composed
 from iron.common.graph.record import HostStep, Recording, rows_apart
 from iron.common.graph.sdf import Derivation
@@ -921,6 +921,38 @@ def test_a_region_over_a_split_s_part_takes_its_scope_revisions(device):
     }
     assert Scope(occurrences=(0,)) in scopes
     assert Scope(versions=frozenset({recording.version})) in scopes
+
+
+def test_no_region_is_proposed_over_a_kept_fold_s_steps(device):
+    """A GEMV and the add folded into its cores, kept: every region ``candidates`` then proposes matches the steps fit matches on, none naming the folded steps.
+
+    The fold runs them as one step, which no other entry names.
+    """
+    recording = toys.gemv_add_recording("kept_fold_proposals")
+    calls = [Timed(recording)]
+    profile = Profile()
+    profile.add_entry(
+        next(
+            edit.entry
+            for edit in candidates(calls, profile, device)
+            if isinstance(edit, AddEntry)
+            and isinstance(edit.entry.root, Region)
+            and edit.entry.root.workers
+        )
+    )
+    regions = [
+        edit.entry
+        for edit in candidates(calls, profile, device)
+        if isinstance(edit, AddEntry)
+        and isinstance(edit.entry.root, Region)
+        and edit.replaces is None
+    ]
+    for entry in regions:
+        edited = profile.copy()
+        edited.add_entry(entry)
+        with set_current_device(device):
+            image, _, _ = image_recording(recording, edited, device)
+        assert image.occurrences(entry), entry
 
 
 def test_a_region_of_steps_a_recompute_moves_apart_gives_way(device):
