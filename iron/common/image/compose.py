@@ -96,6 +96,10 @@ DISSOLVED_PER_CALL_ON_XCLBIN = (
 # routes it, by its designs' identities or the fusion's symbol.
 _placed: dict[Hashable, tuple[str, str | None]] = {}
 
+# Whether a plain pack's host fills ride packet flows, by its designs'
+# identities, shared words and overlay: deciding it places the pack twice.
+_packeted: dict[Hashable, bool] = {}
+
 
 class CoResidenceError(ValueError):
     """The designs cannot share one device configuration."""
@@ -1122,10 +1126,19 @@ def cascade_cores(
         Each core pair's relays, sending then receiving.
 
     Raises:
-        NotImplementedError: An end is neither spliced nor joined, or the two
-            ends' cores do not pair one to one with one object type.
+        NotImplementedError: An end is neither spliced nor joined, the two
+            ends' cores do not pair one to one with one object type, or the
+            sending cores' join restores their layout (``Join.from_streams``).
     """
     (source,) = [b for b in producer.op.buffers if b.name == edge.output]
+    # A join that restores its cores' layout (``Join.from_streams``): each
+    # core, or a stage spliced into it, sends its objects in that layout.
+    if source.join is not None and source.join.from_streams is not None:
+        raise NotImplementedError(
+            f"{edge}: a cascade from cores whose join restores the layout their "
+            f"objects are written in (from_streams) is not built yet: each core "
+            f"sends its objects in that layout, which no receiving core reads"
+        )
     if sending is not None:
         sends = [
             (stage.workers[0], stage.op.outputs[0].reader(0))
@@ -1479,12 +1492,31 @@ def phases(fusion: Fusion, ops: Mapping[int, Operator]) -> dict[int, int]:
     return {j: merged[phase[j]] for j in fusion.steps}
 
 
+def packed_arrays(
+    designs: Mapping[str, OperatorDesign],
+    words: Mapping[str, str] | None = None,
+    packets: bool = False,
+) -> dict[str, BuiltArray]:
+    """Return each of ``designs``' arrays as a pack of them builds it: where ``packets``, each one's host fills ride packet flows, sharing a shim's channel as a fusion's do (``Fusion.packets``)."""
+    return {
+        name: BuiltArray(
+            design,
+            words,
+            packeted=(
+                [b.name for b in design.op.buffers if b.fills] if packets else ()
+            ),
+        )
+        for name, design in designs.items()
+    }
+
+
 def fits(
     designs: Mapping[str, OperatorDesign],
     words: Mapping[str, str] | None = None,
     fusion: Fusion | None = None,
     placer: str = SEQUENTIAL,
     streams: bool = False,
+    packets: bool = False,
 ) -> str | None:
     """Return ``None`` if ``designs``, by device name, place, allocate and route under ``placer``, else the diagnostic.
 
@@ -1492,8 +1524,10 @@ def fits(
     its members are ``designs`` keyed by their step index (``str``), built fused
     (``fused_configuration``); any other key of ``designs`` packs beside it, its own
     sequence in the same configuration. Where ``streams``, the control
-    overlay is placed and routed beside them (``places``). An exported design
-    (another tool's) is a device of its own, which packs with no other.
+    overlay is placed and routed beside them (``places``). Packed with no
+    fusion, each design's host fills ride packet flows where ``packets``
+    (``packed_arrays``). An exported design (another tool's) is a device of
+    its own, which packs with no other.
     """
     exported = [n for n, d in designs.items() if d.op.exported_design() is not None]
     if exported and len(designs) > 1:
@@ -1511,7 +1545,7 @@ def fits(
             )
         else:
             if fusion is None:
-                arrays = {n: BuiltArray(d, words) for n, d in designs.items()}
+                arrays = packed_arrays(designs, words, packets)
                 configured = configuration(next(iter(arrays)), arrays)
             else:
                 keys = {str(j) for j in fusion.steps}
@@ -1828,6 +1862,25 @@ class Composition:
                 phased[window] = configured.runtimes[:n_phases]
                 packed.add(window)
             else:
+                # A pack short of the shims' DMA channels shares its members'
+                # host fills over packet flows, as a fusion's transports do.
+                pack = {m: self.designs[m] for m in members}
+                key = (
+                    *((m, d.identity) for m, d in pack.items()),
+                    tuple(sorted(words.items())),
+                    self.streams,
+                )
+                if len(members) > 1:
+                    if key not in _packeted:
+                        refused = fits(pack, words, streams=self.streams)
+                        _packeted[key] = (
+                            refused is not None
+                            and SHIM_SHORT in refused
+                            and fits(pack, words, streams=self.streams, packets=True)
+                            is None
+                        )
+                    if _packeted[key]:
+                        arrays.update(packed_arrays(pack, words, packets=True))
                 configured = configuration(
                     symbol, {m: arrays[m] for m in members}, device=device
                 )

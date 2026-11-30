@@ -900,7 +900,18 @@ class Profile:
         return profile
 
     def save(self, path: str | Path) -> None:
-        """Write the profile as JSON, one entry to a line, then its fusions, packings and compositions where there are any.
+        """Write the profile as JSON (``dumps``).
+
+        Raises:
+            ValueError: An entry's or a fusion step's operator is not in
+                ``iron.operators.CATALOG``.
+            ValueError: Two state layouts name one buffer.
+        """
+        with open(path, "w") as f:
+            f.write(self.dumps())
+
+    def dumps(self) -> str:
+        """Return the profile as JSON, one entry to a line, then its fusions, packings and compositions where there are any.
 
         Raises:
             ValueError: An entry's or a fusion step's operator is not in
@@ -976,8 +987,7 @@ class Profile:
                 ]
                 body += f',\n"{key}": [' + ",".join(f"\n  {s}" for s in rows)
                 body += "\n]"
-        with open(path, "w") as f:
-            f.write(body + "}\n")
+        return body + "}\n"
 
     def __iter__(self) -> Iterator[tuple[type, dict[str, Any], dict[str, Any]]]:
         return iter(self._entries)

@@ -54,10 +54,10 @@ from .fusion import composed
 from .fusion import fusions as graph_fusions
 from .fusion_tunables import apply as apply_fusion_tunables
 from .fusion_tunables import rebuild
-from .handle import Carry, Dense, Handle, State, Weight, _Param, is_operand
+from .handle import Carry, Dense, Handle, Range, State, Weight, _Param, is_operand
 from .packing import apply as apply_packings
 from .packing import configured, merges
-from .record import HostStep, Recorder, Recording, version_key
+from .record import HostStep, Limit, Recorder, Recording, version_key
 
 logger = logging.getLogger(__name__)
 
@@ -113,10 +113,19 @@ class _Parameters:
     values: dict[str, tuple[Kind, Any]]
     optional: frozenset[str]
     defaults: dict[str, int]
+    ranges: dict[str, Range]
 
     @property
     def carried(self) -> list[str]:
         return [n for n, (kind, _) in self.values.items() if kind is Kind.CARRIED]
+
+    def limits(self, owner: str, values: Mapping[str, Any]) -> list[Limit]:
+        """Return the limit each declared ``Range`` puts on its value as a call gives it, a per-call expression (a constant is no call's)."""
+        return [
+            Limit(given + 0, declared.lo, declared.hi + 1, f"{owner}.{name}'s range")
+            for name, declared in self.ranges.items()
+            if isinstance(given := values.get(name), (PerCall, Affine))
+        ]
 
     @classmethod
     def of(cls, owner: str, signature: inspect.Signature) -> _Parameters:
@@ -145,6 +154,7 @@ class _Parameters:
         values = {}
         optional = set()
         defaults = {}
+        ranges = {}
         for p in params:
             if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD):
                 if p.default is None:
@@ -174,9 +184,10 @@ class _Parameters:
                 values[p.name] = (kinds[0], dtype)
                 if p.default is not p.empty:
                     defaults[p.name] = p.default
+                ranges |= {p.name: m for m in marks if isinstance(m, Range)}
             elif p.kind in (p.VAR_POSITIONAL, p.VAR_KEYWORD):
                 raise TypeError(f"{owner}.body: *args/**kwargs are not traceable")
-        return cls(inputs, values, frozenset(optional), defaults)
+        return cls(inputs, values, frozenset(optional), defaults, ranges)
 
 
 class _Unbound(_Param):
@@ -460,7 +471,10 @@ class Graph:
         with Recorder(
             self.name, self._profile(), self.held(), params.inputs, self._coded
         ) as recorder:
-            result = self.body(*args, **{v.name: v for v in values})
+            given = {v.name: v for v in values}
+            # A value's declared range holds every call to it.
+            recorder.limits += params.limits(self.name, given)
+            result = self.body(*args, **given)
         items, carry = self._split_carry(result)
         outputs = self._outputs(items, recorder)
         return recorder.finish(
@@ -768,6 +782,8 @@ class Graph:
                     f"{self.name}: a graph called in another's body carries "
                     f"no values of its own; its caller carries them"
                 )
+            # Its values' declared ranges hold the caller's expressions.
+            graph_recorder.get().limits += self._parameters.limits(self.name, values)
             return self.inline(
                 self.body, *(given.get(n) for n in self._parameters.inputs), **values
             )

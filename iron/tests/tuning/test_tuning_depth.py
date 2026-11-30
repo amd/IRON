@@ -26,7 +26,14 @@ from iron.common.declare.composition import (
 from iron.common.design import OperatorDesign
 from iron.common.graph.fusion import composed
 from iron.common.graph.record import Recording
-from iron.common.graph.sdf import BALANCED_POINTS, _class_least, analyze, least_depths
+from iron.common.graph.sdf import (
+    BALANCED_POINTS,
+    Derivation,
+    Unbounded,
+    _class_least,
+    analyze,
+    least_depths,
+)
 from iron.common.image.compose import fused_configuration
 from iron.common.image.step import EdgeKind, FusionKind, HandOff
 from iron.operators import ElementwiseAdd, ElementwiseMul, RMSNorm
@@ -41,6 +48,7 @@ from iron.tune.search import (
     GAINS,
     AddEntry,
     DepthEdge,
+    Fit,
     candidates,
     check,
     fit,
@@ -528,6 +536,33 @@ def test_a_region_reading_a_value_bound_nowhere_is_refused_at_fit(device):
     assert "no limit of the recording bounds it" in (result.why or "")
 
 
+def test_a_call_giving_no_value_a_region_reads_is_refused_at_fit_naming_it(device):
+    """The add and multiply over a value no limit bounds, timed with no values: fit refuses the region at the analysis, naming the value, rather than raising."""
+    recording = _UnboundedValid().record(a=(1024,), b=(1024,), c=(1024,))
+    profile = Profile()
+    profile.add_entry(
+        Entry(
+            Region(
+                tuple(member(s.op) for s in recording.steps), (Edge(0, "y", 1, "a"),)
+            )
+        )
+    )
+    result = fit(profile, [Timed(recording)], device)
+    assert not result.ok
+    assert result.stage == "analysis"
+    assert "does not give n" in (result.why or "")
+
+
+def test_a_value_bound_nowhere_is_the_analysis_own_error(device):
+    """The add and multiply over a value no limit bounds, the call giving none: the analysis raises ``Unbounded``, the one error of its own fit refuses."""
+    recording = _UnboundedValid().record(a=(1024,), b=(1024,), c=(1024,))
+    region = Region(
+        tuple(member(s.op) for s in recording.steps), (Edge(0, "y", 1, "a"),)
+    )
+    with pytest.raises(Unbounded, match="does not give n"):
+        Derivation(region, recording, device)
+
+
 def test_two_calls_a_command_are_fitted_as_the_call_a_command_compile_builds(device):
     """Two calls a command of the add and multiply over a value bound nowhere: ``Graph.compile`` builds a call a command, so fit refuses that image at the analysis.
 
@@ -549,6 +584,22 @@ def test_two_calls_a_command_are_fitted_as_the_call_a_command_compile_builds(dev
     assert result.stage == "analysis"
     assert "as Graph.compile builds it" in (result.why or "")
     assert "no limit of the recording bounds it" in (result.why or "")
+
+
+def test_a_round_s_batching_edits_share_one_call_a_command_fit(device):
+    """Fit keeps the call-a-command fit a batching schedule asks for by its profile, and a search round's later edit reads it there rather than fitting it again."""
+    recording = toys.BoundedChain().record(a=(1024,), b=(1024,), c=(1024,))
+    profile = Profile()
+    profile.add_entry(Entry(toys.bounded_chain_region(recording)))
+    profile.add_schedule(Schedule(version=recording.version, calls_per_command=2))
+    calls = [Timed(recording, {"n": 512})]
+    unbatched: dict[str, Fit] = {}
+    assert fit(profile, calls, device, unbatched=unbatched).ok
+    (key,) = unbatched
+    unbatched[key] = Fit(False, "counts", "kept for the round")
+    result = fit(profile, calls, device, unbatched=unbatched)
+    assert not result.ok
+    assert "kept for the round" in (result.why or "")
 
 
 class _TwoChains(iron.Graph):
