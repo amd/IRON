@@ -925,6 +925,24 @@ def test_a_split_of_steps_another_split_takes_gives_way(device):
     assert parts == {None, ("M", 0, M // 2), ("M", M // 2, M)}
 
 
+def test_a_region_of_a_step_a_fold_takes_gives_way(device):
+    """A GEMV and the add folded into its cores, then a region of the GEMV alone: the region gives way to the fold, whose step the GEMV runs in."""
+    recording = toys.gemv_add_recording("fold_then_region")
+    calls = [Timed(recording)]
+    profile = Profile()
+    profile.add_entry(
+        next(
+            edit.entry
+            for edit in candidates(calls, profile, device)
+            if isinstance(edit, AddEntry)
+            and isinstance(edit.entry.root, Region)
+            and edit.entry.root.workers
+        )
+    )
+    profile.add_entry(Entry(Region((member(recording.steps[0].op),))))
+    assert fit(profile, calls, device).ok
+
+
 def test_a_schedule_running_a_part_past_a_host_step_is_refused(device):
     """The second GEMV -> SiLU window scheduled first, a host step between the windows: refused and not proposed.
 
