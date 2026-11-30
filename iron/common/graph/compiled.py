@@ -877,24 +877,23 @@ class Graph:
 
 
 def image_recording(
-    recording: Recording, profile: Profile, dev, batched: bool = False
-) -> tuple[Recording, Recording, dict[int, dict[str, Any]]]:
+    recording: Recording, profile: Profile, batched: bool = False
+) -> Recording:
     """Return the recording ``profile``'s image of ``recording`` is composed from: what ``fit`` analyses and every build composes.
 
     Its steps run as the graphs ``profile`` substitutes
     (``Recording.substituted``), its version as its schedule builds it
     (``Recording.scheduled``) where ``batched``, else a call at a time in
     the order its regions take (``Recording.ordered``), and its folds
-    applied. Returned with the same steps at its tunable entries' settings
-    (``Profile.tunables_for``, each one its step's caller did not pin and
-    that moves it), over which its regions are composed (``composed``), and
-    those settings by step.
+    applied, each step as recorded: a build gives it its shape's entries'
+    tunables, then its region's over them (``Profile.as_built``), and fit
+    analyses it at its entries (``Profile.tuned``).
 
     Raises:
         NotImplementedError: Substituting, scheduling or ordering does not
             build it yet.
         ValueError: A substitution, its schedule, its order or a fold
-            refuses it, or a step does not resolve at its settings.
+            refuses it.
     """
     profile = profile.for_part(attached_part())
     recording = recording.substituted(profile)
@@ -906,19 +905,7 @@ def image_recording(
     )
     if folds:
         recording = apply_folds(recording, folds)
-    entries: dict[int, dict[str, Any]] = {}
-    for i, step in enumerate(recording.steps):
-        op = step.op
-        given = {n: vars(op)[n] for n in op.given}
-        moved = {
-            n: v
-            for n, v in profile.tunables_for(type(op), given).items()
-            if n not in op.pinned and vars(op)[n] != v
-        }
-        if moved:
-            entries[i] = moved
-    tuned = rebuild(recording, entries, dev) if entries else recording
-    return recording, tuned, entries
+    return recording
 
 
 def apply_profile(
@@ -928,8 +915,8 @@ def apply_profile(
 
     The recording its image is composed from (``image_recording``, its calls
     batched where ``batched``), its composition entries' tunables and
-    regions (``composed``, over its steps as the tunable entries set them),
-    which win over a tunable entry's, its fusions and their steps'
+    regions (``composed``), which win over a tunable entry's
+    (``Profile.as_built``), its fusions and their steps'
     tunables, and its packings and configurations (``configured``). A
     fusion entry's fusion overlapping a composed region gives way to it. A
     region of one step whose runtime plan chooses a burst length or a
@@ -952,18 +939,13 @@ def apply_profile(
                 sorted({str(e.scope.device_part) for e in scoped}),
             )
     profile = profile.for_part(part)
-    recording, tuned, entries = image_recording(recording, profile, dev, batched)
-    tunables, regions = composed(tuned, profile, dev)
-    # From the folded steps as recorded, each at its entries' and its
-    # region's settings at once (``rebuild``).
-    recording = rebuild(
-        recording,
-        {
-            i: {**entries.get(i, {}), **tunables.get(i, {})}
-            for i in entries.keys() | tunables.keys()
-        },
-        dev,
-    )
+    recording = image_recording(recording, profile, batched)
+    tunables, regions = composed(recording, profile, dev)
+    built = {
+        i: profile.as_built(step.op, tunables.get(i, {}))
+        for i, step in enumerate(recording.steps)
+    }
+    recording = rebuild(recording, {i: t for i, t in built.items() if t}, dev)
     # A region of one step whose runtime plan chooses a burst length or a
     # transfer size: its operator's sequence takes them, the first entry
     # naming the step winning.

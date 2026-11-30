@@ -788,6 +788,7 @@ class Operand:
         """Return how ``source``'s lanes fail to meet this input's as they are, or None where each lane carries the same elements in order.
 
         In this input's objects: the source's own, or those it ``delivers``.
+        A lane its sequence moves in several transfers moves each in turn.
         Read off both declarations, so either may be unbuilt, their lanes'
         transfers as ``dev``'s descriptors take them.
         """
@@ -798,10 +799,33 @@ class Operand:
                 f"{delivered}, but {self.name} reads {self.lanes} lanes of "
                 f"{self.obj_type}"
             )
-        mine = {lane: tap for lane, tap, _, _ in self.transfers(dev)}
-        theirs = {lane: tap for lane, tap, _, _ in source.transfers(dev)}
+        mine, theirs = (
+            [
+                [tap for k, tap, _, _ in transfers if k == lane]
+                for lane in range(self.lanes)
+            ]
+            for transfers in (self.transfers(dev), source.transfers(dev))
+        )
+        # Each lane's walks in turn as tensor indices, a padded place -1.
+        walks = [
+            [
+                np.concatenate(
+                    [np.empty(0, np.int64)]
+                    + [
+                        tap.gather(np.arange(math.prod(tap.tensor_dims)), -1)
+                        for tap in taps
+                    ]
+                )
+                for taps in side
+            ]
+            for side in (mine, theirs)
+        ]
         lane = next(
-            (k for k in sorted(mine) if not theirs[k].compare_access_orders(mine[k])),
+            (
+                k
+                for k in range(self.lanes)
+                if not np.array_equal(walks[0][k], walks[1][k])
+            ),
             None,
         )
         if lane is None:

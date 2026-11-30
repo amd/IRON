@@ -517,11 +517,20 @@ class SequenceStep:
                 writes.append(ref.root)
         return reads, writes
 
-    def conflicts(self, other: SequenceStep) -> bool:
-        """Whether one of the two steps writes bytes the other reads or writes: two parts of one buffer meet only where their runs do."""
+    def conflicts(
+        self, other: SequenceStep, apart: Collection[tuple[str, str]] = ()
+    ) -> bool:
+        """Whether one of the two steps writes bytes the other reads or writes: two parts of one buffer meet only where their runs do.
+
+        Args:
+            other: The other step.
+            apart: Pairs of this step's and ``other``'s buffer names not
+                counted (an edge carries them on chip).
+        """
         return any(
             a.root == b.root
             and (x.drains or y.drains)
+            and (x.name, y.name) not in apart
             and (
                 a.nbytes is None
                 or b.nbytes is None

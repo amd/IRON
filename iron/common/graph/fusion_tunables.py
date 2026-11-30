@@ -14,9 +14,8 @@ import dataclasses
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from aie.utils.compile.jit.params import OperatorParam
-
 from ..declare import Profile
+from ..declare.operator import coding_tunables
 from ..image.step import Fusion
 from .record import Recording
 
@@ -56,11 +55,7 @@ def rebuild(
     rebuilt: dict[int, list] = {}
     for i, t in tunables.items():
         op = recording.steps[i].op
-        coding = {
-            b.declared_coded.name
-            for b in op.buffers
-            if isinstance(b.declared_coded, OperatorParam)
-        }
+        coding = coding_tunables(op)
         # From the recorded operator: a tunable resolved at its old widths
         # resolves again at the new ones.
         narrowed = op._with_tunables(

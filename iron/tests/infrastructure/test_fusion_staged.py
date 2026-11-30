@@ -639,18 +639,33 @@ def test_a_first_reader_of_several_objects_runs_in_its_producers_phase():
     Its lanes move sixteen objects into an end two deep: run a phase earlier, it would
     stall once that end fills, and its phase's awaited fills would never complete, as
     the reader waits on the GEMV's weights the next phase sends. The multiply first,
-    the residual add runs with the GEMV and the second add; the add first, its phase
-    would precede the multiply's, out of step order, so the fusion runs in no phases.
+    the residual add runs with the GEMV and the second add; the add first, the same
+    phases, the build running the multiply's phase first (``fused_configuration``).
     """
-    for mul_first, want in ((True, {0: 0, 1: 1, 2: 1, 3: 1}), (False, None)):
+    for mul_first, want in (
+        (True, {0: 0, 1: 1, 2: 1, 3: 1}),
+        (False, {0: 1, 1: 0, 2: 1, 3: 1}),
+    ):
         ops, steps, order = _residual(mul_first)
         rec = _residual_recording("residual_phases", order, steps)
         resolved = {j: rec.steps[j].op.resolved() for j in range(4)}
-        if want is None:
-            with pytest.raises(ValueError, match="do not follow step order"):
-                phases(_residual_fusion(order), resolved)
-        else:
-            assert phases(_residual_fusion(order), resolved) == want
+        assert phases(_residual_fusion(order), resolved) == want
+
+
+def test_a_fusion_s_phases_run_in_phase_order_whatever_its_step_order():
+    """The residual add recorded before the multiply: its fused configuration runs the multiply's phase, then the add's with the GEMV and the second add.
+
+    Each reader runs in its producer's phase or a later one, so phase order,
+    each phase's steps in step order, is a legal order of the steps; each
+    phase's sequence takes every step's buffers, in step order.
+    """
+    ops, steps, order = _residual(mul_first=False)
+    rec = _residual_recording("residual_add_first", order, steps)
+    designs = [OperatorDesign(step.op.resolved()) for step in rec.steps]
+    configured, _ = fused_configuration(
+        "residual_add_first", _residual_fusion(order), designs
+    )
+    assert len(configured.runtimes) == 2
 
 
 def test_a_later_reader_may_run_phases_after_its_producer():
@@ -1357,9 +1372,9 @@ def _phased_window(window: str):
             np.asarray(add2.resolved().reference(g, h)).reshape(-1),
             proj,
         )
-    ops, steps, order = _residual(mul_first=True)
-    mul, add, proj, add2 = ops
-    rec = _residual_recording("phased_residual", order, steps)
+    ops, steps, order = _residual(mul_first=window != "residual_add_first")
+    mul, add, proj, add2 = (ops[order.index(k)] for k in ("mul", "add", "proj", "add2"))
+    rec = _residual_recording(f"phased_{window}", order, steps)
     a, b = vectors(add).inputs["a"], vectors(add, seed=7).inputs["b"]
     c, d = vectors(mul).inputs["a"], vectors(mul, seed=5).inputs["b"]
     W = vectors(proj, seed=3).inputs["A"]
@@ -1382,7 +1397,9 @@ def _run_phased(window: str, packaging) -> list:
 
 @pytest.mark.supported_devices("npu2")
 @pytest.mark.parametrize("packaging", PACKAGINGS)
-@pytest.mark.parametrize("window", ["mul_down", "skip", "residual", "held"])
+@pytest.mark.parametrize(
+    "window", ["mul_down", "skip", "residual", "residual_add_first", "held"]
+)
 def test_a_phased_window_matches_reference_and_unfused(window, packaging):
     """Run a window a sequence a phase on the device, in a child a hang cannot outlive.
 
