@@ -4286,10 +4286,13 @@ def _held_past(
 
     A fifo end of ``depth`` objects starts its producer's lock at that many
     free ones, so a lock's range bounds it as a tile's memory does. A staged
-    edge's memtile pools ``Staging``'s rounds (``Staging.pooled``): the
-    rounds its chosen depth takes, else its default, which must hold the
-    ``depth`` the analysis needs. Each pool's round takes a lock count, and
-    a buffer descriptor for each end it joins in and each it sends out.
+    edge whose lanes do not meet as they are is restaged, as the composer
+    restages it (``Operand.feed``), its memtile pooling ``Staging``'s rounds
+    (``Staging.pooled``): the rounds its chosen depth takes, else its
+    default, which must hold the ``depth`` the analysis needs. Each pool's
+    round takes a lock count, and a buffer descriptor for each end it joins
+    in and each it sends out. One whose lanes meet is held at its reader's
+    end in a core tile, as a stream is.
 
     A join nested in levels (``Staging.joined``: more ends than a memtile
     takes, or read out by a walk) holds a pool at each level, each level a
@@ -4331,12 +4334,16 @@ def _held_past(
             for b in derivation.recorded[consumer][0].op.buffers
             if b.name == edge.input
         ]
-        try:
-            with set_current_device(derivation.device):
-                staging = Staging(made, taken)
-        except ValueError:
-            # Its refusals are fit's Staging counts' and the composer's.
+        if taken.mismatch(made, derivation.device) is None:
+            tile, memory, bds = held_in[EdgeKind.STREAM]
             staging = None
+        else:
+            try:
+                with set_current_device(derivation.device):
+                    staging = Staging(made, taken)
+            except ValueError:
+                # Its refusals are fit's Staging counts' and the composer's.
+                staging = None
         if staging is not None:
             built = staging.pooled(edge.depth)
             for needs, pool in zip(staging.pooled(depth), built, strict=True):

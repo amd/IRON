@@ -835,6 +835,21 @@ def test_a_kept_output_read_a_phase_later_holds_no_call_so_below_its_least_depth
     assert "below its least depth" in (result.why or "")
 
 
+@pytest.mark.parametrize("depth", [None, 6])
+def test_a_kept_output_read_a_phase_later_whose_lanes_meet_fits_at_its_least_depth(
+    depth, device
+):
+    """The kept add's output with no chosen depth, its lanes meeting: no memtile restages it, so its reader's end holds the least depth, 6, as when 6 is chosen.
+
+    Not a memtile pool's default two rounds.
+    """
+    region, recording = _add_into_mul_a_phase_later(16384, 1024, 1024, depth, kept=True)
+    profile = Profile()
+    profile.add_entry(Entry(root=region))
+    result = fit(profile, [Timed(recording)], device)
+    assert result.ok, result.why
+
+
 def test_a_stream_read_a_phase_later_holds_the_call_in_its_reader_s_end(device):
     """A stream edge a phase later holds its producer's call at its reader's end, as a staged one does.
 
