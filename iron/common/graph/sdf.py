@@ -630,8 +630,9 @@ class Derivation:
             time. Where the composer groups the region into several phases,
             each is an actor rates or none: a phase ends only once its
             transfers do.
-        match: The match analysed (``Recording.occurrences``); None for
-            its first.
+        match: The match analysed, as given (its caller's, e.g. ``fit``'s
+            on the recording its image is composed from); None for its
+            first (``Recording.occurrences``).
 
     Raises:
         NotImplementedError: What the analysis does not model yet: a
@@ -641,9 +642,10 @@ class Derivation:
             objects settle.
         Unresolvable: A member's tunables do not resolve.
         Unschedulable: An edge's two ends are not one buffer.
-        ValueError: The region matches none of the recording's steps, or
-            not ``match``, or a per-call value the call does not give is
-            bounded by no limit of the recording: an error in its caller.
+        ValueError: No ``match`` is given and the region matches none of
+            the recording's steps, or a per-call value the call does not
+            give is bounded by no limit of the recording: an error in its
+            caller.
     """
 
     def __init__(
@@ -655,14 +657,14 @@ class Derivation:
         rates: Mapping[int, float] | None = None,
         match: tuple[int, ...] | None = None,
     ) -> None:
-        matches = recording.occurrences(Entry(region))
-        if not matches:
-            raise ValueError("the region matches none of the recording's steps")
-        if match is not None and match not in matches:
-            raise ValueError(f"the region does not match steps {list(match)}")
+        if match is None:
+            matches = recording.occurrences(Entry(region))
+            if not matches:
+                raise ValueError("the region matches none of the recording's steps")
+            match = matches[0]
         self.region = region
         self.recording = recording
-        self.match = matches[0] if match is None else match
+        self.match = match
         self.device = device
         self.values = dict(values or {})
         # No rates measured are none given: the host streams wait on them.
@@ -1031,7 +1033,8 @@ class Derivation:
 
         A region without chosen phases or a DDR edge runs in one. None where
         the composer does not build the fusion (a carry or an inflow it
-        refuses, which the analysis names itself) or group its steps yet.
+        refuses, which the analysis names itself, or a match not its own) or
+        group its steps yet.
 
         Raises:
             Unschedulable: The fusion's phases contradict, or do not follow
@@ -1043,7 +1046,10 @@ class Derivation:
             return [0] * len(self.match)
         # Composed at the match analysed alone, not at every match of its shape.
         entry = Entry(self.region)
-        at = self.recording.occurrences(entry).index(self.match)
+        matches = self.recording.occurrences(entry)
+        if self.match not in matches:
+            return None
+        at = matches.index(self.match)
         alone = Profile()
         alone.add_entry(
             dataclasses.replace(

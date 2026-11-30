@@ -3425,10 +3425,9 @@ def fit(
                     )
             # Built at each of its matches: nested regions run at once beside
             # their siblings, placed as the one region of their steps in the
-            # match's recorded order. Each match analysed other than one
-            # before it (its order, its steps' designs, buffers or per-call
-            # bindings) is fitted.
-            nested = not all(isinstance(part, Member) for part in region.parts)
+            # match's recorded order, as a flat one's steps are. Each match
+            # analysed other than one before it (its order, its steps' designs,
+            # buffers or per-call bindings) is fitted.
             variants, analysed = [], []
             for each in found:
                 order, alike = _analysed_alike(recording, each)
@@ -3436,9 +3435,7 @@ def fit(
                     continue
                 analysed.append((order, alike))
                 try:
-                    flat = (
-                        region.flattened(recording.places(each)) if nested else region
-                    )
+                    flat = region.flattened(recording.places(each))
                 except Unschedulable as e:
                     return Fit(False, "analysis", str(e))
                 variants.append((flat, tuple(each[i] for i in order), each))

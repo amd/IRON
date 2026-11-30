@@ -1440,6 +1440,50 @@ def test_a_region_s_phases_are_read_at_the_match_it_analyses(device):
     assert derivation._step_phases() == [0, 1]
 
 
+def test_a_derivation_analyses_the_match_it_is_given(device):
+    """Two alike ReLUs packed, the matcher listing them in recorded order alone: given them swapped, each step is analysed where the match puts it."""
+    relu0 = ReLU(size=M, tile_size=32)
+    relu1 = ReLU(size=M, tile_size=64)
+    recording = Recording.of_steps(
+        "two_relus",
+        sequences.steps((relu0, "a", "b"), (relu1, "c", "d")),
+        ["a", "c"],
+        ["b", "d"],
+    )
+    region = Region((member(relu0), member(relu1)))
+    assert recording.occurrences(Entry(region)) == ((0, 1),)
+    derivation = Derivation(region, recording, device, match=(1, 0))
+    assert [op.tile_size for op in derivation.ops] == [64, 32]
+
+
+def test_a_pack_a_recompute_runs_out_of_its_listed_order_is_fitted_where_it_runs(
+    device,
+):
+    """A SiLU and a Tanh packed as recorded, the SiLU run again after the Tanh: fit and candidates analyse the pack in the order it runs, as it is built.
+
+    Its match lists the SiLU's step after the Tanh's: analysed as listed,
+    the region was handed a match out of its own order.
+    """
+    silu, tanh, relu = (op(size=M, tile_size=32) for op in (SiLU, Tanh, ReLU))
+    recording = Recording.of_steps(
+        "moved_by_a_recompute",
+        sequences.steps((silu, "x", "s"), (tanh, "y", "t"), (relu, "s", "r")),
+        ["x", "y"],
+        ["t", "r"],
+    )
+    profile = Profile()
+    profile.add_schedule(Schedule(version=recording.version, recompute=(0,)))
+    entry = Entry(Region((member(silu), member(tanh))))
+    profile.add_entry(entry)
+    ordered = recording.ordered(profile)
+    assert ordered.occurrences(entry) == ((1, 0),)
+    calls = [Timed(recording)]
+    assert fit(profile, calls, device).ok
+    assert list(candidates(calls, profile, device))
+    _, fused = composed(ordered, profile)
+    assert [f.steps for f in fused] == [(0, 1)]
+
+
 def test_a_match_no_order_gathers_runs_apart(device):
     """A ReLU -> Add entry matching twice: first around a Tanh on a path between them, then side by side; fitted and built at the second alone.
 
