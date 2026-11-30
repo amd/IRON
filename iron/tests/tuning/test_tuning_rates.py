@@ -541,8 +541,7 @@ def test_a_region_s_balance_is_read_at_the_match_it_analyses(device):
 def test_candidates_size_no_capacity_of_a_derived_version(device):
     """``BoundedChain`` two calls a command, a derived version: nothing records it again at another capacity, so candidates sizes none and does not raise."""
     recording = toys.BoundedChain().record(a=(1024,), b=(1024,), c=(1024,)).repeated(2)
-    with pytest.raises(NotImplementedError, match="does not generate yet"):
-        list(candidates([Timed(recording)], Profile(), device))
+    list(candidates([Timed(recording)], Profile(), device))
 
 
 def test_candidates_offer_no_compile_binding_of_a_derived_version(device):
@@ -551,9 +550,7 @@ def test_candidates_offer_no_compile_binding_of_a_derived_version(device):
     Nothing records a derived version again at another capacity.
     """
     recording = BoundRows().record(x=(2, 256), b=(2, 256)).repeated(2)
-    edits = []
-    with pytest.raises(NotImplementedError, match="does not generate yet"):
-        edits.extend(candidates([Timed(recording)], Profile(), device))
+    edits = list(candidates([Timed(recording)], Profile(), device))
     assert not any(
         isinstance(e, BindValue) and e.binding.how == "compile" and e.variants
         for e in edits

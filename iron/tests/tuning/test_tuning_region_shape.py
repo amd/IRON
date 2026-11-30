@@ -248,9 +248,7 @@ def test_the_regions_proposed_on_a_decode_are_its_convex_joined_sets(device):
                 frontier.append(j)
         return seen == group
 
-    edits = []
-    with pytest.raises(NotImplementedError, match="does not generate yet"):
-        edits.extend(candidates([Timed(recording)], Profile(), device))
+    edits = list(candidates([Timed(recording)], Profile(), device))
     regions = [
         e
         for e in edits
@@ -1259,9 +1257,7 @@ def test_each_order_an_entry_s_matches_take_is_fitted_and_analysed(lanes, device
     profile = Profile()
     profile.add_entry(entry)
     verdict = fit(profile, [Timed(recording)], device)
-    proposed = []
-    with pytest.raises(NotImplementedError, match="does not generate yet"):
-        proposed.extend(candidates([Timed(recording)], profile, device))
+    proposed = list(candidates([Timed(recording)], profile, device))
     deeper = [e for e in proposed if isinstance(e, DepthEdge) and e.entry == entry]
     if lanes == 1:
         assert verdict.ok, verdict.why
