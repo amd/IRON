@@ -429,7 +429,7 @@ class PerStep:
                 count = len(set(phases(fusion, ops).values()))
                 if len(compiled.entries) != (count if count > 1 else 0):
                     raise RuntimeError(
-                        f"{label}: a phased fusion of {count} phases, but its "
+                        f"{design.name}: a phased fusion of {count} phases, but its "
                         f"build records {len(compiled.entries)} entries "
                         f"{list(compiled.entries)}; its later phases would not run"
                     )

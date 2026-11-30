@@ -7,13 +7,14 @@ Its steps link as one ``FusedDesign``, one xclbin dispatched once with every mem
 buffers and per-call values; device-free below "On the device" and "npu1: device-free".
 """
 
-import json
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 import numpy as np
 import pytest
 from aie.helpers.taplib import TensorAccessPattern
-from aie.utils.compile.jit._manifest import MANIFEST_NAME
 from aie.utils.verify import Tolerance, compare
 from ml_dtypes import bfloat16
 
@@ -449,28 +450,50 @@ def test_a_phased_fusion_builds_one_xclbin_and_a_stream_a_phase_on_npu1(npu1):
 
 
 def test_a_phased_fusion_whose_build_names_no_later_entries_is_refused_at_link_on_npu1(
-    npu1,
+    tmp_path,
 ):
-    """The phased multiply into the down projection, its build's manifest then naming no entries: linking it again raises, naming its phases.
+    """The phased multiply into the down projection, its build's manifest then naming no entries: linking it again raises, naming its fused design.
 
-    Not its first phase run alone. The manifest's inputs are left as
-    built, so the build is reused.
+    Not its chain's generic kernel name, and not its first phase run alone.
+    Built and rebuilt in a private cache of its own (``NPU_CACHE_HOME``), a
+    subprocess of its own, so editing the manifest never leaves the shared
+    cache's entry broken for another agent or test if this one is killed
+    between the edit and its restore.
     """
-    img = _phased_mul_down(4096, 1024)
-    img.compile()
-    (later,) = img.packaging.step_links[0].phases
-    manifest = Path(later.insts_path).parent / MANIFEST_NAME
-    built = manifest.read_text()
-    payload = json.loads(built)
-    del payload["entries"]
-    manifest.write_text(json.dumps(payload))
-    try:
-        with pytest.raises(
-            RuntimeError, match="a phased fusion of 2 phases, but its build records 0"
-        ):
-            _phased_mul_down(4096, 1024).compile()
-    finally:
-        manifest.write_text(built)
+    script = (
+        "import json\n"
+        "from pathlib import Path\n"
+        "import aie.utils as aie_utils\n"
+        "from aie.iron.device import from_name\n"
+        "from aie.utils.compile.jit._manifest import MANIFEST_NAME\n"
+        "from iron.tests.infrastructure.test_fusion_perstep import _phased_mul_down\n"
+        "with aie_utils.set_current_device(from_name('npu1', n_cols=4)):\n"
+        "    img = _phased_mul_down(4096, 1024)\n"
+        "    img.compile()\n"
+        "    (later,) = img.packaging.step_links[0].phases\n"
+        "    manifest = Path(later.insts_path).parent / MANIFEST_NAME\n"
+        "    payload = json.loads(manifest.read_text())\n"
+        "    del payload['entries']\n"
+        "    manifest.write_text(json.dumps(payload))\n"
+        "    try:\n"
+        "        _phased_mul_down(4096, 1024).compile()\n"
+        "    except RuntimeError as e:\n"
+        "        print('RAISED', str(e))\n"
+        "    else:\n"
+        "        print('NOT_RAISED')\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        env={**os.environ, "NPU_CACHE_HOME": str(tmp_path)},
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "RAISED" in result.stdout, result.stdout + result.stderr
+    message = result.stdout.split("RAISED", 1)[1].strip()
+    assert "a phased fusion of 2 phases, but its build records 0" in message
+    assert not message.startswith("MLIR_AIE:"), message
 
 
 def test_a_phased_fusion_reading_per_call_values_builds_a_library_a_phase_on_npu1(npu1):
