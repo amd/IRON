@@ -4,12 +4,12 @@
 """A composition entry matched onto a recording's steps."""
 
 import dataclasses
-import time
+from collections import Counter
 
 import pytest
 
 from iron.common.declare.composition import Entry, Inflow, Member, Region, Scope
-from iron.common.graph.record import Recording
+from iron.common.graph.record import Recording, _in_recorded_order
 from iron.common.image.step import Edge
 from iron.operators.elementwise_mul import ElementwiseMul
 from iron.operators.gemv import GEMV
@@ -130,13 +130,13 @@ def test_a_fan_in_repeated_eight_calls_a_command_matches_once_a_call():
     )
 
 
-def test_a_pack_of_distinctly_tunable_members_matches_quickly():
+def test_a_pack_of_distinctly_tunable_members_is_enumerated_once_per_set():
     """Six same-shaped ReLUs, each its own tile_size, over ten same-shaped recorded steps.
 
     A member's tunables are what an entry sets, not what it matches
     (``Recording.occurrences``), so the six are alike for ordering even
-    though their tunables differ: the matcher's enumeration stays at
-    C(10, 6) = 210, not P(10, 6) = 151200.
+    though their tunables differ: every two of them are ordered, so the
+    matcher enumerates C(10, 6) = 210 assignments, not P(10, 6) = 151200.
     """
     ops = [ReLU(size=1024, tile_size=32) for _ in range(10)]
     steps = sequences.steps(*((op, f"a{k}", f"b{k}") for k, op in enumerate(ops)))
@@ -148,7 +148,6 @@ def test_a_pack_of_distinctly_tunable_members_matches_quickly():
         dataclasses.replace(member(op), tunables={"tile_size": tile})
         for op, tile in zip(ops[:6], tiles)
     )
-    started = time.perf_counter()
-    found = recording.occurrences(Entry(Region(members, ())))
-    assert time.perf_counter() - started < 1.0
-    assert len(found) == 210
+    region = Region(members, ())
+    assert len(_in_recorded_order(region, (Counter(), Counter()))) == 15
+    assert len(recording.occurrences(Entry(region))) == 210
