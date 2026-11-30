@@ -422,10 +422,10 @@ class MHA(Operator):
     # its own, a core merging their partials; Q rides each KV lane, or streams
     # on its own (feed_q).
     split: bool = tunable(default=False, repr=False, init=False)
-    # Q on a fifo of its own: unsplit, always (resolve sets it); split, where
-    # given (an edge feeding it on chip), else it rides each KV lane's first
-    # object.
-    feed_q: bool = tunable(default=False, domain=(False, True))
+    # Q on a fifo of its own: unsplit, always (resolve sets it); split, only
+    # where a region's edge feeds it on chip (``streamed_flags``), else it
+    # rides each KV lane's first object.
+    feed_q: bool = tunable(default=False)
     # Fused, the KV heads a KV object carries: split, two at d=64, so a DMA
     # run is a position's 512 bytes of them; else 1.
     lane_heads: int = tunable(repr=False, init=False)

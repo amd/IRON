@@ -20,7 +20,7 @@ from iron.tests.support import sequences, toys_composition, toys_edges
 from iron.tests.support import toys_dataflow as toys
 from iron.tests.support.llama_model import small
 from iron.tests.support.toys_edges import member
-from iron.tune.autotune import Timed
+from iron.tune.autotune import Timed, settings
 from iron.tune.search import AddEntry, candidates, check, fit
 
 pytestmark = pytest.mark.usefixtures("device")
@@ -253,6 +253,22 @@ def test_a_query_an_edge_feeds_streams_on_its_own_into_a_split_mha(device):
     assert fed.split and fed.Q.streamed and fed.feed_q
 
 
+def test_a_split_mha_s_feed_q_is_no_setting_the_tuner_tries(device):
+    """The small decode's split MHA: no setting the tuner tries moves ``feed_q``.
+
+    An edge into Q sets it (``streamed_flags``), and unsplit, resolve does;
+    tried alone it would build the unsplit layout twice.
+    """
+    if device.resolve().name != "npu2":
+        pytest.skip("the small model's profile splits MHA on npu2 only")
+    model = small()
+    decode, _ = model.shapes()
+    recording = model.record(**decode)
+    mha = next(s.op for s in recording.steps if isinstance(s.op, MHA))
+    tried = settings(mha, device)
+    assert tried and not any("feed_q" in setting for setting in tried)
+
+
 def test_a_lane_moves_the_objects_its_transfers_fill_in_turn(device):
     """The small decode's MHA: a KV lane's query and its padding fill one object between them, and its keys move their blocks at each descriptor iteration.
 
@@ -476,7 +492,9 @@ def test_a_searchs_shared_designs_fit_each_proposal_as_fresh_ones_do(stride, dev
         assert verdicts[0] == verdicts[1], repr(edit)
         if isinstance(edit, AddEntry) and isinstance(edit.entry.root, Region):
             analyses = [
-                _said_analysis(edit.entry.root, recording, calls[0].values, device, designed)
+                _said_analysis(
+                    edit.entry.root, recording, calls[0].values, device, designed
+                )
                 for designed in (None, shared)
             ]
             assert analyses[0] == analyses[1], repr(edit)
