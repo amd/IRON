@@ -8,7 +8,7 @@ from aie.iron.kernels import eltwise
 from aie.utils.compile.jit.params import param, per_call
 from ml_dtypes import bfloat16
 
-from iron.common import Built, KernelCall, Rtp, UnaryElementwise
+from iron.common import Built, KernelCall, Rtp, UnaryElementwise, Unresolvable
 from iron.common.elementwise import Sweep
 from iron.common.testing import Case, Testing
 
@@ -41,7 +41,7 @@ class Clamp(UnaryElementwise):
     def compatible(self) -> None:
         super().compatible()
         if self.tile_size % 32:
-            raise ValueError(
+            raise Unresolvable(
                 f"Clamp: tile_size ({self.tile_size}) is not a whole number of "
                 f"32-element vectors"
             )

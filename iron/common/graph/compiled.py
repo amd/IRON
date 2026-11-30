@@ -1004,7 +1004,7 @@ def packaged(
     every configuration of an image alike, so an entry naming no switch, and
     a configuration no entry names, take the one another names. A full reload
     (``Switch.RELOAD``) leaves each configuration's PDI to the firmware, and
-    an overlapped one (``Switch.OVERLAPPED``) streams it as control packets.
+    one entered as control packets (``Switch.CONTROL_PACKETS``) streams it.
     One entered by its changed cores (``Switch.CHANGED_CORES``) is its
     teardown's: each configuration a teardown precedes keeps the core
     programs it shares with the one before (mlir-aie writes it ``after``

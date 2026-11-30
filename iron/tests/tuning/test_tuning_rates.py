@@ -6,6 +6,7 @@
 import math
 
 import pytest
+from aie import ir
 from aie.dialects._aie_enum_gen import ObjectFifoPort
 from aie.iron.trace import Scope
 
@@ -24,9 +25,10 @@ from iron.tests.support import sequences, toys_edges
 from iron.tests.support import toys_dataflow as toys
 from iron.tests.support.declare import Coded, Ramp, Triangle
 from iron.tests.support.tools import DEVICES
+from iron.tests.support.toys_settings import BoundRows
 from iron.tests.support.tuning import unbuilt
 from iron.tune.autotune import Timed
-from iron.tune.search import candidates, check, fit, search
+from iron.tune.search import BindValue, candidates, check, fit, search
 
 pytestmark = pytest.mark.usefixtures("device")
 
@@ -137,17 +139,18 @@ def test_a_bounded_gemms_loops_are_read_off_its_words(n, device):
     assert loops == [blocks, 1, 1, 3 - blocks, 1]
 
 
+@pytest.mark.parametrize("count", ["index", "carried"])
 @pytest.mark.parametrize("runs", [1, 4, 6])
 def test_a_loop_whose_trips_follow_the_loop_around_it_is_read_at_each_entry(
-    runs, device
+    runs, count, device
 ):
-    """``Triangle``'s run ``r`` converts ``r + 1`` tiles: its inner loop's bound reads the outer loop's index.
+    """``Triangle``'s run ``r`` converts ``r + 1`` tiles: its inner loop's bound reads the outer loop's index, or a value it carries from run to run.
 
     The program's own count at each entry, in program order (one count
     where every entry runs alike), and the analysis settles every tile a
     call moves.
     """
-    op = Triangle(runs=runs)
+    op = Triangle(runs=runs, count=count)
     recording = Recording.of_steps(
         "triangle", sequences.steps((op, "x", "y")), ["x"], ["y"]
     )
@@ -160,6 +163,116 @@ def test_a_loop_whose_trips_follow_the_loop_around_it_is_read_at_each_entry(
     analysis = analyze(region, recording, device)
     assert analysis.consistent and analysis.why is None
     assert analysis.repetition == {0: runs}
+
+
+def test_a_bound_through_an_op_the_analysis_does_not_evaluate_waits_naming_it(
+    device,
+):
+    """``Triangle``'s run count through float32 and back: the analysis waits, naming the op it does not evaluate."""
+    op = Triangle(runs=4, count="floated")
+    recording = Recording.of_steps(
+        "triangle", sequences.steps((op, "x", "y")), ["x"], ["y"]
+    )
+    with pytest.raises(NotImplementedError, match="through arith.sitofp"):
+        Derivation(Region((toys_edges.member(op),)), recording, device)
+
+
+@pytest.mark.parametrize(
+    "count, cause",
+    [
+        ("carried_floated", "through arith.sitofp, which the analysis does not"),
+        ("shifted", "through arith.shrsi, a shift past its width"),
+    ],
+)
+def test_a_wait_names_what_its_entries_read_through(count, cause, device):
+    """``Triangle``'s inner count carried through float32, or ``64 >> (run - 1)``, poison at run 0: the analysis waits, naming the op or the poison."""
+    op = Triangle(runs=4, count=count)
+    recording = Recording.of_steps(
+        "triangle", sequences.steps((op, "x", "y")), ["x"], ["y"]
+    )
+    with pytest.raises(NotImplementedError, match=cause):
+        Derivation(Region((toys_edges.member(op),)), recording, device)
+
+
+def test_a_wait_names_only_what_its_bound_reads(device):
+    """``Triangle``'s ``64 >> (run - 1)``, its run loop carrying a float32 through ``arith.sitofp``: the wait names the shift alone.
+
+    The float is a carried value its bound never reads.
+    """
+    op = Triangle(runs=4, count="shifted_beside_a_float")
+    recording = Recording.of_steps(
+        "triangle", sequences.steps((op, "x", "y")), ["x"], ["y"]
+    )
+    with pytest.raises(NotImplementedError) as raised:
+        Derivation(Region((toys_edges.member(op),)), recording, device)
+    assert "a shift past its width" in str(raised.value)
+    assert "arith.sitofp" not in str(raised.value)
+
+
+# Each word read at its type's width: an i1's true sign-extends to -1, an
+# unsigned compare reads -1 as the largest word, a host word of 2^31 reads
+# negative as the i32 it is, a shift past the width (or by a negative
+# amount) is poison, and shli, shrui, trunci and xori evaluate.
+WORDS = """
+module {
+  aiex.scratchpad_parameter @word : i32
+  aie.device(npu2) {
+    %tile = aie.tile(0, 2)
+    %core = aie.core(%tile) {
+      %true = arith.constant true
+      %sext = arith.extsi %true : i1 to i32
+      %zext = arith.extui %true : i1 to i32
+      %m1 = arith.constant -1 : i32
+      %five = arith.constant 5 : i32
+      %ult = arith.cmpi ult, %m1, %five : i32
+      %slt = arith.cmpi slt, %m1, %five : i32
+      %word = aiex.read_scratchpad_parameter @word : i32
+      %wlt = arith.cmpi slt, %word, %five : i32
+      %wshr = arith.shrsi %word, %five : i32
+      %neg = arith.constant -2 : i32
+      %bad = arith.shrsi %five, %neg : i32
+      %shl = arith.shli %five, %five : i32
+      %c28 = arith.constant 28 : i32
+      %shrui = arith.shrui %m1, %c28 : i32
+      %big = arith.constant 300 : i32
+      %trunc = arith.trunci %big : i32 to i8
+      %xor = arith.xori %five, %m1 : i32
+      aie.end
+    }
+  }
+}
+"""
+
+
+def test_a_word_is_read_at_its_types_width(device):
+    """Each word is its type's bits, read signed or, by an unsigned op, unsigned, and wrapped to its result's width."""
+    op = Triangle(runs=1)
+    recording = Recording.of_steps(
+        "words", sequences.steps((op, "x", "y")), ["x"], ["y"]
+    )
+    derivation = Derivation(Region((toys_edges.member(op),)), recording, device)
+    with ir.Context(), ir.Location.unknown():
+        module = ir.Module.parse(WORDS)
+        (device_op,) = [
+            o for o in module.body.operations if o.operation.name == "aie.device"
+        ]
+        (core,) = [
+            o
+            for o in device_op.regions[0].blocks[0].operations
+            if o.operation.name == "aie.core"
+        ]
+        results = [
+            o.results[0]
+            for o in core.regions[0].blocks[0].operations
+            if len(o.results) == 1
+        ]
+        read = [derivation._word(v, {}, {"word": 1 << 31}) for v in results]
+    # true, sext, zext, -1, 5, ult, slt, word, wlt, wshr, -2, bad, shl, 28,
+    # shrui, 300, trunc, xor
+    assert read == [
+        -1, -1, 1, -1, 5, 0, -1, -(1 << 31), -1, -(1 << 26), -2, None, 160, 28,
+        15, 300, 44, -6,
+    ]  # fmt: skip
 
 
 def test_a_loop_count_decoded_by_selects_and_shifts_is_read_at_each_entry(device):
@@ -216,7 +329,8 @@ def test_a_loop_reading_an_index_the_program_does_not_fix_waits(device):
     """
     recording, region = _ramp(hidden=True)
     with pytest.raises(
-        NotImplementedError, match="reads the index of a loop around it"
+        NotImplementedError,
+        match="reads the index or a carried value of a loop around it at entries",
     ):
         Derivation(region, recording, device)
 
@@ -405,6 +519,42 @@ def test_balance_is_held_at_three_of_every_residue_of_the_bounds_period(device):
     result = fit(profile, [Timed(recording)], device)
     assert not result.ok
     assert "at n = 1," in result.why
+
+
+def test_a_region_s_balance_is_read_at_the_match_it_analyses(device):
+    """``add -> mul`` twice, the first over ``n`` and the second over ``m``: analysed at its second match, its balance over ``m`` is one chain's alone."""
+    recording = toys.TwoBoundedChains().record(**{name: (1024,) for name in "abcdef"})
+    region = Region(
+        tuple(toys_edges.member(s.op) for s in recording.steps[2:]),
+        (Edge(0, "y", 1, "a"),),
+    )
+    first, second = recording.occurrences(Entry(region))
+    alone = toys.BoundedChain().record(a=(1024,), b=(1024,), c=(1024,))
+    expected = Derivation(toys.bounded_chain_region(alone), alone, device).balanced_at(
+        "n", 0, 1024
+    )
+    derivation = Derivation(region, recording, device, match=second)
+    assert derivation.match == second != first
+    assert derivation.balanced_at("m", 0, 1024) == expected
+
+
+def test_candidates_size_no_capacity_of_a_derived_version(device):
+    """``BoundedChain`` two calls a command, a derived version: nothing records it again at another capacity, so candidates sizes none and does not raise."""
+    recording = toys.BoundedChain().record(a=(1024,), b=(1024,), c=(1024,)).repeated(2)
+    list(candidates([Timed(recording)], Profile(), device))
+
+
+def test_candidates_offer_no_compile_binding_of_a_derived_version(device):
+    """``BoundRows`` two calls a command, a derived version: no image a value is offered, and candidates does not raise.
+
+    Nothing records a derived version again at another capacity.
+    """
+    recording = BoundRows().record(x=(2, 256), b=(2, 256)).repeated(2)
+    edits = list(candidates([Timed(recording)], Profile(), device))
+    assert not any(
+        isinstance(e, BindValue) and e.binding.how == "compile" and e.variants
+        for e in edits
+    )
 
 
 def test_counts_that_settle_past_a_bounds_first_value_are_held_at_four_values(device):

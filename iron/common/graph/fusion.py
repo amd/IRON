@@ -504,7 +504,7 @@ def composed(
             a design per value; one bound at run time or per range builds as
             recorded, the variants choosing the design per range),
             steps run at once that are not consecutive, a
-            configuration switched overlapped with compute, holding regions
+            configuration holding regions
             or at a partial width over a step that declares no column count
             (``narrowed``), a runtime plan other than one task
             group, chosen phases a fusion's demands do not meet
@@ -553,7 +553,7 @@ def composed(
     tunables: dict[int, dict[str, Any]] = {}
     fused: list[Fusion] = []
     taken: set[int] = set()
-    leasts: dict[str, tuple[int | None, ...]] = {}
+    leasts: dict[tuple[str, tuple[int, ...]], tuple[int | None, ...]] = {}
     readers, _ = recording.users()
     # The steps of the configurations concurrent under each id, run as one pack.
     at_once: dict[int, set[int]] = {}
@@ -824,15 +824,16 @@ def composed(
             for s, named in zip(match, given):
                 for name, value in named.items():
                     tunables.setdefault(s, {}).setdefault(name, value)
-            # Each match's alike: the analysis reads the region's first.
-            key = repr(region)
+            # Each match analysed where it is built; alike ones are kept once
+            # (``least_depths``).
+            key = (repr(region), tuple(match))
             if key not in leasts:
                 leasts[key] = ()
                 if device is not None and any(e.depth is None for e in on_chip):
                     # sdf imports this module's composed: a cycle.
                     from .sdf import least_depths
 
-                    least = least_depths(region, recording, device)
+                    least = least_depths(region, recording, device, match)
                     leasts[key] = tuple(least.get(e) for e in on_chip)
             if len(match) > 1:
                 fused.append(

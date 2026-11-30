@@ -1092,21 +1092,37 @@ class Operand:
         """``(extent, axis, word)`` when a bound extent sizes an axis.
 
         ``word`` is the per-call tiles per lane.
+
+        Raises:
+            ValueError: No per-call word counts its tiles (``unworded``).
         """
         op = self.op
+        unworded = self.unworded
+        if unworded is not None:
+            raise ValueError(
+                f"{type(op).__name__}.{self.name}: {unworded} bounds it, but no "
+                f"per-call word {f'{unworded}_{self.name}'!r} counts its tiles; "
+                f"its own sequence(rt) moves it"
+            )
         for name in op.bound_extents:
             extent = op.value(name)
             axis = self.extent_axis(extent)
-            if axis is None:
-                continue
-            word = f"{name}_{self.name}"
-            if word not in {v.name for v in op.values}:
-                raise ValueError(
-                    f"{type(op).__name__}.{self.name}: {name} bounds it, but no "
-                    f"per-call word {word!r} counts its tiles; its own "
-                    f"sequence(rt) moves it"
-                )
-            return extent, axis, op.value(word)
+            if axis is not None:
+                return extent, axis, op.value(f"{name}_{self.name}")
+        return None
+
+    @property
+    def unworded(self) -> str | None:
+        """The bound extent sizing one of its axes whose tiles no per-call word counts.
+
+        The word is ``{extent}_{name}``; without it, its operator's own
+        sequence moves the operand. None where there is none.
+        """
+        op = self.op
+        words = {v.name for v in op.values}
+        for name in op.bound_extents:
+            if self.extent_axis(op.value(name)) is not None:
+                return None if f"{name}_{self.name}" in words else name
         return None
 
     def transfers(
@@ -1327,7 +1343,11 @@ class Operand:
         return repr(self._decl)
 
 
-class PastMemtile(ValueError):
+class Unstageable(ValueError):
+    """No memtile restage carries one side's lanes into the other's (``Staging``)."""
+
+
+class PastMemtile(Unstageable):
     """A round ``Staging`` plans is past a memtile's memory."""
 
 
@@ -1391,15 +1411,26 @@ class Staging:
     pass, a held restage making no other), are fit's to count.
 
     Raises:
-        ValueError: The two are not one buffer, a side's lanes do not visit
-            each element once or in whole objects, a bound is not honored as
-            above, or no round holds ``sink``'s elements in an order one
-            memtile walk reads. A join of more lanes than a memtile takes is
-            a join of joins, a split to more than it sends a split of splits.
+        Unstageable: The two are not one buffer, the lanes of a side whose
+            operator writes its own sequence (or moves along such an
+            output's) move a per-call length no bound of its operator names
+            (a Copy of a graph's slice of a whole output, say), are bounded
+            with no per-call word counting their tiles, or are not one
+            transfer a lane each visiting its elements once in whole objects
+            (MHA's O, say), a bound is not honored as above, or no round
+            holds ``sink``'s elements in an order one memtile walk reads. A
+            join of more lanes than a memtile takes is a join of joins, a
+            split to more than it sends a split of splits.
         NotImplementedError: ``cores`` whose slots differ in size or do not
-            follow one another, or a bound on their output.
+            follow one another, or a bound on their output; or a round
+            holding ``sink``'s elements in an order only a walk no chain of a
+            memtile's descriptors takes reads.
         PastMemtile: The most rounds the lanes' order allows leave a round
             past a memtile's memory.
+        RuntimeError: A derived side's lanes move a per-call length no bound
+            names, are not one transfer a lane each visiting its elements
+            once in whole objects, or a bound sizes them that no per-call word
+            counts the tiles of: a bug.
     """
 
     def __init__(
@@ -1416,7 +1447,7 @@ class Staging:
             f"{type(sink.op).__name__}.{sink.name}"
         )
         if source.nbytes != sink.nbytes or source.dtype != sink.dtype:
-            raise ValueError(
+            raise Unstageable(
                 f"{edge}: {source.shape} and {sink.shape} of "
                 f"{bfp.dtype_name(source.dtype)} and {bfp.dtype_name(sink.dtype)} "
                 f"are not one buffer"
@@ -1426,14 +1457,38 @@ class Staging:
         # elements per tile, and length unit.
         bounds: list[tuple[Any, int, int, int | None] | None] = []
         for side in (source, sink):
+            if side.along is None and not side.streamed:
+                raise Unstageable(
+                    f"{edge}: {side.name} has no obj_shape=: its operator writes "
+                    f"its own sequence, whose lanes Staging does not plan"
+                )
+            # Lanes an operator writing its own sequence declares (its own, or
+            # an output's it moves along) may be any it moves, which Staging
+            # does not plan; derived ones hold to ``transfers``, so one that
+            # does not is a bug in the derivation.
+            moved = [s for s in (side, side.along) if s is not None]
+            own = any(
+                type(s.op).has_sequence_override()
+                or s.op.lane_transfers(s, s.op.dev) is not None
+                for s in moved
+            )
+            unworded = [s for s in moved if s.unworded is not None]
+            if unworded:
+                why = (
+                    f"{edge}: {unworded[0].unworded} bounds {unworded[0].name}, but "
+                    f"no per-call word counts its tiles"
+                )
+                raise Unstageable(why) if own else RuntimeError(why)
             transfers = side.transfers(side.op.dev)
             bounded = side.bounded
             if bounded is None and any(w is not None for _, _, w, _ in transfers):
-                # A per-call length with no declared bound: no round count to compare.
-                raise ValueError(
+                # A per-call length with no declared bound: no round count to
+                # compare. Derived lanes carry a length only under a bound.
+                why = (
                     f"{edge}: {side.name}'s lanes move a per-call length, but "
                     f"no bound of its operator names it"
                 )
+                raise Unstageable(why) if own else RuntimeError(why)
             if bounded is None:
                 bounds.append(None)
             else:
@@ -1451,17 +1506,19 @@ class Staging:
                 )
             taps = {lane: tap for lane, tap, _, _ in transfers}
             if len(transfers) != side.lanes or sorted(taps) != list(range(side.lanes)):
-                raise ValueError(f"{edge}: {side.name} has not one transfer a lane")
+                why = f"{edge}: {side.name} has not one transfer a lane"
+                raise Unstageable(why) if own else RuntimeError(why)
             obj = math.prod(side.obj_shape)
             index = np.arange(side.elements)
             stream = [taps[lane].gather(index) for lane in range(side.lanes)]
             if any(len(s) % obj for s in stream) or not np.array_equal(
                 np.sort(np.concatenate(stream)), index
             ):
-                raise ValueError(
+                why = (
                     f"{edge}: {side.name}'s lanes do not visit each element once, "
                     f"in whole {side.obj_shape} objects"
                 )
+                raise Unstageable(why) if own else RuntimeError(why)
             streams.append(stream)
         produced, consumed = streams
         produce, consume = math.prod(source.obj_shape), math.prod(sink.obj_shape)
@@ -1484,7 +1541,7 @@ class Staging:
         # A memtile's rounds are fixed at build: a short round would stall it,
         # so both sides must move whole rounds.
         if (bounds[0] is None) != (bounds[1] is None):
-            raise ValueError(
+            raise Unstageable(
                 f"{edge}: one side is bounded per call and the other moves its "
                 f"whole buffer"
             )
@@ -1504,7 +1561,7 @@ class Staging:
                 or graph_p.scale * rows_c != graph_c.scale * rows_p
                 or graph_p.bias * rows_c != graph_c.bias * rows_p
             ):
-                raise ValueError(
+                raise Unstageable(
                     f"{edge}: bounded per call by "
                     f"{None if graph_p is None else graph_p.name} in rounds of "
                     f"{round_p} elements and by "
@@ -1657,7 +1714,7 @@ class Staging:
                         f"chain of a memtile's descriptors takes is not built "
                         f"yet: {unwalked}"
                     )
-                raise ValueError(
+                raise Unstageable(
                     f"{edge}: no round of lanes {ins} of {source.name}, joined "
                     f"in turn, holds lanes {outs} of {sink.name} in an order "
                     f"one memtile walk reads in their host order"
@@ -1672,7 +1729,7 @@ class Staging:
             if tile_p is not None and any(
                 tile_p % s or tile_p // s * g != tile_c for s in taken for g in given
             ):
-                raise ValueError(
+                raise Unstageable(
                     f"{edge}: a call's bound moves {tile_p}-element tiles of "
                     f"{source.name} and {tile_c} of {sink.name}, not whole "
                     f"rounds of slots {taken} into {given}"
