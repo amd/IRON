@@ -46,6 +46,7 @@ from iron.operators import (
     ElementwiseMul,
     ReLU,
     RoPE,
+    Sample,
     Sigmoid,
     SiLU,
     Tanh,
@@ -201,26 +202,42 @@ def _projection_rope_mha() -> tuple[Recording, Region]:
     return recording, plain
 
 
+def _norm_head_sample() -> tuple[Recording, Region]:
+    """Return the small decode and its final norm -> head GEMV -> Sample, staged, the sampled tokens carried on chip into the next call's Sample."""
+    model = small()
+    decode, _ = model.shapes()
+    recording = model.record(**decode)
+    sample = max(i for i, s in enumerate(recording.steps) if isinstance(s.op, Sample))
+    plain = Region(
+        tuple(member(recording.steps[s].op) for s in range(sample - 2, sample + 1)),
+        (
+            Edge(0, "y", 1, "B"),
+            Edge(1, "C", 2, "logits", kind=EdgeKind.STAGED),
+            Edge(2, "tokens", 2, "tokens", kind=EdgeKind.STAGED),
+        ),
+    )
+    return recording, plain
+
+
 def test_a_wait_naming_its_edge_is_held_only_at_that_edge_s_role(device):
-    """The small decode's projection -> RoPE -> split MHA waits on its ``Q`` edge: held at that role alone, it fits in host memory.
+    """The small decode's final norm -> head GEMV -> Sample waits on Sample's carried ``tokens``: held at that role alone, in memory, it fits.
 
-    ``Q`` rides ``KV``'s lanes.
-
-    ``EdgeWaits`` names the edge, so ``Region.held_forms`` keeps only the
-    moves holding MHA's ``Q`` edges.
+    No core of Sample reads ``tokens``'s lanes. ``EdgeWaits`` names the
+    edge, so ``Region.held_forms`` keeps only the moves holding Sample's
+    ``tokens`` edges.
     """
     if device.resolve().name != "npu2":
-        pytest.skip("the small model's profile splits MHA on npu2 only")
-    recording, plain = _projection_rope_mha()
+        pytest.skip("the small model's profile is npu2's tune")
+    recording, plain = _norm_head_sample()
     profile = Profile()
     profile.add_entry(Entry(root=plain))
-    with pytest.raises(EdgeWaits, match="streams on no fifo of its own") as waits:
+    with pytest.raises(EdgeWaits, match="no core of Sample reads tokens") as waits:
         fit(profile, [Timed(recording)], device)
-    assert waits.value.role == (MHA, "Q")
+    assert waits.value.role == (Sample, "tokens")
     every = [repr(form) for form in plain.held_forms()]
     scoped = [repr(form) for form in plain.held_forms(waits.value.role)]
     assert set(scoped) < set(every)
-    held = plain.held(1, Hold.DDR)
+    held = plain.held(2, Hold.MEMORY)
     assert repr(held) in scoped
     assert repr(plain.held(0, Hold.DDR)) not in scoped
     profile = Profile()
