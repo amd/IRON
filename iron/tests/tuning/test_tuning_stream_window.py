@@ -392,7 +392,9 @@ def test_a_prompt_projection_waits_on_its_bounded_fill_not_its_flows(device):
         for step in recording.steps
         if type(step.op).__name__ == "ProjectionGEMM"
     )
-    with pytest.raises(NotImplementedError, match="is sized per call") as waited:
+    with pytest.raises(
+        NotImplementedError, match="no per-call word counts its tiles"
+    ) as waited:
         Derivation(Region((member(projection),)), recording, device)
     assert "Flow" not in str(waited.value)
 

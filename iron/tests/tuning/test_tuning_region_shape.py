@@ -1802,9 +1802,8 @@ def test_readers_of_an_undescribed_operand_are_no_inflow_and_stop_no_search(devi
         ["A", "B0", "B1"],
         ["C0", "C1"],
     )
-    edits = []
-    with pytest.raises(NotImplementedError, match="does not generate yet"):
-        edits.extend(candidates([Timed(recording)], Profile(), device))
+    edits = list(candidates([Timed(recording)], Profile(), device))
+    assert edits
     assert not any(
         i.buffer == "A"
         for e in edits
