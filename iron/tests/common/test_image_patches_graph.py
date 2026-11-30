@@ -100,11 +100,29 @@ def test_an_image_a_call_does_not_hold_is_refused():
 
 
 def test_a_caller_s_sizes_take_the_ranges_one_image_buffer_does():
-    """A graph calling ``ImagePatches`` holds each size it passes to the range one image buffer takes: the image's sides up to its larger, the resized ones up to its patches along one."""
+    """A graph calling ``ImagePatches`` holds each size it passes to the range one image buffer takes.
+
+    The image's height up to its 640 chunks, a line one chunk; its width up
+    to what a line of every chunk holds; the resized sides up to its patches
+    along one, the other one patch.
+    """
     tower = Tower()
     rgb = tower.processor.resample.image_chunks, tower.processor.chunk
     recording = tower.record(rgb=(rgb, np.uint8))
     assert recording.value_range("height") == (1, 640)
-    assert recording.value_range("width") == (1, 640)
-    assert recording.value_range("out_height") == (16, 256 * 16)
-    assert recording.value_range("out_width") == (16, 256 * 16)
+    assert recording.value_range("width") == (1, 640 * 4096 // 3)
+    assert recording.value_range("out_height") == (16, 257 * 16 - 1)
+    assert recording.value_range("out_width") == (16, 257 * 16 - 1)
+
+
+@pytest.mark.parametrize(
+    "image, out",
+    [((100, 1000), (96, 144)), ((1, 5000), (16, 2032)), ((640, 640), (96, 144))],
+    ids=["wide", "one_row", "largest_square"],
+)
+def test_every_image_pack_takes_is_in_its_caller_s_ranges(image, out):
+    """An image ``pack`` takes, wider than the tower's largest side or one row of many pixels: its sizes are in the caller's ranges."""
+    tower = Tower()
+    rgb, values = tower.processor.pack(np.zeros((*image, 3), np.uint8), *out)
+    recording = tower.record(rgb=(rgb.shape, np.uint8))
+    recording.check_limits(values)
