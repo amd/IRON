@@ -98,10 +98,10 @@ class Step:
         """Return the buffer roots this step fills and those it drains, a root once per buffer naming it."""
         return SequenceStep(self.op, self.refs()).roots()
 
-    def conflicts(self, other: Step) -> bool:
-        """Whether one of the two steps writes bytes the other reads or writes (``SequenceStep.conflicts``)."""
+    def conflicts(self, other: Step, apart: Collection[tuple[str, str]] = ()) -> bool:
+        """Whether one of the two steps writes bytes the other reads or writes, but for ``apart``'s pairs of their buffer names (``SequenceStep.conflicts``)."""
         return SequenceStep(self.op, self.refs()).conflicts(
-            SequenceStep(other.op, other.refs())
+            SequenceStep(other.op, other.refs()), apart
         )
 
 
@@ -3218,10 +3218,12 @@ class Recording:
         """Each pair of a region's steps that depend through host memory with no edge between them.
 
         Two steps depend where one writes bytes of a host buffer the other
-        reads or writes too (``Step.conflicts``). With no edge of the region
-        joining them, the later in recorded order runs a phase after the
-        earlier (``Fusion.waits``), so a reader sees the write landed and a
-        writer does not overwrite what is still to be read.
+        reads or writes too (``Step.conflicts``), but for the buffers an
+        edge of the region joining them carries on chip: there the later in
+        recorded order runs a phase after the earlier (``Fusion.waits``), so a
+        reader sees the write landed and a writer does not overwrite what is
+        still to be read. An edge orders only its own buffer: its consumer
+        overwriting another the producer reads (in place) waits all the same.
 
         Args:
             match: The region's steps, as indices into ``steps``.
@@ -3230,11 +3232,15 @@ class Recording:
         Returns:
             Each such pair ``(earlier, later)``, as indices into ``steps``.
         """
-        joined = {(match[e.producer], match[e.consumer]) for e in edges}
+        carried: dict[tuple[int, int], set[tuple[str, str]]] = {}
+        for e in edges:
+            carried.setdefault((match[e.producer], match[e.consumer]), set()).add(
+                (e.output, e.input)
+            )
         return tuple(
             (a, b)
             for a, b in itertools.combinations(sorted(match), 2)
-            if (a, b) not in joined and self.steps[a].conflicts(self.steps[b])
+            if self.steps[a].conflicts(self.steps[b], carried.get((a, b), ()))
         )
 
     def dependences(self) -> set[tuple[int, int]]:

@@ -33,6 +33,7 @@ from aie.utils.benchmark import other_npu_users
 
 from iron import operators
 from iron.common.declare import Profile
+from iron.common.declare.operator import coding_tunables
 from iron.common.image.packaging import require_device
 
 from .autotune import (
@@ -41,7 +42,6 @@ from .autotune import (
     Shape,
     Timed,
     autotune,
-    coding_tunables,
     kernel_cycles,
     shapes,
     time_shape,

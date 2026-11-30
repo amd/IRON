@@ -32,12 +32,15 @@ from iron.common.declare.composition import (
 from iron.common.graph.fusion import composed
 from iron.common.graph.record import Recording
 from iron.common.graph.sdf import Derivation
-from iron.common.image.compose import Composition, places
+from iron.common.image.compose import Composition, phases, places
 from iron.common.image.link import FullELF, FusedDesign, PerStep
 from iron.common.image.sequence import Image
+from iron.common.image.step import Edge, EdgeKind, Fusion, FusionKind, HandOff
 from iron.common.image.step import Edge as CompositionEdge
-from iron.common.image.step import EdgeKind, HandOff
+from iron.operators import GEMM
 from iron.operators.copy import Copy
+from iron.operators.elementwise_add import ElementwiseAdd
+from iron.operators.gemm import Precision
 from iron.operators.silu import SiLU
 from iron.tests.support import sequences
 from iron.tests.support.tools import DEVICES
@@ -655,3 +658,48 @@ def test_chosen_phases_carry_a_dependence_through_memory_the_region_names_no_edg
     assert fusion.phases == (0, 1, 2, 3)
     result = fit(profile, [Timed(recording)], device)
     assert result.ok, result.why
+
+
+@pytest.mark.parametrize("overwritten", ["A", "B"])
+def test_an_edge_s_consumer_overwriting_another_input_of_its_producer_waits(
+    overwritten, device
+):
+    """``h = X @ W`` (or ``W @ X``) into ``X = h + X`` in place, ``C -> a`` staged: the add waits on the GEMM through ``X``.
+
+    The edge carries ``h`` on chip, which orders the add's reads of ``h``
+    after the GEMM's writes, not its writes of ``X`` after the GEMM's reads.
+    The pair waits a phase, which a staged edge between them contradicts:
+    fit refuses it as the composer does, and an image given the fusion
+    without the wait refuses it too.
+    """
+    n = 64
+    silu = SiLU(size=n * n, tile_size=256, num_aie_columns=1)
+    gemm = GEMM(M=n, K=n, N=n, precision=Precision.MEDIUM)
+    add = ElementwiseAdd(size=n * n, tile_size=256, num_aie_columns=1)
+    other = "B" if overwritten == "A" else "A"
+    recording = Recording.of_steps(
+        "edge_joined_overwrite",
+        sequences.steps(
+            (silu, "x", overwritten),
+            (gemm, "A", "B", "h"),
+            (add, "h", overwritten, overwritten),
+        ),
+        ["x", other],
+        [overwritten],
+    )
+    region = Region(
+        (member(gemm), member(add)), (Edge(0, "C", 1, "a", kind=EdgeKind.STAGED),)
+    )
+    assert recording.memory_waits((1, 2), region.edges) == ((1, 2),)
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    verdict = fit(profile, [Timed(recording)], device)
+    assert not verdict.ok and "runs in no phases" in (verdict.why or "")
+    _, (fusion,) = composed(recording, profile)
+    assert fusion.waits == ((1, 2),)
+    with pytest.raises(ValueError, match="runs in no phases"):
+        phases(fusion, {1: gemm, 2: add})
+    # Built without the wait, the image refuses it all the same.
+    unwaited = Fusion(FusionKind.STAGED, (1, 2), (Edge(1, "C", 2, "a"),))
+    with pytest.raises(ValueError, match="share a root"):
+        Image(recording, FullELF(), fusions=(unwaited,))._prepare()

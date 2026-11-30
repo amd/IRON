@@ -47,6 +47,7 @@ from ..common.declare import Operator, Profile, Rtp, Unresolvable
 from ..common.declare.composition import (
     Binding,
     Configuration,
+    EdgeWaits,
     Entry,
     Hold,
     Inflow,
@@ -526,6 +527,9 @@ class Fit:
             or the placer.
         why: The refusal, naming what does not fit.
         breakdown: The placer's penalty components, where it refused.
+        held: Whether holding the refused region's edges elsewhere may change
+            the refusal; False where its steps alone are refused (not
+            convex, a scope naming runs, a per-call read on a pack).
         fused: Each region it placed, as the composer builds it
             (``composed``), where everything fits.
     """
@@ -534,6 +538,7 @@ class Fit:
     stage: Literal["counts", "analysis", "placer"] | None = None
     why: str | None = None
     breakdown: dict[str, int] = field(default_factory=dict)
+    held: bool = True
     fused: tuple[Fusion, ...] = ()
 
 
@@ -718,12 +723,15 @@ def candidates(
     ceiling: Ceiling | None = None
     looked = False
     for timed in calls:
-        # The steps the profile's substitutions record, which its entries name.
+        # The steps the profile's substitutions record, which its entries
+        # name, each as its shape's entries tune it, as fit and the build
+        # take it before a region's own tunables.
         try:
             with set_current_device(device):
                 recording = timed.recording.substituted(profile)
         except (NotImplementedError, ValueError):
             recording = timed.recording  # fit refuses it or waits
+        recording = profile.tuned(recording)
         for entry in profile.entries():
             root = entry.root
             if not isinstance(root, Region):
@@ -1977,7 +1985,9 @@ def _chosen(
     entries = profile.entries()
     offered: list[tuple] = []
     for timed in calls:
-        recording = timed.recording
+        # Each step as the profile's shape entries tune it, as fit and the
+        # build take it.
+        recording = profile.tuned(timed.recording)
         steps = recording.steps
         readers, writers = recording.users()
         # Each step's later readers of what it writes, root by root.
@@ -2594,7 +2604,8 @@ def fit(
                 unbatched,
                 why=f"a call a command, as Graph.compile builds it: {unbatched.why}",
             )
-    waiting = [
+    # Each wait's reason, or the wait itself where it names its edge.
+    waiting: list[str | NotImplementedError] = [
         f"fitting {kind} is not built yet"
         for kind, kept in (
             ("fusion entries", profile.fusions()),
@@ -2743,6 +2754,8 @@ def fit(
             f"its calls hold {images} images at once, a design apiece; the host "
             f"holds {max_images}",
         )
+    matched: set[int] = set()
+    scheduled: set[int] = set()
     for timed, variants in ranged:
         recording = timed.recording
         top = {
@@ -2757,14 +2770,16 @@ def fit(
         for other in profile.variants():
             if other != variants:
                 alone.remove_variants(other)
-        for schedule in profile.schedules():
+        for number, schedule in enumerate(profile.schedules()):
             if schedule.version != recording.version:
                 alone.remove_schedule(schedule)
+            else:
+                scheduled.add(number)
         try:
             for _, values in timed.timed_points():
                 recording.ranges_at(alone, values)
         except NotImplementedError as e:
-            waiting.append(str(e))
+            waiting.append(e)
         for box, _ in variants.ranges:
             at = {**top, **{n: hi for n, (_, hi) in zip(variants.values, box)}}
             try:
@@ -2772,6 +2787,10 @@ def fit(
                     variant, chosen = recording.selected(alone, at)
                 # As its build applies the profile: the entries its capacity
                 # matches, and bindings of the values it takes.
+                # An entry a range's design runs is matched, as in the build.
+                for index, entry in enumerate(chosen.entries()):
+                    if variant.occurrences(entry):
+                        matched.add(index)
                 for entry in chosen.entries():
                     if not variant.occurrences(entry):
                         chosen.remove_entry(entry)
@@ -2798,7 +2817,7 @@ def fit(
                     designed=designed,
                 )
             except NotImplementedError as e:
-                waiting.append(str(e))
+                waiting.append(e)
                 continue
             except NotLegalAtCapacity as e:
                 return Fit(False, "counts", f"its range {box}: {e}")
@@ -2947,8 +2966,6 @@ def fit(
                 f"its schedule packages a full ELF; {device.resolve()} has no "
                 f"full-ELF dispatch",
             )
-    matched: set[int] = set()
-    scheduled: set[int] = set()
     substituting: set[int] = set()
     placed: list[Fusion] = []
     for timed in calls:
@@ -2966,6 +2983,10 @@ def fit(
                 for step in timed.recording.steps
             ):
                 substituting.add(n)
+        # A call its variants range over runs only its ranges' designs, each
+        # fitted above as its build applies the profile.
+        if any(t is timed for t, _ in ranged):
+            continue
         try:
             with set_current_device(device):
                 substituted = timed.recording.substituted(profile)
@@ -3006,34 +3027,30 @@ def fit(
                 f"{recording.name}: {type(coded[weight][0]).__name__} reads "
                 f"{weight.name} coded by declaration, and {why}",
             )
-        steps = list(recording.steps)
-        retuned: dict[int, list] = {}
-        for i, step in enumerate(steps):
-            op = step.op
-            given = {n: vars(op)[n] for n in op.given}
-            tunables = {
-                n: v
-                for n, v in profile.tunables_for(type(op), given).items()
-                if n not in op.pinned and vars(op)[n] != v
-            }
+        # Each step at its shape's entries resolves and places alone; then
+        # each, unresolved, as the build takes it before a region's own
+        # tunables (``Profile.as_built``).
+        for step in recording.steps:
+            tunables = profile.moved(step.op)
             if not tunables:
                 continue
             try:
                 with set_current_device(device):
-                    tuned = op._with_tunables(**tunables).resolved(device)
+                    resolved = step.op._with_tunables(**tunables).resolved(device)
             except ValueError as e:  # unresolvable or incompatible here
-                return Fit(False, "counts", f"{type(op).__name__} at {tunables}: {e}")
+                return Fit(
+                    False, "counts", f"{type(step.op).__name__} at {tunables}: {e}"
+                )
             with set_current_device(device):
-                refused = refusal(tuned)
+                refused = refusal(resolved)
             if refused is not None:
                 return Fit(
-                    False, "placer", f"{type(op).__name__} at {tunables}: {refused}"
+                    False,
+                    "placer",
+                    f"{type(step.op).__name__} at {tunables}: {refused}",
                 )
-            retuned.setdefault(id(op), []).append(tuned)
-            steps[i] = dataclasses.replace(step, op=tuned)
-        if retuned:
-            recording = dataclasses.replace(recording, steps=steps)
-            recording.rebind(retuned)
+        recorded, recording = recording, profile.tuned(recording)
+        steps = list(recording.steps)
         # Each step that reads its weight coded: under its own flag, or fed
         # on chip by a step reading coded by declaration (Decode).
         coded = {
@@ -3118,9 +3135,10 @@ def fit(
         # The rest is fitted on the recording its image is composed from
         # (``image_recording``): its version as its schedule runs it, its
         # regions' steps gathered (``Recording.ordered``), its folds applied,
-        # its tunable entries set. A fold or a split is found in it as
+        # each step then at its shape's entries (``Profile.tuned``; a part
+        # fission splits off at its own). A fold or a split is found in it as
         # scheduled, before folding.
-        single = recording
+        single = recorded
         try:
             single.ordered(profile)
         except Unschedulable as e:
@@ -3130,7 +3148,7 @@ def fit(
             with set_current_device(device):
                 prefold = single.scheduled(profile)
         except NotImplementedError as e:
-            waiting.append(str(e))
+            waiting.append(e)
             prefold, batched = single, False
         except (Unresolvable, Unschedulable) as e:
             return Fit(False, "counts", f"{single.name} as its schedule builds it: {e}")
@@ -3139,7 +3157,7 @@ def fit(
         try:
             elf, torn, switch = packaged(single, profile)
         except NotImplementedError as e:
-            waiting.append(str(e))
+            waiting.append(e)
         except ValueError as e:
             return Fit(False, "analysis", str(e))
         else:
@@ -3163,7 +3181,7 @@ def fit(
                 )
         try:
             with set_current_device(device):
-                _, recording, _ = image_recording(raw, profile, device, batched)
+                recording = profile.tuned(image_recording(raw, profile, batched))
         except ValueError as e:
             return Fit(False, "counts", f"{single.name} as its image is built: {e}")
         # Its states laid out as built: each region composed below walks them
@@ -3172,7 +3190,7 @@ def fit(
             with set_current_device(device):
                 recording = recording.laid(profile.state_layouts())
         except NotImplementedError as e:
-            waiting.append(str(e))
+            waiting.append(e)
         # Each call of a command reads the call's values under its own names.
         values = (
             {
@@ -3260,7 +3278,7 @@ def fit(
                 spanned = recording.spanned(entry)
             except NotImplementedError as e:
                 matched.add(index)
-                waiting.append(str(e))
+                waiting.append(e)
                 continue
             except Unschedulable as e:
                 return Fit(False, "analysis", str(e))
@@ -3342,6 +3360,7 @@ def fit(
                                 f"step {s} ({type(op).__name__}) reads per-call "
                                 f"value {read[0]!r} at run time, a dispatch parameter "
                                 f"on an xclbin per step, which a pack does not carry",
+                                held=False,
                             )
             frontier = [o for s in inside for o in after[s] if o not in inside]
             seen = set(frontier)
@@ -3357,6 +3376,7 @@ def fit(
                         f"its steps are not convex: step {o} "
                         f"({type(recording.steps[o].op).__name__}), outside it, lies "
                         f"on a path between two of them",
+                        held=False,
                     )
                 frontier += [n for n in after[o] - inside if n not in seen]
                 seen |= after[o] - inside
@@ -3390,7 +3410,7 @@ def fit(
                 try:
                     region, turns = in_turn(region, recording.places(found[0]))
                 except NotImplementedError as e:
-                    waiting.append(str(e))
+                    waiting.append(e)
                     continue
             if entry.scope.occurrences is not None:
                 steps_of = region.steps()
@@ -3404,6 +3424,7 @@ def fit(
                         f"{sorted(given)}: a shape's tunables apply to every run "
                         f"of it, in every version, so one width set must fit "
                         f"every run",
+                        held=False,
                     )
             # Nested regions run at once beside their siblings: placed as the
             # one region of their steps at each match, in its recorded order,
@@ -3432,9 +3453,9 @@ def fit(
                     try:
                         with set_current_device(device):
                             ops.append(
-                                (op._with_tunables(**given) if given else op).resolved(
-                                    device
-                                )
+                                op._with_tunables(
+                                    **profile.as_built(op, given)
+                                ).resolved(device)
                             )
                     except ValueError as e:  # unresolvable or incompatible here
                         return Fit(
@@ -3486,13 +3507,13 @@ def fit(
                 # A step no other is spliced or cascaded into builds as it does
                 # alone (``Derivation``), so its cores count before the analysis.
                 alone = None
-                if not region.workers and not links:
-                    with set_current_device(device):
-                        alone = [designed.cores(op, device) for op in ops]
-                if alone is None or region.cores(alone) <= cores_on_array:
-                    if not looked:
-                        ceiling, looked = Ceiling.stored(device.name), True
-                    try:
+                try:
+                    if not region.workers and not links:
+                        with set_current_device(device):
+                            alone = [designed.cores(op, device) for op in ops]
+                    if alone is None or region.cores(alone) <= cores_on_array:
+                        if not looked:
+                            ceiling, looked = Ceiling.stored(device.name), True
                         derivation = Derivation(
                             region,
                             recording,
@@ -3502,32 +3523,36 @@ def fit(
                             found[0],
                             designs=designed,
                         )
-                    except NoCoreHolds as e:
-                        return Fit(False, "analysis", str(e))
-                    except NotImplementedError as e:
-                        waiting.append(str(e))
-                        continue
-                    except Unresolvable as e:
-                        return Fit(
-                            False,
-                            "analysis",
-                            f"its region over steps {list(found[0])} does not resolve: {e}",
-                        )
-                    except Unschedulable as e:
-                        return Fit(
-                            False,
-                            "analysis",
-                            f"its region over steps {list(found[0])}: {e}",
-                        )
-                    offset = [
-                        e
-                        for e, (_, word) in derivation.through.items()
-                        if word is not None
-                    ]
-                    if offset and (xclbin or not device.can_dispatch_full_elf):
-                        waiting.append(f"{offset[0]}: {DISSOLVED_PER_CALL_ON_XCLBIN}")
-                        continue
-                    alone = [len(recorded.cores) for _, recorded in derivation.recorded]
+                        offset = [
+                            e
+                            for e, (_, word) in derivation.through.items()
+                            if word is not None
+                        ]
+                        if offset and (xclbin or not device.can_dispatch_full_elf):
+                            waiting.append(
+                                f"{offset[0]}: {DISSOLVED_PER_CALL_ON_XCLBIN}"
+                            )
+                            continue
+                        alone = [
+                            len(recorded.cores) for _, recorded in derivation.recorded
+                        ]
+                except NoCoreHolds as e:
+                    return Fit(False, "analysis", str(e))
+                except NotImplementedError as e:
+                    waiting.append(e)
+                    continue
+                except Unresolvable as e:
+                    return Fit(
+                        False,
+                        "analysis",
+                        f"its region over steps {list(found[0])} does not resolve: {e}",
+                    )
+                except Unschedulable as e:
+                    return Fit(
+                        False,
+                        "analysis",
+                        f"its region over steps {list(found[0])}: {e}",
+                    )
                 needed = region.cores(alone)
                 if needed > cores_on_array:
                     return Fit(
@@ -3673,7 +3698,7 @@ def fit(
                     try:
                         analysis = derivation.analysis()
                     except NotImplementedError as e:
-                        waiting.append(str(e))
+                        waiting.append(e)
                         continue
                     except Unschedulable as e:
                         return Fit(
@@ -3831,6 +3856,14 @@ def fit(
                         counted = _restaged_on_cores(
                             derivation, edge, (p, c), (p, edge.output) in kept, model
                         )
+                    except NotImplementedError as e:
+                        unbuilt.append(str(e))
+                        continue
+                    if counted is not None:
+                        past.append(counted)
+                for edge in derivation.spliced:
+                    try:
+                        counted = _spliced_on_cores(derivation, edge, model)
                     except NotImplementedError as e:
                         unbuilt.append(str(e))
                         continue
@@ -4184,7 +4217,7 @@ def fit(
                                 break
                             refusals.append(refused)
                     except NotImplementedError as e:
-                        waiting.append(str(e))
+                        waiting.append(e)
                         continue
                     except DescriptorRefused as e:
                         return Fit(False, "placer", f"composing it: {e}")
@@ -4248,7 +4281,7 @@ def fit(
                 with set_current_device(device):
                     tunables, packs = composed(recording, alone)
             except NotImplementedError as e:
-                waiting.append(str(e))
+                waiting.append(e)
                 continue
             for pack in packs:
                 with set_current_device(device):
@@ -4385,7 +4418,10 @@ def fit(
     if unscheduled:
         raise ValueError(f"{unscheduled[0]} schedules none of the calls' versions")
     if waiting:
-        raise NotImplementedError(waiting[0])
+        first = waiting[0]
+        if isinstance(first, NotImplementedError):
+            raise first
+        raise NotImplementedError(first)
     return Fit(True, fused=tuple(placed))
 
 
@@ -4542,6 +4578,73 @@ def _held_past(
         )
     if pooled > locks:
         return f"{edge} holds {held_as}, more than a lock counts ({locks})"
+    return None
+
+
+def _spliced_on_cores(
+    derivation: Derivation, edge: Edge, model
+) -> tuple[str, str] | None:
+    """Return the channels a core ``edge``'s splice is past under every placement, and why; else None.
+
+    Each core runs its producer's body and the spliced step's stage
+    (``Derivation.spliced``): a fifo with an end off the array or in a
+    memtile takes a channel on it, one both ends of which it holds none.
+    Past a core's channels by its producer's own fifos, it is refused; past
+    them only with the stage's, it waits: the stage's fifos may share a
+    channel with them over packets or by turns, which is not counted yet.
+
+    Args:
+        derivation: The region's derivation.
+        edge: The spliced edge.
+        model: The device's target model.
+
+    Raises:
+        NotImplementedError: The stage's fifos take a core past its
+            channels its producer's own leave it.
+    """
+    ends = [s for e, p, c in derivation.wired if e is edge for s in (p, c)]
+    off = {
+        f
+        for step in ends
+        for f in (
+            *(t.fifo for t in derivation.recorded[step][1].transfers),
+            *(
+                h.object_fifo
+                for link in derivation.recorded[step][1].links
+                for h in (*link.srcs, *link.dsts)
+            ),
+        )
+    }
+    col, row = 0, next(r for r in range(model.rows()) if model.is_core_tile(0, r))
+    most = {
+        "cons": model.get_num_dest_switchbox_connections(col, row, WireBundle.DMA),
+        "prod": model.get_num_source_switchbox_connections(col, row, WireBundle.DMA),
+    }
+    for k, (writer, stage, _) in enumerate(derivation.spliced[edge]):
+        handles = [*writer.fifos, *stage.fifos]
+        here = Counter(h.object_fifo for h in handles)
+        taken, own = (
+            Counter(
+                h.handle_type
+                for h in side
+                if h.object_fifo in off and here[h.object_fifo] == 1
+            )
+            for side in (handles, writer.fifos)
+        )
+        for kind, what in (("cons", "input channels"), ("prod", "output channels")):
+            if own[kind] > most[kind]:
+                return what, (
+                    f"{edge}, spliced into its producer's cores, takes "
+                    f"{own[kind]} {what} on core {k} of its steps' worker, "
+                    f"however it is placed; a core tile has {most[kind]}"
+                )
+            if taken[kind] > most[kind]:
+                raise NotImplementedError(
+                    f"{edge}, spliced into its producer's cores, takes "
+                    f"{taken[kind]} {what} on core {k} of its steps' worker, of "
+                    f"{most[kind]}: its stage's sharing one of its producer's "
+                    f"over packets or by turns is not built yet"
+                )
     return None
 
 
@@ -5310,7 +5413,9 @@ def _configuration_fit(
     """Return ``configuration``'s refusal at ``match``, its steps in ``recording``, or what is not fitted of it yet.
 
     Parts that run at once (``Configuration.concurrent``) must be
-    independent: no step of one on a path (``after``) from another's. The
+    independent: no step of one on a path (``after``) from another's, and a
+    part's nested regions must choose one runtime plan, as one region of
+    steps runs one (``Region.flattened``). The
     cores its steps take are then counted against the array, or the
     ``columns`` it is given, ``core_rows`` cores each: steps of one array
     share its cores unless they run at once, and a region's steps each take
@@ -5351,6 +5456,12 @@ def _configuration_fit(
         refused = _independent(spans, after, recording, "its parts")
         if refused is not None:
             return refused
+    for part in configuration.parts:
+        if isinstance(part, Region):
+            try:
+                part.flattened()
+            except ValueError as e:  # its regions choose different runtime plans
+                return Fit(False, "analysis", str(e))
     try:
         with set_current_device(device):
             configuration = narrowed(configuration, match, recording)
@@ -6547,6 +6658,109 @@ def _time_batched(
             graph.release()
 
 
+@dataclass
+class _Held:
+    """The held forms of a region edit ``fit`` refused or waited on, each one move of holds (``Region.held_forms``) its steps' cores may fit.
+
+    Attributes:
+        calls: The graph's calls, every version.
+        device: The device.
+        placed: The cores each step's array places built alone, by call,
+            step and tunables; None where those do not resolve.
+    """
+
+    calls: Sequence[Timed]
+    device: Device
+    placed: dict[tuple[int, int, str], int | None] = field(default_factory=dict)
+
+    def forms(
+        self, edit: Edit, profile: Profile, role: tuple[type, str] | None = None
+    ) -> list[AddEntry]:
+        """Return ``edit``'s held forms, each an edit of its own, at the first call running its region, past none whose cores the array cannot hold.
+
+        A form is passed over where its steps take more cores than the array
+        has however its analysis turns out (``least``), or where one of its
+        steps does not resolve there: ``fit`` would refuse either at its
+        counts. ``profile`` is the one ``edit`` is made to; its shape entries
+        tune the steps first (``Profile.as_built``). Given a ``role`` (a wait's
+        edge's, ``EdgeWaits``), only forms holding that role's edges. A form
+        ``candidates`` yields later with the same ``repr`` is not fitted
+        again (``search``'s ``tried``).
+        """
+        if not isinstance(edit, AddEntry) or not isinstance(edit.entry.root, Region):
+            return []
+        for call, timed in enumerate(self.calls):
+            found = timed.recording.occurrences(edit.entry)
+            if found:
+                break
+        else:
+            return []
+        cores = self.device.cols * len(self.device.core_rows)
+        forms = edit.entry.root.held_forms(role)
+        held = []
+        for form in forms:
+            least = self.least(call, form, found[0], profile)
+            if least is not None and least <= cores:
+                held.append(
+                    dataclasses.replace(
+                        edit, entry=dataclasses.replace(edit.entry, root=form)
+                    )
+                )
+        logger.info(
+            "search: %s: %d held forms, %d past the array's cores or unresolved",
+            edit,
+            len(forms),
+            len(forms) - len(held),
+        )
+        return held
+
+    def least(
+        self, call: int, region: Region, at: Sequence[int], profile: Profile
+    ) -> int | None:
+        """Return the fewest cores ``fit`` can count ``region``'s steps taking in call ``call``; None where ``fit`` refuses it before.
+
+        That is where a step does not resolve at its tunables there, or the
+        region's nested regions choose different runtime plans. Each step takes its array's built alone, as ``profile`` and the region
+        tune it (``Profile.as_built``), and the steps sharing a worker the
+        first one's: the producer the others are spliced into or restaged
+        on, never fewer (``Derivation``). A step whose build waits takes none.
+
+        Args:
+            call: The call, by index in ``calls``.
+            region: The region.
+            at: The recorded step each of its steps is, depth-first.
+            profile: The profile the region is added to.
+        """
+        try:
+            flat = region.flattened()
+        except ValueError:  # its regions choose different runtime plans
+            return None
+        alone = []
+        for s, given in zip(at, flat.step_tunables(), strict=True):
+            op = self.calls[call].recording.steps[s].op
+            built = profile.as_built(op, given)
+            key = (call, s, repr(sorted(built.items())))
+            if key not in self.placed:
+                with set_current_device(self.device):
+                    try:
+                        tuned = op._with_tunables(**built).resolved(self.device)
+                    except ValueError:  # unresolvable or incompatible here
+                        self.placed[key] = None
+                    else:
+                        try:
+                            self.placed[key] = len(
+                                BuiltArray(OperatorDesign(tuned)).workers
+                            )
+                        except NotImplementedError:  # its build waits
+                            self.placed[key] = 0
+            count = self.placed[key]
+            if count is None:
+                return None
+            alone.append(count)
+        first = {s: min(worker) for worker in flat.workers for s in worker}
+        return flat.cores([alone[first.get(s, s)] for s in range(len(alone))])
+
+
 def search(
     calls: Sequence[Timed],
     start: Profile,
@@ -6559,7 +6773,11 @@ def search(
     In rounds, each from the profile the last one kept (``start`` first):
     each edit ``candidates`` yields from it is applied to it, fitted
     (``fit``; one that waits or is refused is passed over, as is one that
-    builds what the profile builds) and measured in place against it
+    builds what the profile builds; a region one is a stepping stone, each of
+    its held forms, one move of holds whose steps' cores the array may hold,
+    an edit fitted and priced next, as one, where a hold may change the
+    refusal (``Fit.held``) and, a wait naming its edge (``EdgeWaits``), only
+    at that edge's role) and measured in place against it
     (``measure``); one under ``GAINS`` gains, and one
     that does not build, or builds wrong, is refused and logged. The gainers are
     then taken best first, each applied to the profile so far (a region and
@@ -6600,18 +6818,26 @@ def search(
     # the outputs off it.
     moved = start
     tried: set[str] = set()
+    held = _Held(calls, device)
     while budget_s is None or time.perf_counter() - begun < budget_s:
         base = incumbent
         priced: list[tuple[float, Edit]] = []
         edits = candidates(calls, base, device, designed=designed)
+        # A region refused or waited on is a stepping stone: its held forms
+        # are fitted in the same round, before the next edit.
+        stones: list[Edit] = []
         while budget_s is None or time.perf_counter() - begun < budget_s:
-            try:
-                edit = next(edits)
-            except StopIteration:
-                break
-            except NotImplementedError as e:
-                logger.info("search: %s", e)
-                break
+            stone = bool(stones)
+            if stone:
+                edit = stones.pop(0)
+            else:
+                try:
+                    edit = next(edits)
+                except StopIteration:
+                    break
+                except NotImplementedError as e:
+                    logger.info("search: %s", e)
+                    break
             # Entry is unhashable, so an edit is known by its repr.
             if repr(edit) in tried:
                 continue
@@ -6621,11 +6847,18 @@ def search(
                 fitted = fit(edited, calls, device, designed=designed)
             except NotImplementedError as e:
                 logger.info("search: %s waits: %s", edit, e)
+                # A wait naming its edge is held only at that edge's role.
+                if not stone:
+                    stones += held.forms(
+                        edit, base, e.role if isinstance(e, EdgeWaits) else None
+                    )
                 continue
             if not fitted.ok:
                 logger.info(
                     "search: %s refused at %s: %s", edit, fitted.stage, fitted.why
                 )
+                if not stone and fitted.held:
+                    stones += held.forms(edit, base)
                 continue
             try:
                 with set_current_device(device):

@@ -18,6 +18,7 @@ from aie.utils import bfp
 from ..declare import Operator, Unresolvable
 from ..declare.composition import (
     Configuration,
+    EdgeWaits,
     Member,
     Region,
     RuntimePlan,
@@ -749,11 +750,14 @@ def composed(
     readers, _ = recording.users()
     # The steps of the configurations concurrent under each id, run as one pack.
     at_once: dict[int, set[int]] = {}
+    # Each step at its shape's entries, which a configuration narrows from and
+    # a region's dissolves, bypasses and least depths read, as fit reads them.
+    at_entries = profile.tuned(recording)
     for entry in profile.entries():
         root = entry.root
         if isinstance(root, Configuration):
             for match in recording.occurrences(entry):
-                for s, m in zip(match, narrowed(root, match, recording).steps()):
+                for s, m in zip(match, narrowed(root, match, at_entries).steps()):
                     for name, value in (m.tunables or {}).items():
                         tunables.setdefault(s, {}).setdefault(name, value)
                 if root.concurrent is not None:
@@ -856,6 +860,13 @@ def composed(
                 e for e in region.edges if not e.across_calls and e.kind is EdgeKind.DDR
             ]
             given = region.step_tunables()
+            # Each step as the build makes it: its shape's entries, then the region's.
+            tuned = [
+                recording.steps[s].op._with_tunables(
+                    **profile.as_built(recording.steps[s].op, given[k])
+                )
+                for k, s in enumerate(match)
+            ]
             # Its steps as they run, which an order may have moved from recorded.
             running = tuple(sorted(match))
             if running != tuple(range(running[0], running[-1] + 1)):
@@ -884,8 +895,8 @@ def composed(
                         f"reads {sorted(read)}: a carry across calls is a buffer "
                         f"the recording carries, read where it was written"
                     )
-            dissolves(recording, match, region)
-            bypass = bypasses(recording, match, region)
+            dissolves(at_entries, match, region)
+            bypass = bypasses(at_entries, match, region)
             ordered = (
                 *recording.memory_waits(match, region.edges),
                 *((match[a], match[b]) for a, b in turns),
@@ -921,10 +932,7 @@ def composed(
                     if b.name == e.input
                 ]
                 # Each as the region builds it, its tunables there.
-                p, c = (
-                    recording.steps[match[i]].op._with_tunables(**given[i]).resolved()
-                    for i in (e.producer, e.consumer)
-                )
+                p, c = (tuned[i].resolved() for i in (e.producer, e.consumer))
                 # Steps on one core meet lane by lane, or the consumer runs
                 # spliced into the producer's cores, and a cascade into or out
                 # of such a core runs core to core: the composer's to say.
@@ -943,11 +951,13 @@ def composed(
                         for group in region.workers
                     )
                     if e.kind is not EdgeKind.STAGED and not held:
-                        raise NotImplementedError(
+                        raise EdgeWaits(
                             f"building {e}, whose consumer reads part of what its "
                             f"producer makes, as a {e.kind.value} edge is not "
                             f"built yet: a slice is restaged through a memtile, "
-                            f"or read in place on its producer's core"
+                            f"or read in place on its producer's core",
+                            e,
+                            type(recording.steps[match[e.consumer]].op),
                         )
                     slices.append((match[e.consumer], e.input, at))
                     sliced.setdefault((e.producer, e.output, held), []).append(
@@ -975,14 +985,16 @@ def composed(
                     e.kind in (EdgeKind.STREAM, EdgeKind.CASCADE)
                     and built is not FusionKind.STREAM
                 ):
-                    raise NotImplementedError(
+                    raise EdgeWaits(
                         f"building {type(p).__name__}.{e.output} -> "
                         f"{type(c).__name__}.{e.input} as a {e.kind.value} edge is "
                         f"not built yet: the composer builds it "
-                        + ("neither way" if built is None else f"only {built.value}")
+                        + ("neither way" if built is None else f"only {built.value}"),
+                        e,
+                        type(c),
                     )
             for (i, output, held), group in sliced.items():
-                made = recording.steps[match[i]].op._with_tunables(**given[i])
+                made = tuned[i]
                 try:
                     (source,) = [
                         b
@@ -1022,7 +1034,7 @@ def composed(
                     # sdf imports this module's composed: a cycle.
                     from .sdf import least_depths
 
-                    least = least_depths(region, recording, device, match)
+                    least = least_depths(region, at_entries, device, match)
                     leasts[key] = tuple(least.get(e) for e in on_chip)
             if len(match) > 1:
                 fused.append(

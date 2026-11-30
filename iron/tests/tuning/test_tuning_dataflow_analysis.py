@@ -10,7 +10,7 @@ import pytest
 from aie import ir
 from aie.dialects.aie import get_target_model
 
-from iron.common.declare.composition import Edge, Entry, Refinement, Region
+from iron.common.declare.composition import Edge, Entry, Hold, Refinement, Region
 from iron.common.declare.profile import Profile
 from iron.common.graph.record import Recording
 from iron.common.graph.sdf import Derivation, Designs, analyze
@@ -220,6 +220,29 @@ def test_an_output_its_lane_writes_twice_waits_to_be_restaged(device):
     mha, gemv = (s.op for s in recording.steps[at : at + 2])
     region = Region((member(mha), member(gemv)), (Edge(0, "O", 1, "B"),))
     with pytest.raises(NotImplementedError, match="written twice"):
+        Derivation(region, recording, device).analysis()
+
+
+@pytest.mark.parametrize("place", [Hold.MEMTILE, Hold.L1])
+def test_an_input_riding_another_s_lanes_waits_staged_or_on_one_worker(place, device):
+    """The small decode's RoPE into split MHA's ``Q``, which rides ``KV``'s lanes: staged, or the two on one worker, the edge waits by name."""
+    if device.resolve().name != "npu2":
+        pytest.skip("the small model's profile splits MHA on npu2 only")
+    model = small()
+    decode, _ = model.shapes()
+    recording = model.record(**decode)
+    mha = next(s for s in recording.steps if isinstance(s.op, MHA))
+    (q,) = [r.root for b, r in zip(mha.op.buffers, mha.refs()) if b.name == "Q"]
+    rope = next(
+        s
+        for s in recording.steps
+        if any(r.root == q for r in s.refs()) and s is not mha
+    )
+    region = Region(
+        (member(rope.op), member(mha.op)),
+        (Edge(0, "y", 1, "Q", kind=EdgeKind.STAGED),),
+    ).held(0, place)
+    with pytest.raises(NotImplementedError, match="streams on no fifo of its own"):
         Derivation(region, recording, device).analysis()
 
 
