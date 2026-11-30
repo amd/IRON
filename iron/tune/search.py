@@ -6213,8 +6213,9 @@ def search(
     checked by its refinement (``check``), one held ``NO_WORSE`` against
     ``start`` and one held ``EXACT`` against the latest ``NO_WORSE`` take
     (``start`` before one), and measured against the profile so far, and
-    kept where it still gains; one whose check is not built yet is passed
-    over. The next
+    kept where it still gains, without each entry it leaves composing
+    nowhere (``pruned``: a region whose steps it splits, folds or runs
+    again); one whose check is not built yet is passed over. The next
     round's ``candidates`` reach what composes on a take (a hold of an edge
     of a region it adds); an edit an earlier round priced is not priced
     again. The search ends at a round that keeps nothing, or at
@@ -6269,14 +6270,7 @@ def search(
                 )
                 continue
             try:
-                with set_current_device(device):
-                    same = all(
-                        Applied.of(c, edited, device).fingerprint(device)
-                        == Applied.of(c, base, device).fingerprint(device)
-                        for call in calls
-                        for c in _by_design(call, (base, edited))
-                    )
-                if same:
+                if built_alike(edited, base, calls, device):
                     continue  # it builds what its base builds
                 ratio = measure(
                     edited,
@@ -6321,14 +6315,7 @@ def search(
                     fitted.why,
                 )
                 continue
-            with set_current_device(device):
-                same = all(
-                    Applied.of(c, edited, device).fingerprint(device)
-                    == Applied.of(c, incumbent, device).fingerprint(device)
-                    for call in calls
-                    for c in _by_design(call, (incumbent, edited))
-                )
-            if same:
+            if built_alike(edited, incumbent, calls, device):
                 continue  # an earlier take decides what it names
             held = moved if edit.refinement is Refinement.EXACT else start
             try:
@@ -6350,9 +6337,49 @@ def search(
             logger.info("search: %.3f on what it joins for %s", ratio, edit)
             if ratio >= GAINS:
                 continue
-            incumbent = edited
+            # What it displaces (a region whose steps it splits, folds or
+            # runs again) composes nowhere now: the profile drops it.
+            incumbent = pruned(edited, calls, device)
             if edit.refinement is not Refinement.EXACT:
-                moved = edited
+                moved = incumbent
         if incumbent is base:
             break
     return incumbent
+
+
+def built_alike(
+    first: Profile, second: Profile, calls: Sequence[Timed], device: Device
+) -> bool:
+    """Return whether ``first`` and ``second`` build one image and dispatch it alike for every call (``Applied.fingerprint``).
+
+    Each design the call's timed points select under either is compared
+    apart (``_by_design``).
+    """
+    with set_current_device(device):
+        return all(
+            Applied.of(c, first, device).fingerprint(device)
+            == Applied.of(c, second, device).fingerprint(device)
+            for call in calls
+            for c in _by_design(call, (first, second))
+        )
+
+
+def pruned(profile: Profile, calls: Sequence[Timed], device: Device) -> Profile:
+    """Return ``profile`` without each entry it builds alike without (``built_alike``).
+
+    So without each entry composing nowhere, as the composer decides it: the
+    first entry naming a step builds it, and a split, a fold or a run again
+    of its steps takes them from an entry naming them as recorded. Each is
+    dropped in turn from what the ones before left, where that still builds
+    as ``profile`` does; one whose profile does not build without it stays.
+    """
+    kept = profile
+    for entry in profile.entries():
+        without = kept.copy()
+        without.remove_entry(entry)
+        try:
+            if built_alike(without, kept, calls, device):
+                kept = without
+        except (NotImplementedError, ValueError):
+            continue
+    return kept

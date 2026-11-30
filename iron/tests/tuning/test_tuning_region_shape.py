@@ -62,10 +62,12 @@ from iron.tune.search import (
     HoldEdge,
     PlanRegion,
     ScheduleVersion,
+    built_alike,
     candidates,
     check,
     fit,
     measure,
+    pruned,
     search,
 )
 
@@ -941,6 +943,113 @@ def test_a_region_of_a_step_a_fold_takes_gives_way(device):
     )
     profile.add_entry(Entry(Region((member(recording.steps[0].op),))))
     assert fit(profile, calls, device).ok
+
+
+def test_a_region_a_later_split_displaces_is_pruned_and_the_build_is_unchanged(device):
+    """Each GEMV and its SiLU as a region, then each GEMV split in halves of its rows: pruning drops the region and builds the same.
+
+    The split runs, so the region composes nowhere: fit gives it way, and
+    search keeps such a take.
+    """
+    recording = toys.independent_regions_recording("split_after")
+    gemv, silu = (member(step.op) for step in recording.steps[:2])
+    region = Entry(Region((gemv, silu), (Edge(0, "C", 1, "x"),)))
+    split = _halves(recording.steps[0].op, "M", M).entries()[0]
+    profile = Profile()
+    profile.add_entry(region)
+    profile.add_entry(split)
+    calls = [Timed(recording)]
+    assert fit(profile, calls, device).ok
+    kept = pruned(profile, calls, device)
+    assert kept.entries() == [split]
+    assert built_alike(kept, profile, calls, device)
+
+
+def test_a_region_a_recompute_moves_apart_is_pruned_and_the_build_is_unchanged(device):
+    """The SiLU and the Tanh as recorded, then the SiLU run again after the Tanh: the region composes nowhere; pruning drops it and keeps the schedule."""
+    recording = _silu_then_a_tanh_apart()
+    profile = Profile()
+    profile.add_entry(Entry(Region(tuple(member(s.op) for s in recording.steps[:2]))))
+    schedule = Schedule(version=recording.version, recompute=(0,))
+    profile.add_schedule(schedule)
+    calls = [Timed(recording)]
+    kept = pruned(profile, calls, device)
+    assert kept.entries() == [] and kept.schedules() == [schedule]
+    assert built_alike(kept, profile, calls, device)
+
+
+def test_a_width_a_fold_displaces_is_pruned_and_the_fold_kept(device):
+    """A GEMV and the add folded into its cores, then the GEMV at another width alone: pruning drops the width, keeps the fold, and builds the same.
+
+    The fold runs the GEMV, so the width composes nowhere.
+    """
+    recording = toys.gemv_add_recording("fold_then_width")
+    calls = [Timed(recording)]
+    fold = next(
+        edit.entry
+        for edit in candidates(calls, Profile(), device)
+        if isinstance(edit, AddEntry)
+        and isinstance(edit.entry.root, Region)
+        and edit.entry.root.workers
+    )
+    gemv = recording.steps[0].op
+    width = next(
+        w
+        for w in gemv.resolved(device)._domains(device)["num_aie_columns"]
+        if w != gemv.resolved(device).num_aie_columns
+    )
+    profile = Profile()
+    profile.add_entry(fold)
+    profile.add_entry(
+        Entry(
+            Region(
+                (
+                    dataclasses.replace(
+                        member(gemv), tunables={"num_aie_columns": width}
+                    ),
+                )
+            )
+        )
+    )
+    kept = pruned(profile, calls, device)
+    assert kept.entries() == [fold]
+    assert built_alike(kept, profile, calls, device)
+
+
+def test_pruning_keeps_every_entry_that_composes(device):
+    """The SiLU and the Tanh as one region, and the ReLU at another width: both compose, so pruning keeps both."""
+    recording = _silu_then_a_tanh_apart()
+    relu = recording.steps[2].op
+    resolved = relu.resolved(device)
+    width = next(
+        w
+        for w in resolved._domains(device)["num_aie_columns"]
+        if w != resolved.num_aie_columns
+    )
+    profile = Profile()
+    profile.add_entry(Entry(Region(tuple(member(s.op) for s in recording.steps[:2]))))
+    profile.add_entry(
+        Entry(
+            Region(
+                (
+                    dataclasses.replace(
+                        member(relu), tunables={"num_aie_columns": width}
+                    ),
+                )
+            )
+        )
+    )
+    calls = [Timed(recording)]
+    assert pruned(profile, calls, device).entries() == profile.entries()
+
+
+@pytest.mark.supported_devices("npu1", "npu2")
+def test_a_search_s_profile_holds_no_entry_composing_nowhere(device):
+    """The two windows searched: what search keeps prunes to itself, no entry built alike without."""
+    recording = toys.independent_regions_recording("search_pruned")
+    calls = [Timed(recording)]
+    found = search(calls, Profile(), device, budget_s=60.0)
+    assert pruned(found, calls, device).entries() == found.entries()
 
 
 def test_a_schedule_running_a_part_past_a_host_step_is_refused(device):
