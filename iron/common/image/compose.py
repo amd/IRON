@@ -1503,9 +1503,15 @@ def fits(
     its members are ``designs`` keyed by their step index (``str``), built fused
     (``fused_configuration``); any other key of ``designs`` packs beside it, its own
     sequence in the same configuration. Where ``streams``, the control
-    overlay is placed and routed beside them (``places``).
+    overlay is placed and routed beside them (``places``). An exported design
+    (another tool's) is a device of its own, which packs with no other.
     """
     exported = [n for n, d in designs.items() if d.op.exported_design() is not None]
+    if exported and len(designs) > 1:
+        return (
+            f"{exported[0]} is exported by another tool, a device of its own, so "
+            f"it packs with none of {list(designs)}"
+        )
     try:
         unvalued(designs)
         if exported:
@@ -1586,16 +1592,16 @@ class Composition:
         # than one design: one design is configured by the first dispatch
         # alone, as the firmware skips an unexpanded load of the PDI it has
         # loaded, unless the build is traced or asks to reconfigure. Its loads
-        # expand into writes, or stream as control packets (OVERLAPPED).
+        # expand into writes, or stream as control packets (CONTROL_PACKETS).
         reconfigures = (
             len(self.designs) + len(self.fusions) > 1
             or seq.traced
             or full_elf.reconfigure
         )
-        self.streams = reconfigures and full_elf.switch is Switch.OVERLAPPED
+        self.streams = reconfigures and full_elf.switch is Switch.CONTROL_PACKETS
         self.expands = reconfigures and full_elf.switch not in (
             Switch.RELOAD,
-            Switch.OVERLAPPED,
+            Switch.CONTROL_PACKETS,
         )
         # aiecc tears a configuration down only where its loads expand or stream.
         self.teardown = full_elf.teardown and (self.expands or self.streams)
@@ -1920,6 +1926,9 @@ class Composition:
         fills: dict[str, Runtime] = {}
         model = get_target_model(device.resolve())
         row = next(r for r in range(device.rows) if model.is_mem_tile(0, r))
+        # One flow into each pinned memtile, its lanes filled over it in turn:
+        # one receiving channel a memtile, however many lanes it keeps.
+        into_memtile: dict[int, tuple[Flow, Tile]] = {}
         for symbol, (view_type, walks, obj_type, counts, columns) in kept.items():
             dtype = np_ndarray_type_get_dtype(obj_type)
             lanes = []
@@ -1927,14 +1936,20 @@ class Composition:
                 lane_type = np.ndarray[(count,), np.dtype[dtype]]
                 # The memtile each reader's lane is pinned to, so the fill
                 # writes where the reader sends from.
-                memtile = (
-                    Tile(columns[k], row, tile_type=AIETileType.MemTile)
-                    if columns
-                    else Tile(tile_type=AIETileType.MemTile)
-                )
+                if columns:
+                    if columns[k] not in into_memtile:
+                        memtile = Tile(columns[k], row, tile_type=AIETileType.MemTile)
+                        into_memtile[columns[k]] = (
+                            Flow(Tile(tile_type=AIETileType.ShimNOCTile), memtile),
+                            memtile,
+                        )
+                    into, memtile = into_memtile[columns[k]]
+                else:
+                    memtile = Tile(tile_type=AIETileType.MemTile)
+                    into = Flow(Tile(tile_type=AIETileType.ShimNOCTile), memtile)
                 lanes.append(
                     (
-                        Flow(Tile(tile_type=AIETileType.ShimNOCTile), memtile),
+                        into,
                         memtile,
                         Buffer(
                             lane_type,

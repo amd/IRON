@@ -636,6 +636,7 @@ def group_fit_verdict(
                         + ", ".join(type(op).__name__ for op in ops)
                         + " in one device",
                         module=text,
+                        streams=streams,
                     )
                 diagnostic = (
                     f"the compiler hung: {diagnostic}"

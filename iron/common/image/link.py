@@ -18,12 +18,13 @@ from pathlib import Path
 import aie.utils as aie_utils
 from aie import ir
 from aie.iron import CompileTime, DispatchTime, Program
+from aie.iron.device import Device
 from aie.utils.compile.jit.compilabledesign import CompilableDesign
 from aie.utils.npukernel import NPUKernel
 
 from ..declare import Operator
 from ..declare.composition import Switch
-from ..design import OperatorDesign, phase_sequence
+from ..design import OperatorDesign
 from .artifacts import Design
 from .callable import FullELFCallable, PerStepCallable
 from .compose import (
@@ -31,7 +32,6 @@ from .compose import (
     Composition,
     Packing,
     fused_configuration,
-    phases,
     transported,
 )
 from .packaging import require_device
@@ -173,14 +173,15 @@ class FusedDesign:
     as one xclbin, dispatched once with every member's per-call values as dispatch-time
     scalars, each member's its own (``symbols``) where two members of one design share a
     symbol. A phased fusion's sequences, a phase each, are the xclbin's entries, each
-    its own instruction stream, dispatched in turn (``phases``).
+    its own instruction stream (or, with per-call values, its own dispatch library),
+    dispatched in turn (``Link.phases``). ``device`` is the one its members are
+    built for.
 
     Raises:
         ValueError: A member ships its xclbin or is exported by another tool.
-        NotImplementedError: A phased fusion's member reads a per-call value.
     """
 
-    def __init__(self, fusion: Fusion, ops: Sequence[Operator]):
+    def __init__(self, fusion: Fusion, ops: Sequence[Operator], device: Device):
         # A member that runs another configuration's xclbin alone builds its
         # own array here, as a full ELF builds it.
         foreign = [
@@ -194,15 +195,6 @@ class FusedDesign:
                 f"{[type(op).__name__ for op in foreign]} ships its xclbin or is "
                 f"exported by another tool, which a fusion cannot build into one"
             )
-        # Here, not at generation: a cache hit never generates.
-        valued = [type(op).__name__ for op in ops if op.values]
-        if fusion.phased and valued:
-            raise NotImplementedError(
-                f"{fusion.kind.value} fusion {fusion.steps}: a phased fusion on an "
-                f"xclbin whose member {valued[0]} reads per-call values is not built "
-                f"yet: its phases are the xclbin's entries, which mlir-aie's jit "
-                f"builds without dispatch-time scalars"
-            )
         members = dict(zip(fusion.steps, ops, strict=True))
         for e, j in fusion.read_through(ops).items():
             neighbour, name = (
@@ -213,6 +205,7 @@ class FusedDesign:
             if through is not None and through[1] is not None:
                 raise NotImplementedError(f"{e}: {DISSOLVED_PER_CALL_ON_XCLBIN}")
         self.fusion = fusion
+        self.device = device
         self.designs = [OperatorDesign(op, full_elf=False) for op in ops]
         # A dispatch parameter is bound by one runtime, so each member takes its
         # own, named by its place in the fusion, written from the shared symbol.
@@ -258,20 +251,6 @@ class FusedDesign:
         return Program.compose(
             [configured], entry=list(configured.runtimes)
         ).resolve_program()
-
-    def entries(self) -> tuple[str, ...]:
-        """Return its sequences, a phase each in the order they run, each an entry of its xclbin.
-
-        Read from the fusion and its members' operators (``compose.phases``),
-        as a cache hit generates nothing; nothing kept on this design, whose
-        state the cache key reads.
-        """
-        if not self.fusion.phased:
-            return (phase_sequence(0),)
-        per = phases(
-            self.fusion, {j: d.op for j, d in zip(self.fusion.steps, self.designs)}
-        )
-        return tuple(phase_sequence(p) for p in sorted(set(per.values())))
 
     @functools.cached_property
     def identity(self) -> str:
@@ -374,13 +353,14 @@ class PerStep:
             plain_idx[idx] = len(chain_items)
             chain_items.append(designs[idx])
         # The key reads the current device: bound first, keys before and after agree.
-        aie_utils.ensure_current_device()
+        device = aie_utils.ensure_current_device()
+        assert device is not None, "an image links for a bound device"
         fused_designs: dict[int, FusedDesign] = {}
 
         def compilable(item: Operator | Fusion) -> CompilableDesign:
             if isinstance(item, Fusion):
                 design = fused_designs[id(item)] = FusedDesign(
-                    item, [seq.steps[j].op for j in item.steps]
+                    item, [seq.steps[j].op for j in item.steps], device
                 )
                 return design.compilable()
             return OperatorDesign(item, full_elf=False).compilable()
@@ -443,20 +423,25 @@ class PerStep:
                 continue
             design = fused_designs[id(fusion)]
             compiled, image, label = chained[id(fusion)]
+            dispatched = bool(compiled.dispatch_params)
             base = replace(
                 linked(compiled, image, label, design.name),
                 symbols=design.symbols,
-                phases=(
-                    tuple(
-                        NPUKernel(
-                            image,
-                            compiled.entry_insts_path(phase),
-                            kernel_name=label,
-                        )
-                        for phase in design.entries()[1:]
+                # Its later phases, the entries the build recorded past the first:
+                # a stream each, or a dispatch library generating it per call.
+                phases=tuple(
+                    NPUKernel(
+                        image,
+                        None if dispatched else compiled.entry_insts_path(phase),
+                        kernel_name=label,
+                        dispatch_params=compiled.dispatch_params,
+                        dispatch_lib_path=(
+                            compiled.entry_dispatch_lib_path(phase)
+                            if dispatched
+                            else None
+                        ),
                     )
-                    if fusion.phased
-                    else ()
+                    for phase in (compiled.entries[1:] if fusion.phased else ())
                 ),
             )
             self.step_links[i] = base
