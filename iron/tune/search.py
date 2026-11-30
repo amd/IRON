@@ -614,8 +614,10 @@ def candidates(
     ends) and staged otherwise, or
     where the analysis does not model the pair yet; whether the composer
     builds it is ``fit``'s to say, not this. Each member names its step's shape
-    and nothing else (``Profile.dims`` of it, tunables None), so a region
-    edit composes with an edit of the same steps' tunables. Each region
+    and nothing else (``Profile.dims`` of it, less the dimensions a host
+    sizes, ``Timed.varying``, where the rest still names it alone; tunables
+    None), so a region edit composes with an edit of the same steps'
+    tunables, and an entry applies at any context a host fits. Each region
     follows at every other column count its members' domains share and each
     member's operator resolves at (as ``fit``'s counts hold it), every member at
     it, whatever its call gave (a region's widths override those, as a fusion's
@@ -729,6 +731,15 @@ def candidates(
     # Read once a region is analysed: it asks the NPU for its power mode.
     ceiling: Ceiling | None = None
     looked = False
+    sized: dict[Hashable, frozenset[str]] = {}
+    for timed in calls:
+        for key, names in timed.varying.items():
+            sized[key] = sized.get(key, frozenset()) | names
+    named_shapes = [
+        (type(step.op), Profile.dims(type(step.op), vars(step.op)))
+        for timed in calls
+        for step in timed.recording.steps
+    ]
     for timed in calls:
         # The steps the profile's substitutions record, which its entries
         # name, each as its shape's entries tune it, as fit and the build
@@ -870,10 +881,7 @@ def candidates(
         steps = recording.steps
         _, writers = recording.users()
         held = recording.held
-        members = [
-            Member(type(step.op), Profile.dims(type(step.op), vars(step.op)))
-            for step in steps
-        ]
+        members = [_member(step.op, device, sized, named_shapes) for step in steps]
         kinds: dict[tuple[int, str, int, str], EdgeKind | None] = {}
         columns = []
         recorded = []
@@ -1155,7 +1163,7 @@ def candidates(
         replaced = [s.member for s in profile.substitutions()]
         entered = [m for e in profile.entries() for m in e.root.steps()]
         named = [
-            Member(type(step.op), Profile.dims(type(step.op), vars(step.op)))
+            _member(step.op, device, sized, named_shapes)
             for step in timed.recording.steps
         ]
         running = {id(step.op) for step in recording.steps}
@@ -1870,6 +1878,42 @@ def candidates(
                     planned.add(repr((version, "order", value)))
                     yield ScheduleVersion(version, "order", value, every)
     yield from _chosen(calls, profile, device, designed)
+
+
+def _member(
+    op: Operator,
+    device: Device,
+    sized: Mapping[Hashable, frozenset[str]],
+    shapes: Sequence[tuple[type, dict[str, Any]]],
+) -> Member:
+    """Return the member naming ``op``'s step: its shape (``Profile.dims``), less the dimensions a host sizes where those still name it alone.
+
+    ``sized`` holds those by its resolved operator's class and dims, as
+    ``Timed.varying`` does (a model's context, fitted to the host); left
+    out, an entry matches the step at any context. They stay where the rest
+    would match another of ``shapes``, every step's class and dims.
+    """
+    dims = Profile.dims(type(op), vars(op))
+    if not sized:
+        return Member(type(op), dims)
+    try:
+        with set_current_device(device):
+            resolved = op.resolved(device)
+    except ValueError:  # its device cannot run it
+        resolved = op
+    names = sized.get(
+        (type(resolved), tuple(Profile.dims(type(resolved), vars(resolved)).items())),
+        frozenset(),
+    )
+    kept = {n: v for n, v in dims.items() if n not in names}
+    if names and not any(
+        issubclass(cls, type(op))
+        and not Profile.matches(dims, other)
+        and Profile.matches(kept, other)
+        for cls, other in shapes
+    ):
+        dims = kept
+    return Member(type(op), dims)
 
 
 def _host_lanes(

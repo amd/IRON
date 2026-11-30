@@ -146,6 +146,41 @@ def test_what_no_call_runs_is_searched_over_by_none_and_kept_as_it_is(device):
     assert search(calls, profile, device, budget_s=0.0) is profile
 
 
+@pytest.mark.parametrize("other_k", [None, 256], ids=["alone", "beside_another_k"])
+def test_a_member_names_no_dimension_a_host_sizes_where_the_rest_names_its_step_alone(
+    other_k, device
+):
+    """A dimension a host sizes (``Timed.varying``: a model's fitted context) is left out of each member naming its step, so the entry applies at any context.
+
+    It stays where the rest would name another step too: beside a GEMV of
+    another K, a K-less member would match both.
+    """
+    ops = [GEMV(M=128, K=128).resolved(device)]
+    if other_k is not None:
+        ops.append(GEMV(M=128, K=other_k).resolved(device))
+    steps = sequences.steps(
+        *((op, f"A{i}", f"B{i}", f"C{i}") for i, op in enumerate(ops))
+    )
+    recording = Recording.of_steps(
+        "sized",
+        steps,
+        [f"{x}{i}" for i in range(len(ops)) for x in "AB"],
+        [f"C{i}" for i in range(len(ops))],
+    )
+    varying = {
+        (type(op), tuple(Profile.dims(type(op), vars(op)).items())): frozenset({"K"})
+        for op in ops
+    }
+    named = [
+        m
+        for e in candidates([Timed(recording, varying=varying)], Profile(), device)
+        if isinstance(e, AddEntry)
+        for m in e.entry.root.steps()
+    ]
+    assert named
+    assert all(("K" in m.dims) == (other_k is not None) for m in named)
+
+
 def test_two_revisions_of_one_entry_in_a_round_give_way_to_the_first(device):
     """Two edits revising one held entry (a scope and another scope, as two widths would) never both apply: the second, applied after the first, gives way.
 
