@@ -293,6 +293,7 @@ def test_a_window_draining_more_outputs_than_the_shim_receives_is_refused(device
     result = fit(profile, [Timed(recording)], device, placements=tuple(BUILT_PLACERS))
     assert not result.ok
     assert result.stage == "placer"
+    assert "every placer tried refuses it" in (result.why or "")
     assert "ShimNOCTile" in (result.why or "")
 
 
@@ -426,7 +427,4 @@ def test_candidates_finish_a_prompt(device):
     Its projections' flows wait, and their ``A``, moved by their own
     sequence, shares no read.
     """
-    edits = []
-    with pytest.raises(NotImplementedError, match="does not generate yet"):
-        edits.extend(candidates([Timed(_small_prompt())], Profile(), device))
-    assert edits
+    assert list(candidates([Timed(_small_prompt())], Profile(), device))

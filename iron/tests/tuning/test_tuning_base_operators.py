@@ -66,12 +66,11 @@ def test_a_lookup_held_in_ddr_is_offered_no_hold_on_chip(device):
     recording = embedded()
     profile = Profile()
     profile.add_entry(pair(recording, "y", "a", EdgeKind.DDR))
-    holds = set()
-    # It names what it does not generate yet after its last edit.
-    with pytest.raises(NotImplementedError, match="does not generate yet"):
-        for edit in candidates([Timed(recording)], profile, device):
-            if isinstance(edit, HoldEdge):
-                holds.add(edit.place)
+    holds = {
+        edit.place
+        for edit in candidates([Timed(recording)], profile, device)
+        if isinstance(edit, HoldEdge)
+    }
     assert holds <= {Hold.MEMORY}
 
 
@@ -317,9 +316,7 @@ def test_prefill_s_lookup_beside_the_rotary_table_s_copy_fits(norm, device):
     """Prefill's embedding lookup beside the rotary table's copy, which reads none of its rows (and its norm a phase later, through host memory): fit admits it.
 
     Gather releases its feed shims' descriptor ids once its feeds are synced
-    (COMPILER-FAILURES #23). On npu1, whose phases are an xclbin's entries,
-    the phased region with its norm waits on the per-call values the
-    xclbin's entries cannot take.
+    (COMPILER-FAILURES #23).
     """
     model = small()
     model.profile = Profile()
@@ -334,12 +331,6 @@ def test_prefill_s_lookup_beside_the_rotary_table_s_copy_fits(norm, device):
     else:
         region = Region((gather, copy))
     profile.add_entry(Entry(region))
-    if norm and not device.can_dispatch_full_elf:
-        with pytest.raises(
-            NotImplementedError, match="phased region on an xclbin per step"
-        ):
-            fit(profile, [Timed(recording)], device)
-        return
     result = fit(profile, [Timed(recording)], device)
     assert result.ok, result.why
 

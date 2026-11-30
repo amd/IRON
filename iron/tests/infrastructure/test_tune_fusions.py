@@ -1301,6 +1301,21 @@ def test_a_group_loaded_as_control_packets_counts_the_overlays_shim_channel(tmp_
         assert streamed is not None and "3/2 output channels used" in streamed
 
 
+def test_the_control_overlay_is_not_counted_where_it_shares_a_channel(tmp_path):
+    """A 2-lane ReLU takes both of a one-column npu2's shim sending channels, and still places loaded as control packets: no channel over-counted.
+
+    The overlay shares MM2S 0 with the packet-switched fill. Beside the pack the overlay does push past the channels
+    (``test_a_group_loaded_as_control_packets_counts_the_overlays_shim_channel``).
+    """
+    npu2 = from_name("npu2", n_cols=1)
+    with aie_utils.set_current_device(npu2):
+        relu = ReLU(
+            size=4096, tile_size=256, num_aie_columns=1, num_channels=2
+        ).resolved(npu2)
+        assert group_fit_verdict([relu], fit_cache=tmp_path, streams=True) is None
+        assert fits({"0": OperatorDesign(relu)}, streams=True) is None
+
+
 def test_a_bounded_copy_no_descriptor_takes_is_refused(tmp_path):
     """A Copy bounded on its first axis, each bounded row 1032 strided rows of 1032, fits no one descriptor: a verdict, not a raise.
 

@@ -43,6 +43,7 @@ from ..declare.composition import (
     Region,
     Scope,
     StateLayout,
+    Unschedulable,
 )
 from ..declare.operand import axis_of, concrete, lane_streams
 from ..declare.operator import graph_recorder
@@ -723,8 +724,11 @@ class _Matcher:
         return self._by_root[key]
 
 
-class NotLegalAtCapacity(ValueError):
-    """A variant's entry matches no step of the call recorded at its range's capacity (``Recording.selected``)."""
+class NotLegalAtCapacity(Unschedulable):
+    """The graph recorded at another capacity refuses it, or a variant's entry matches none of its steps there.
+
+    Raised by ``Recording.recorded_at`` and ``Recording.selected``.
+    """
 
 
 def version_key(inputs: Mapping[str, tuple[tuple[int, ...], Any]]) -> Version:
@@ -792,63 +796,185 @@ class NoMemtileHolds(ValueError):
     """No assignment of the lanes kept on chip to memtiles holds them all."""
 
 
+# settleResidents aligns each resident to a core's widest vector access: 64
+# bytes on npu2, 32 on npu1; the target model's binding does not say which.
+RESIDENT_ALIGN = 64
+
+# The steps `pinned` searches for a spread, then best fit, before it waits.
+_SPREAD_STEPS, _FIT_STEPS = 5_000, 20_000
+
+
 def pinned(
-    lanes: Mapping[str, Sequence[int]], device: Device
+    lanes: Mapping[str, Sequence[int]],
+    device: Device,
+    together: Sequence[Collection[str]] = (),
 ) -> dict[str, tuple[int, ...]]:
     """Return the memtile column each lane of each kept buffer is pinned to, by buffer.
 
-    ``lanes`` gives each buffer's lanes' bytes. Every memtile holds its
-    bytes, and as many lanes as it has DMA channels each way: the fill
-    streams every lane into its memtile at once. An exact search: the
-    lanes largest first, each on the fullest memtile that still holds it
-    (the lowest column of a tie), backtracking where the rest do not fit,
-    so the lanes share memtiles and leave the others whole.
+    ``lanes`` gives each buffer's lanes' bytes, and ``together`` the
+    buffers each configuration reading them reads at once. A memtile holds
+    its bytes, each lane at its size aligned as mlir-aie places a resident,
+    and as many lanes one configuration reads as it has DMA channels
+    sending (the fill streams a memtile's lanes in turn on one). An exact
+    search: the lanes largest first, each on the memtile with the most room,
+    its own column (``k mod`` columns) first of a tie, backtracking where
+    the rest do not fit, so lanes spread one to a column and share a
+    memtile only where they must; past a few thousand steps (near full),
+    best fit, which finds a tight assignment sooner. A branch is cut where
+    the rest pass the bytes free, the lanes every memtile could still take
+    (smallest first), or the channels a configuration's lanes have left; a
+    state that failed is not tried again, and a buffer's interchangeable
+    lanes are searched in one order of columns, each then given its own
+    column where it can.
 
     Raises:
         NoMemtileHolds: No assignment holds every lane.
+        NotImplementedError: The search runs past its steps without an answer.
     """
     model = get_target_model(device.resolve())
     row = next(r for r in range(model.rows()) if model.is_mem_tile(0, r))
     capacity = model.get_mem_tile_size()
-    channels = min(
-        model.get_num_dest_switchbox_connections(0, row, WireBundle.DMA),
-        model.get_num_source_switchbox_connections(0, row, WireBundle.DMA),
-    )
+    sending = model.get_num_source_switchbox_connections(0, row, WireBundle.DMA)
     order = sorted(
-        ((n, root, k) for root in lanes for k, n in enumerate(lanes[root])),
+        (
+            (-(-n // RESIDENT_ALIGN) * RESIDENT_ALIGN, root, k)
+            for root in lanes
+            for k, n in enumerate(lanes[root])
+        ),
         key=lambda lane: (-lane[0], lane[1], lane[2]),
     )
+    groups = {
+        root: [g for g, members in enumerate(together) if root in members]
+        for root in lanes
+    }
+    # Each lane's run, the lanes of one buffer and size: its first lane and length.
+    firsts: list[int] = []
+    for i, (n, root, _) in enumerate(order):
+        firsts.append(firsts[-1] if i and order[i - 1][:2] == (n, root) else i)
+    runs = [(first, firsts.count(first)) for first in firsts]
+    # The bytes of the rest's smallest lanes, by lanes taken, from each lane on.
+    smallest = [
+        list(itertools.accumulate(n for n, _, _ in reversed(order[i:])))
+        for i in range(len(order))
+    ]
+    # Each configuration's lanes, from each lane on.
+    left = [
+        [sum(root in members for _, root, _ in order[i:]) for members in together]
+        for i in range(len(order))
+    ]
     free = [capacity] * device.cols
-    held = [0] * device.cols
+    read = [[0] * len(together) for _ in range(device.cols)]
     column: dict[tuple[str, int], int] = {}
+    failed: set[tuple] = set()
+    # Steps left in this pass of the search.
+    left_steps = [0]
 
-    def place(i: int) -> bool:
+    def place(i: int, spread: bool) -> bool | None:
+        """Pin lanes ``i`` on: True where they fit, False where none can, None out of steps."""
         if i == len(order):
             return True
-        if sum(n for n, _, _ in order[i:]) > sum(free):
-            return False
+        left_steps[0] -= 1
+        if left_steps[0] < 0:
+            return None
         n, root, k = order[i]
+        # A buffer's lanes of one size are interchangeable: each takes a column
+        # at or after the one before, so one of their orders is searched.
+        first, length = runs[i]
+        run = first < i
+        low = column[root, order[i - 1][2]] if run else 0
+        states = [(free[c], tuple(read[c])) for c in range(len(free))]
+        state = (i, tuple(sorted(states)), tuple(sorted(states[low:])) if run else ())
+        if (
+            state in failed
+            or smallest[i][-1] > sum(f for f in free if f >= order[-1][0])
+            or sum(bisect.bisect_right(smallest[i], f) for f in free) < len(order) - i
+            or any(
+                left[i][g] > sum(sending - counts[g] for counts in read)
+                for g in range(len(together))
+            )
+        ):
+            return False
+        target = -1
+        if not spread:
+            # Best fit, the lowest column of a tie, so a state tried stands for
+            # every later column in it.
+            candidates = sorted(range(low, len(free)), key=lambda c: (free[c], c))
+        elif run:
+            # As the run would spread from its first lane's column on; else
+            # the most room, the lowest column of a tie.
+            start = column[root, order[first][2]]
+            ahead = len(free) - start
+            target = sorted(start + x % ahead for x in range(length))[i - first]
+            candidates = [target] + sorted(
+                (c for c in range(low, len(free)) if c != target),
+                key=lambda c: (-free[c], c),
+            )
+        else:
+            if length > 1:
+                target = k % len(free)
+            candidates = sorted(
+                range(len(free)), key=lambda c: (-free[c], c != k % len(free), c)
+            )
         tried = set()
-        for c in sorted(range(len(free)), key=lambda c: (free[c], c)):
-            if free[c] < n or held[c] == channels or (free[c], held[c]) in tried:
+        for c in candidates:
+            if free[c] < n or any(read[c][g] == sending for g in groups[root]):
                 continue
-            tried.add((free[c], held[c]))
+            # A state's lowest column stands for its later ones, which leave a
+            # run's later lanes fewer; a target, tried out of order, for none.
+            if c != target:
+                if (free[c], tuple(read[c])) in tried:
+                    continue
+                tried.add((free[c], tuple(read[c])))
             free[c] -= n
-            held[c] += 1
+            for g in groups[root]:
+                read[c][g] += 1
             column[root, k] = c
-            if place(i + 1):
+            found = place(i + 1, spread)
+            if found:
                 return True
             free[c] += n
-            held[c] -= 1
+            for g in groups[root]:
+                read[c][g] -= 1
+            if found is None:
+                return None
+        failed.add(state)
         return False
 
-    if not place(0):
+    # Spread first; near full, where a spread is hard to find, best fit.
+    for spread, steps in ((True, _SPREAD_STEPS), (False, _FIT_STEPS)):
+        left_steps[0] = steps
+        found = place(0, spread)
+        if found is not None:
+            break
+    if found is None:
+        raise NotImplementedError(
+            f"keeping {', '.join(sorted(lanes))} on chip: pinning their "
+            f"{len(order)} lanes ({sum(n for n, _, _ in order)} bytes aligned) on "
+            f"{device.cols} memtiles takes past {_SPREAD_STEPS + _FIT_STEPS} steps "
+            f"of the search, which is not searched further yet"
+        )
+    if not found:
         raise NoMemtileHolds(
             f"keeping {', '.join(sorted(lanes))} on chip: no memtile assignment "
-            f"holds their {len(order)} lanes ({sum(n for n, _, _ in order)} bytes, "
-            f"the largest {order[0][0] if order else 0}) on {device.cols} memtiles "
-            f"of {capacity} bytes and {channels} channels each way"
+            f"holds their {len(order)} lanes ({sum(n for n, _, _ in order)} bytes "
+            f"aligned, the largest {order[0][0] if order else 0}) on {device.cols} "
+            f"memtiles of {capacity} bytes, each sending {sending} lanes a "
+            f"configuration reads"
         )
+    # Each run's columns go back to its lanes, each on its own column first.
+    for root in lanes:
+        by_size: dict[int, list[int]] = {}
+        for k, n in enumerate(lanes[root]):
+            by_size.setdefault(-(-n // RESIDENT_ALIGN), []).append(k)
+        for ks in by_size.values():
+            spare = sorted(column[root, k] for k in ks)
+            on_own = set()
+            for k in ks:
+                if k % device.cols in spare:
+                    spare.remove(k % device.cols)
+                    on_own.add(k)
+            for k in ks:
+                column[root, k] = k % device.cols if k in on_own else spare.pop(0)
     return {
         root: tuple(column[root, k] for k in range(len(lanes[root]))) for root in lanes
     }
@@ -1125,6 +1251,7 @@ class Recording:
         (``split``).
 
         Raises:
+            Unschedulable: ``ordered`` or ``split`` refuses it.
             NotImplementedError: A schedule names a derived version other than
                 calls merged into one or split, both merges or splits calls
                 and runs several a command, or merges or splits calls under
@@ -1208,16 +1335,17 @@ class Recording:
         contents for one its body makes) and the same states.
 
         Raises:
-            ValueError: It was built of steps rather than recorded from a
-                graph, is a derived version, or its graph has changed since
-                (its profile, a param, a coded weight).
+            Unschedulable: It was built of steps rather than recorded from a
+                graph, or is a derived version: nothing records it again.
+            ValueError: Its graph has changed since (its profile, a param, a
+                coded weight).
             NotLegalAtCapacity: The graph refuses ``shapes`` as it records
                 them (a body or an operator refusing the size).
             NotImplementedError: It reads a coded weight, or one coding
                 refused, which coding rewrites the recording for.
         """
         if self.graph is None or self.derived_from is not None:
-            raise ValueError(
+            raise Unschedulable(
                 f"{self.name}: only a graph's own recording is recorded again at "
                 f"other shapes; this one is "
                 + ("built of steps" if self.graph is None else "a derived version")
@@ -1354,12 +1482,13 @@ class Recording:
         split bit-identical to its base.
 
         Raises:
-            ValueError: An input's leading rows do not divide into ``calls``.
+            Unschedulable: An input's leading rows do not divide into
+                ``calls``, or ``recorded_at`` refuses the part.
             NotImplementedError: ``_over`` does not build it.
         """
         uneven = [h.name for h in self.inputs if not h.shape or h.shape[0] % calls]
         if uneven:
-            raise ValueError(
+            raise Unschedulable(
                 f"{self.name}: {uneven[0]}'s leading rows do not divide into "
                 f"{calls} calls"
             )
@@ -1764,10 +1893,12 @@ class Recording:
                 them all (``pinned``).
         """
         kept: dict[int, set[str]] = {}
+        together: list[set[str]] = []
         for entry in profile.entries():
             root = entry.root
             if isinstance(root, Configuration) and root.resident:
                 for match in self.occurrences(entry):
+                    together.append(set(root.resident))
                     for s in match:
                         kept.setdefault(s, set()).update(root.resident)
         if not kept:
@@ -1807,7 +1938,11 @@ class Recording:
                     )
                 nbytes[root] = [n * items[name] for n in each]
         # One memtile for each lane, for every design reading it and the fill alike.
-        pins = pinned(nbytes, steps[min(reading)].op.dev) if reading else {}
+        pins: dict[str, tuple[int, ...]] = {}
+        if reading:
+            dev = steps[min(reading)].op.dev
+            assert dev is not None, "a step reading a kept buffer is resolved"
+            pins = pinned(nbytes, dev, together)
         rebuilt: dict[int, list[Operator]] = {}
         for s, (names, unpinned) in reading.items():
             new = unpinned.replace(
@@ -1893,7 +2028,7 @@ class Recording:
         before.
 
         Raises:
-            ValueError: A step of ``again`` is not one of its steps, reads a
+            Unschedulable: A step of ``again`` is not one of its steps, reads a
                 buffer a step of the call or a host step after it writes,
                 writes one in part, or is read in part.
         """
@@ -1904,7 +2039,7 @@ class Recording:
         dropped: set[int] = set()
         for s in sorted(set(again)):
             if not 0 <= s < len(steps):
-                raise ValueError(
+                raise Unschedulable(
                     f"{self.name}: it runs step {s} again; it has {len(steps)} steps"
                 )
             step = self.steps[s]
@@ -1913,13 +2048,13 @@ class Recording:
             after = {w.ref().root for h in self.host if h.at > s for w in h.writes}
             written = [r for r in reads if set(writers.get(r, [])) - {-1} or r in after]
             if written:
-                raise ValueError(
+                raise Unschedulable(
                     f"{self.name}: step {s} ({type(step.op).__name__}) reads "
                     f"{written[0]}, which a step of the call or a host step after "
                     f"it writes, so run again it may compute something else"
                 )
             if any(h.ref().nbytes is not None for h in step.outputs):
-                raise ValueError(
+                raise Unschedulable(
                     f"{self.name}: step {s} ({type(step.op).__name__}) writes "
                     f"part of a buffer; a step run again writes whole buffers "
                     f"of its own"
@@ -1941,7 +2076,7 @@ class Recording:
                     h.ref().root in own and h.ref().nbytes is not None
                     for h in reader.slots
                 ):
-                    raise ValueError(
+                    raise Unschedulable(
                         f"{self.name}: step {r} ({type(reader.op).__name__}) "
                         f"reads part of what step {s} writes; a step run again "
                         f"is read whole"
@@ -2025,7 +2160,7 @@ class Recording:
         a sum of its bounded output adds the valid rows alone.
 
         Raises:
-            ValueError: A run's parts do not reach its dimension's extent,
+            Unschedulable: A run's parts do not reach its dimension's extent,
                 its operator has no such dimension or it sizes none of its
                 buffers, a part makes no operator or takes another share of a
                 buffer than its operator declares, one output takes a share of
@@ -2067,25 +2202,25 @@ class Recording:
             if dimension not in op.declaration.params or (
                 op.declaration.params[dimension].tunable
             ):
-                raise ValueError(
+                raise Unschedulable(
                     f"{self.name}: step {s} ({name}) has no dimension "
                     f"{dimension!r} to split"
                 )
             shares = [m.part[1:] for m in split[s]]
             extent = vars(op)[dimension]
             if shares[0][0] != 0 or shares[-1][1] != extent:
-                raise ValueError(
+                raise Unschedulable(
                     f"{self.name}: step {s} ({name})'s parts cover {dimension} "
                     f"{shares[0][0]} to {shares[-1][1]} of its {extent}; fission "
                     f"splits all of it"
                 )
             if step.gather is not None:
-                raise ValueError(
+                raise Unschedulable(
                     f"{self.name}: step {s} ({name}) gathers, all DMA, which its "
                     f"feeds already spread over shim pairs: split, it gains nothing"
                 )
             if all(axis_of(b.dims, dimension, op) is None for b in op.buffers):
-                raise ValueError(
+                raise Unschedulable(
                     f"{self.name}: step {s} ({name})'s {dimension} sizes none of its "
                     f"buffers: no part takes a share of its work"
                 )
@@ -2095,14 +2230,14 @@ class Recording:
                 b.name for b in outputs if axis_of(b.dims, dimension, op) is None
             ]
             if unsized and len(unsized) < len(outputs):
-                raise ValueError(
+                raise Unschedulable(
                     f"{self.name}: step {s} ({name})'s {unsized[0]} takes no share of "
                     f"{dimension}, which its other outputs do: each part would write "
                     f"all of it"
                 )
             summed = bool(unsized)
             if summed and "finish" in op.declaration.params and vars(op)["finish"]:
-                raise ValueError(
+                raise Unschedulable(
                     f"{self.name}: step {s} ({name}) finishes each output it writes; "
                     f"a sum of its parts, each finished, is not it finished"
                 )
@@ -2119,7 +2254,7 @@ class Recording:
                 )
             apart = None if summed else rows_apart(op, dimension, shares)
             if apart is not None:
-                raise ValueError(f"{self.name}: step {s} ({name})'s {apart}")
+                raise Unschedulable(f"{self.name}: step {s} ({name})'s {apart}")
             partial = (
                 {"output_dtype": np.float32}
                 if summed and "output_dtype" in op.declaration.params
@@ -2130,7 +2265,7 @@ class Recording:
                 try:
                     part = op.replace(**{dimension: hi - lo}, **partial)
                 except ValueError as e:
-                    raise ValueError(
+                    raise Unschedulable(
                         f"{self.name}: step {s}'s part {dimension}[{lo}:{hi}] makes "
                         f"no {name}: {e}"
                     ) from e
@@ -2192,7 +2327,7 @@ class Recording:
                         whole[(slice(None),) * axis + (slice(lo, hi),)], valid=valid
                     )
                     if view.elements != made.elements:
-                        raise ValueError(
+                        raise Unschedulable(
                             f"{self.name}: step {s}'s part {dimension}[{lo}:{hi}] "
                             f"takes {view.elements} elements of {b.name}; its "
                             f"{type(part).__name__} declares {made.elements}"
@@ -2349,7 +2484,7 @@ class Recording:
         here.
 
         Raises:
-            ValueError: Two regions each depend on the other through their
+            Unschedulable: Two regions each depend on the other through their
                 steps, so their contraction is cyclic and no order runs each
                 one's steps together; or so do two parts of a region (a
                 region's parts, contracted, are a partial order); the
@@ -2371,12 +2506,12 @@ class Recording:
         """Return this recording reordered as ``ordered`` says, ``before`` the pairs of parts its schedule orders.
 
         Raises:
-            ValueError: As ``ordered`` says.
+            Unschedulable: As ``ordered`` says.
         """
         parts = [steps for _, steps in self.parts(profile)] if before else []
         for a, b in before:
             if not 0 <= min(a, b) <= max(a, b) < len(parts):
-                raise ValueError(
+                raise Unschedulable(
                     f"{self.name}: its schedule orders part {max(a, b)}; its "
                     f"entries name {len(parts)} parts"
                 )
@@ -2393,7 +2528,7 @@ class Recording:
                             frontier.append(j)
                 reads = sorted(reached & set(parts[a]))
                 if reads:
-                    raise ValueError(
+                    raise Unschedulable(
                         f"{self.name}: its schedule runs part {a} (step "
                         f"{reads[0]}, {type(self.steps[reads[0]].op).__name__}) "
                         f"before part {b}, whose output it reads"
@@ -2445,7 +2580,7 @@ class Recording:
                             tuple(sorted(s for s, k in part_of.items() if k == n))
                             for n in sorted(stuck)[:2]
                         ]
-                        raise ValueError(
+                        raise Unschedulable(
                             f"{self.name}: the regions over steps {spans[0]} and "
                             f"{spans[1]} each depend on the other: their "
                             f"contraction is cyclic, so no order runs each one's "
@@ -2536,13 +2671,13 @@ class Recording:
                         heapq.heappush(ready, m)
             if len(order) < len(self.steps) and edges is contraction:
                 stuck = [nodes[n] for n, k in needs.items() if k and len(nodes[n]) > 1]
-                raise ValueError(
+                raise Unschedulable(
                     f"{self.name}: the regions over steps {stuck[0]} and "
                     f"{stuck[-1]} each depend on the other: their contraction is "
                     f"cyclic, so no order runs each one's steps together"
                 )
             if len(order) < len(self.steps):
-                raise ValueError(
+                raise Unschedulable(
                     f"{self.name}: its schedule runs a part past a host step, "
                     f"which no step moves past"
                 )
@@ -2568,8 +2703,8 @@ class Recording:
         merged ones, or ``entry`` carries nothing across calls.
 
         Raises:
-            ValueError: A call's producer does not write what the next call's
-                consumer reads: a carry across calls is a buffer the
+            Unschedulable: A call's producer does not write what the next
+                call's consumer reads: a carry across calls is a buffer the
                 recording carries, read where it was written.
             NotImplementedError: A call holds no match of ``entry``.
         """
@@ -2616,7 +2751,7 @@ class Recording:
                     )
                 )
                 if wrote != read:
-                    raise ValueError(
+                    raise Unschedulable(
                         f"{e} carries {sorted(wrote)} into the next call, which "
                         f"reads {sorted(read)}: a carry across calls is a buffer "
                         f"the recording carries, read where it was written"

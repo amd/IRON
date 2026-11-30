@@ -10,6 +10,7 @@ import itertools
 import math
 from typing import Any, Mapping
 
+import aie.utils as aie_utils
 import numpy as np
 from aie.helpers.taplib import TensorAccessPattern
 from aie.iron.device import Device
@@ -352,10 +353,18 @@ def rms_norm_into_rowwise_mul(rows=8, size=256):
 
 
 def gemm_into_rowwise_add(M=64, K=64, N=256):
-    """Return a projection's rows plus its bias row (``RowwiseAdd``): the GEMM's tiles restaged into the add's rows."""
+    """Return a projection's rows plus its bias row (``RowwiseAdd``): the GEMM's tiles restaged into the add's rows.
+
+    The GEMM at the bound device's full width, but one column on npu1,
+    all of whose sixteen cores its full width would take.
+    """
+    npu1 = aie_utils.get_current_device().resolve().name == "npu1"
+    gemm = GEMM(
+        M=M, K=K, N=N, precision=Precision.MEDIUM, num_aie_columns=1 if npu1 else None
+    )
     return _pair(
         "toy_gemm_rowwise_add",
-        (GEMM(M=M, K=K, N=N, precision=Precision.MEDIUM), "A", "B", "h"),
+        (gemm, "A", "B", "h"),
         (RowwiseAdd(rows=M, tile_size=N, num_aie_columns=1), "h", "bias", "y"),
         kind=EdgeKind.STAGED,
     )
@@ -505,6 +514,144 @@ def kv_write_then_read(position: int, table_rows: int = 8, row: int = 8):
         _KV().record(new_row=((1, row), np.int32)), name="toy_kv_write_read"
     )
     return recording, tuple(member(s.op) for s in recording.steps)
+
+
+def rope_row_into_cache(
+    table_rows: int = 8, groups: int = 4, head_dim: int = 64, at: int | None = None
+):
+    """Return a decode step's RoPE k into its KV cache: the rotated row written at a per-call position, each head's keys' slot, then the cache read up to it.
+
+    The write is a ``Copy`` into ``cache[position, :, 0]``, a view at a
+    per-call offset striding past each head's values, as a decoder's
+    ``KVCache.attend`` writes it; the region holds the RoPE and the write,
+    the edge between them in L1. Given ``at``, the position is that one,
+    fixed at build.
+    """
+    cache = iron.state((table_rows, groups, 2, head_dim), bfloat16, name="cache")
+
+    class _RopeIntoCache(iron.Graph):
+        def body(self, x, angles, *, position: Scratchpad[np.int32]):
+            cache[position, :, 0] = RoPE.step(
+                x, angles, rows=groups, cols=head_dim, angle_rows=1
+            )
+            return Copy.step(cache[: position + 1])
+
+    class _RopeIntoCacheAt(iron.Graph):
+        def body(self, x, angles):
+            cache[at, :, 0] = RoPE.step(
+                x, angles, rows=groups, cols=head_dim, angle_rows=1
+            )
+            return Copy.step(cache[: at + 1])
+
+    graph = _RopeIntoCache() if at is None else _RopeIntoCacheAt()
+    recording = dataclasses.replace(
+        graph.record(x=(groups, head_dim), angles=(1, head_dim)),
+        name="toy_rope_into_cache" if at is None else f"toy_rope_into_cache_at_{at}",
+    )
+    region = Region(
+        tuple(member(s.op) for s in recording.steps[:2]), (Edge(0, "y", 1, "x"),)
+    ).held(0, Hold.L1)
+    return recording, region
+
+
+def angles_row_into_ropes(
+    table_rows: int = 8, groups: int = 4, head_dim: int = 64, readers: int = 2
+):
+    """Return a decode step's RoPE angles row, copied from its table at a per-call position into the q and k RoPEs, and the region of the copy and q's.
+
+    ``readers`` 1 leaves the k RoPE out.
+
+    As a decoder's ``Rope.rows`` reads it for q and k: k's RoPE reads the
+    copy outside the region.
+    """
+    rng = np.random.default_rng(0)
+    table = rng.uniform(-1, 1, (table_rows, head_dim)).astype(bfloat16)
+
+    class _AnglesIntoRope(iron.Graph):
+        def __init__(self):
+            self.table = iron.weight(table)
+
+        def body(self, q, *, position: Scratchpad[np.int32]):
+            angles = Copy.step(self.table[position]).reshape(1, head_dim)
+            return RoPE.step(q, angles, rows=groups, cols=head_dim, angle_rows=1)
+
+    class _AnglesIntoRopes(_AnglesIntoRope):
+        def body(self, q, k, *, position: Scratchpad[np.int32]):
+            angles = Copy.step(self.table[position]).reshape(1, head_dim)
+            return tuple(
+                RoPE.step(x, angles, rows=groups, cols=head_dim, angle_rows=1)
+                for x in (q, k)
+            )
+
+    shapes = {name: (groups, head_dim) for name in ("q", "k")[:readers]}
+    graph = _AnglesIntoRope() if readers == 1 else _AnglesIntoRopes()
+    recording = dataclasses.replace(
+        graph.record(**shapes), name=f"toy_angles_into_{readers}_ropes"
+    )
+    region = Region(
+        tuple(member(s.op) for s in recording.steps[:2]),
+        (Edge(0, "y", 1, "angles"),),
+    )
+    return recording, region
+
+
+def gemv_v_into_cache(
+    table_rows: int = 8, groups: int = 4, head_dim: int = 64, hidden: int = 256
+):
+    """Return a decode step's V projection into its KV cache, at a per-call position, then the cache read up to it.
+
+    The write is a ``Copy`` into ``cache[position, :, 1]``, each head's
+    values' slot, as a decoder's ``KVCache.attend`` writes ``v``; the region
+    holds the GEMV, whose own sequence drains its output, and the write, the
+    edge between them in L1.
+    """
+    cache = iron.state((table_rows, groups, 2, head_dim), bfloat16, name="cache")
+    rng = np.random.default_rng(0)
+    weight = rng.standard_normal((groups * head_dim, hidden)).astype(bfloat16)
+
+    class _VIntoCache(iron.Graph):
+        def __init__(self):
+            self.w = iron.param(weight)
+
+        def body(self, x, *, position: Scratchpad[np.int32]):
+            cache[position, :, 1] = GEMV.step(self.w, x).reshape(groups, head_dim)
+            return Copy.step(cache[: position + 1])
+
+    recording = dataclasses.replace(
+        _VIntoCache().record(x=(hidden,)), name="toy_gemv_v_into_cache"
+    )
+    region = Region(
+        tuple(member(s.op) for s in recording.steps[:2]), (Edge(0, "C", 1, "x"),)
+    ).held(0, Hold.L1)
+    return recording, region
+
+
+def cache_row_into_gemv(table_rows: int = 8, groups: int = 4, head_dim: int = 64):
+    """Return a row written into a cache's values at a per-call position, read back and projected by a GEMV.
+
+    The read is a ``Copy`` of ``cache[position, :, 1]``; the region holds it
+    and the GEMV, the edge between them in L1. The GEMV's own sequence moves
+    its ``B`` riding its ``A`` lanes (``fill(source=B)``).
+    """
+    cache = iron.state((table_rows, groups, 2, head_dim), bfloat16, name="cache")
+    width = groups * head_dim
+    weight = np.random.default_rng(0).standard_normal((width, width)).astype(bfloat16)
+
+    class _RowIntoGemv(iron.Graph):
+        def __init__(self):
+            self.w = iron.param(weight)
+
+        def body(self, x, *, position: Scratchpad[np.int32]):
+            cache[position, :, 1] = x.reshape(groups, head_dim)
+            return GEMV.step(self.w, Copy.step(cache[position, :, 1]).reshape(width))
+
+    recording = dataclasses.replace(
+        _RowIntoGemv().record(x=(width,)), name="toy_cache_row_into_gemv"
+    )
+    region = Region(
+        tuple(member(s.op) for s in recording.steps[1:3]), (Edge(0, "y", 1, "B"),)
+    ).held(0, Hold.L1)
+    return recording, region
 
 
 def interleaved_kv_write(position: int, table_rows: int = 8, row: int = 8):
@@ -1495,21 +1642,24 @@ def _through_memory_combo(lanes, held, rate, bounded):
 
     The distinguished edge is the producer -> write edge; the write -> read
     dependence (through the shared cache buffer, no edge) is left for the
-    dataflow analysis to derive from the recording. ``lanes`` is realized as
-    a channel-count pair; ``rate`` as the producer's per-transfer tile (a
-    mover's own firing granularity), half as wide so it transfers twice.
+    dataflow analysis to derive from the recording. Producer and consumer
+    compute (SiLU), so an L1 hold has a core to hold on; the cache write and
+    read are Copies, which an L1 hold dissolves into their neighbour's DMA.
+    ``lanes`` is realized as a column-count pair; ``rate`` as the producer's
+    tile, half as wide so it fires twice.
     """
     p_cols, c_cols = lanes
     mult = 2 if rate == "different" else 1
-    producer = Copy(
-        input_buffer_size=_EDGE_SIZE,
-        dtype=np.int32,
-        num_channels=p_cols,
+    producer = SiLU(
+        size=_EDGE_SIZE,
+        num_aie_columns=p_cols,
         tile_size=_EDGE_SIZE // (p_cols * mult),
     )
-    write = Copy(input_buffer_size=_EDGE_SIZE, dtype=np.int32)
-    read = Copy(input_buffer_size=_EDGE_SIZE, dtype=np.int32)
-    consumer = Copy(input_buffer_size=_EDGE_SIZE, dtype=np.int32, num_channels=c_cols)
+    write = Copy(input_buffer_size=_EDGE_SIZE)
+    read = Copy(input_buffer_size=_EDGE_SIZE)
+    consumer = SiLU(
+        size=_EDGE_SIZE, num_aie_columns=c_cols, tile_size=_EDGE_SIZE // c_cols
+    )
     if bounded:
         recording = _through_memory_bounded_recording(producer, write, read, consumer)
     else:
@@ -1532,40 +1682,66 @@ def _through_memory_combo(lanes, held, rate, bounded):
 
 
 def _through_memory_bounded_recording(
-    producer: Copy, write: Copy, read: Copy, consumer: Copy
+    producer: SiLU, write: Copy, read: Copy, consumer: SiLU
 ) -> Recording:
-    """Return ``producer``, ``write``, ``read`` and ``consumer`` wired as ``_through_memory_combo`` does, the cache write bound per call to ``n``."""
+    """Return ``producer``, ``write``, ``read`` and ``consumer`` wired as ``_through_memory_combo`` does, the producer's input bound per call.
+
+    Bound to ``n`` rows of the producer's tile, which carry through the
+    copies to the consumer, reading each row in whole tiles its columns
+    divide its size by: every edge moves whole tiles each call.
+    """
+    row = producer.tile_size
+    tile = math.gcd(row, consumer.size // consumer.num_aie_columns)
 
     class _ThroughMemory(iron.Graph):
         def body(self, src, *, n: Scratchpad[np.int32]):
-            pre = Copy.step(
-                src,
-                input_buffer_size=producer.input_buffer_size,
-                dtype=producer.dtype,
-                num_channels=producer.num_channels,
+            pre = SiLU.step(
+                src.reshape(producer.size // row, row)[:n],
+                size=producer.size,
+                num_aie_columns=producer.num_aie_columns,
+                tile_size=row,
             )
-            # The bound sits on the one-channel write, over rows of eight: a
-            # copy split over several channels cannot bound the axis it
-            # splits, and a per-call length counts whole 16-byte units.
-            cache = Copy.step(
-                pre.reshape(write.input_buffer_size // 8, 8)[:n],
-                input_buffer_size=write.input_buffer_size,
-                dtype=write.dtype,
-            )
-            post = Copy.step(
-                cache, input_buffer_size=read.input_buffer_size, dtype=read.dtype
-            )
-            return Copy.step(
+            cache = Copy.step(pre, input_buffer_size=write.input_buffer_size)
+            post = Copy.step(cache, input_buffer_size=read.input_buffer_size)
+            return SiLU.step(
                 post,
-                input_buffer_size=consumer.input_buffer_size,
-                dtype=consumer.dtype,
-                num_channels=consumer.num_channels,
+                size=consumer.size,
+                num_aie_columns=consumer.num_aie_columns,
+                tile_size=tile,
             )
 
-    recording = _ThroughMemory().record(
-        src=((producer.input_buffer_size,), producer.dtype)
-    )
+    recording = _ThroughMemory().record(src=(producer.size,))
     return dataclasses.replace(recording, name="combo_through_memory_bounded")
+
+
+def copies_through_memory(lanes: tuple[int, int]) -> tuple[Recording, Region]:
+    """Return four Copies moving a buffer through a cache, a write ordered before a read, at ``lanes`` channels at either end.
+
+    The through-memory toy as data movers alone, its two edges through
+    memtiles: no step computes, so no hold in L1 has a core to hold on.
+    """
+    p_cols, c_cols = lanes
+    producer = Copy(input_buffer_size=_EDGE_SIZE, dtype=np.int32, num_channels=p_cols)
+    write = Copy(input_buffer_size=_EDGE_SIZE, dtype=np.int32)
+    read = Copy(input_buffer_size=_EDGE_SIZE, dtype=np.int32)
+    consumer = Copy(input_buffer_size=_EDGE_SIZE, dtype=np.int32, num_channels=c_cols)
+    steps = sequences.steps(
+        (producer, "src", "pre"),
+        (write, "pre", "cache"),
+        (read, "cache", "post"),
+        (consumer, "post", "out"),
+    )
+    recording = Recording.of_steps("copies_through_memory", steps, ["src"], ["out"])
+    edges, workers, phases = realize_helds(
+        (Edge(0, "y", 1, "x"), Edge(2, "y", 3, "x")), {0: "memtile", 1: "memtile"}
+    )
+    region = Region(
+        tuple(member(s.op) for s in recording.steps),
+        edges,
+        workers=workers,
+        phases=phases,
+    )
+    return recording, region
 
 
 def _feedback_combo(lanes, held, rate, bounded):

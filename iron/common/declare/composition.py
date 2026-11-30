@@ -33,6 +33,15 @@ from ..image.step import Edge, EdgeKind
 Version = tuple[tuple[str, tuple[int, ...], str], ...]
 
 
+class Unschedulable(ValueError):
+    """The profile asks for what no build of its steps runs.
+
+    A step run again, split or gathered where that breaks a dependence or
+    changes what it computes, a call split where its graph does not record
+    the part, or one region of steps on two runtime plans.
+    """
+
+
 class Hold(Enum):
     """Where an edge's value waits between its producer and its consumer.
 
@@ -53,11 +62,11 @@ class Hold(Enum):
 
 
 class Switch(Enum):
-    """How a call enters a configuration: a full ``RELOAD``, only the ``CHANGED_CORES``, or ``OVERLAPPED`` with compute."""
+    """How a call enters a configuration: a full ``RELOAD``, only the ``CHANGED_CORES``, or ``CONTROL_PACKETS``, streamed once the configuration before has run."""
 
     RELOAD = "reload"
     CHANGED_CORES = "changed_cores"
-    OVERLAPPED = "overlapped"
+    CONTROL_PACKETS = "control_packets"
 
 
 class Refinement(Enum):
@@ -513,7 +522,7 @@ class Region:
                 keeps them depth-first.
 
         Raises:
-            ValueError: Its regions choose different runtime plans: one region
+            Unschedulable: Its regions choose different runtime plans: one region
                 of steps runs one.
         """
         if all(isinstance(p, Member) for p in self.parts):
@@ -521,7 +530,7 @@ class Region:
         tree = self.nested()
         plans = list(dict.fromkeys(r.runtime for r, _ in tree if r.runtime is not None))
         if len(plans) > 1:
-            raise ValueError(
+            raise Unschedulable(
                 f"its regions choose runtime plans {plans[0]} and {plans[1]}: one "
                 f"region of steps runs one plan"
             )

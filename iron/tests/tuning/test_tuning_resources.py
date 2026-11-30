@@ -3,6 +3,8 @@
 
 """Resources a token pattern needs: locks, DMA buffer descriptors and memory banks, from the target model."""
 
+import re
+
 import aie.utils as aie_utils
 import numpy as np
 import pytest
@@ -13,10 +15,15 @@ from aie.iron.device import NPU2Col1, NPU2Col2
 
 from iron.common.declare import Profile
 from iron.common.declare.composition import Entry, Member, Refinement, Region
+from iron.common.graph.fusion import composed
 from iron.common.graph.record import Recording
+from iron.common.image.compose import Composition
+from iron.common.image.link import FullELF
+from iron.common.image.sequence import Image
 from iron.common.image.step import Edge, EdgeKind
 from iron.operators.elementwise_add import ElementwiseAdd
 from iron.operators.gemv import GEMV
+from iron.operators.relu import ReLU
 from iron.operators.silu import SiLU
 from iron.tests.support import sequences
 from iron.tests.support import toys_dataflow as toys
@@ -56,26 +63,52 @@ def test_a_deep_buffer_within_the_memtile_budget_is_counted_and_fits(device):
     assert result.ok
 
 
-def test_a_staged_edge_counts_the_rounds_its_memtile_pools(device):
-    """GEMV's two-element objects into an add's 256-element tile, held a call's 128 objects deep, fit.
-
-    The memtile pools the add's 256-element rounds, a buffer descriptor
-    each, not the GEMV's objects: 128 of them are one round, well inside a
-    memtile's descriptors.
-    """
-    gemv = GEMV(M=256, K=256, num_aie_columns=1)
-    add = ElementwiseAdd(size=256, tile_size=256)
+def _pooled(rounds: int) -> tuple[Profile, Recording]:
+    """Return GEMV's two-element objects staged into an add's 256-element tiles, ``rounds`` of its tiles deep, and its recording."""
+    gemv = GEMV(M=2048, K=256, num_aie_columns=1)
+    add = ElementwiseAdd(size=2048, num_aie_columns=1, tile_size=256)
     region = Region(
         parts=(
             Member(cls=GEMV, dims={"M": gemv.M, "K": gemv.K}),
             Member(cls=ElementwiseAdd, dims={"size": add.size}),
         ),
-        edges=(Edge(0, "C", 1, "b", kind=EdgeKind.STAGED, depth=128),),
+        edges=(Edge(0, "C", 1, "b", kind=EdgeKind.STAGED, depth=128 * rounds),),
     )
     profile = Profile()
     profile.add_entry(Entry(root=region))
-    recording = gemv_add_recording("rounds", gemv, add)
+    return profile, gemv_add_recording("pooled", gemv, add)
+
+
+def _memtile_bds(device) -> int:
+    target = get_target_model(device.resolve())
+    row = next(r for r in range(target.rows()) if target.is_mem_tile(0, r))
+    return target.get_num_bds(0, row)
+
+
+def test_a_staged_edge_counts_the_rounds_its_memtile_pools(device):
+    """GEMV's two-element objects into an add's 256-element tiles: the memtile pools as many of the add's tiles as the edge's depth takes.
+
+    A round is 128 of GEMV's objects, two buffer descriptors. As many rounds
+    as half a memtile's descriptors fit; one more is refused, naming its
+    descriptors.
+    """
+    rounds = _memtile_bds(device) // 2
+    profile, recording = _pooled(rounds)
     result = fit(profile, [Timed(recording)], device)
+    assert result.ok, result.why
+    profile, recording = _pooled(rounds + 1)
+    result = fit(profile, [Timed(recording)], device)
+    assert not result.ok
+    assert result.stage == "counts"
+    assert f"{2 * (rounds + 1)} buffer descriptors" in (result.why or "")
+
+
+@pytest.mark.parametrize("rounds", ["eight", "every_descriptor"])
+@pytest.mark.supported_devices("npu2")
+def test_a_staged_edge_its_memtile_pools_deep_is_bit_identical(rounds, device):
+    """The staged edge held eight rounds deep, and as deep as a memtile's descriptors hold, pools that many rounds: bit-identical to the steps run apart."""
+    profile, recording = _pooled(8 if rounds == "eight" else _memtile_bds(device) // 2)
+    result = check(profile, Profile(), [Timed(recording)], device, Refinement.EXACT)
     assert result.ok, result.why
 
 
@@ -191,6 +224,78 @@ def test_more_buffer_descriptors_than_a_tile_holds_is_refused_before_any_build(d
     result = fit(profile, [Timed(recording)], device)
     assert not result.ok
     assert result.stage == "counts"
+
+
+def test_a_join_in_parts_counts_the_pools_it_builds(device):
+    """Eight lanes joined into one, seven rounds deep, join in two parts of four first: the parts pool their least, the last join the seven.
+
+    The memtile taking most is the last join's, two parts in and each slot
+    sent on, seven rounds deep: 28 descriptors, within a memtile's 48, so it
+    fits.
+    """
+    lanes = 8
+    if device.cols < lanes:
+        pytest.skip(f"{device.resolve()} has fewer than {lanes} columns")
+    size = lanes * 4096
+    silu = SiLU(size=size, tile_size=4096, num_aie_columns=lanes)
+    relu = ReLU(size=size, tile_size=4096, num_aie_columns=1)
+    recording = Recording.of_steps(
+        "join_in_parts",
+        sequences.steps((silu, "x", "y"), (relu, "y", "z")),
+        ["x"],
+        ["z"],
+    )
+    # A round is a call: 4096 elements a lane, one object each.
+    region = Region(
+        (member(silu), member(relu)),
+        (Edge(0, "y", 1, "x", kind=EdgeKind.STAGED, depth=7),),
+    )
+    profile = Profile()
+    profile.add_entry(Entry(root=region))
+    _, (fusion,) = composed(recording, profile)
+    image = Image(recording, FullELF(), fusions=(fusion,))
+    image._prepare()
+    # Each memtile pool: a fifo a memtile produces, its producer's depth first.
+    pools = sorted(
+        int(depth)
+        for depth in re.findall(
+            r"aie\.objectfifo @\w+\(%logical_mem\w*, \{[^}]*\}, \[?(\d+) : i32",
+            Composition(image).text(),
+        )
+    )
+    assert pools == [2, 2, 7]
+    result = fit(profile, [Timed(recording)], device)
+    assert result.ok, result.why
+
+
+@pytest.mark.parametrize("rounds", [8, 9])
+def test_a_ratio_restage_counts_both_sides_of_its_pool(rounds, device):
+    """Two SiLU lanes restaged into three ReLU lanes, joined then split: fit counts each memtile's pool as the placer does.
+
+    The join takes a descriptor a round for each end in and each slot it
+    sends on, 2 + 2; the split one for each slot in and each end out, 3 + 3.
+    Eight rounds take 48, a memtile's all, and fit; nine take 54 and are
+    refused at the count.
+    """
+    size = 6 * 64 * 16
+    silu = SiLU(size=size, tile_size=64, num_aie_columns=2)
+    relu = ReLU(size=size, tile_size=64, num_aie_columns=3)
+    recording = Recording.of_steps(
+        "ratio_pool", sequences.steps((silu, "x", "y"), (relu, "y", "z")), ["x"], ["z"]
+    )
+    # A round is each lane's whole call, 3072 elements, 48 of its objects.
+    region = Region(
+        (member(silu), member(relu)),
+        (Edge(0, "y", 1, "x", kind=EdgeKind.STAGED, depth=48 * rounds),),
+    )
+    profile = Profile()
+    profile.add_entry(Entry(root=region))
+    result = fit(profile, [Timed(recording)], device)
+    if rounds == 8:
+        assert result.ok, result.why
+        return
+    assert not result.ok and result.stage == "counts"
+    assert "54 buffer descriptors" in (result.why or "")
 
 
 def test_resource_limits_come_from_the_target_model_not_a_constant(device):

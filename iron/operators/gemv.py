@@ -15,6 +15,7 @@ from aie.iron.device import Device
 from aie.iron.kernels import (
     KernelContract,
     Param,
+    TensorLayout,
     Trace,
     datamovement,
     eltwise,
@@ -32,7 +33,7 @@ from aie.utils.compile.jit.params import (
 from aie.utils.verify import Tolerance
 from ml_dtypes import bfloat16
 
-from iron.common import Built, Precision, Rtp
+from iron.common import Built, Precision, Rtp, Unresolvable
 from iron.common.declare.operand import concrete, viewed
 from iron.common.elementwise import (
     Finish,
@@ -61,18 +62,28 @@ extern "C" void coded_head_copy(const uint8_t *__restrict head,
 
 
 def coded_head_copy_ref(head, at, n, *, elements: int):
-    """Return ``coded_head_copy``'s B each call: ``elements`` zeroed bf16 values, bytes ``[at, at + n)`` the head tile's first ``n``.
+    """Return ``coded_head_copy``'s B each call as bf16 bits: zeroed, from byte ``at`` the head tile's first ``n`` bytes in whole 64-byte vectors.
 
     Args:
         head: Each call's head tile, ``(calls, ...)`` bytes.
         at: Where in B's bytes the copy lands.
-        n: The bytes copied.
+        n: The bytes copied, rounded up to whole vectors as the kernel stores them.
         elements: B's length.
+
+    Raises:
+        ValueError: ``at`` is not a multiple of 64: the kernel stores whole
+            aligned 64-byte vectors at ``b + at``.
     """
+    if at % 64:
+        raise ValueError(
+            f"coded_head_copy: at ({at}) is not a multiple of 64, where its "
+            f"64-byte vector stores land"
+        )
     head = np.asarray(head, np.uint8).reshape(len(head), -1)
     b = np.zeros((len(head), 2 * elements), np.uint8)
-    b[:, at : at + n] = head[:, :n]
-    return b.view(bfloat16)
+    whole = -(-n // 64) * 64
+    b[:, at : at + whole] = head[:, :whole]
+    return b.view(np.int16)
 
 
 def _cases(cls, dev: Device):
@@ -432,7 +443,7 @@ class GEMV(Finishing):
             depth = 1
         held = depth * tile_bytes + rest
         if held > dev.core_memory_bytes:
-            raise ValueError(
+            raise Unresolvable(
                 f"GEMV: K ({self.K}), tile_size_input ({new.tile_size_input}), "
                 f"tile_size_output ({new.tile_size_output}): a core holds {held} "
                 f"bytes, past its {dev.core_memory_bytes}"
@@ -443,18 +454,26 @@ class GEMV(Finishing):
         lanes = self.num_aie_columns * self.num_channels
         rows = self.M // lanes
         if self.M % lanes:
-            raise ValueError(f"GEMV: M ({self.M}) must divide across {lanes} lanes")
+            raise Unresolvable(f"GEMV: M ({self.M}) must divide across {lanes} lanes")
         for name, tile in (
             ("tile_size_output", self.tile_size_output),
             ("tile_size_input", self.tile_size_input),
         ):
             if tile > rows:
-                raise ValueError(f"GEMV: {name} ({tile}) exceeds M/lanes ({rows})")
+                raise Unresolvable(f"GEMV: {name} ({tile}) exceeds M/lanes ({rows})")
             if rows % tile:
-                raise ValueError(f"GEMV: {name} ({tile}) must divide M/lanes ({rows})")
+                raise Unresolvable(
+                    f"GEMV: {name} ({tile}) must divide M/lanes ({rows})"
+                )
         for step in self.finish:
             # Its kernel runs on this GEMV's output tile; the factory refuses one it cannot.
-            step.consumer_at(self.tile_size_output, self.dev).layout().kernel()
+            try:
+                step.consumer_at(self.tile_size_output, self.dev).layout().kernel()
+            except ValueError as e:
+                raise Unresolvable(
+                    f"GEMV: its finish {step.consumer.__name__} on "
+                    f"{self.tile_size_output}-row tiles: {e}"
+                ) from e
 
     def merged(self, calls: int, kept: frozenset[str]) -> Self:
         batches = calls * (self.num_batches or 1)
@@ -643,9 +662,21 @@ class GEMV(Finishing):
                         roles=(In, InOut, Param, Param),
                         reference=functools.partial(coded_head_copy_ref, elements=K),
                         initializers=((1, lambda fn: zero(K, bfloat16)),),
-                        tolerance=Tolerance.exact(note="a byte copy"),
+                        tolerance=Tolerance.exact(note="a byte copy, B by its bits"),
                         trace=Trace.whole_call(),
                         ops_per_call=0,
+                        # B's bits, so exact is equal bits, NaN payloads and -0 too.
+                        layouts=(
+                            None,
+                            TensorLayout(
+                                (K,),
+                                pack=lambda b: np.asarray(b, np.int16).view(bfloat16),
+                                unpack=lambda b: np.asarray(b, bfloat16).view(np.int16),
+                            ),
+                            None,
+                            None,
+                        ),
+                        alignments=((0, 64), (1, 64)),
                     ),
                 )
                 tile, total = math.prod(self.A.obj_shape), 2 * K
