@@ -10,6 +10,7 @@ the small Llama's tune calls recorded on a synthetic checkpoint of
 
 import argparse
 import dataclasses
+import functools
 from pathlib import Path
 
 import numpy as np
@@ -20,7 +21,7 @@ from safetensors.numpy import save_file
 from iron import Profile
 from iron.applications.llama.model import Llama
 from iron.common.declare.composition import Entry, Member, Region, Schedule, Scope
-from iron.lm.tune import lines, scoped_to, tune_parser
+from iron.lm.tune import lines, scoped_to, starts, tune_parser
 from iron.operators.gemv import GEMV
 from iron.operators.silu import SiLU
 from iron.tests.support.llama_model import PROFILE, SMALL, shapes
@@ -90,6 +91,30 @@ def test_what_a_tune_adds_applies_in_the_versions_it_searched_alone():
     ]
     assert out.entries() == [dataclasses.replace(region, scope=only)]
     assert list(scoped_to(seed, seed, frozenset({decode}))) == list(seed)
+
+
+def test_a_resumed_tune_is_held_to_the_profile_the_tune_it_resumes_began_from(
+    tmp_path, npu2
+):
+    """A tune writes what it begins from beside its progress; resuming searches from the progress and is validated against that start, and refuses to resume without it."""
+    command = tune_parser("llama", Small)
+    found_path = tmp_path / "npu2.found.json"
+    shipped = Profile()
+    shipped.add(GEMV, M=2048, K=2048, tile_size_input=4)
+    fresh = command.parse_args(["--checkpoint", str(tmp_path)])
+    record = functools.partial(Small.tune_calls, command, fresh)
+    start, origin = starts(fresh, found_path, shipped, record, npu2)
+    assert start.dumps() == origin.dumps() == shipped.dumps()
+    progress = shipped.copy()
+    progress.add(SiLU, size=8192, tile_size=1024)
+    progress.save(found_path)
+    resumed = command.parse_args(["--checkpoint", str(tmp_path), "--resume"])
+    start, origin = starts(resumed, found_path, Profile(), record, npu2)
+    assert start.dumps() == progress.dumps()
+    assert origin.dumps() == shipped.dumps()
+    found_path.with_suffix(".start.json").unlink()
+    with pytest.raises(FileNotFoundError):
+        starts(resumed, found_path, Profile(), record, npu2)
 
 
 def test_a_fitted_edit_s_profile_is_written_loaded_and_built_as_fitted(tmp_path, npu2):

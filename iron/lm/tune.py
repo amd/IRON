@@ -16,9 +16,11 @@ import functools
 import json
 import logging
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
+
+from aie.iron.device import Device
 
 from iron.common.declare import Profile
 from iron.common.declare.composition import Refinement, Scope, Version
@@ -233,7 +235,8 @@ def tune_parser(name: str, model: Any) -> argparse.ArgumentParser:
     start.add_argument(
         "--resume",
         action="store_true",
-        help="start from <device>.found.json, what an earlier tune found",
+        help="start from <device>.found.json, what an earlier tune found, held "
+        "to the profile that tune began from (<device>.found.start.json)",
     )
     out.add_argument(
         "--budget",
@@ -350,6 +353,42 @@ def scoped_to(found: Profile, seed: Profile, versions: frozenset[Version]) -> Pr
     return out
 
 
+def starts(
+    args: argparse.Namespace,
+    found_path: Path,
+    shipped: Profile,
+    record: Callable[[Profile], list[Timed]],
+    dev: Device,
+) -> tuple[Profile, Profile]:
+    """Return the profile a tune searches from and the one it is validated against.
+
+    ``shipped`` (``<device>.json``) by default; under ``--blank``, what it
+    holds for the graphs and versions these calls never run
+    (``partition``). Either is both, written beside the progress
+    (``<device>.found.start.json``) as what the tune began from. Under
+    ``--resume``, the search starts from the progress (``found_path``),
+    validated against the start the tune it resumes wrote.
+
+    Args:
+        args: The command line (``tune_parser``).
+        found_path: Where the tune writes its progress.
+        shipped: The profile ``<device>.json`` holds.
+        record: Records the calls under a profile (``tune_calls``).
+        dev: The device.
+
+    Raises:
+        FileNotFoundError: Resuming, there is no progress or no start beside
+            it.
+    """
+    began = found_path.with_suffix(".start.json")
+    if args.resume:
+        return Profile.load(found_path), Profile.load(began)
+    start = partition(shipped, record(Profile()), dev)[1] if args.blank else shipped
+    began.parent.mkdir(parents=True, exist_ok=True)
+    start.save(began)
+    return start, start
+
+
 def main(name: str, model: Any, argv: Sequence[str] | None = None) -> None:
     """Run the command line that tunes ``name``'s profile.
 
@@ -367,7 +406,8 @@ def main(name: str, model: Any, argv: Sequence[str] | None = None) -> None:
     the seed where a version is slower. It is written to
     ``<device>.found.json``, then replaces ``<device>.json`` once the
     model's battery (``validate``) holds it bit-identical to the profile the
-    search started from, or, where it kept a change held no worse
+    tune began from (``starts``; a resumed tune's, the one the tune it
+    resumes began from), or, where it kept a change held no worse
     (``Refinement.NO_WORSE``), no worse than that profile (``no_worse``): a
     decoder's accuracy against its golden, another model's outputs against
     each version's reference; ``<device>.report.txt`` (and ``.json``) says
@@ -389,17 +429,17 @@ def main(name: str, model: Any, argv: Sequence[str] | None = None) -> None:
     path = args.profiles / f"{dev.name}.json"
     found_path = path.with_suffix(".found.json")
     shipped = Profile.load(path) if path.exists() else Profile()
-    if args.resume and not found_path.exists():
-        command.error(f"--resume: no {found_path} to resume from")
     lock = None if args.npu_lock is None else NpuLock(args.npu_lock)
 
     def record(profile: Profile) -> list[Timed]:
         return model.tune_calls(command, args, profile)
 
-    start = Profile.load(found_path) if args.resume else shipped
-    if args.blank:
-        # No profile for these calls; what they never run is kept as it is.
-        start = partition(shipped, record(Profile()), dev)[1]
+    try:
+        start, origin = starts(args, found_path, shipped, record, dev)
+    except FileNotFoundError as e:
+        command.error(
+            f"--resume: no {e.filename}, which the tune it resumes writes as it begins"
+        )
 
     log(f"power mode: {pmode()}")
     preflight(
@@ -466,11 +506,11 @@ def main(name: str, model: Any, argv: Sequence[str] | None = None) -> None:
     }
     if found.dumps() == shipped.dumps():
         log(f"the tune kept nothing new; {path} stays as it was")
-    elif found.dumps() == start.dumps():
+    elif found.dumps() == origin.dumps():
         log(f"the tune kept nothing beyond its start; {path} stays as it was")
     else:
         battery = validate(
-            model, args.checkpoint, found, start, config=dict(args.config), exact=False
+            model, args.checkpoint, found, origin, config=dict(args.config), exact=False
         )
         report["validate"] = battery
         if not battery["bit_identical"]:
