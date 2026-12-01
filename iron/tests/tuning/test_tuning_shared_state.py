@@ -29,7 +29,15 @@ from iron.tests.support.toys_settings import (
 )
 from iron.tune.autotune import Timed
 from iron.tune.fusions import Applied
-from iron.tune.search import LayOutState, candidates, check, fit, measure, search
+from iron.tune.search import (
+    LayOutState,
+    ScheduleVersion,
+    candidates,
+    check,
+    fit,
+    measure,
+    search,
+)
 
 pytestmark = pytest.mark.usefixtures("device")
 
@@ -126,6 +134,17 @@ def test_a_layout_is_proposed_once_for_both_versions_and_fits_both(device):
     assert len(set(layouts)) == len(layouts)
     for edit in proposed:
         assert fit(edit.apply(Profile()), calls, device).ok
+
+
+def test_a_layout_is_proposed_before_the_schedules(device):
+    """``candidates`` yields each layout reordering ``kv`` before any schedule edit, so a search's budget reaches it beside the compositions."""
+    graph = shared_kv_state(tile=32, positions=4)
+    calls = [Timed(graph.record(x=(256,))), Timed(graph.record(x=(512,)))]
+    kinds = [type(edit) for edit in candidates(calls, Profile(), device)]
+    assert LayOutState in kinds and ScheduleVersion in kinds
+    assert kinds.index(ScheduleVersion) > max(
+        k for k, kind in enumerate(kinds) if kind is LayOutState
+    )
 
 
 def test_a_reordering_layout_walks_each_lane_through_the_buffer_so_laid_out():

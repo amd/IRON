@@ -697,13 +697,15 @@ def candidates(
     capacities changes, as it is at its range's: only where the call's timed
     points lie on both sides of each value's split (a split no point falls
     below serves none), at the JOINT_SPLITS of each nearest halving the
-    call's timed weight, each capacity recorded once.
+    call's timed weight, each capacity recorded once. Then, still before the
+    schedules, each persistent buffer laid out each other way that reorders
+    it (``LayOutState``, as ``_state_layouts`` lists them).
 
     Last, the edits of what ``profile`` holds beyond its regions' edges and
     plans (its entries' scopes, its configurations' teardown, widths,
     concurrency and residency, its regions' member widths, transfer sizes
-    and burst lengths) and of its values' bindings and states' layouts, as
-    ``_chosen`` lists them.
+    and burst lengths) and of its values' bindings, as ``_chosen`` lists
+    them.
 
     Before the schedules, after each call's tunables, its configurations,
     each the designs it loads together (``Configuration``): designs that
@@ -1893,6 +1895,7 @@ def candidates(
                     frozenset(changed),
                 )
     logger.info("candidates: %d splits of a per-call value", proposed_splits)
+    yield from _state_layouts(calls, profile, device)
     versions = [t.recording.version for t in calls]
     for timed in calls:
         version = timed.recording.version
@@ -2022,6 +2025,56 @@ def _host_lanes(
 _LAID_COMPOSED: dict[Hashable, tuple[bool, str] | None] = {}
 
 
+def _state_layouts(
+    calls: Sequence[Timed], profile: Profile, device: Device
+) -> Iterator[LayOutState]:
+    """Yield each persistent buffer laid out each other way that reorders it, where every step's walk of it builds (``Recording.laid``).
+
+    Positions then elements, or elements then positions, untiled or its
+    inner axis cut in runs of each object size a step reading or writing it
+    moves, where they divide it, and the runs it keeps in order are whole
+    4-byte words. Each layout is yielded once, from the first call whose
+    steps touch the buffer.
+    """
+    held_layouts = {layout.buffer: layout for layout in profile.state_layouts()}
+    offered: set[StateLayout] = set()
+    for timed in calls:
+        recording = profile.tuned(timed.recording)
+        steps = recording.steps
+        readers, writers = recording.users()
+        for _, h in recording.states.values():
+            touching = sorted(
+                {*readers.get(h.name, []), *writers.get(h.name, [])} - {-1}
+            )
+            with set_current_device(device):
+                tokens = {
+                    math.prod(operand.obj_shape)
+                    for s in touching
+                    for ref, operand in zip(
+                        steps[s].refs(), steps[s].op.resolved(device).buffers
+                    )
+                    if ref.root == h.name and operand.streamed
+                }
+            for order in (("position", "element"), ("element", "position")):
+                for tile in (None, *((t,) for t in sorted(tokens))):
+                    layout = StateLayout(h.name, order, tile)
+                    try:
+                        kept = layout.kept(h.shape)
+                    except ValueError:
+                        continue  # the tile does not divide the axis it cuts
+                    if (
+                        kept
+                        or (layout.run(h.shape) * bfp.itemsize(h.dtype)) % 4
+                        or layout == held_layouts.get(h.name)
+                        or layout in offered
+                    ):
+                        continue
+                    if _laid_fit(recording, layout, device) is not None:
+                        continue  # a step walks it as it does not build
+                    offered.add(layout)
+                    yield LayOutState(layout, frozenset(touching))
+
+
 def _laid_fit(
     recording: Recording, layout: StateLayout, device: Device
 ) -> Fit | str | None:
@@ -2095,12 +2148,7 @@ def _chosen(
     range over it; and at compile time where it takes at most
     COMPILE_VALUES values, with a design per value (its variants: each
     value's range named by the first step whose design a value changes, as
-    it is at that value's capacity). And each
-    persistent buffer laid out each other way that reorders it, where every
-    step's walk of it builds (``Recording.laid``) (``LayOutState``): positions then
-    elements, or elements then positions, untiled or its inner axis cut in
-    runs of each object size a step reading or writing it moves, where they
-    divide it, and the runs it keeps in order are whole 4-byte words.
+    it is at that value's capacity).
     """
     if designed is None:
         designed = Designs()
@@ -2490,38 +2538,6 @@ def _chosen(
                     ),
                 ),
             )
-        held_layouts = {layout.buffer: layout for layout in profile.state_layouts()}
-        for _, h in recording.states.values():
-            touching = sorted(
-                {*readers.get(h.name, []), *writers.get(h.name, [])} - {-1}
-            )
-            with set_current_device(device):
-                tokens = {
-                    math.prod(operand.obj_shape)
-                    for s in touching
-                    for ref, operand in zip(
-                        steps[s].refs(), steps[s].op.resolved(device).buffers
-                    )
-                    if ref.root == h.name and operand.streamed
-                }
-            for order in (("position", "element"), ("element", "position")):
-                for tile in (None, *((t,) for t in sorted(tokens))):
-                    layout = StateLayout(h.name, order, tile)
-                    try:
-                        kept = layout.kept(h.shape)
-                    except ValueError:
-                        continue  # the tile does not divide the axis it cuts
-                    if (
-                        kept
-                        or (layout.run(h.shape) * bfp.itemsize(h.dtype)) % 4
-                        or layout == held_layouts.get(h.name)
-                        or ("layout", layout) in offered
-                    ):
-                        continue
-                    if _laid_fit(recording, layout, device) is not None:
-                        continue  # a step walks it as it does not build
-                    offered.append(("layout", layout))
-                    yield LayOutState(layout, frozenset(touching))
 
 
 def fit(
