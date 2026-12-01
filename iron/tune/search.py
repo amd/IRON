@@ -2353,6 +2353,11 @@ def _chosen(
                                 ),
                                 reading[0],
                                 recording,
+                                (
+                                    [r for r in recording.runs(entry) if r]
+                                    if root.by_shape
+                                    else None
+                                ),
                             )
                             ops = Derivation(
                                 Region(narrow.parts),
@@ -3689,6 +3694,11 @@ def fit(
                     kept_lanes,
                     streams,
                     designed,
+                    (
+                        [r for r in recording.runs(entry) if r]
+                        if region.by_shape
+                        else None
+                    ),
                 )
                 if isinstance(verdict, Fit):
                     return verdict
@@ -5596,7 +5606,8 @@ def _resident_lanes(
     """Return the memtile column each lane of each buffer ``profile``'s configurations keep on chip is pinned to, and those lanes.
 
     As the build pins them (``Recording.resided``): each read by its
-    configuration's first match, its members' tunables as the configuration
+    configuration's first match (every run of a step, where it names designs:
+    ``Configuration.by_shape``), its members' tunables as the configuration
     gives them (``narrowed``). A buffer whose reader is not kept yet
     (``kept_on_chip``) is left out, for its configuration's fit to wait on.
     Every configuration fitted holds each lane it does not read
@@ -5618,10 +5629,15 @@ def _resident_lanes(
         together.append(set(root.resident))
         try:
             with set_current_device(device):
+                runs = [(s,) for s in found[0]]
                 if root.by_shape:
                     root = root.present(recording.runs(entry))
-                members = narrowed(root, found[0], recording).steps()
-                for s, m in zip(found[0], members, strict=True):
+                    runs = [r for r in recording.runs(entry) if r]
+                members = narrowed(root, found[0], recording, runs).steps()
+                # Every run of a step naming its design reads what it keeps.
+                for s, m in (
+                    (s, m) for run, m in zip(runs, members, strict=True) for s in run
+                ):
                     op = recording.steps[s].op
                     given = m.uncoded_tunables()
                     op = (op._with_tunables(**given) if given else op).resolved(device)
@@ -5663,6 +5679,7 @@ def _configuration_fit(
     held: Sequence[KeptLane],
     streams: bool,
     designed: Designs | None = None,
+    runs: Sequence[Sequence[int]] | None = None,
 ) -> Fit | list[str]:
     """Return ``configuration``'s refusal at ``match``, its steps in ``recording``, or what is not fitted of it yet.
 
@@ -5695,6 +5712,11 @@ def _configuration_fit(
         streams: Its image loads each configuration as control packets, the
             overlay placed and routed beside it.
         designed: The member designs its analysis builds alone (``Designs``).
+        runs: Each of its steps' every run, where it names designs
+            (``Configuration.by_shape``, ``Recording.runs``): each run's design
+            loads with the rest, another run's where its own call gives it
+            other tunables, and each is counted, kept on chip and placed as
+            the one at ``match`` is. None counts its steps at ``match`` alone.
 
     Returns:
         A ``Fit`` refusing it, or each thing not fitted yet.
@@ -5718,13 +5740,32 @@ def _configuration_fit(
                 return Fit(False, "analysis", str(e))
     try:
         with set_current_device(device):
-            configuration = narrowed(configuration, match, recording)
+            configuration = narrowed(configuration, match, recording, runs)
         derivation = Derivation(
             Region(configuration.parts), recording, device, values, designs=designed
         )
     except NotImplementedError as e:
         return [str(e)]
     cores = [len(recorded.cores) for _, recorded in derivation.recorded]
+    # Each step it loads and its operator: every run, where it names designs.
+    every = list(zip(match, derivation.ops, strict=True))
+    for k, (run, m) in enumerate(
+        zip(runs, configuration.steps(), strict=True) if runs is not None else ()
+    ):
+        given = m.uncoded_tunables()
+        with set_current_device(device):
+            every += [
+                (
+                    s,
+                    (
+                        recording.steps[s].op._with_tunables(**given)
+                        if given
+                        else recording.steps[s].op
+                    ).resolved(device),
+                )
+                for s in run
+                if s != match[k]
+            ]
     arrays: dict[object, int] = {}
     own = 0
     at = 0
@@ -5740,11 +5781,13 @@ def _configuration_fit(
             if isinstance(part, Region)
             else cores[steps[0]]
         )
+    for _, op in every[len(match) :]:
+        arrays[op.array_key()] = max(arrays.get(op.array_key(), 0), design_cores(op))
     needed = own + sum(arrays.values())
     width = device.cols if configuration.columns is None else configuration.columns
     wider = [
         op
-        for op in derivation.ops
+        for _, op in every
         if "num_aie_columns" in op.declaration.tunables and op.num_aie_columns > width
     ]
     if wider:
@@ -5767,7 +5810,7 @@ def _configuration_fit(
         )
     # The bytes of each buffer its steps read or write, the most one moves.
     sizes: dict[str, int] = {}
-    for s in match:
+    for s, _ in every:
         step = recording.steps[s]
         for ref, operand in zip(step.refs(), step.op.buffers):
             sizes[ref.root] = max(sizes.get(ref.root, 0), operand.nbytes)
@@ -5811,7 +5854,6 @@ def _configuration_fit(
         if kept
     ]
     # Each step reading a buffer kept on chip reads it from there, as built.
-    ops = list(derivation.ops)
     _, writers = recording.users()
     written = sorted(set(writers) & set(configuration.resident))
     if written:
@@ -5820,24 +5862,24 @@ def _configuration_fit(
             f"resident on chip across configurations is not built yet"
         )
     elif configuration.resident:
-        for k, s in enumerate(match):
+        for k, (s, op) in enumerate(every):
             names = {
                 b.name: ref.root
-                for ref, b in zip(recording.steps[s].refs(), ops[k].buffers)
+                for ref, b in zip(recording.steps[s].refs(), op.buffers)
                 if ref.root in configuration.resident
             }
             if not names:
                 continue
             try:
                 with set_current_device(device):
-                    ops[k] = kept_on_chip(ops[k], names, pins)
+                    every[k] = (s, kept_on_chip(op, names, pins))
             except NotImplementedError as e:
                 unbuilt.append(str(e))
                 break
         # Each lane holds the stream its reader is sent a call, a memtile's
         # worth at most (a GEMV re-sends its matrix every batch).
         lanes: dict[str, list[int]] = {}
-        for op in ops:
+        for _, op in every:
             items = {b.name: bfp.itemsize(b.dtype) for b in op.buffers}
             for name, symbol, counts, _ in op.resident:
                 lanes[symbol] = [n * items[name] for n in counts]
@@ -5863,7 +5905,7 @@ def _configuration_fit(
         # parts as the one region they run in (``in_turn``), in fit.
         return unbuilt
     with set_current_device(device):
-        designs = {OperatorDesign(op).name: op for op in ops}
+        designs = {OperatorDesign(op).name: op for _, op in every}
         refused = group_fit_verdict(list(designs.values()), held=held, streams=streams)
     if refused is not None and set(placements) != {"sequential"}:
         return [

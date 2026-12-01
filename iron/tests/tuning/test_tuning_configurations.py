@@ -240,6 +240,52 @@ def test_a_weight_only_a_later_run_reads_is_proposed_kept_on_chip(device):
     assert kept == [("w0",), ("w1",)]
 
 
+def test_a_configuration_of_steps_is_fitted_with_every_design_its_runs_load(device):
+    """ReLU, Tanh and Sigmoid run narrow, then the same shapes wide (their calls give their widths): a configuration of the shapes loads all six designs, so it is fitted with all six and refused by the counts, as its build is refused placing them."""
+    classes = (ReLU, Tanh, Sigmoid)
+    narrow = [
+        c(size=8192, tile_size=256, num_aie_columns=1, num_channels=1) for c in classes
+    ]
+    wide = [
+        c(size=8192, tile_size=256, num_aie_columns=device.cols, num_channels=2)
+        for c in classes
+    ]
+    recording = Recording.of_steps(
+        "shape_two_widths",
+        sequences.steps(
+            *((op, f"x{i}", f"x{i + 1}") for i, op in enumerate(narrow + wide))
+        ),
+        ["x0"],
+        [f"x{len(classes) * 2}"],
+    )
+    profile = Profile()
+    profile.add_entry(
+        Entry(root=Configuration(parts=tuple(member(op) for op in narrow)))
+    )
+    fitted = fit(profile, [Timed(recording)], device)
+    assert not fitted.ok and fitted.stage == "counts"
+    assert "cores" in (fitted.why or "")
+
+
+@_FULL_ELF
+def test_a_buffer_only_a_later_run_reads_is_kept_on_chip_at_that_run(device):
+    """A configuration of a GEMV shape two layers run keeps the second layer's weight on chip: it fits, and the build reads it from there at the run reading it, every run at the settings that keep it."""
+    recording, entry, profile = _two_layers(per_command=2)
+    kept = Profile()
+    kept.add_entry(
+        dataclasses.replace(
+            entry, root=dataclasses.replace(entry.root, resident=("w1",))
+        )
+    )
+    for schedule in profile.schedules():
+        kept.add_schedule(schedule)
+    assert fit(kept, [Timed(recording)], device).ok
+    applied = Applied.of(Timed(recording), kept, device)
+    gemvs = [s.op for s in applied.recording.steps if isinstance(s.op, GEMV)]
+    assert [bool(op.resident) for op in gemvs] == [False, True] * 2
+    assert all(op.feed_b for op in gemvs)
+
+
 def test_a_configuration_of_steps_matches_once_however_many_layers_run_its_shapes(
     device,
 ):
