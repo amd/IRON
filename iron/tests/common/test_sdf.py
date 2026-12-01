@@ -3,6 +3,7 @@
 
 """One call of actors replaying their objectFIFO accesses: balance, deadlock and the smallest depths."""
 
+import random
 from fractions import Fraction
 
 import pytest
@@ -64,6 +65,55 @@ def test_a_carried_value_held_while_its_slot_is_taken_needs_two():
     depths, why = Flow([Channel(0, 0)], [held * 4]).minimum_depths()
     assert depths == {}
     assert why is not None and "actor 0 at access 0 of 16" in why
+
+
+def test_each_edge_s_minimum_depth_is_the_least_a_scan_of_every_depth_runs_at():
+    """On 300 random flows that complete, each edge's minimum depth is the least depth a replay completes at, from one up.
+
+    Every other edge is as deep as a call fills it.
+    """
+    rng = random.Random(1)
+    searched = 0
+    for _ in range(300):
+        actors = rng.randint(2, 4)
+        channels, programs = [], [[] for _ in range(actors)]
+        for e in range(rng.randint(1, 4)):
+            producer, consumer = rng.sample(range(actors), 2)
+            channels.append(
+                Channel(
+                    producer,
+                    consumer,
+                    initial=rng.choice([0, 0, 1]),
+                    phase=rng.choice([0, 0, 1]),
+                )
+            )
+            for _ in range(rng.randint(1, 6)):
+                n = rng.randint(1, 3)
+                programs[producer].append(
+                    [Event(e, True, True, n), Event(e, True, False, n)]
+                )
+                programs[consumer].append(
+                    [Event(e, False, True, n), Event(e, False, False, n)]
+                )
+        for program in programs:
+            if rng.random() < 0.5:
+                rng.shuffle(program)
+        flow = Flow(
+            channels, [[ev for pair in program for ev in pair] for program in programs]
+        )
+        depths, why = flow.minimum_depths()
+        if why is not None:
+            continue
+        searched += 1
+        ceiling = flow.ceiling()
+        for e, depth in depths.items():
+            runs_at = [
+                m
+                for m in range(1, ceiling[e] + 1)
+                if flow.runs({**ceiling, e: m}) is None
+            ]
+            assert depth == runs_at[0], (channels, e)
+    assert searched > 100
 
 
 def test_rates_that_do_not_balance_name_the_edge():
