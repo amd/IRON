@@ -5939,7 +5939,10 @@ def _restaged_on_cores(
     # ride out-of-order flows into the join, each object landing by a
     # descriptor of its own on the slot's one lock pair (``JOIN_PIECES``).
     # One fifo carries a lane to every reader's join, whose out-of-order
-    # destinations land as many descriptors: the deepest pool's.
+    # destinations land as many descriptors, the deepest pool's: what that
+    # adds past this pool's, by core, descriptors and bytes. A send to each
+    # reader would not add it.
+    matching = [(0, 0)] * len(on_core)
     if JOIN_PIECES and staging is not None and staging.delivers is not None:
         per_slot = math.prod(np_ndarray_type_get_shape(staging.delivers)) // math.prod(
             source.obj_shape
@@ -5947,9 +5950,14 @@ def _restaged_on_cores(
         deepest = max([deep, *pools])
         for k in range(len(on_core)):
             if inputs[k] + alone[k] + taken[k] + (calls_in[k] > 0) > most_in:
-                bds[k] += (deepest * per_slot - deep) * whole_in[k]
-                held[k] += sum(
-                    (deepest - deep) * given_of[j] * item for j in joins if core[j] == k
+                bds[k] += deep * (per_slot - 1) * whole_in[k]
+                matching[k] = (
+                    (deepest - deep) * per_slot * whole_in[k],
+                    sum(
+                        (deepest - deep) * given_of[j] * item
+                        for j in joins
+                        if core[j] == k
+                    ),
                 )
     waits = []
     for k in range(len(on_core)):
@@ -6012,6 +6020,20 @@ def _restaged_on_cores(
                 f"{whole_in[k]} lanes joined on core {k} out of order, each "
                 f"delivering slots of several of its objects, which an "
                 f"out-of-order flow does not take"
+            )
+        more_bds, more_bytes = matching[k]
+        if (
+            bds[k] + more_bds > model.get_num_bds(col, row)
+            or held[k] + more_bytes > model.get_local_memory_size()
+        ):
+            waits.append(
+                f"{whole_in[k]} lanes joined on core {k} out of order, each one "
+                f"fifo to every reader's join, landing as many descriptors as "
+                f"its deepest pool: {bds[k] + more_bds} buffer descriptors and "
+                f"{held[k] + more_bytes} bytes, past a core tile's "
+                f"{model.get_num_bds(col, row)} and "
+                f"{model.get_local_memory_size()}, where a send to each reader "
+                f"would take {bds[k]} and {held[k]}"
             )
     if waits:
         raise NotImplementedError(

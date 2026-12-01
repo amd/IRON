@@ -637,10 +637,12 @@ def test_a_lane_delivering_its_slot_out_of_order_waits_on_the_dialect(device):
 def test_a_lane_delivering_its_slot_out_of_order_lands_an_object_a_descriptor(device):
     """skip_join over packets: each of ``y``'s lanes rides an out-of-order flow as its own 96-element objects, two to a 192-element slot of each join.
 
-    A lane is one fifo to both readers' joins, whose out-of-order
-    destinations land as many descriptors: fit counts the deepest pool's, a
-    descriptor an object. With the staged edge one deep, the RMSNorm join's
-    seven DMA lanes take 14 of a core tile's 16; two deep, 28.
+    Fit counts a descriptor an object: with the staged edge one deep, the
+    RMSNorm join's seven DMA lanes take 14 of a core tile's 16, and three
+    deep, the staged join's three take 18 (refused). A lane is one fifo to
+    both readers' joins, whose out-of-order destinations land as many
+    descriptors, the deepest pool's: with the staged edge deeper than the
+    RMSNorm join's pool, that join waits on a send to each reader.
     """
     _, recording, region, index = combination_toy(device, *_SKIP_JOIN)
     profile = Profile()
@@ -662,24 +664,27 @@ def test_a_lane_delivering_its_slot_out_of_order_lands_an_object_a_descriptor(de
     )
     assert len(pieced) == 8, pieced
     model = get_target_model(device.resolve())
-    counted = {}
-    for depth in (1, 2):
+    joins = {}
+    for depth in (1, 2, 3):
         derivation = Derivation(
             with_resolved_depth(region, index, depth),
             recording,
             device,
             Timed(recording).values,
         )
-        counted[depth] = [
-            _restaged_on_cores(derivation, edge, (p, c), False, model)
+        joins[depth] = {
+            edge.input: (derivation, edge, (p, c))
             for edge, p, c in derivation.wired
             if (edge.producer, edge.output) == (0, "y")
-        ]
-    assert counted[1] == [None, None], counted[1]
-    refused = [
-        why for what, why in filter(None, counted[2]) if what == "buffer descriptors"
-    ]
-    assert len(refused) == 1 and "takes 28 buffer descriptors" in refused[0], counted[2]
+        }
+    for derivation, edge, ends in joins[1].values():
+        assert _restaged_on_cores(derivation, edge, ends, False, model) is None
+    derivation, edge, ends = joins[2]["x"]
+    with pytest.raises(NotImplementedError, match="a send to each reader"):
+        _restaged_on_cores(derivation, edge, ends, False, model)
+    derivation, edge, ends = joins[3]["b"]
+    what, why = _restaged_on_cores(derivation, edge, ends, False, model)
+    assert what == "buffer descriptors" and "takes 18 buffer descriptors" in why, why
 
 
 @pytest.mark.extensive
