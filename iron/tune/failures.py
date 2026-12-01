@@ -32,6 +32,7 @@ from pathlib import Path
 import aie.utils.config as aie_config
 from aie.utils.compile import NPU_CACHE_HOME
 
+from iron.common.declare import Profile
 from iron.common.image.compose import _FIT_PIPELINE, SEQUENTIAL, run_placement
 
 from .measure import write
@@ -204,6 +205,32 @@ class Ledger:
             entries.append(entry)
             self._write(entries)
             return entry
+
+    def refused(
+        self, kind: Kind, device: str, diagnostic: str, context: str, profile: Profile
+    ) -> Entry:
+        """Return the entry for ``context`` failing under ``profile`` (``record``), the profile saved beside the ledger as its repro.
+
+        Saved under ``profiles/`` by its contents' hash, which the entry's
+        context names; where it does not save (an operator ``CATALOG`` does
+        not name), the entry says why.
+
+        Args:
+            kind: What failed.
+            device: The device it failed on.
+            diagnostic: The failure's text, its signature's source.
+            context: What was being built.
+            profile: The profile it was built under.
+        """
+        try:
+            text = profile.dumps()
+        except ValueError as e:  # an operator the catalog does not name
+            return self.record(
+                kind, device, diagnostic, f"{context}, profile not saved: {e}"
+            )
+        name = f"profiles/{hashlib.sha256(text.encode()).hexdigest()[:16]}.json"
+        write(self.directory / name, text)
+        return self.record(kind, device, diagnostic, f"{context}, profile {name}")
 
     def recheck(self) -> list[tuple[Entry, str]]:
         """Place each open compiler-side entry's repro again with the current toolchain; one that now places or is refused cleanly is marked fixed by it.

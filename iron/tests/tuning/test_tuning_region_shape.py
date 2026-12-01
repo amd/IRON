@@ -1129,7 +1129,7 @@ def test_a_region_over_a_split_s_part_takes_its_scope_revisions(device):
     scopes = {
         edit.entry.scope
         for edit in candidates(calls, profile, device)
-        if isinstance(edit, AddEntry) and edit.replaces == over
+        if isinstance(edit, AddEntry) and edit.replaces == (over,)
     }
     assert Scope(occurrences=(0,)) in scopes
     assert Scope(versions=frozenset({recording.version})) in scopes
@@ -1157,7 +1157,7 @@ def test_no_region_is_proposed_over_a_kept_fold_s_steps(device):
         for edit in candidates(calls, profile, device)
         if isinstance(edit, AddEntry)
         and isinstance(edit.entry.root, Region)
-        and edit.replaces is None
+        and not edit.replaces
     ]
     for entry in regions:
         edited = profile.copy()

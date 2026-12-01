@@ -526,12 +526,17 @@ def fusions(recording: Recording, profile: Profile) -> tuple[Fusion, ...]:
 
 
 def narrowed(
-    configuration: Configuration, match: Sequence[int], recording: Recording
+    configuration: Configuration,
+    match: Sequence[int],
+    recording: Recording,
+    runs: Sequence[Sequence[int]] | None = None,
 ) -> Configuration:
     """Return ``configuration`` with each step at ``match`` wider than its ``columns`` narrowed to fit, as a packing member's tunables narrow it to co-reside.
 
     Each step reading a buffer it keeps on chip is at the settings that
-    keep it (``Operator.resident_settings``). A step's width is its ``num_aie_columns``, resolved on the bound device
+    keep it (``Operator.resident_settings``); given ``runs``, each step's
+    every run (one naming designs, ``Configuration.by_shape``), a step any
+    of whose runs reads one. A step's width is its ``num_aie_columns``, resolved on the bound device
     with its member's tunables but coding ones (``Member.uncoded_tunables``),
     which win: a member given a wider width is
     left for the counts to refuse, as is one taking no narrower width. A
@@ -546,6 +551,7 @@ def narrowed(
     if configuration.columns is None and not configuration.resident:
         return configuration
     steps = iter(match)
+    every = iter(runs) if runs is not None else iter([(s,) for s in match])
     parts: list[Region | Member] = []
     for part in configuration.parts:
         members = []
@@ -554,10 +560,11 @@ def narrowed(
             op = step.op
             uncoded = m.uncoded_tunables()
             given = dict(uncoded)
-            for ref, b in zip(step.refs(), op.buffers):
-                if ref.root in configuration.resident:
-                    for name, value in op.resident_settings(b.name).items():
-                        given.setdefault(name, value)
+            for run in next(every):
+                for ref, b in zip(recording.steps[run].refs(), op.buffers):
+                    if ref.root in configuration.resident:
+                        for name, value in op.resident_settings(b.name).items():
+                            given.setdefault(name, value)
             if given != uncoded:
                 m = dataclasses.replace(m, tunables={**(m.tunables or {}), **given})
             if configuration.columns is None:
@@ -765,9 +772,20 @@ def composed(
         root = entry.root
         if isinstance(root, Configuration):
             for match in recording.occurrences(entry):
-                for s, m in zip(match, narrowed(root, match, at_entries).steps()):
-                    for name, value in m.uncoded_tunables().items():
-                        tunables.setdefault(s, {}).setdefault(name, value)
+                # One naming designs gives each of its steps' tunables at every run.
+                runs = (
+                    [r for r in recording.runs(entry) if r]
+                    if root.by_shape
+                    else [(s,) for s in match]
+                )
+                present = root.present(recording.runs(entry)) if root.by_shape else root
+                members = narrowed(
+                    present, match, at_entries, runs if root.by_shape else None
+                ).steps()
+                for steps, m in zip(runs, members, strict=True):
+                    for s in steps:
+                        for name, value in m.uncoded_tunables().items():
+                            tunables.setdefault(s, {}).setdefault(name, value)
                 if root.concurrent is not None:
                     at_once.setdefault(root.concurrent, set()).update(match)
             if all(isinstance(p, Member) for p in root.parts):
@@ -885,7 +903,9 @@ def composed(
             # Each step as the build makes it: its shape's entries, then the region's.
             tuned = [
                 recording.steps[s].op._with_tunables(
-                    **profile.as_built(recording.steps[s].op, given[k])
+                    **profile.as_built(
+                        recording.steps[s].op, given[k], recording.version
+                    )
                 )
                 for k, s in enumerate(match)
             ]

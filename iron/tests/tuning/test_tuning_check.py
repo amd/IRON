@@ -21,6 +21,8 @@ from iron.tests.support.toys_check import MulUpToM, MulUpToN
 from iron.tests.support.toys_edges import chain, fan_out_norm_qkv, member
 from iron.tests.support.toys_settings import shared_kv_state, small_integer_weight
 from iron.tune.autotune import Timed
+from iron.tune.fusions import Applied, Compared, compare_graphs
+from iron.tune.measure import Timing
 from iron.tune.search import check, measure, search
 
 pytestmark = [
@@ -131,12 +133,22 @@ def test_a_base_call_reading_an_input_its_call_does_not_give_is_refused(device):
         )
 
 
-def test_a_build_measured_against_itself_takes_about_as_long(device):
-    """The same build timed in pairs against itself: the median paired ratio is near one."""
+def test_a_build_timed_against_itself_takes_about_as_long(device):
+    """The same build timed in pairs against itself: the median paired ratio is near one, its difference within its noise."""
     recording, _ = chain()
-    measured = measure(Profile(), Profile(), [Timed(recording)], device)
-    assert 0.8 < measured.ratio < 1.25
-    assert measured.seconds > 0 and measured.base_seconds > 0
+    call = Timed(recording)
+    applied = Applied.of(call, Profile(), device)
+    known = Compared()
+    delta, noise = compare_graphs(
+        call,
+        applied.built(device),
+        applied.built(device),
+        timing=Timing(rounds=4, calls=10),
+        known=known,
+    )
+    (ratio,) = known.ratios.values()
+    assert 0.8 < ratio < 1.25
+    assert noise is not None and abs(delta) < 4 * noise + 1.0
 
 
 def test_a_stream_window_measures_faster_than_its_steps_apart(device):
