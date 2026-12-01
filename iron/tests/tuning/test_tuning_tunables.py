@@ -23,6 +23,7 @@ from iron.common.declare.composition import (
     refinement,
 )
 from iron.common.declare.operand import DescriptorRefused
+from iron.common.declare.operator import coding_tunables
 from iron.common.design import OperatorDesign
 from iron.common.graph.record import Recording
 from iron.common.image.step import BufferRef, EdgeKind, SequenceStep
@@ -43,6 +44,7 @@ from iron.tune.fusions import Applied
 from iron.tune.packings import width_tunables
 from iron.tune.search import (
     AddEntry,
+    SetTunables,
     Substitute,
     candidates,
     check,
@@ -81,12 +83,13 @@ def _dims_only(cls, kwargs):
 
 @pytest.mark.parametrize("device,cls,case", _PARAMS, indirect=["device"])
 def test_declared_domains_are_resolvable_candidates(cls, case, tmp_path, device):
-    """Every distinct design an operator's declared domains resolve to is a candidate.
+    """Every distinct design an operator's declared domains resolve to is a candidate, its coding as resolved.
 
     The designs are found here by brute force over the domains' product:
     each combination that resolves and whose transfers fit their
     descriptors, kept once per design. A domain value no combination
-    resolves at this shape is no design, so it is not asked for.
+    resolves at this shape is no design, so it is not asked for. A coding
+    tunable is held: coding is a recording's, decided before the search.
     """
     try:
         op = cls(**_dims_only(cls, case.kwargs)).resolved(device)
@@ -95,7 +98,10 @@ def test_declared_domains_are_resolvable_candidates(cls, case, tmp_path, device)
     except Unresolvable as e:  # a kernel this device's ISA has not
         pytest.skip(str(e))
     recording = alone(op)
-    domains = op._domains(device)
+    # Coding is a recording's, decided before the search: held as resolved.
+    domains = {
+        n: v for n, v in op._domains(device).items() if n not in coding_tunables(cls)
+    }
     profile = Profile()
     if cls.declaration.tunables:
         given = {n: vars(op)[n] for n in cls.declaration.tunables}
@@ -116,10 +122,11 @@ def test_declared_domains_are_resolvable_candidates(cls, case, tmp_path, device)
             continue
         designs.add(OperatorDesign(moved).identity)
     remaining = set(designs)
+    # The recorded setting is the design the profile already builds.
+    remaining.discard(OperatorDesign(op).identity)
     for edit in candidates([Timed(recording)], profile, device):
-        root = edit.apply(profile).entries()[-1].root
-        if edit.touches == frozenset({0}) and len(root.parts) == 1:
-            tuned = op._with_tunables(**(root.parts[0].tunables or {}))
+        if isinstance(edit, SetTunables) and edit.touches == frozenset({0}):
+            tuned = op._with_tunables(**edit.tunables)
             remaining.discard(OperatorDesign(tuned.resolved(device)).identity)
         if not remaining:
             break
@@ -430,20 +437,92 @@ def test_a_held_class_s_tunables_are_left_as_the_profile_gives_them(device):
     tuned: dict[frozenset[type], set[type]] = {}
     composed: dict[frozenset[type], set[type]] = {}
     for held in (frozenset(), frozenset({GEMV})):
-        roots = [
-            e.entry.root
-            for e in candidates(calls, Profile(), device, hold=held)
-            if isinstance(e, AddEntry)
-        ]
-        tuned[held] = {
-            r.steps()[0].cls
-            for r in roots
-            if len(r.steps()) == 1 and r.steps()[0].tunables
+        edits = list(candidates(calls, Profile(), device, hold=held))
+        tuned[held] = {e.cls for e in edits if isinstance(e, SetTunables)}
+        composed[held] = {
+            m.cls
+            for e in edits
+            if isinstance(e, AddEntry) and len(e.entry.root.steps()) > 1
+            for m in e.entry.root.steps()
         }
-        composed[held] = {m.cls for r in roots if len(r.steps()) > 1 for m in r.steps()}
     assert GEMV in tuned[frozenset()]
     assert tuned[frozenset({GEMV})] and GEMV not in tuned[frozenset({GEMV})]
     assert GEMV in composed[frozenset({GEMV})]
+
+
+def _gemv_tunable_and_fusion(device) -> tuple[list[Timed], SetTunables, AddEntry]:
+    """Return GEMV -> SiLU -> mul's call, a shape entry streaming GEMV's ``B`` (``feed_b``, recorded off), and the stream region of GEMV into SiLU, both as candidates yields them."""
+    recording = gemv_silu_mul_recording(
+        "composed", *(op.resolved(device) for op in gemv_silu_mul(256, 1, 64))
+    )
+    calls = [Timed(recording)]
+    edits = list(candidates(calls, Profile(), device))
+    tunable = next(
+        e
+        for e in edits
+        if isinstance(e, SetTunables)
+        and e.cls is GEMV
+        and e.tunables.get("feed_b") is True
+    )
+    fusion = next(
+        e
+        for e in edits
+        if isinstance(e, AddEntry)
+        and e.touches == frozenset({0, 1})
+        and e.entry.root.edges
+        and not e.entry.root.workers
+    )
+    return calls, tunable, fusion
+
+
+@pytest.mark.parametrize("tunable_first", [True, False], ids=["tunable", "fusion"])
+def test_a_shape_s_tunables_and_a_fusion_over_it_compose_whichever_is_taken_first(
+    tunable_first, device
+):
+    """A shape entry and a region over its step both build, whichever the search keeps first: the region builds the step at the entry's tunables."""
+    calls, tunable, fusion = _gemv_tunable_and_fusion(device)
+    first, second = (tunable, fusion) if tunable_first else (fusion, tunable)
+    both = second.apply(first.apply(Profile()))
+    assert fit(both, calls, device).ok
+    applied = Applied.of(calls[0], both, device)
+    assert [f.steps for f in applied.fused] == [(0, 1)]
+    assert applied.recording.steps[0].op.feed_b is True
+    alone = Applied.of(calls[0], first.apply(Profile()), device)
+    assert applied.fingerprint(device) != alone.fingerprint(device)
+
+
+def test_a_region_s_member_tunable_wins_over_its_shape_s_entry(device):
+    """A region naming a step's tunable builds it so, whatever its shape's entry gives (``Profile.as_built``)."""
+    calls, tunable, fusion = _gemv_tunable_and_fusion(device)
+    gemv, silu = fusion.entry.root.steps()
+    plain = dataclasses.replace(
+        fusion.entry,
+        root=dataclasses.replace(
+            fusion.entry.root,
+            parts=(dataclasses.replace(gemv, tunables={"feed_b": False}), silu),
+        ),
+    )
+    profile = tunable.apply(Profile())
+    profile.add_entry(plain)
+    applied = Applied.of(calls[0], profile, device)
+    assert [f.steps for f in applied.fused] == [(0, 1)]
+    assert applied.recording.steps[0].op.feed_b is False
+
+
+def test_no_candidate_moves_a_coding_tunable(device):
+    """Coding is a recording's, decided before the search: no shape entry candidates yields gives ``coded_a``, and no region member does."""
+    calls, _, _ = _gemv_tunable_and_fusion(device)
+    edits = list(candidates(calls, Profile(), device))
+    assert any(isinstance(e, SetTunables) and e.cls is GEMV for e in edits)
+    assert not any(
+        isinstance(e, SetTunables) and "coded_a" in e.tunables for e in edits
+    )
+    assert not any(
+        "coded_a" in (m.tunables or {})
+        for e in edits
+        if isinstance(e, AddEntry)
+        for m in e.entry.root.steps()
+    )
 
 
 def test_a_setting_the_array_cannot_hold_is_refused_before_any_build(device):

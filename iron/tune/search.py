@@ -74,6 +74,7 @@ from ..common.declare.operand import (
     Unstageable,
     axis_of,
 )
+from ..common.declare.operator import coding_tunables
 from ..common.design import BuiltArray, OperatorDesign
 from ..common.graph.carried import CarriedLoop
 from ..common.graph.coded import CodedWeight, encode_all
@@ -115,7 +116,7 @@ from ..common.image.compose import (
 )
 from ..common.image.packaging import SCRATCHPAD_WORDS, attached_part
 from ..common.image.step import Edge, EdgeKind, Fusion, FusionKind, HandOff
-from .autotune import CONFIDENCE, Point, Timed, refusal, settings
+from .autotune import CONFIDENCE, Point, Shape, Timed, refusal, settings
 from .costmodel import CostModel
 from .ddr import Ceiling
 from .failures import Kind, Ledger, device_timeout
@@ -191,6 +192,36 @@ class AddEntry:
             edited.add_entry(self.entry)
         else:
             edited.replace_entry(self.replaces, self.entry)
+        return edited
+
+
+@dataclass(frozen=True)
+class SetTunables:
+    """An edit giving one shape's tunables as a shape entry (``Profile.put``), in place of the entry naming exactly its dims.
+
+    A build applies a shape's entries before any region's own tunables
+    (``Profile.as_built``), which win over them, so a region over its steps
+    composes with it whichever is taken first.
+
+    Attributes:
+        cls: The operator class.
+        dims: The dims the entry names (``autotune.Shape.entry``).
+        tunables: The setting it gives.
+        touches: The steps of that shape, by index in the recording it was
+            found in.
+        refinement: How the edited build relates to the untuned build.
+    """
+
+    cls: type
+    dims: dict[str, Any]
+    tunables: dict[str, Any]
+    touches: frozenset[int]
+    refinement: Refinement = Refinement.EXACT
+
+    def apply(self, profile: Profile) -> Profile:
+        """Return a copy of ``profile`` giving the shape ``tunables``."""
+        edited = profile.copy()
+        edited.put(self.cls, **self.dims, **self.tunables)
         return edited
 
 
@@ -685,10 +716,11 @@ def candidates(
     has cores and independent of one another, as a region run at once where
     a legal order gathers them and they are not consecutive already. Then
     each fold IRON admits (``fold_candidates``),
-    its steps on one worker. Then each shape's tunables: a one-member region per setting
-    ``autotune.settings`` resolves (the recorded one first), touching every
-    step of that shape, but for a shape of a class ``hold`` names, left at
-    the profile's settings. Each entry is yielded once, from the first call that
+    its steps on one worker. Then each shape's tunables: a shape entry per
+    setting ``autotune.settings`` resolves (the recorded one first, its
+    coding held as recorded), touching every step of that shape and naming
+    the dims that tell it from the others (``SetTunables``), but for a shape
+    of a class ``hold`` names, left at the profile's settings. Each entry is yielded once, from the first call that
     admits it. First, for each region ``profile`` composes that a call's
     recording runs, each edge held at each other place (``HoldEdge``) and at
     each chosen depth, its analysis minimum times 2 to 2**DEPTH_DOUBLINGS
@@ -808,6 +840,16 @@ def candidates(
         for timed in calls
         for step in timed.recording.steps
     ]
+    # Each step's operator as its device runs it: a shape entry names only
+    # what tells its shape from theirs (``Shape.entry``).
+    entry_ops = []
+    with set_current_device(device):
+        for timed in calls:
+            for step in timed.recording.steps:
+                try:
+                    entry_ops.append(step.op.resolved(device))
+                except ValueError:
+                    entry_ops.append(step.op)
     # Each call as the profile's substitutions record it, which its schedule
     # recomputes by index, and its steps then run again and split, each at its
     # recorded place: the steps fit and the composer match entries on.
@@ -1228,33 +1270,56 @@ def candidates(
             first = next(k for k in range(i + 1) if members[k] == m)
             shapes.setdefault(first, []).append(i)
         for first, at in shapes.items():
-            if set(at) <= folded or isinstance(steps[first].op, tuple(hold)):
+            recorded = steps[first].op
+            if set(at) <= folded or isinstance(recorded, tuple(hold)):
                 continue
+            # Coding is a recording's, decided before the search: held.
             with set_current_device(device):
                 try:
-                    found = settings(steps[first].op, device)
+                    found = settings(
+                        recorded, device, frozenset(coding_tunables(type(recorded)))
+                    )
+                    resolved = recorded.resolved(device)
                 except ValueError:
                     found = []  # its device cannot run it at any setting
-            recorded = steps[first].op
+            if not found:
+                continue
+            shape = Shape(recorded)
+            dims = shape.entry(
+                [
+                    matched
+                    for cls, matched, _ in profile
+                    if issubclass(shape.cls, cls)
+                    and Profile.matches(matched, shape.dims)
+                ],
+                sized.get(
+                    (
+                        type(resolved),
+                        tuple(Profile.dims(type(resolved), vars(resolved)).items()),
+                    ),
+                    frozenset(),
+                ),
+                entry_ops,
+            )
             for setting in found:
-                entry = Entry(
-                    Region((dataclasses.replace(members[first], tunables=setting),))
+                if not setting or repr((shape.cls, dims, setting)) in proposed:
+                    continue
+                proposed.add(repr((shape.cls, dims, setting)))
+                moved = [n for n, v in setting.items() if vars(recorded)[n] != v]
+                yield SetTunables(
+                    shape.cls,
+                    dims,
+                    setting,
+                    frozenset(at),
+                    (
+                        Refinement.NO_WORSE
+                        if any(
+                            refinement(type(recorded), n) is Refinement.NO_WORSE
+                            for n in moved
+                        )
+                        else Refinement.EXACT
+                    ),
                 )
-                if repr(entry) not in proposed:
-                    proposed.add(repr(entry))
-                    moved = [n for n, v in setting.items() if vars(recorded)[n] != v]
-                    yield AddEntry(
-                        entry,
-                        frozenset(at),
-                        (
-                            Refinement.NO_WORSE
-                            if any(
-                                refinement(type(recorded), n) is Refinement.NO_WORSE
-                                for n in moved
-                            )
-                            else Refinement.EXACT
-                        ),
-                    )
         # ---- Substitutions: each shape of the call as recorded run as each
         # graph its operator declares equivalent (``Operator.equivalents``),
         # where the profile neither runs that shape as one yet nor names it in
@@ -7114,8 +7179,8 @@ def search(
     is priced again, next, scoped to the versions it gains in. One
     that does not build, or builds wrong, is refused and logged. The gainers are
     then taken best first (``Measured.change``), each applied to the profile so far (a region and
-    a tunable edit of the same steps compose; a region over steps an earlier
-    one holds gives way to it, as a tunable an earlier one sets does): one
+    a shape's tunables, a shape entry, compose whichever is taken first; a
+    region over steps an earlier one holds gives way to it): one
     the profile so far does not fit with (``fit``), or that builds what it
     builds, is passed over; a take is
     checked by its refinement (``check``), one held ``NO_WORSE`` against

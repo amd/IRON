@@ -259,8 +259,9 @@ def test_region_as_one_packing_piece_round_trips_and_is_proposed(tmp_path, devic
 def test_several_regions_in_one_packing_round_trip_and_are_proposed(tmp_path, device):
     """Several regions sharing one configuration (two independent windows) round-trip and are a candidate.
 
-    Regions the search holds: the first window's, reached by candidates, and
-    the last step's own at its recorded tunables.
+    Regions the profile holds: the first window's, reached by candidates, and
+    the last step's own (a region of one step, as one choosing its runtime
+    plan is).
     """
     gemv1, silu1, mul1 = gemv_silu_mul(M=256, cols=4, tile=64)
     region1 = Region(
@@ -270,16 +271,9 @@ def test_several_regions_in_one_packing_round_trip_and_are_proposed(tmp_path, de
     recording = gemv_silu_mul_recording("config_several_regions", gemv1, silu1, mul1)
     calls = [Timed(recording)]
     start = reached_by_candidates(region1, calls, device)
-    own = next(
-        edit
-        for edit in candidates(calls, start, device)
-        if isinstance(edit, AddEntry)
-        and isinstance(edit.entry.root, Region)
-        and len(edit.entry.root.parts) == 1
-        and edit.entry.root.parts[0].cls is type(mul1)
-    )
-    start = own.apply(start)
-    configuration = Configuration(parts=(region1, own.entry.root))
+    own = Region((member(mul1),))
+    start.add_entry(Entry(root=own))
+    configuration = Configuration(parts=(region1, own))
     entry = Entry(root=configuration)
     profile = Profile()
     profile.add_entry(entry)

@@ -503,6 +503,38 @@ class Profile:
 
         ``param()`` values to match (one left out matches any value) and
         ``tunable()`` values to give.
+
+        Raises:
+            TypeError: A field is none of ``cls``'s, one is derived or fixed
+                by the class, or none is a tunable.
+        """
+        self._entries.append((cls, *self._fields(cls, fields)))
+
+    def put(self, cls: type, **fields: Any) -> None:
+        """Add an entry for ``cls`` as ``add`` does, in place of the one naming exactly its dimensions, whose tunables it does not give that one keeps.
+
+        Raises:
+            TypeError: As ``add``.
+        """
+        dims, tunables = self._fields(cls, fields)
+        for k, (held, matched, given) in enumerate(self._entries):
+            if (
+                held is cls
+                and matched.keys() == dims.keys()
+                and self.matches(matched, dims)
+            ):
+                self._entries[k] = (held, matched, {**given, **tunables})
+                return
+        self._entries.append((cls, dims, tunables))
+
+    @staticmethod
+    def _fields(
+        cls: type, fields: Mapping[str, Any]
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Return ``fields`` as an entry for ``cls`` takes them: the dimensions it matches and the tunables it gives.
+
+        Raises:
+            TypeError: As ``add``.
         """
         dims, tunables, unknown, fixed = {}, {}, [], []
         for name, value in fields.items():
@@ -524,7 +556,7 @@ class Profile:
             )
         if not tunables:
             raise TypeError(f"an entry for {cls.__name__} must give a tunable")
-        self._entries.append((cls, dims, tunables))
+        return dims, tunables
 
     def add_fusion(
         self,
