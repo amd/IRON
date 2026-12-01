@@ -638,6 +638,17 @@ def test_a_shape_s_setting_a_composition_covers_as_fit_composes_it_is_priced_in_
     assert not trials
 
 
+def test_one_operator_s_call_alone_is_searched_over_its_settings_and_compositions(
+    device,
+):
+    """What ``python -m iron.tune.cli GEMV M=2048 K=8192`` searches: the operator's call alone (``Recording.of_step``), offered its settings and one-step compositions, a setting fitting."""
+    call = Timed(Recording.of_step(GEMV(M=2048, K=8192)))
+    edits = list(candidates([call], Profile(), device))
+    assert {SetTunables, AddEntry} <= {type(e) for e in edits}
+    setting = next(e for e in edits if isinstance(e, SetTunables))
+    assert fit(setting.apply(Profile()), [call], device).ok
+
+
 def test_shape_settings_come_first_by_share_where_shares_are_given(device):
     """Given each shape's share of the calls' time, its settings come before any composition, the costliest shape's first; given none, after the regions, as recorded."""
     recording = gemv_silu_mul_recording(

@@ -10,7 +10,10 @@ directory, whose ``<device>.json`` it rewrites. A model's is ``iron.lm.tune``
 (``python -m iron.lm.tune <application>``).
 
 One operator is timed at every setting it tunes to by this module's own
-command line, its fields as a profile entry names them:
+command line, its fields as a profile entry names them, and its call alone
+(``Recording.of_step``) is then searched as a model's are
+(``search.search``), the profile it keeps printed (and written with
+``--out``):
 
 ```bash
 python -m iron.tune.cli GEMV M=2048 K=8192
@@ -24,6 +27,7 @@ import argparse
 import dataclasses
 import functools
 import json
+import logging
 import math
 from collections.abc import Callable, Hashable, Sequence
 from pathlib import Path
@@ -34,6 +38,7 @@ from aie.utils.benchmark import other_npu_users
 from iron import operators
 from iron.common.declare import Profile
 from iron.common.declare.operator import coding_tunables
+from iron.common.graph.record import Recording
 from iron.common.image.packaging import require_device
 
 from .autotune import (
@@ -63,6 +68,7 @@ from .measure import (
 )
 from .packings import price_folds_before_packing, price_packings
 from .plan import coded_seed, searches
+from .search import search
 from .survey import Survey, step_points, step_times, survey
 from .verify import Phases, entries, verify, write_report
 
@@ -554,8 +560,10 @@ def _save_packings(
 
 
 def main() -> None:
-    """Time one operator at each of its settings and print them."""
-    p = parser("Time one operator at every setting it tunes to")
+    """Time one operator at each of its settings and print them, then search its call alone and print the profile kept."""
+    p = parser(
+        "Time one operator at every setting it tunes to, then search its call alone"
+    )
     p.add_argument("operator", choices=operators.CATALOG)
     p.add_argument(
         "fields",
@@ -570,6 +578,12 @@ def main() -> None:
         default=[],
         metavar="NAME=INT",
         help="a per-call value the operator is written at",
+    )
+    p.add_argument(
+        "--out",
+        type=Path,
+        metavar="PATH",
+        help="write the profile the search keeps to PATH (default: printed only)",
     )
     args = p.parse_args()
     fields = {}
@@ -603,6 +617,27 @@ def main() -> None:
         why = "" if t.refused is None else f"  refused: {t.refused}"
         mark = "  (recorded)" if t is tried[0] else ""
         print(f"{t.tunables}: {t.delta_us:+9.2f}{noise} us{mark}{why}")
+    # The search logs each edit it prices.
+    logging.basicConfig()
+    logging.getLogger("iron.tune.search").setLevel(logging.INFO)
+    call = Timed(
+        Recording.of_step(op), values, points=[Point(1.0, values)] if values else ()
+    )
+    found = search(
+        [call],
+        Profile(),
+        dev,
+        budget_s=args.budget,
+        timing=Timing(args.rounds, args.calls),
+        hold=frozenset(operators.CATALOG[n] for n in args.hold),
+        lock=args.npu_lock,
+        ledger=Ledger() if args.record_failures else None,
+        by_share=True,
+    )
+    print(found.dumps(), end="")
+    if args.out is not None:
+        found.save(args.out)
+        print(f"wrote {args.out}")
 
 
 if __name__ == "__main__":
