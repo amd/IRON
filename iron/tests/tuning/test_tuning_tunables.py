@@ -39,7 +39,7 @@ from iron.tests.support.toys_base_operators import alone
 from iron.tests.support.toys_composition import decode_attention_ops
 from iron.tests.support.toys_edges import member
 from iron.tests.support.tuning import unbuilt
-from iron.tune.autotune import Timed
+from iron.tune.autotune import Shape, Timed
 from iron.tune.fusions import Applied
 from iron.tune.packings import width_tunables
 from iron.tune.search import (
@@ -563,6 +563,26 @@ def test_a_shape_s_setting_scoped_to_a_version_is_a_region_of_its_step(device):
     ) == Applied.of(calls[0], tunable.apply(Profile()), device).fingerprint(device)
     elsewhere = tunable.scoped(frozenset({(("ids", (2048,), "int32"),)}))
     assert not calls[0].recording.occurrences(elsewhere.entry)
+
+
+def test_shape_settings_come_first_by_share_where_shares_are_given(device):
+    """Given each shape's share of the calls' time, its settings come before any composition, the costliest shape's first; given none, after the regions, as recorded."""
+    recording = gemv_silu_mul_recording(
+        "shares", *(op.resolved(device) for op in gemv_silu_mul(256, 1, 64))
+    )
+    calls = [Timed(recording)]
+    keys = [Shape(step.op).key for step in recording.steps]
+    plain = list(candidates(calls, Profile(), device))
+    assert not isinstance(plain[0], SetTunables)
+    # SiLU's one setting is its own: GEMV's and the multiply's are tried.
+    for gemv, mul in ((0.1, 0.3), (0.6, 0.3)):
+        shares = dict(zip(keys, (gemv, 0.5, mul)))
+        ordered = list(candidates(calls, Profile(), device, shares=shares))
+        first = next(k for k, e in enumerate(ordered) if not isinstance(e, SetTunables))
+        classes = list(dict.fromkeys(e.cls for e in ordered[:first]))
+        expected = [type(recording.steps[k].op) for k in (0, 2)]
+        assert classes == (expected if gemv > mul else expected[::-1])
+        assert {repr(e) for e in plain} == {repr(e) for e in ordered}
 
 
 def test_a_setting_the_array_cannot_hold_is_refused_before_any_build(device):

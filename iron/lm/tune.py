@@ -314,7 +314,8 @@ def main(name: str, model: Any, argv: Sequence[str] | None = None) -> None:
     profile (``--blank``) or what an earlier tune found (``--resume``), once
     the host passes the pre-flight (``preflight``): the calls ``model``
     plans (``tune_calls``) are coded where that gains (``seeded``) and
-    searched from there (``search``) until ``--budget`` has
+    searched from there (``search``, its shapes' settings by share of the
+    calls' time, costliest first) until ``--budget`` has
     ``RESERVE_SHARE`` left, writing what it has kept to
     ``<device>.found.json`` after each take, which ``--resume`` starts from
     should the tune stop; an entry it adds applies in the versions it
@@ -384,6 +385,7 @@ def main(name: str, model: Any, argv: Sequence[str] | None = None) -> None:
         lock=lock,
         ledger=ledger,
         progress=found_path,
+        by_share=True,
     )
     final = None
     if found is not seed:

@@ -117,7 +117,17 @@ from ..common.image.compose import (
 )
 from ..common.image.packaging import SCRATCHPAD_WORDS, attached_part
 from ..common.image.step import Edge, EdgeKind, Fusion, FusionKind, HandOff
-from .autotune import CONFIDENCE, Point, Shape, Timed, refusal, settings
+from .autotune import (
+    CONFIDENCE,
+    Point,
+    Shape,
+    Timed,
+    Trial,
+    refusal,
+    settings,
+    shapes,
+    time_shape,
+)
 from .costmodel import CostModel
 from .ddr import Ceiling
 from .failures import Kind, Ledger, device_timeout
@@ -143,6 +153,7 @@ from .measure import (
     switch_cost,
     watchdog_s,
 )
+from .survey import step_times
 
 
 class Edit(Protocol):
@@ -695,6 +706,7 @@ def candidates(
     substitutes: bool = True,
     designed: Designs | None = None,
     hold: frozenset[type] = frozenset(),
+    shares: Mapping[Hashable, float] | None = None,
 ) -> Iterator[Edit]:
     """Yield every edit of ``profile`` that ``calls`` admit on ``device``.
 
@@ -828,6 +840,10 @@ def candidates(
             the search's (``Designs``); None builds them for this call.
         hold: The operator classes whose shapes' tunables are left as the
             profile gives them, as while their designs are still changing.
+        shares: Each shape's share of the calls' time (by
+            ``autotune.Shape.key``): given, each call's shape settings come
+            first, the costliest shape's first, so a budget reaches them
+            before the compositions.
     """
     if designed is None:
         designed = Designs()
@@ -1027,6 +1043,20 @@ def candidates(
                 dataclasses.replace(
                     _member(whole, device, sized, named_shapes), part=step.part
                 )
+            )
+        # By share: each shape's settings first, the costliest shape's first.
+        if shares is not None:
+            yield from _shape_settings(
+                steps,
+                members,
+                folded,
+                hold,
+                device,
+                profile,
+                sized,
+                entry_ops,
+                proposed,
+                shares,
             )
         kinds: dict[tuple[int, str, int, str], EdgeKind | None] = {}
         columns = []
@@ -1276,62 +1306,18 @@ def candidates(
             if repr(entry) not in proposed:
                 proposed.add(repr(entry))
                 yield AddEntry(entry, frozenset(fold.steps))
-        shapes: dict[int, list[int]] = {}
-        for i, m in enumerate(members):
-            first = next(k for k in range(i + 1) if members[k] == m)
-            shapes.setdefault(first, []).append(i)
-        for first, at in shapes.items():
-            recorded = steps[first].op
-            if set(at) <= folded or isinstance(recorded, tuple(hold)):
-                continue
-            # Coding is a recording's, decided before the search: held.
-            with set_current_device(device):
-                try:
-                    found = settings(
-                        recorded, device, frozenset(coding_tunables(type(recorded)))
-                    )
-                    resolved = recorded.resolved(device)
-                except ValueError:
-                    found = []  # its device cannot run it at any setting
-            if not found:
-                continue
-            shape = Shape(recorded)
-            dims = shape.entry(
-                [
-                    matched
-                    for cls, matched, _ in profile
-                    if issubclass(shape.cls, cls)
-                    and Profile.matches(matched, shape.dims)
-                ],
-                sized.get(
-                    (
-                        type(resolved),
-                        tuple(Profile.dims(type(resolved), vars(resolved)).items()),
-                    ),
-                    frozenset(),
-                ),
+        if shares is None:
+            yield from _shape_settings(
+                steps,
+                members,
+                folded,
+                hold,
+                device,
+                profile,
+                sized,
                 entry_ops,
+                proposed,
             )
-            for setting in found:
-                if not setting or repr((shape.cls, dims, setting)) in proposed:
-                    continue
-                proposed.add(repr((shape.cls, dims, setting)))
-                moved = [n for n, v in setting.items() if vars(recorded)[n] != v]
-                yield SetTunables(
-                    shape.cls,
-                    dims,
-                    setting,
-                    frozenset(at),
-                    dataclasses.replace(members[first], tunables=setting),
-                    (
-                        Refinement.NO_WORSE
-                        if any(
-                            refinement(type(recorded), n) is Refinement.NO_WORSE
-                            for n in moved
-                        )
-                        else Refinement.EXACT
-                    ),
-                )
         # ---- Substitutions: each shape of the call as recorded run as each
         # graph its operator declares equivalent (``Operator.equivalents``),
         # where the profile neither runs that shape as one yet nor names it in
@@ -2101,6 +2087,84 @@ def _member(
     ):
         dims = kept
     return Member(type(op), dims)
+
+
+def _shape_settings(
+    steps: Sequence[Any],
+    members: Sequence[Member],
+    folded: set[int],
+    hold: frozenset[type],
+    device: Device,
+    profile: Profile,
+    sized: Mapping[Hashable, frozenset[str]],
+    entry_ops: Sequence[Operator],
+    proposed: set[str],
+    shares: Mapping[Hashable, float] | None = None,
+) -> Iterator[SetTunables]:
+    """Yield each shape's settings in ``steps`` as shape entries (``SetTunables``), as ``candidates`` does, ``proposed`` read and added to.
+
+    The shapes in recorded order, or costliest first by ``shares`` (by
+    ``autotune.Shape.key``); a shape a kept fold takes (``folded``) or of a
+    class ``hold`` names is left as it is.
+    """
+    shapes: dict[int, list[int]] = {}
+    for i, m in enumerate(members):
+        first = next(k for k in range(i + 1) if members[k] == m)
+        shapes.setdefault(first, []).append(i)
+    order = list(shapes.items())
+    if shares is not None:
+        order.sort(key=lambda item: -shares.get(Shape(steps[item[0]].op).key, 0.0))
+    for first, at in order:
+        recorded = steps[first].op
+        if set(at) <= folded or isinstance(recorded, tuple(hold)):
+            continue
+        # Coding is a recording's, decided before the search: held.
+        with set_current_device(device):
+            try:
+                found = settings(
+                    recorded, device, frozenset(coding_tunables(type(recorded)))
+                )
+                resolved = recorded.resolved(device)
+            except ValueError:
+                found = []  # its device cannot run it at any setting
+        if not found:
+            continue
+        shape = Shape(recorded)
+        dims = shape.entry(
+            [
+                matched
+                for cls, matched, _ in profile
+                if issubclass(shape.cls, cls) and Profile.matches(matched, shape.dims)
+            ],
+            sized.get(
+                (
+                    type(resolved),
+                    tuple(Profile.dims(type(resolved), vars(resolved)).items()),
+                ),
+                frozenset(),
+            ),
+            entry_ops,
+        )
+        for setting in found:
+            if not setting or repr((shape.cls, dims, setting)) in proposed:
+                continue
+            proposed.add(repr((shape.cls, dims, setting)))
+            moved = [n for n, v in setting.items() if vars(recorded)[n] != v]
+            yield SetTunables(
+                shape.cls,
+                dims,
+                setting,
+                frozenset(at),
+                dataclasses.replace(members[first], tunables=setting),
+                (
+                    Refinement.NO_WORSE
+                    if any(
+                        refinement(type(recorded), n) is Refinement.NO_WORSE
+                        for n in moved
+                    )
+                    else Refinement.EXACT
+                ),
+            )
 
 
 def _host_lanes(
@@ -7307,6 +7371,7 @@ def search(
     lock: NpuLock | None = None,
     ledger: Ledger | None = None,
     progress: Path | None = None,
+    by_share: bool = False,
 ) -> Profile:
     """Return the fastest profile found from ``start`` that passes every check.
 
@@ -7360,6 +7425,13 @@ def search(
         ledger: Where each edit that does not build, hangs the device, or
             builds wrong (priced, or at its check) is recorded with its
             profile (``Ledger.refused``); none kept where None.
+        by_share: Survey each round's profile first: each shape's share of
+            the calls' standalone step time (``survey.step_times``) puts its
+            settings before the compositions, the costliest shape's first
+            (``candidates``' ``shares``), and a setting no faster than the
+            profile's own standalone (``autotune.time_shape``, cached) is
+            passed over before it is built in place, as the staged tuner's
+            survey and autotune chose; None of it where False.
         progress: Where the profile kept so far is written after each take,
             what the search returns were it to stop there, so a run that dies
             leaves what it found; none written where None.
@@ -7383,12 +7455,23 @@ def search(
     moved = running
     tried: set[str] = set()
     held = _Held(calls, device)
+    # Each shape's settings timed alone, by its key, where by_share.
+    trials: dict[Hashable, dict[tuple, Trial]] = {}
+    with set_current_device(device):
+        surveyed = shapes(calls, device) if by_share else []
     while budget_s is None or time.perf_counter() - begun < budget_s:
         base = incumbent
         priced: list[tuple[float, Edit]] = []
         # A round's edits share their call-a-command profiles (``fit``).
         unbatched: dict[str, Fit] = {}
-        edits = candidates(calls, base, device, designed=designed, hold=hold)
+        edits = candidates(
+            calls,
+            base,
+            device,
+            designed=designed,
+            hold=hold,
+            shares=_shares(calls, base, device, lock) if by_share else None,
+        )
         # A region refused or waited on is a stepping stone: its held forms
         # are fitted in the same round, before the next edit.
         stones: list[Edit] = []
@@ -7408,6 +7491,13 @@ def search(
             if repr(edit) in tried:
                 continue
             tried.add(repr(edit))
+            if (
+                by_share
+                and isinstance(edit, SetTunables)
+                and _slower_alone(edit, base, surveyed, device, trials, lock, ledger)
+            ):
+                logger.info("search: %s is no faster alone: passed over", edit)
+                continue
             edited = edit.apply(base)
             try:
                 fitted = fit(
@@ -7563,6 +7653,91 @@ def search(
     if incumbent is running:
         return start
     return rest.join(incumbent)
+
+
+def _shares(
+    calls: Sequence[Timed], profile: Profile, device: Device, lock: NpuLock | None
+) -> dict[Hashable, float]:
+    """Return each shape's largest share of a call's standalone step time under ``profile`` (``survey.step_times``, cached), by ``autotune.Shape.key``."""
+    out: dict[Hashable, float] = {}
+    for call in calls:
+        with set_current_device(device):
+            times = step_times(
+                call,
+                profile,
+                device,
+                full_elf=device.can_dispatch_full_elf,
+                timing=Timing(),
+                repeats=9,
+                cache=Cache.here(),
+                log=logger.info,
+                lock=lock,
+            )
+            built, _, _ = call.under(profile, device)
+            named = {
+                (Shape(step.op).key, OperatorDesign(step.op.resolved(device)).name)
+                for step in built.recording.steps
+            }
+        total = sum(times.values())
+        per: dict[Hashable, float] = {}
+        for key, name in named:
+            per[key] = per.get(key, 0.0) + times.get(name, 0.0)
+        for key, us in per.items():
+            out[key] = max(out.get(key, 0.0), us / total if total else 0.0)
+    return out
+
+
+def _slower_alone(
+    edit: SetTunables,
+    profile: Profile,
+    known: Sequence[Shape],
+    device: Device,
+    trials: dict[Hashable, dict[tuple, Trial]],
+    lock: NpuLock | None,
+    ledger: Ledger | None,
+) -> bool:
+    """Return whether ``edit``'s setting is no faster standalone than the one ``profile`` gives its shape, by ``CONFIDENCE`` standard errors.
+
+    Its shape is the one of ``known`` (``autotune.shapes`` of the calls) its
+    member names; each of its settings timed alone once
+    (``autotune.time_shape``, cached under ``NPU_CACHE_HOME``), kept in
+    ``trials`` by its shape;
+    False where its setting or the profile's was not timed (its shape's
+    operators share no such setting).
+    """
+    with set_current_device(device):
+        found = [
+            s
+            for s in known
+            if s.cls is edit.cls and Profile.matches(edit.member.dims, s.dims)
+        ]
+        if not found:
+            return False
+        shape = found[0]
+        if shape.key not in trials:
+            trials[shape.key] = {
+                tuple(sorted(t.tunables.items())): t
+                for t in time_shape(
+                    shape,
+                    device,
+                    full_elf=device.can_dispatch_full_elf,
+                    cache=Cache.here(),
+                    log=logger.info,
+                    lock=lock,
+                    ledger=ledger,
+                )
+            }
+        op = shape.members[0][0]
+        held = op._with_tunables(**profile.moved(op)).resolved(device)
+    timed = trials[shape.key]
+    own = timed.get(tuple(sorted(edit.tunables.items())))
+    given = timed.get(tuple(sorted((n, vars(held)[n]) for n in edit.tunables)))
+    if own is None or given is None:
+        return False
+    if own.refused is not None:
+        return True
+    noise = math.sqrt((own.noise_us or 0.0) ** 2 + (given.noise_us or 0.0) ** 2)
+    return not own.delta_us < given.delta_us - CONFIDENCE * noise
 
 
 def built_alike(
