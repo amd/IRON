@@ -24,7 +24,9 @@ from iron.common.declare.composition import (
     Region,
     Schedule,
 )
+from iron.common.design import OperatorDesign
 from iron.common.graph.sdf import least_depths
+from iron.common.image.compose import fits, placement
 from iron.common.image.step import EdgeKind
 from iron.operators import SiLU
 from iron.operators.flm.gemm.design import compute_rows
@@ -298,6 +300,43 @@ def test_an_embedding_lookup_and_its_add_as_one_configuration_fit_and_build(
     result = fit(profile, calls, device)
     assert result.ok, result.why
     Applied.of(calls[0], profile, device, required=True).built(device)
+
+
+@pytest.mark.supported_devices("npu2")
+@pytest.mark.parametrize("packaging", ["full_elf", "xclbin"])
+def test_gather_and_an_add_as_one_configuration_over_packet_fills_is_bit_identical(
+    packaging, device
+):
+    """The embedding lookup and its add as one configuration, the add's fills over packet flows: bit-identical to the two steps apart, in a full ELF and as one xclbin's run.
+
+    Gather's pinned sends leave the shims too few output channels for the
+    add's fills as circuits, so the build places the pack as fit does: its
+    host fills over packets (``compose.placement``), a core's two fills on
+    channels of their own.
+    """
+    recording = embedded()
+    designs = {
+        str(i): OperatorDesign(s.op.resolved(device))
+        for i, s in enumerate(recording.steps)
+    }
+    chosen = placement(
+        [(False, 1), (True, 1)],
+        lambda placer, packets, _: fits(designs, placer=placer, packets=packets),
+        device,
+    )
+    assert not isinstance(chosen, str) and chosen[1], chosen
+    schedule = Schedule(version=recording.version, packaging=packaging)
+    profile, base = Profile(), Profile()
+    profile.add_entry(
+        Entry(Configuration(tuple(member(s.op) for s in recording.steps)))
+    )
+    for p in (profile, base):
+        p.add_schedule(schedule)
+    calls = [Timed(recording)]
+    assert fit(profile, calls, device).ok
+    Applied.of(calls[0], profile, device, required=True).built(device)
+    result = check(profile, base, calls, device, Refinement.EXACT)
+    assert result.ok, result.why
 
 
 @pytest.mark.parametrize(
