@@ -46,7 +46,7 @@ from iron.tests.support.busy_host import BusyHost, in_child
 from iron.tests.support.fusable import gemv_silu_mul, gemv_silu_mul_recording
 from iron.tests.support.toys_composition import prefill_attention_operator_recording
 from iron.tests.support.toys_edges import member
-from iron.tune.autotune import Point, Timed
+from iron.tune.autotune import Point, Timed, shapes
 from iron.tune.cli import preflight
 from iron.tune.costmodel import PRIOR, CostModel
 from iron.tune.failures import Kind, Ledger
@@ -55,10 +55,13 @@ from iron.tune.measure import NpuLock, Timing
 from iron.tune.plan import seeded
 from iron.tune.search import (
     PRICING,
+    SETTINGS_A_ROUND,
     AddEntry,
+    Alone,
     Retile,
     SetTunables,
-    _retile_slower,
+    _alone,
+    _retile_alone,
     candidates,
     check,
     joined,
@@ -241,11 +244,66 @@ def test_retiles_are_screened_by_their_standalone_time_at_their_width(device):
     calls = [Timed(recording)]
     retiles = [e for e in candidates(calls, profile, device) if isinstance(e, Retile)]
     trials = {}
-    decided = [
-        _retile_slower(e, calls, device, trials, None, None) for e in retiles[:8]
-    ]
+    decided = [_retile_alone(e, calls, device, trials, None, None) for e in retiles[:8]]
     assert len(trials) == 1 and len(next(iter(trials.values()))) > 1
-    assert all(isinstance(d, bool) for d in decided)
+    assert all(isinstance(d, Alone) for d in decided)
+
+
+def _silu_held_narrow() -> tuple[list[Timed], Profile]:
+    """Return one SiLU of 65536 elements, called alone, and a profile holding it to half the columns, tiles of 512."""
+    start = Profile()
+    start.put(SiLU, size=65536, num_aie_columns=2, tile_size=256)
+    return [Timed(Recording.of_step(SiLU(size=65536)))], start
+
+
+def test_a_shape_s_settings_fastest_alone_are_priced_first_the_rest_next_round(
+    device, caplog
+):
+    """One SiLU held to half the columns, searched by share: round 1 prices the two settings its screen finds fastest alone and leaves the rest of what it passes to come, which round 2 takes up again."""
+    calls, start = _silu_held_narrow()
+    settings = [
+        e for e in candidates(calls, start, device) if isinstance(e, SetTunables)
+    ]
+    with caplog.at_level(logging.INFO, logger="iron.tune.search"):
+        search(calls, start, device, by_share=True)
+    lines = [r.getMessage() for r in caplog.records if r.name == "iron.tune.search"]
+    ends = [k for k, m in enumerate(lines) if m.startswith("search: round ")]
+    first = [e for e in settings if any(f" for {e!r};" in m for m in lines[: ends[0]])]
+    with aie_utils.set_current_device(device):
+        known = shapes(calls, device)
+    trials = {}
+    gains = sorted(
+        (judged.gain_us, repr(e))
+        for e in settings
+        if (
+            judged := _alone(e, start, calls, known, device, trials, None, None)
+        ).gain_us
+        is not None
+        and not judged.slower
+    )
+    assert len(gains) > SETTINGS_A_ROUND
+    assert {repr(e) for e in first} == {r for _, r in gains[-SETTINGS_A_ROUND:]}
+    left = [lines[k].rsplit("left to come: ", 1)[1] for k in ends[:2]]
+    counts = [0 if n == "none" else int(n.split(" of ")[0]) for n in left]
+    assert counts[0] > 0 and counts[1] < counts[0]
+
+
+def test_a_search_capped_a_round_keeps_what_one_uncapped_keeps_or_one_within_noise(
+    device,
+):
+    """One SiLU held to half the columns, searched by share with no budget twice: two settings priced a round and one batch screened a round, or every setting at once. The first keeps what the second keeps, or a setting neither faster nor slower than it in place."""
+    calls, start = _silu_held_narrow()
+    capped = search(calls, start, device, by_share=True, screen_s=0.0)
+    whole = search(
+        calls, start, device, by_share=True, settings_a_round=None, screen_s=None
+    )
+    if capped.dumps() != whole.dumps():
+        measured = measure(capped, whole, calls, device, timing=PRICING)
+        assert not measured.gains and not any(c.loses for c in measured.calls), (
+            capped.dumps(),
+            whole.dumps(),
+            measured,
+        )
 
 
 def test_a_change_of_configurations_refits_the_cost_model(tmp_path, device):

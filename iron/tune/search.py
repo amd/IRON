@@ -631,6 +631,13 @@ CONNECTED_STEPS = 8
 # many configurations loading what it folds into (``joined``).
 JOINED_CONFIGURATIONS = 3
 
+# Of one shape's settings the screen passes, this many are priced a round,
+# the fastest alone first; the rest come next round, after its compositions.
+SETTINGS_A_ROUND = 2
+
+# The most a round times one shape's settings alone; the rest are timed next round.
+SCREEN_S = 30.0
+
 logger = logging.getLogger(__name__)
 
 # How an edit is priced: IRON's verify timing, lighter than measure's own.
@@ -8189,6 +8196,8 @@ def search(
     progress: Path | None = None,
     by_share: bool = False,
     hung: Path | None = None,
+    settings_a_round: int | None = SETTINGS_A_ROUND,
+    screen_s: float | None = SCREEN_S,
 ) -> Profile:
     """Return the fastest profile found from ``start`` that passes every check.
 
@@ -8249,11 +8258,18 @@ def search(
             the calls' standalone step time (``survey.step_times``) puts its
             settings before the compositions, the costliest shape's first
             (``candidates``' ``shares``), and a setting no faster than the
-            profile's own standalone (``autotune.time_shape``, cached) is
-            passed over before it is built in place, as the staged tuner's
-            survey and autotune chose; a member a kept configuration
-            narrows, retiled, is ordered by its share and passed over so at
-            its width (``_retile_slower``); and each priced change of
+            profile's own standalone (``autotune.time_shape``, cached; for at
+            most ``screen_s`` a shape a round, the settings it has not
+            timed screened next round) is passed over before it is built
+            in place, as the staged tuner's survey and autotune chose; a
+            member a kept configuration narrows, retiled, is ordered by its
+            share and passed over so at its width (``_retile_alone``); of
+            what one shape's screen passes, ``settings_a_round`` are priced
+            a round, the fastest alone first, and the rest next round, so
+            the compositions after its settings are priced the same round
+            (a round that keeps nothing but leaves settings to come is not
+            the last); one line a round logs each shape's share and what it
+            left to come; and each priced change of
             configurations refits the device's cost model
             (``measure``'s ``model``), saved for the next round's
             candidates, as its packer refitted it; none of it where False.
@@ -8268,6 +8284,11 @@ def search(
             settings timed alone (``by_share``) hung it so, its later
             settings priced in place rather than timed alone; none kept
             where None.
+        settings_a_round: Of one shape's settings the screen passes, how
+            many are priced a round (``by_share``); None prices all of
+            them in the round.
+        screen_s: The most a round times one shape's settings alone
+            (``by_share``); None times all of them at once.
 
     Raises:
         NotImplementedError: ``max_images`` is given (counting the images a
@@ -8292,14 +8313,29 @@ def search(
     held = _Held(calls, device)
     # Each shape's settings timed alone, by its key, where by_share.
     trials: dict[Hashable, dict[tuple, Trial]] = {}
+    # The shapes whose timing alone reached screen_s, with what it timed:
+    # each round resumes them where they stopped.
+    capped: dict[Hashable, dict[tuple, Trial]] = {}
     with set_current_device(device):
         surveyed = shapes(calls, device) if by_share else []
     # Refitted by each priced change of configurations and saved, which the
     # next round's candidates order their configurations by, where by_share.
     model = (CostModel.load(device.name) or CostModel()) if by_share else None
+    rounds = 0
     while budget_s is None or time.perf_counter() - begun < budget_s:
         base = incumbent
+        rounds += 1
         priced: list[tuple[float, Edit]] = []
+        for key in capped:
+            trials.pop(key, None)
+        # One shape's settings the screen passed this round (what it gains
+        # alone, unjudged last, in candidates' order, and the edit), priced
+        # the fastest alone first once the shape's are all screened.
+        surviving: list[tuple[float, int, Edit]] = []
+        survived: str | None = None
+        released: list[Edit] = []
+        waiting: Edit | None = None
+        later: Counter[str] = Counter()
         # A round's edits share their call-a-command profiles (``fit``).
         unbatched: dict[str, Fit] = {}
         shares = None
@@ -8323,20 +8359,22 @@ def search(
         stones: list[Edit] = []
         while budget_s is None or time.perf_counter() - begun < budget_s:
             stone = bool(stones)
+            screened = False
+            edit: Edit | None
             if stone:
                 edit = stones.pop(0)
+            elif released:
+                edit, screened = released.pop(0), True
+            elif waiting is not None:
+                edit, waiting = waiting, None
             else:
                 try:
                     edit = next(edits)
                 except StopIteration:
-                    break
+                    edit = None
                 except NotImplementedError as e:
                     logger.info("search: %s", e)
-                    break
-            # Entry is unhashable, so an edit is known by its repr.
-            if repr(edit) in tried:
-                continue
-            tried.add(repr(edit))
+                    edit = None
             # A shape whose settings hung the device timed alone is priced in
             # place, a setting at a time, from then on.
             alone = None
@@ -8345,30 +8383,69 @@ def search(
             elif isinstance(edit, Retile):
                 m = edit.entry.root.steps()[edit.member]
                 alone = repr(("timed alone", m.cls.__name__, m.dims, m.tunables))
-            try:
-                slower = (
-                    by_share
-                    and alone is not None
-                    and alone not in tried
-                    and (
-                        _slower_alone(
-                            edit, base, calls, surveyed, device, trials, lock, ledger
+            if surviving and (edit is None or alone != survived):
+                # Past the shape's settings: its fastest alone first.
+                surviving.sort(key=lambda s: (-s[0], s[1]))
+                released = [e for _, _, e in surviving[:settings_a_round]]
+                for _, _, e in surviving[settings_a_round:]:
+                    tried.discard(repr(e))
+                    later[str(survived)] += 1
+                surviving = []
+                waiting = edit
+                continue
+            if edit is None:
+                break
+            # Entry is unhashable, so an edit is known by its repr.
+            if not screened:
+                if repr(edit) in tried:
+                    continue
+                tried.add(repr(edit))
+            judged = Alone(None)
+            if by_share and alone is not None and alone not in tried and not screened:
+                try:
+                    judged = (
+                        _alone(
+                            edit,
+                            base,
+                            calls,
+                            surveyed,
+                            device,
+                            trials,
+                            lock,
+                            ledger,
+                            capped,
+                            screen_s,
                         )
                         if isinstance(edit, SetTunables)
-                        else _retile_slower(edit, calls, device, trials, lock, ledger)
+                        else _retile_alone(
+                            edit, calls, device, trials, lock, ledger, capped, screen_s
+                        )
                     )
-                )
-            except (CpuWaitRefused, CheckTooLong) as e:
-                logger.warning(
-                    "search: %s not timed alone, priced in place: %s", edit, e
-                )
-                slower = False
-            except RuntimeError as e:
-                if device_timeout(e) and alone is not None:
-                    _hung(hung, alone)
-                raise
-            if slower:
+                except (CpuWaitRefused, CheckTooLong) as e:
+                    logger.warning(
+                        "search: %s not timed alone, priced in place: %s", edit, e
+                    )
+                except RuntimeError as e:
+                    if device_timeout(e):
+                        _hung(hung, alone)
+                    raise
+            if judged.slower:
                 logger.info("search: %s is no faster alone: passed over", edit)
+                continue
+            if judged.later:
+                tried.discard(repr(edit))
+                later[alone] += 1
+                continue
+            if (
+                by_share
+                and settings_a_round is not None
+                and alone is not None
+                and not stone
+                and not screened
+            ):
+                rank = -math.inf if judged.gain_us is None else judged.gain_us
+                surviving.append((rank, len(surviving), edit))
+                survived = alone
                 continue
             edited = edit.apply(base)
             try:
@@ -8574,7 +8651,22 @@ def search(
                 moved = incumbent
             if progress is not None:
                 rest.join(incumbent).save(progress)
-        if incumbent is base:
+        logger.info(
+            "search: round %d by share: %s; left to come: %s",
+            rounds,
+            ", ".join(
+                f"{cls.__name__} "
+                + " ".join(f"{n}={v}" for n, v in dims)
+                + f" {share:.1%}"
+                for (cls, dims), share in sorted(
+                    (shares or {}).items(), key=lambda item: -item[1]
+                )
+            )
+            or "not surveyed",
+            ", ".join(f"{n} of {shape}" for shape, n in later.items()) or "none",
+        )
+        # Settings left to come are priced next round, even on this base.
+        if incumbent is base and not later:
             break
     if incumbent is running:
         return start
@@ -8668,7 +8760,29 @@ def _shares(
     return out
 
 
-def _slower_alone(
+@dataclass(frozen=True)
+class Alone:
+    """What timing an edit's setting alone decided (``_alone``, ``_retile_alone``).
+
+    Attributes:
+        gain_us: How much faster alone the setting is than the one it
+            replaces, past ``CONFIDENCE`` standard errors, in the version
+            it gains most in; at most 0 where it is no faster in any, and
+            None where it was not judged (priced in place as it is).
+        later: Its shape's screen reached its time cap this round before
+            timing it: it is screened next round.
+    """
+
+    gain_us: float | None
+    later: bool = False
+
+    @property
+    def slower(self) -> bool:
+        """It is no faster alone in any version: passed over."""
+        return self.gain_us is not None and self.gain_us <= 0
+
+
+def _alone(
     edit: SetTunables,
     profile: Profile,
     calls: Sequence[Timed],
@@ -8677,14 +8791,19 @@ def _slower_alone(
     trials: dict[Hashable, dict[tuple, Trial]],
     lock: NpuLock | None,
     ledger: Ledger | None,
-) -> bool:
-    """Return whether ``edit``'s setting is no faster standalone than the one ``profile`` gives its shape in each version of ``calls`` it applies in, by ``CONFIDENCE`` standard errors.
+    capped: dict[Hashable, dict[tuple, Trial]] | None = None,
+    screen_s: float | None = None,
+) -> Alone:
+    """Return how much faster standalone ``edit``'s setting is than the one ``profile`` gives its shape, in the version of ``calls`` it gains most in (``Alone``).
 
     Its shape is the one of ``known`` (``autotune.shapes`` of the calls) its
     member names; each of its settings timed alone once
     (``autotune.time_shape``, cached under ``NPU_CACHE_HOME``), kept in
-    ``trials`` by its shape;
-    False where a composition entry ``profile`` holds covers a step of its
+    ``trials`` by its shape, for at most ``screen_s`` a call: a shape whose
+    timing reached that cap is kept in ``capped`` with what it timed, which
+    its next timing resumes from, and a setting it had not timed is
+    screened later. Not judged where a composition entry
+    ``profile`` holds covers a step of its
     shape in a call as fit composes it (``image_recording``), since the
     setting may pay only there, or where that recording does not build;
     where its setting or one the profile gives was not timed (its shape's
@@ -8698,13 +8817,13 @@ def _slower_alone(
             if s.cls is edit.cls and Profile.matches(edit.member.dims, s.dims)
         ]
         if not found:
-            return False
+            return Alone(None)
         shape = found[0]
         # Each call as fit composes it (``image_recording``).
         try:
             composing = [image_recording(c.recording, profile) for c in calls]
         except (NotImplementedError, ValueError):
-            return False  # fit decides it
+            return Alone(None)  # fit decides it
         if any(
             {i for i, s in enumerate(r.steps) if Shape(s.op).key == shape.key}
             & {
@@ -8715,8 +8834,10 @@ def _slower_alone(
             }
             for r in composing
         ):
-            return False
+            return Alone(None)
         if shape.key not in trials:
+            deadline = None if screen_s is None else time.perf_counter() + screen_s
+            earlier = {} if capped is None else capped.pop(shape.key, {})
             trials[shape.key] = {
                 tuple(sorted(t.tunables.items())): t
                 for t in time_shape(
@@ -8728,8 +8849,16 @@ def _slower_alone(
                     lock=lock,
                     ledger=ledger,
                     raise_hang=True,
+                    deadline=deadline,
+                    timed=list(earlier.values()),
                 )
             }
+            if (
+                capped is not None
+                and deadline is not None
+                and time.perf_counter() > deadline
+            ):
+                capped[shape.key] = trials[shape.key]
         # Each version's own step of the shape, as the profile tunes it there.
         held = [
             op._with_tunables(**profile.moved(op, version)).resolved(device)
@@ -8748,16 +8877,21 @@ def _slower_alone(
     given = [
         timed.get(tuple(sorted((n, vars(h)[n]) for n in edit.tunables))) for h in held
     ]
+    if capped is not None and shape.key in capped and (own is None or None in given):
+        return Alone(None, later=True)
     if own is None or not given or None in given:
-        return False
+        return Alone(None)
     if own.refused is not None:
-        return True
-    return all(
-        not own.delta_us
-        < g.delta_us
-        - CONFIDENCE * math.sqrt((own.noise_us or 0.0) ** 2 + (g.noise_us or 0.0) ** 2)
-        for g in given
-        if g is not None
+        return Alone(-math.inf)
+    return Alone(
+        max(
+            g.delta_us
+            - own.delta_us
+            - CONFIDENCE
+            * math.sqrt((own.noise_us or 0.0) ** 2 + (g.noise_us or 0.0) ** 2)
+            for g in given
+            if g is not None
+        )
     )
 
 
@@ -8803,20 +8937,25 @@ def switch_features(applied: Applied, device: Device) -> dict[str, float]:
     }
 
 
-def _retile_slower(
+def _retile_alone(
     edit: Retile,
     calls: Sequence[Timed],
     device: Device,
     trials: dict[Hashable, dict[tuple, Trial]],
     lock: NpuLock | None,
     ledger: Ledger | None,
-) -> bool:
-    """Return whether ``edit``'s member at its new setting is no faster standalone than at the one it replaces, at the width the configuration narrows it to, by ``CONFIDENCE`` standard errors.
+    capped: dict[Hashable, dict[tuple, Trial]] | None = None,
+    screen_s: float | None = None,
+) -> Alone:
+    """Return how much faster standalone ``edit``'s member is at its new setting than at the one it replaces, at the width the configuration narrows it to (``Alone``).
 
     Each setting of its shape at that width timed alone once
     (``autotune.time_shape``, its width and coding held, cached under
-    ``NPU_CACHE_HOME``), kept in ``trials`` by its shape and width; False
-    where either setting was not timed or no call records its shape.
+    ``NPU_CACHE_HOME``), kept in ``trials`` by its shape and width, for at
+    most ``screen_s`` a call (a shape that reached it kept in ``capped``,
+    as ``_alone`` keeps one, a setting it had not timed screened later);
+    not judged where either
+    setting was not timed or no call records its shape.
     """
     root = edit.entry.root
     old = edit.replaces[0].root
@@ -8835,7 +8974,7 @@ def _retile_slower(
         None,
     )
     if found is None:
-        return False
+        return Alone(None)
     call, op = found
     with set_current_device(device):
         at = op._with_tunables(**was.uncoded_tunables())
@@ -8844,6 +8983,8 @@ def _retile_slower(
         shape.pinned = frozenset({"num_aie_columns", *coding_tunables(type(op))})
         key = (shape.key, "at", vars(at.resolved(device))["num_aie_columns"])
         if key not in trials:
+            deadline = None if screen_s is None else time.perf_counter() + screen_s
+            earlier = {} if capped is None else capped.pop(key, {})
             trials[key] = {
                 tuple(sorted(t.tunables.items())): t
                 for t in time_shape(
@@ -8855,8 +8996,16 @@ def _retile_slower(
                     lock=lock,
                     ledger=ledger,
                     raise_hang=True,
+                    deadline=deadline,
+                    timed=list(earlier.values()),
                 )
             }
+            if (
+                capped is not None
+                and deadline is not None
+                and time.perf_counter() > deadline
+            ):
+                capped[key] = trials[key]
         mine = at._with_tunables(**new.uncoded_tunables()).resolved(device)
         held = at.resolved(device)
     own, given = (
@@ -8870,12 +9019,14 @@ def _retile_slower(
         )
         for o in (mine, held)
     )
+    if capped is not None and key in capped and (own is None or given is None):
+        return Alone(None, later=True)
     if own is None or given is None:
-        return False
+        return Alone(None)
     if own.refused is not None:
-        return True
+        return Alone(-math.inf)
     noise = math.sqrt((own.noise_us or 0.0) ** 2 + (given.noise_us or 0.0) ** 2)
-    return not own.delta_us < given.delta_us - CONFIDENCE * noise
+    return Alone(given.delta_us - own.delta_us - CONFIDENCE * noise)
 
 
 def fixed_cost(call: Timed, before: Applied, after: Applied, device: Device) -> bool:

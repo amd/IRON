@@ -48,7 +48,7 @@ from iron.tune.search import (
     AddEntry,
     SetTunables,
     Substitute,
-    _slower_alone,
+    _alone,
     candidates,
     check,
     fit,
@@ -594,7 +594,8 @@ def test_a_shape_s_setting_a_kept_fusion_covers_is_priced_in_place(device):
     with aie_utils.set_current_device(device):
         known = shapes(calls, device)
     kept = fusion.apply(Profile())
-    assert not _slower_alone(tunable, kept, calls, known, device, trials, None, None)
+    judged = _alone(tunable, kept, calls, known, device, trials, None, None)
+    assert judged.gain_us is None and not judged.later
     assert not trials
 
 
@@ -632,7 +633,8 @@ def test_a_shape_s_setting_a_composition_covers_as_fit_composes_it_is_priced_in_
     trials = {}
     with aie_utils.set_current_device(device):
         known = shapes(calls, device)
-    assert not _slower_alone(setting, kept, calls, known, device, trials, None, None)
+    judged = _alone(setting, kept, calls, known, device, trials, None, None)
+    assert judged.gain_us is None and not judged.later
     assert not trials
 
 

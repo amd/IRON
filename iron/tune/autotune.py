@@ -18,6 +18,7 @@ import itertools
 import json
 import logging
 import math
+import time
 import urllib.request
 from collections.abc import Callable, Hashable, Mapping, Sequence
 from pathlib import Path
@@ -473,6 +474,8 @@ def time_shape(
     lock: NpuLock | None = None,
     ledger: Ledger | None = None,
     raise_hang: bool = False,
+    deadline: float | None = None,
+    timed: Sequence[Trial] = (),
 ) -> list[Trial]:
     """Each setting of ``shape`` timed, the recorded one first.
 
@@ -484,7 +487,10 @@ def time_shape(
     dispatch is under ``lock`` where given; a batch that hangs the device is refused,
     and recorded in ``ledger`` where given. With ``raise_hang``, as a search
     times a shape, its timeout is raised once recorded: the device stays hung
-    until the process ends.
+    until the process ends. With ``deadline`` (a ``time.perf_counter()``), no
+    batch but the first begins past it, so only the settings timed by then
+    are returned; ``timed``, what an earlier call returned, is not timed
+    again, so each call times settings it had not.
     """
     found = settings(shape.members[0][0], dev, shape.pinned)
     for op, _, _ in shape.members[1:]:
@@ -504,7 +510,7 @@ def time_shape(
     ]
     if len(found) == 1:
         return [Trial(found[0], 0.0, 0.0)]
-    tried: dict[tuple, Trial] = {}
+    tried: dict[tuple, Trial] = {_frozen(t.tunables): t for t in timed}
     least: dict[tuple, float | None] = {}
     if cycles is not None and core_mhz and issubclass(shape.cls, GEMM):
         kernels = {
@@ -564,14 +570,23 @@ def time_shape(
         # Least bound first, two of measure's batches at a time, so each batch
         # holds the rest to the best found so far.
         ordered = sorted(
-            found[1:],
+            (s for s in found[1:] if _frozen(s) not in tried),
             key=lambda s: (least.get(_frozen(s)) is None, least.get(_frozen(s)) or 0.0),
         )
         step = 2 * (CONTEXTS // 2 - 1)
         for begin in range(0, len(ordered), step):
+            if begin and deadline is not None and time.perf_counter() > deadline:
+                break
             run(ordered[begin : begin + step])
-    else:
+    elif deadline is None:
         run(found)
+    else:
+        pending = [s for s in found[1:] if _frozen(s) not in tried]
+        step = 2 * (CONTEXTS // 2 - 1)
+        for begin in range(0, len(pending), step):
+            if begin and time.perf_counter() > deadline:
+                break
+            run(pending[begin : begin + step])
     return [tried[_frozen(s)] for s in found if _frozen(s) in tried]
 
 
