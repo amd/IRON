@@ -685,17 +685,19 @@ def test_a_joined_core_s_own_fifo_is_counted_as_deep_as_its_join_keeps_it(device
     assert "takes 22 buffer descriptors on core 0" in (result.why or "")
 
 
+@pytest.mark.parametrize("lanes", [2, 3])
 def test_a_join_held_in_l1_shares_an_input_channel_with_its_core_s_own_inputs(
-    device,
+    lanes, device
 ):
-    """An add's two lanes joined into one held in L1: the other lane's piece shares an input channel with the add's own two.
+    """An add's lanes joined into one held in L1: the other lanes, whole, share an input channel with the add's own two.
 
     The add's own two inputs, filled from the host a call deep, share one of
-    the joining core's input channels (``compose.call_ends``), and the piece
-    joins over packets with them, so fit counts them within a core tile's
-    two and places it.
+    the joining core's input channels (``compose.call_ends``), and each
+    other lane joins over an out-of-order packet flow with them
+    (``Staging.whole_joined``), so fit counts them within a core tile's two
+    and places it.
     """
-    recording, region = held_in_l1(*join_of_sums_into_one())
+    recording, region = held_in_l1(*join_of_sums_into_one(lanes=lanes))
     profile = Profile()
     profile.add_entry(Entry(region))
     result = fit(profile, [Timed(recording)], device)
@@ -703,9 +705,13 @@ def test_a_join_held_in_l1_shares_an_input_channel_with_its_core_s_own_inputs(
 
 
 @pytest.mark.supported_devices("npu2")
-def test_a_join_held_in_l1_sharing_its_core_s_inputs_is_bit_identical(device):
-    """The add's two lanes joined into one held in L1, sharing the joining core's input channel, are bit-identical to the steps run apart."""
-    recording, region = held_in_l1(*join_of_sums_into_one())
+@pytest.mark.parametrize("lanes", [2, 3])
+def test_a_join_held_in_l1_sharing_its_core_s_inputs_is_bit_identical(lanes, device):
+    """The add's lanes joined into one held in L1, sharing the joining core's input channel, are bit-identical to the steps run apart.
+
+    The other lanes ride out-of-order flows onto that channel, whole.
+    """
+    recording, region = held_in_l1(*join_of_sums_into_one(lanes=lanes))
     profile = Profile()
     profile.add_entry(Entry(region))
     result = check(profile, Profile(), [Timed(recording)], device, Refinement.EXACT)
