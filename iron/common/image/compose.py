@@ -1297,6 +1297,7 @@ def fused_configuration(
         burst=fusion.burst,
         transfer_bytes=fusion.transfer_bytes,
         device=device,
+        chunks=fusion.chunks,
         tenants={
             tenant: {str(j): own[str(j)] for j in running}
             for tenant, own in hosted.items()

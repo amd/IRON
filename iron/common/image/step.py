@@ -162,7 +162,8 @@ class Fusion:
     than the composer's own depths ask, in place of a call's objects
     (``Operand.least_depth``); empty where the fusion was not analysed.
     ``transfer_bytes`` cuts each host transfer of its members into shim DMA
-    tasks of that many bytes; None leaves each one task.
+    tasks of that many bytes; None leaves each one task. ``chunks`` cuts each
+    into that many tasks of whole objects instead; 1 leaves each one task.
     ``bypassed`` names each of ``edges`` out of a member that passes through
     (a Copy) whose reader reads the member's source through its walk
     (``Operator.moved_through``), the stream between them built as no
@@ -187,10 +188,13 @@ class Fusion:
     least: tuple[int | None, ...] = ()
     transfer_bytes: int | None = None
     bypassed: tuple[Edge, ...] = ()
+    chunks: int = 1
 
     def __post_init__(self) -> None:
         if len(self.steps) < 2:
             raise ValueError("a fusion needs at least two steps")
+        if self.chunks < 1:
+            raise ValueError(f"fusion {self.steps}: {self.chunks} chunks")
         if self.least and len(self.least) != len(self.edges):
             raise ValueError(
                 f"fusion {self.steps}: {len(self.least)} least depths for "
@@ -413,6 +417,8 @@ class Fusion:
             wiring += f"^{self.burst}"
         if self.transfer_bytes is not None:
             wiring += f"/{self.transfer_bytes}"
+        if self.chunks != 1:
+            wiring += f"*{self.chunks}"
         wiring += "".join(f"<{self.steps.index(c)}:{i}={d}" for c, i, d in self.filled)
         wiring += "".join(
             f"!{self.steps.index(e.producer)}:{e.output}>{self.steps.index(e.consumer)}"

@@ -164,10 +164,11 @@ class OperatorRuntime(Runtime):
     aie.iron's ``Runtime`` running the preamble, then that sequence or the
     one its declaration derives. A managed transfer on a pinned lane keeps
     at most the operand's ``depth`` in flight, all awaited at the
-    sequence's end. A transfer cut into tasks of ``transfer_bytes`` puts on
-    its channel at most the task queue's depth (``chunked``); the rest of
-    one such transfer is issued once every other transfer of the sequence
-    is (``issue_held``), each task after its channel's oldest completes.
+    sequence's end. A transfer cut into tasks of ``transfer_bytes``, or into
+    ``transfer_chunks`` tasks, puts on its channel at most the task queue's
+    depth (``chunked``); the rest of one such transfer is issued once every
+    other transfer of the sequence is (``issue_held``), each task after its
+    channel's oldest completes.
 
     Args:
         op: The resolved operator, its array built and its operands' lanes
@@ -198,6 +199,8 @@ class OperatorRuntime(Runtime):
         # The bytes each shim task of its transfers moves (0: one task a
         # transfer), likewise.
         self.transfer_bytes = op.transfer_bytes
+        # The tasks each of its transfers is cut into, likewise.
+        self.transfer_chunks = op.transfer_chunks
         # Transfers' tasks past their channels' queues, issued last: the
         # channel's symbol, the operand's name, then how to issue the rest.
         self.held: list[tuple[str, str, Callable[..., Task], Any, list, dict]] = []
@@ -633,7 +636,7 @@ class OperatorRuntime(Runtime):
                 )
             )
         on_channel = self.on_channel.get(symbol, 0)
-        if self.transfer_bytes and not pinned:
+        if (self.transfer_bytes or self.transfer_chunks > 1) and not pinned:
             # Cut into tasks, every task on a lane's channel is this runtime's,
             # awaited at the sequence's end (``await_queues``), none the
             # caller's: at most the queue's depth issued, the rest of the
@@ -650,7 +653,18 @@ class OperatorRuntime(Runtime):
                         f"its queue's depth ({depth}), is not built yet"
                     )
             else:
-                chunks = chunked(tap, buffer, operand, self.transfer_bytes)
+                moved = prod(n for n in tap.sizes if isinstance(n, int))
+                if self.transfer_bytes:
+                    chunks = chunked(tap, buffer, operand, self.transfer_bytes)
+                elif moved % (self.transfer_chunks * prod(operand.obj_shape)) == 0:
+                    each = moved // self.transfer_chunks
+                    chunks = chunked(
+                        tap, buffer, operand, each * buffer.nbytes // buffer.elements
+                    )
+                else:
+                    # Objects the chunks do not divide (one vector every chunk
+                    # reads) move whole, in their turn on the channel.
+                    chunks = [tap]
                 queue = self._queues.setdefault(symbol, [])
                 free = 0 if holding else max(depth - on_channel, 0)
                 tasks = dict(common, wait=True, managed=False)
@@ -906,6 +920,7 @@ class MergedRuntime(Runtime):
         await_fills: bool = False,
         burst_length: int = 0,
         transfer_bytes: int = 0,
+        transfer_chunks: int = 1,
     ) -> MergedRuntime:
         """Operator runtimes whose streams meet on-chip, as one sequence.
 
@@ -919,8 +934,9 @@ class MergedRuntime(Runtime):
         group awaits the fills as well as the drains, so the next phase's sequence,
         which may take the same shim channels and descriptors, runs once they are done.
         Every transfer takes ``burst_length`` bytes a burst and is cut into
-        tasks of ``transfer_bytes``; 0 leaves each operator's own
-        (``Operator.burst_length``, ``Operator.transfer_bytes``). The one
+        tasks of ``transfer_bytes``, or into ``transfer_chunks`` tasks; 0 (1
+        chunk) leaves each operator's own (``Operator.burst_length``,
+        ``Operator.transfer_bytes``, ``Operator.transfer_chunks``). The one
         transfer whose tasks pass its channel's queue finishes issuing once
         every member has issued (``OperatorRuntime.issue_held``).
         An unmanaged fill (a sequence an operator writes itself, GEMV's) is never freed,
@@ -956,6 +972,11 @@ class MergedRuntime(Runtime):
                 runtime.await_fills = await_fills
                 runtime.burst_length = burst_length or runtime.op.burst_length
                 runtime.transfer_bytes = transfer_bytes or runtime.op.transfer_bytes
+                runtime.transfer_chunks = (
+                    transfer_chunks
+                    if transfer_chunks != 1
+                    else runtime.op.transfer_chunks
+                )
                 try:
                     runtime.run()
                 finally:
@@ -963,6 +984,7 @@ class MergedRuntime(Runtime):
                     runtime.await_fills = False
                     runtime.burst_length = runtime.op.burst_length
                     runtime.transfer_bytes = runtime.op.transfer_bytes
+                    runtime.transfer_chunks = runtime.op.transfer_chunks
                     active_runtime.reset(token)
             OperatorRuntime.issue_held([runtime for runtime, _ in calls])
             tg.finish()
