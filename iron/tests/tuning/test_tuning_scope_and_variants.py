@@ -40,7 +40,8 @@ from iron.operators.gemv import GEMV
 from iron.operators.layer_norm import LayerNorm
 from iron.operators.relu import ReLU
 from iron.operators.rms_norm import RMSNorm
-from iron.tests.support import sequences, toys_schedule
+from iron.operators.softmax import Softmax
+from iron.tests.support import sequences, toys_composition, toys_schedule
 from iron.tests.support.fusable import gemv_silu_mul, gemv_silu_mul_recording
 from iron.tests.support.llama_model import SMALL, shapes
 from iron.tests.support.toys_edges import member
@@ -59,6 +60,7 @@ from iron.tune.search import (
     BindValue,
     CallTime,
     Measured,
+    Substitute,
     Switches,
     built_alike,
     candidates,
@@ -275,6 +277,29 @@ def test_a_call_timed_once_neither_gains_nor_hides_a_loss():
     slower = CallTime(_DECODE, base_us=100.0, delta_us=1.0, noise_us=None)
     assert not faster.gains and not faster.loses
     assert slower.loses
+
+
+def test_a_shape_a_host_sizes_that_an_entry_names_is_proposed_no_substitute(device):
+    """Decode attention's K.q, Softmax and V.p held as a region, V.p's K a dimension the host sizes: its shape is named by the region, so no graph is proposed in its place, as with K unsized."""
+    qk, softmax, pv = toys_composition.decode_attention_ops(128, 64, 32)
+    recording = toys_composition.decode_attention_recording("sized", qk, softmax, pv)
+    (region,) = [
+        e
+        for e in candidates([Timed(recording)], Profile(), device)
+        if isinstance(e, AddEntry)
+        and isinstance(e.entry.root, Region)
+        and [m.cls for m in e.entry.root.steps()] == [GEMV, Softmax, GEMV]
+        and not any(m.tunables for m in e.entry.root.steps())
+    ]
+    resolved = recording.steps[2].op.resolved(device)
+    sized = {
+        (type(resolved), tuple(Profile.dims(type(resolved), vars(resolved)).items())): (
+            frozenset({"K"})
+        )
+    }
+    held = region.apply(Profile())
+    calls = [Timed(recording, varying=sized)]
+    assert not [e for e in candidates(calls, held, device) if isinstance(e, Substitute)]
 
 
 def test_two_revisions_of_one_entry_in_a_round_give_way_to_the_first(device):

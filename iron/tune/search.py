@@ -1338,8 +1338,16 @@ def candidates(
                 not substitutes
                 or m in replaced
                 or any(named[k] == m for k in range(i))
+                # An entry names the step by its full shape, a host's sizes too.
                 or any(
-                    issubclass(m.cls, n.cls) and Profile.matches(n.dims, m.dims)
+                    issubclass(m.cls, n.cls)
+                    and Profile.matches(
+                        n.dims,
+                        Profile.dims(
+                            type(timed.recording.steps[i].op),
+                            vars(timed.recording.steps[i].op),
+                        ),
+                    )
                     for n in entered
                 )
             ):
@@ -7273,7 +7281,8 @@ def search(
     again. The search ends at a round that keeps nothing, or at
     ``budget_s``. What of ``start`` no call runs (``partition``: another
     graph's entries, or another version's) is searched over by none and
-    returned as it is, after what the search keeps; ``start`` itself where
+    returned as it is, before what the search keeps, so the first entry
+    naming a step of another graph is still its own; ``start`` itself where
     it keeps nothing.
 
     Args:
@@ -7483,12 +7492,12 @@ def search(
             if edit.refinement is not Refinement.EXACT:
                 moved = incumbent
             if progress is not None:
-                incumbent.join(rest).save(progress)
+                rest.join(incumbent).save(progress)
         if incumbent is base:
             break
     if incumbent is running:
         return start
-    return incumbent.join(rest)
+    return rest.join(incumbent)
 
 
 def built_alike(
