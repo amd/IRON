@@ -88,15 +88,18 @@ class Timing:
 
 @dataclasses.dataclass
 class Spent:
-    """Seconds a tune waited on builds and spent timing on the device, while it is ``SPENT``.
+    """Seconds a tune spent fitting, waited on builds and spent timing on the device, while it is ``SPENT``.
 
     Attributes:
         build_s: Waiting on compiles: a probe's or a version's.
         timing_s: Loading, checking and timing what was built.
+        plan_s: Fitting what a search prices or takes, and telling whether it
+            builds what its base builds (``search.fit``, ``search.built_alike``).
     """
 
     build_s: float = 0.0
     timing_s: float = 0.0
+    plan_s: float = 0.0
 
     @staticmethod
     def charge(build_s: float = 0.0, timing_s: float = 0.0) -> None:

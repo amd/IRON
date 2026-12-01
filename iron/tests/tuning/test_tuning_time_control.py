@@ -152,19 +152,21 @@ def test_pace_round_trips_and_expects_an_edit_from_the_records_most_like_it(
     tmp_path,
 ):
     pace = Pace("toy")
-    pace.add(Paced("AddEntry/Region", 2, 10.0, 6.0, 3.0), root=tmp_path)
-    pace.add(Paced("AddEntry/Region", 2, 20.0, 12.0, 0.0), root=tmp_path)
-    pace.add(Paced("AddEntry/Region", 9, 0.5, 0.0, 0.0), root=tmp_path)
-    pace.add(Paced("SetTunables", 1, 4.0, 0.0, 2.0), root=tmp_path)
+    pace.add(Paced("AddEntry/Region", 2, 10.0, 1.0, 6.0, 3.0), root=tmp_path)
+    pace.add(Paced("AddEntry/Region", 2, 20.0, 3.0, 12.0, 0.0), root=tmp_path)
+    pace.add(Paced("AddEntry/Region", 9, 0.5, 0.5, 0.0, 0.0), root=tmp_path)
+    pace.add(Paced("SetTunables", 1, 4.0, 0.5, 0.0, 2.0), root=tmp_path)
     loaded = Pace.load("toy", root=tmp_path)
     assert loaded.records == pace.records and not loaded.seeded
     assert loaded.expected("AddEntry/Region", 2) == Expected(
-        15.0, 9.0, 1.5, 0.5, "kind and steps"
+        15.0, 2.0, 9.0, 1.5, 0.5, "kind and steps"
     )
     assert loaded.expected("AddEntry/Region", 3) == Expected(
-        30.5 / 3, 6.0, 1.0, 1 / 3, "kind"
+        30.5 / 3, 1.5, 6.0, 1.0, 1 / 3, "kind"
     )
-    assert loaded.expected("Retile", 1) == Expected(8.625, 4.5, 1.25, 0.5, "every kind")
+    assert loaded.expected("Retile", 1) == Expected(
+        8.625, 1.25, 4.5, 1.25, 0.5, "every kind"
+    )
     assert Pace("none").expected("SetTunables", 1) is None
 
 
@@ -173,7 +175,7 @@ def test_a_dry_run_sizes_the_first_round_from_its_edits_and_pace(device, tmp_pat
     recording, edits = _toy(device)
     pace = Pace(device.name)
     for kind, wall in (("AddEntry/Region", 10.0), ("SetTunables", 2.0)):
-        pace.add(Paced(kind, 1, wall, wall / 2, wall / 4), root=tmp_path)
+        pace.add(Paced(kind, 1, wall, wall / 4, wall / 2, wall / 4), root=tmp_path)
     lines = dry_run(
         [Timed(recording)],
         Profile(),
@@ -187,7 +189,10 @@ def test_a_dry_run_sizes_the_first_round_from_its_edits_and_pace(device, tmp_pat
     assert "3 of 3 steps' times cached" in lines[0]
     kinds = Counter(kind_of(e) for e in edits)
     n = kinds["SetTunables"]
-    assert f"  SetTunables: {n} edits, about 2.0 s each, {2 * n} s in all" in report
+    assert (
+        f"  SetTunables: {n} edits, about 2.0 s each (fitting 0.5 s), {2 * n} s in all"
+        in report
+    )
     total = sum(pace.expected(kind_of(e), len(e.touches)).wall_s for e in edits)
     assert f"round 1: about {total:.0f} s in all" in report
     assert "its first composition timed by about edit 1, at about 10 s" in report

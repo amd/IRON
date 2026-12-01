@@ -940,9 +940,11 @@ def dry_run(
         wall = sum(x.wall_s for x in mine)
         timed = sum(x.timed for x in mine)
         alike = Counter(x.alike for x in mine)
+        plan = sum(x.plan_s for x in mine)
         lines.append(
-            f"  {kind}: {n} edits, about {wall / n:.1f} s each, {wall:.0f} s in "
-            f"all, about {timed:.0f} of them timed (from records alike in "
+            f"  {kind}: {n} edits, about {wall / n:.1f} s each (fitting "
+            f"{plan / n:.1f} s), {wall:.0f} s in all, about {timed:.0f} of them "
+            f"timed (from records alike in "
             + ", ".join(f"{a} for {m}" for a, m in alike.most_common())
             + ")"
         )

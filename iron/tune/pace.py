@@ -32,6 +32,8 @@ class Paced:
         kind: What it edits (``search.kind_of``).
         steps: The steps it touches (``Edit.touches``).
         wall_s: Its seconds, from taking it up to the next edit's.
+        plan_s: Of them, the seconds counted fitting it and telling whether
+            it builds what its base builds (``measure.Spent``).
         build_s: Of them, the seconds counted waiting on builds.
         timing_s: Of them, the seconds counted loading, checking and timing
             on the device; none where it was refused before it was timed.
@@ -40,6 +42,7 @@ class Paced:
     kind: str
     steps: int
     wall_s: float
+    plan_s: float
     build_s: float
     timing_s: float
 
@@ -50,6 +53,7 @@ class Expected:
 
     Attributes:
         wall_s: Its mean seconds.
+        plan_s: Of them, the mean counted fitting.
         build_s: Of them, the mean counted on builds.
         timing_s: Of them, the mean counted timing.
         timed: The share of them timed on the device, the rest refused
@@ -59,6 +63,7 @@ class Expected:
     """
 
     wall_s: float
+    plan_s: float
     build_s: float
     timing_s: float
     timed: float
@@ -122,6 +127,7 @@ class Pace:
             if records:
                 return Expected(
                     statistics.fmean(r.wall_s for r in records),
+                    statistics.fmean(r.plan_s for r in records),
                     statistics.fmean(r.build_s for r in records),
                     statistics.fmean(r.timing_s for r in records),
                     sum(r.timing_s > 0 for r in records) / len(records),

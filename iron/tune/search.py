@@ -8590,6 +8590,7 @@ def search(
                 survived = alone
                 continue
             edited = edit.apply(base)
+            planning = time.perf_counter()
             try:
                 fitted = fit(
                     edited, calls, device, unbatched=unbatched, designed=designed
@@ -8602,6 +8603,8 @@ def search(
                         edit, base, e.role if isinstance(e, EdgeWaits) else None
                     )
                 continue
+            finally:
+                spent.plan_s += time.perf_counter() - planning
             if not fitted.ok:
                 logger.info(
                     "search: %s refused at %s: %s", edit, fitted.stage, fitted.why
@@ -8610,7 +8613,10 @@ def search(
                     stones += held.forms(edit, base)
                 continue
             try:
-                if built_alike(edited, base, calls, device):
+                planning = time.perf_counter()
+                alike = built_alike(edited, base, calls, device)
+                spent.plan_s += time.perf_counter() - planning
+                if alike:
                     continue  # it builds what its base builds
                 sampled = 0 if model is None else len(model.samples)
                 measured = measure(
@@ -8730,6 +8736,7 @@ def search(
                 continue
             # Priced against the round's base, it joins what the takes before
             # it left, which may not fit with it.
+            planning = time.perf_counter()
             try:
                 fitted = fit(
                     edited, calls, device, unbatched=unbatched, designed=designed
@@ -8737,6 +8744,8 @@ def search(
             except NotImplementedError as e:
                 logger.info("search: %s waits on what it joins: %s", edit, e)
                 continue
+            finally:
+                spent.plan_s += time.perf_counter() - planning
             if not fitted.ok:
                 logger.info(
                     "search: %s refused on what it joins at %s: %s",
@@ -8745,7 +8754,10 @@ def search(
                     fitted.why,
                 )
                 continue
-            if built_alike(edited, incumbent, calls, device):
+            planning = time.perf_counter()
+            alike = built_alike(edited, incumbent, calls, device)
+            spent.plan_s += time.perf_counter() - planning
+            if alike:
                 continue  # an earlier take decides what it names
             against = moved if edit.refinement is Refinement.EXACT else running
             try:
@@ -8896,18 +8908,26 @@ def kind_of(edit: Edit) -> str:
 
 @dataclass(frozen=True)
 class _Handling:
-    """An edit a search has taken up: its kind and steps, when, and what the tune had spent on builds and timing by then."""
+    """An edit a search has taken up: its kind and steps, when, and what the tune had spent fitting, on builds and timing by then."""
 
     kind: str
     steps: int
     began: float
+    plan_s: float
     build_s: float
     timing_s: float
 
     @classmethod
     def of(cls, kind: str, steps: int, spent: Spent) -> _Handling:
         """Return an edit of ``kind`` over ``steps`` steps taken up now, against ``spent`` so far."""
-        return cls(kind, steps, time.perf_counter(), spent.build_s, spent.timing_s)
+        return cls(
+            kind,
+            steps,
+            time.perf_counter(),
+            spent.plan_s,
+            spent.build_s,
+            spent.timing_s,
+        )
 
     def done(self, spent: Spent) -> Paced:
         """Return it handled now: its seconds since taken up, and what ``spent`` grew by."""
@@ -8915,6 +8935,7 @@ class _Handling:
             self.kind,
             self.steps,
             time.perf_counter() - self.began,
+            spent.plan_s - self.plan_s,
             spent.build_s - self.build_s,
             spent.timing_s - self.timing_s,
         )
