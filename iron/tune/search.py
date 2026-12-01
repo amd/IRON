@@ -114,7 +114,7 @@ from ..common.image.compose import (
 )
 from ..common.image.packaging import SCRATCHPAD_WORDS, attached_part
 from ..common.image.step import Edge, EdgeKind, Fusion, FusionKind, HandOff
-from .autotune import Point, Timed, refusal, settings
+from .autotune import CONFIDENCE, Point, Timed, refusal, settings
 from .cli import WATCHDOG_HEADROOM, watchdog_s
 from .costmodel import CostModel
 from .ddr import Ceiling
@@ -130,7 +130,7 @@ from .fusions import (
     drawn_inputs,
     group_fit_verdict,
 )
-from .measure import Cache, Spent, Timing, switch_cost
+from .measure import Cache, Spent, Timing, standard_error, switch_cost
 
 
 class Edit(Protocol):
@@ -513,8 +513,6 @@ CONNECTED_STEPS = 8
 
 logger = logging.getLogger(__name__)
 
-# A measured ratio under this gains: past the paired timing's noise.
-GAINS = 0.95
 # How an edit is priced: IRON's verify timing, lighter than measure's own.
 PRICING = Timing(rounds=4, calls=10)
 
@@ -566,19 +564,69 @@ class Check:
 
 
 @dataclass(frozen=True)
+class CallTime:
+    """One call's time under a profile against a base's, from paired runs.
+
+    Attributes:
+        version: The call's version (``Recording.version``).
+        base_us: The base's median microseconds a call, weighted over its points.
+        delta_us: How much longer the profile takes a call, weighted over its
+            points (each point's median paired difference); negative is faster.
+        noise_us: The standard error of ``delta_us``; None from one round.
+    """
+
+    version: Version
+    base_us: float
+    delta_us: float
+    noise_us: float | None
+
+    @property
+    def gains(self) -> bool:
+        """Faster beyond the noise: by ``CONFIDENCE`` standard errors."""
+        return self.noise_us is not None and self.delta_us < -CONFIDENCE * self.noise_us
+
+    @property
+    def loses(self) -> bool:
+        """Slower beyond the noise, or slower at all where the noise is unknown."""
+        return self.delta_us > (
+            0.0 if self.noise_us is None else CONFIDENCE * self.noise_us
+        )
+
+
+@dataclass(frozen=True)
 class Measured:
     """A profile's time against a base's, from paired runs.
+
+    It gains where some call gains and none loses (``CallTime``): a version
+    gains or keeps its time, as each must, whatever the others weigh.
 
     Attributes:
         ratio: The median of the paired ratios, profile over base, each
             point's weighed by the base's time there.
         seconds: The profile's median seconds a run of the calls.
         base_seconds: The base's median seconds a run of the calls.
+        calls: Each call's time against the base's.
     """
 
     ratio: float
     seconds: float
     base_seconds: float
+    calls: tuple[CallTime, ...] = ()
+
+    @property
+    def gains(self) -> bool:
+        """Some call gains and none loses."""
+        return any(c.gains for c in self.calls) and not any(c.loses for c in self.calls)
+
+    @property
+    def gaining(self) -> frozenset[Version]:
+        """The versions of the calls that gain."""
+        return frozenset(c.version for c in self.calls if c.gains)
+
+    @property
+    def change(self) -> float:
+        """Each call's relative change in time, summed: every version counted alike."""
+        return sum(c.delta_us / c.base_us for c in self.calls if c.base_us)
 
 
 PLACEMENTS: Sequence[str] = ("sequential", "sa:1", "sa:2", "sa:3")
@@ -6566,7 +6614,9 @@ def measure(
     flight), batched, a call's time its batch's over its calls
     (``_time_batched``). A call's time is its points' medians,
     weighted; ``ratio`` weighs each point's median paired ratio by the
-    base's time there. Where ``profile`` has variants, each point runs on
+    base's time there, and each call's change is its own (``CallTime``:
+    its points' median paired differences, weighted, and their standard
+    error), so no call's time hides another's. Where ``profile`` has variants, each point runs on
     the design its values select (``Recording.ranges_at``), a call timed as
     one call per design; one that switches designs between calls
     (``Switches``: along the calls' order where its recording carries the
@@ -6592,6 +6642,7 @@ def measure(
     if not fitted.ok:
         raise ValueError(f"the profile does not fit ({fitted.stage}): {fitted.why}")
     seconds = base_seconds = weighted = 0.0
+    timed: list[CallTime] = []
     for call in calls:
         known = Compared()
         parts = _by_design(call, (base, profile))
@@ -6631,15 +6682,33 @@ def measure(
                         log=logger.info,
                         exact=refinement is Refinement.EXACT,
                     )
+        base_us = 0.0
         for weight, values in call.timed_points():
             point = tuple(sorted(values.items()))
             was, now = known.medians[point]
+            base_us += weight * was
             base_seconds += weight * was / 1e6
             seconds += weight * now / 1e6
             weighted += weight * was * known.ratios[point] / 1e6
         seconds += switch_us / 1e6
         weighted += switch_us / 1e6
-    return Measured(weighted / base_seconds, seconds, base_seconds)
+        found = known.weighted(call)
+        assert found is not None, "every point of the call is timed above"
+        delta_us, noise_us = found
+        timed.append(
+            CallTime(call.recording.version, base_us, delta_us + switch_us, noise_us)
+        )
+    return Measured(weighted / base_seconds, seconds, base_seconds, tuple(timed))
+
+
+def _per_call(measured: Measured) -> str:
+    """Return each call's change in ``measured``, its version's inputs, delta and noise, for a log line."""
+    return "; ".join(
+        f"{', '.join(f'{n}{list(shape)}' for n, shape, _ in c.version) or 'no inputs'}: "
+        f"{c.delta_us:+.1f} ± "
+        f"{'?' if c.noise_us is None else f'{c.noise_us:.1f}'} us of {c.base_us:.1f}"
+        for c in measured.calls
+    )
 
 
 def _by_design(call: Timed, profiles: Sequence[Profile]) -> list[Timed]:
@@ -6745,9 +6814,10 @@ def _time_batched(
                 point = tuple(sorted(values.items()))
                 known.medians[point] = (float(np.median(was)), float(np.median(now)))
                 known.ratios[point] = float(np.median(now / was))
+                paired = list(now - was)
                 known.points[point] = (
-                    known.medians[point][1] - known.medians[point][0],
-                    None,
+                    float(np.median(paired)),
+                    standard_error(paired),
                 )
                 logger.info(
                     "measure: %s batched at %s: %.1f us a call before, %.1f after "
@@ -6959,9 +7029,12 @@ def search(
     an edit fitted and priced next, as one, where a hold may change the
     refusal (``Fit.held``) and, a wait naming its edge (``EdgeWaits``), only
     at that edge's role) and measured in place against it
-    (``measure``); one under ``GAINS`` gains, and one
+    (``measure``). One gains where some call runs faster beyond the paired
+    timing's noise and none slower (``Measured.gains``), however the calls'
+    times weigh; an added entry faster in some versions and slower in others
+    is priced again, next, scoped to the versions it gains in. One
     that does not build, or builds wrong, is refused and logged. The gainers are
-    then taken best first, each applied to the profile so far (a region and
+    then taken best first (``Measured.change``), each applied to the profile so far (a region and
     a tunable edit of the same steps compose; a region over steps an earlier
     one holds gives way to it, as a tunable an earlier one sets does): one
     the profile so far does not fit with (``fit``), or that builds what it
@@ -7054,14 +7127,14 @@ def search(
             try:
                 if built_alike(edited, base, calls, device):
                     continue  # it builds what its base builds
-                ratio = measure(
+                measured = measure(
                     edited,
                     base,
                     calls,
                     device,
                     timing=PRICING,
                     refinement=edit.refinement,
-                ).ratio
+                )
             except NotBitIdentical as e:
                 logger.warning("search: refused, built wrong: %s: %s", edit, e)
                 continue
@@ -7071,10 +7144,29 @@ def search(
             except (ValueError, RuntimeError, ir.MLIRError) as e:
                 logger.warning("search: refused, does not build: %s: %s", edit, e)
                 continue
-            logger.info("search: %.3f for %s", ratio, edit)
-            if ratio < GAINS:
-                priced.append((ratio, edit))
-        for ratio, edit in sorted(priced, key=lambda pair: pair[0]):
+            logger.info(
+                "search: %.3f for %s; %s",
+                measured.ratio,
+                edit,
+                _per_call(measured),
+            )
+            if measured.gains:
+                priced.append((measured.change, edit))
+            elif not stone and measured.gaining and isinstance(edit, AddEntry):
+                # Faster in some versions, slower in others: priced again
+                # applying in those it gains in alone.
+                scope = edit.entry.scope
+                versions = measured.gaining & (scope.versions or measured.gaining)
+                stones.append(
+                    dataclasses.replace(
+                        edit,
+                        entry=dataclasses.replace(
+                            edit.entry,
+                            scope=dataclasses.replace(scope, versions=versions),
+                        ),
+                    )
+                )
+        for _, edit in sorted(priced, key=lambda pair: pair[0]):
             try:
                 edited = edit.apply(incumbent)
             except ValueError as e:
@@ -7110,16 +7202,21 @@ def search(
             if not checked.ok:
                 logger.info("search: %s fails its check: %s", edit, checked.why)
                 continue
-            ratio = measure(
+            measured = measure(
                 edited,
                 incumbent,
                 calls,
                 device,
                 timing=PRICING,
                 refinement=edit.refinement,
-            ).ratio
-            logger.info("search: %.3f on what it joins for %s", ratio, edit)
-            if ratio >= GAINS:
+            )
+            logger.info(
+                "search: %.3f on what it joins for %s; %s",
+                measured.ratio,
+                edit,
+                _per_call(measured),
+            )
+            if not measured.gains:
                 continue
             # What it displaces (a region whose steps it splits, folds or
             # runs again) composes nowhere now: the profile drops it.

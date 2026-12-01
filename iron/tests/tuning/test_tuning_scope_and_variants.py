@@ -57,6 +57,8 @@ from iron.tune.search import (
     AddEntry,
     AddVariants,
     BindValue,
+    CallTime,
+    Measured,
     Switches,
     built_alike,
     candidates,
@@ -231,6 +233,41 @@ def test_a_member_names_no_dimension_a_host_sizes_where_the_rest_names_its_step_
     ]
     assert named
     assert all(("K" in m.dims) == (other_k is not None) for m in named)
+
+
+_DECODE: Version = ()
+_PROMPT: Version = (("ids", (2048,), "int32"),)
+
+
+def test_a_version_gaining_beyond_its_noise_gains_however_little_its_time_weighs():
+    """A decode step 1% faster at four standard errors gains beside a prompt chunk fifty times longer, unchanged within its noise.
+
+    Pooled by time the two run 0.9998 as long: a fixed share of the whole
+    would keep nothing a decode step alone gains.
+    """
+    decode = CallTime(_DECODE, base_us=40_000.0, delta_us=-400.0, noise_us=100.0)
+    prompt = CallTime(_PROMPT, base_us=2_000_000.0, delta_us=300.0, noise_us=2_000.0)
+    measured = Measured(0.9998, 2.0397, 2.04, (decode, prompt))
+    assert measured.gains
+    assert measured.gaining == {_DECODE}
+    assert measured.change < 0
+
+
+def test_a_version_slower_beyond_its_noise_keeps_a_gain_elsewhere_from_counting():
+    """A decode gain beside a prompt chunk slower beyond its noise does not gain; the decode step's version is the one it gains in."""
+    decode = CallTime(_DECODE, base_us=40_000.0, delta_us=-4_000.0, noise_us=100.0)
+    prompt = CallTime(_PROMPT, base_us=2_000_000.0, delta_us=10_000.0, noise_us=2_000.0)
+    measured = Measured(1.003, 2.046, 2.04, (decode, prompt))
+    assert not measured.gains
+    assert measured.gaining == {_DECODE}
+
+
+def test_a_call_timed_once_neither_gains_nor_hides_a_loss():
+    """With no noise to judge (one round), a faster call does not gain and a slower one loses."""
+    faster = CallTime(_DECODE, base_us=100.0, delta_us=-50.0, noise_us=None)
+    slower = CallTime(_DECODE, base_us=100.0, delta_us=1.0, noise_us=None)
+    assert not faster.gains and not faster.loses
+    assert slower.loses
 
 
 def test_two_revisions_of_one_entry_in_a_round_give_way_to_the_first(device):
