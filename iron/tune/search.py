@@ -183,34 +183,38 @@ class Edit(Protocol):
 
 @dataclass(frozen=True)
 class AddEntry:
-    """An edit adding one composition entry to a profile, in place of one it revises.
+    """An edit adding one composition entry to a profile, in place of those it revises.
 
     Attributes:
         entry: The entry added.
         touches: The steps it composes, by index in the recording it was
             found in.
         refinement: How the edited build relates to the untuned build.
-        replaces: The entry it revises (another scope, another member's
-            width), whose place it takes; None adds it after the rest.
+        replaces: The entries it revises (another scope, another member's
+            width, two configurations it merges): it takes the first's
+            place and the rest are removed; none adds it after the rest.
     """
 
     entry: Entry
     touches: frozenset[int]
     refinement: Refinement = Refinement.EXACT
-    replaces: Entry | None = None
+    replaces: tuple[Entry, ...] = ()
 
     def apply(self, profile: Profile) -> Profile:
-        """Return a copy of ``profile`` with ``entry`` added, in ``replaces``' place where given.
+        """Return a copy of ``profile`` with ``entry`` added, in the place of the first of ``replaces``, the rest removed.
 
         Raises:
-            ValueError: ``profile`` does not hold ``replaces``: an earlier
-                edit revised it, so this one gives way.
+            ValueError: ``profile`` does not hold one of ``replaces``: an
+                earlier edit revised it, so this one gives way.
         """
         edited = profile.copy()
-        if self.replaces is None:
+        if not self.replaces:
             edited.add_entry(self.entry)
-        else:
-            edited.replace_entry(self.replaces, self.entry)
+            return edited
+        first, *rest = self.replaces
+        edited.replace_entry(first, self.entry)
+        for entry in rest:
+            edited.remove_entry(entry)
         return edited
 
 
@@ -1568,10 +1572,34 @@ def candidates(
                 designs = frozenset(design_of[t] for t in at)
                 if len(designs) > 1:
                     memberships.setdefault(designs, (tuple(parts), at))
+        # Two kept configurations of designs no other names, in one scope,
+        # as one: a group past any one window, in place of both.
+        merging: dict[frozenset, tuple[Entry, Entry]] = {}
+        kept = []
+        for e in profile.entries():
+            if isinstance(e.root, Configuration) and e.root.by_shape:
+                found = image.occurrences(e)
+                if found:
+                    kept.append((e, e.root.present(image.runs(e)), found[0]))
+        for (first, ones, there), (second, others, here) in itertools.combinations(
+            kept, 2
+        ):
+            if first.scope != second.scope or any(
+                m.cls is n.cls and m.dims == n.dims
+                for m in ones.steps()
+                for n in others.steps()
+            ):
+                continue
+            at = [*there, *here]
+            designs = frozenset(design_of[t] for t in at)
+            memberships[designs] = ((*ones.parts, *others.parts), at)
+            merging[designs] = (first, second)
         model = CostModel.load(device.name)
         if model is None:
             model = CostModel()
-        offers: list[tuple[float, Configuration, frozenset[int]]] = []
+        offers: list[tuple[float, Configuration, frozenset[int], tuple[Entry, ...]]] = (
+            []
+        )
         for designs, (parts, at) in memberships.items():
             configuration = Configuration(parts)
             width = (
@@ -1646,12 +1674,16 @@ def candidates(
                 if design_of[s] in designs
                 for r in recorded_of[s]
             )
-            offers.append((predicted[0] - predicted[1], configuration, touches))
-        for _, configuration, touches in sorted(offers, key=lambda o: -o[0]):
-            entry = Entry(configuration)
-            if repr(entry) not in proposed:
-                proposed.add(repr(entry))
-                yield AddEntry(entry, touches)
+            replaced = merging.get(designs, ())
+            offers.append(
+                (predicted[0] - predicted[1], configuration, touches, replaced)
+            )
+        for _, configuration, touches, replaced in sorted(offers, key=lambda o: -o[0]):
+            entry = Entry(configuration, replaced[0].scope if replaced else Scope())
+            key = repr((entry, replaced) if replaced else entry)
+            if key not in proposed:
+                proposed.add(key)
+                yield AddEntry(entry, touches, replaces=replaced)
         # ---------------------------------------------------------- region shape
         # Independent regions run at once, each a region nested in one
         # (#18's partial order): two steps no path joins, as many steps apart
@@ -2425,7 +2457,7 @@ def _chosen(
                 if scope == entry.scope or ("scope", entry, scope) in offered:
                     continue
                 offered.append(("scope", entry, scope))
-                yield AddEntry(Entry(root, scope), touches, replaces=entry)
+                yield AddEntry(Entry(root, scope), touches, replaces=(entry,))
             if isinstance(root, Configuration):
                 for name, values in (
                     ("teardown", (None, True, False)),
@@ -2718,7 +2750,7 @@ def _chosen(
                                 if not faster:
                                     continue
                             offered.append(("width", revised))
-                            yield AddEntry(revised, touches, replaces=entry)
+                            yield AddEntry(revised, touches, replaces=(entry,))
             plan = root.runtime or RuntimePlan()
             # Transfer sizes from its largest object to below its largest lane,
             # where the lanes of at most one operand fill a channel's queue

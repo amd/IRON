@@ -2299,3 +2299,32 @@ def test_a_fold_is_priced_again_with_each_configuration_loading_what_it_folds_in
         assert first == fold.entry and isinstance(then.root, Configuration)
         assert fold.touches <= edit.touches
     assert fit(edits[0].apply(Profile()), calls, device).ok
+
+
+def test_two_kept_configurations_are_offered_merged_in_place_of_both(device):
+    """Two kept configurations of other designs, GEMV with SiLU and the multiply alone: ``candidates`` offers them as one, in place of both, which fits and loads all three together."""
+    recording = gemv_silu_mul_recording(
+        "merged", *(op.resolved(device) for op in gemv_silu_mul(256, 1, 64))
+    )
+    gemv, silu, mul = (s.op for s in recording.steps)
+    first = Entry(Configuration((member(gemv), member(silu))))
+    second = Entry(Configuration((member(mul),)))
+    profile = Profile()
+    profile.add_entry(first)
+    profile.add_entry(second)
+    calls = [Timed(recording)]
+    merge = next(
+        e
+        for e in candidates(calls, profile, device)
+        if isinstance(e, AddEntry) and e.replaces == (first, second)
+    )
+    assert [m.cls for m in merge.entry.root.steps()] == [
+        type(gemv),
+        type(silu),
+        type(mul),
+    ]
+    merged = merge.apply(profile)
+    assert merged.entries() == [merge.entry]
+    assert fit(merged, calls, device).ok
+    groups = Applied.of(calls[0], merged, device).packing.groups
+    assert [len(g) for g in groups] == [3]

@@ -133,7 +133,8 @@ def test_scope_entries_round_trip_by_version_occurrence_and_device_part(
     assert any(
         isinstance(e, AddEntry)
         and e.entry == by_version
-        and e.replaces in loaded.entries()
+        and e.replaces
+        and all(r in loaded.entries() for r in e.replaces)
         and by_version in e.apply(loaded).entries()
         for e in found
     )
@@ -391,7 +392,7 @@ def test_two_revisions_of_one_entry_in_a_round_give_way_to_the_first(device):
         (
             e
             for e in candidates([Timed(recording)], profile, device)
-            if isinstance(e, AddEntry) and e.replaces == held
+            if isinstance(e, AddEntry) and e.replaces == (held,)
         ),
         2,
     )
