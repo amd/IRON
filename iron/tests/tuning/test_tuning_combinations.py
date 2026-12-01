@@ -168,12 +168,15 @@ _PAST_A_CORE = {
 # Each device's combos fit refuses at every depth before any build, however
 # placed: a restage held in L1 past a core tile's channels, even with its
 # pieces sharing one by packets, or a core's own ends past them.
+_PAST_A_CORE_S_CHANNELS = {
+    *_PAST_A_CORE,
+    (HandOff.SPLIT, "skip", "l1", "min", "same", "recorded"),
+    (HandOff.BROADCAST, "skip", "l1", "knee", "same", "recorded"),
+}
 _REFUSED_COMBOS = {
-    "npu1": _PAST_A_CORE,
+    "npu1": _PAST_A_CORE_S_CHANNELS,
     "npu2": {
-        *_PAST_A_CORE,
-        (HandOff.SPLIT, "skip", "l1", "min", "same", "recorded"),
-        (HandOff.BROADCAST, "skip", "l1", "knee", "same", "recorded"),
+        *_PAST_A_CORE_S_CHANNELS,
         (HandOff.SPLIT, "chain", "later_phase", "more", "same", "recorded"),
     },
 }
