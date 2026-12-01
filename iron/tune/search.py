@@ -178,9 +178,31 @@ class Edit(Protocol):
         """How the edited build relates to the untuned build."""
         ...
 
+    def within(self, recording: Recording) -> frozenset[int] | None:
+        """Return the steps of ``recording`` the edit can change; None where it can change any."""
+        ...
+
     def apply(self, profile: Profile) -> Profile:
         """Return ``profile`` with the edit made."""
         ...
+
+
+def _named(entries: Sequence[Entry], recording: Recording) -> frozenset[int]:
+    """Return each step of ``recording`` a member of one of ``entries`` names by class and dims, in a version its scope applies in.
+
+    What an entry may change at any match, edges aside: a member split by
+    fission names the step it splits, and one naming an operator a fold
+    makes names none, its fold's own members naming the steps it folds.
+    """
+    return frozenset(
+        i
+        for entry in entries
+        if entry.scope.applies(recording.version)
+        for m in entry.root.steps()
+        for i, step in enumerate(recording.steps)
+        if isinstance(step.op, m.cls)
+        and Profile.matches(m.dims, Profile.dims(type(step.op), vars(step.op)))
+    )
 
 
 @dataclass(frozen=True)
@@ -201,6 +223,10 @@ class AddEntry:
     touches: frozenset[int]
     refinement: Refinement = Refinement.EXACT
     replaces: tuple[Entry, ...] = ()
+
+    def within(self, recording: Recording) -> frozenset[int] | None:
+        """Return each step of ``recording`` a member of ``entry`` names, where it applies (``_named``)."""
+        return _named((self.entry,), recording)
 
     def apply(self, profile: Profile) -> Profile:
         """Return a copy of ``profile`` with ``entry`` added, in the place of the first of ``replaces``, the rest removed.
@@ -247,6 +273,10 @@ class SetTunables:
     refinement: Refinement = Refinement.EXACT
     scope: Scope = field(default_factory=Scope)
 
+    def within(self, recording: Recording) -> frozenset[int] | None:
+        """Return the steps of ``recording`` of the shape, where ``scope`` applies (``_named``)."""
+        return _named((Entry(Member(self.cls, self.dims), self.scope),), recording)
+
     def apply(self, profile: Profile) -> Profile:
         """Return a copy of ``profile`` giving the shape ``tunables`` in ``scope``."""
         edited = profile.copy()
@@ -283,6 +313,10 @@ class AddEntries:
     touches: frozenset[int]
     refinement: Refinement = Refinement.EXACT
 
+    def within(self, recording: Recording) -> frozenset[int] | None:
+        """Return each step of ``recording`` a member of one of ``entries`` names, where it applies (``_named``)."""
+        return _named(self.entries, recording)
+
     def apply(self, profile: Profile) -> Profile:
         """Return a copy of ``profile`` with ``entries`` added after its own."""
         edited = profile.copy()
@@ -311,6 +345,10 @@ class HoldEdge:
     place: Hold
     touches: frozenset[int]
     refinement: Refinement = Refinement.EXACT
+
+    def within(self, recording: Recording) -> frozenset[int] | None:
+        """Return each step of ``recording`` a member of ``entry`` names, where it applies (``_named``)."""
+        return _named((self.entry,), recording)
 
     def apply(self, profile: Profile) -> Profile:
         """Return a copy of ``profile`` with ``entry`` replaced by itself, the edge held at ``place``."""
@@ -342,6 +380,10 @@ class DepthEdge:
     depth: int
     touches: frozenset[int]
     refinement: Refinement = Refinement.EXACT
+
+    def within(self, recording: Recording) -> frozenset[int] | None:
+        """Return each step of ``recording`` a member of ``entry`` names, where it applies (``_named``)."""
+        return _named((self.entry,), recording)
 
     def apply(self, profile: Profile) -> Profile:
         """Return a copy of ``profile`` with ``entry`` replaced by itself, the edge ``depth`` deep."""
@@ -376,6 +418,10 @@ class DepthInflow:
     touches: frozenset[int]
     refinement: Refinement = Refinement.EXACT
 
+    def within(self, recording: Recording) -> frozenset[int] | None:
+        """Return each step of ``recording`` a member of ``entry`` names, where it applies (``_named``)."""
+        return _named((self.entry,), recording)
+
     def apply(self, profile: Profile) -> Profile:
         """Return a copy of ``profile`` with ``entry`` replaced by itself, the inflow read ``depth`` deep."""
         edited = profile.copy()
@@ -408,6 +454,10 @@ class PlanRegion:
     value: object
     touches: frozenset[int]
     refinement: Refinement = Refinement.EXACT
+
+    def within(self, recording: Recording) -> frozenset[int] | None:
+        """Return each step of ``recording`` a member of ``entry`` names, where it applies (``_named``)."""
+        return _named((self.entry,), recording)
 
     def apply(self, profile: Profile) -> Profile:
         """Return a copy of ``profile`` with ``entry`` replaced by itself, its plan's ``field`` at ``value``."""
@@ -442,6 +492,10 @@ class ScheduleVersion:
     touches: frozenset[int]
     refinement: Refinement = Refinement.EXACT
 
+    def within(self, recording: Recording) -> frozenset[int] | None:
+        """Return None in ``version``, whose schedule can change any step; none in another."""
+        return None if recording.version == self.version else frozenset()
+
     def apply(self, profile: Profile) -> Profile:
         """Return a copy of ``profile`` with ``version``'s schedule's ``field`` at ``value``."""
         edited = profile.copy()
@@ -469,6 +523,10 @@ class AddVariants:
     variants: Variants
     touches: frozenset[int]
     refinement: Refinement = Refinement.EXACT
+
+    def within(self, recording: Recording) -> frozenset[int] | None:
+        """Return None: a design per range can change any step reading the values."""
+        return None
 
     def apply(self, profile: Profile) -> Profile:
         """Return a copy of ``profile`` with ``variants`` added, in place of each set it holds over any of the same values."""
@@ -499,6 +557,10 @@ class ConfigureEntries:
     value: object
     touches: frozenset[int]
     refinement: Refinement = Refinement.EXACT
+
+    def within(self, recording: Recording) -> frozenset[int] | None:
+        """Return each step of ``recording`` a member of one of ``entries`` names, where it applies (``_named``)."""
+        return _named(self.entries, recording)
 
     def apply(self, profile: Profile) -> Profile:
         """Return a copy of ``profile`` with each of ``entries`` replaced by itself, its configuration's ``field`` at ``value``.
@@ -539,6 +601,10 @@ class BindValue:
     refinement: Refinement = Refinement.EXACT
     variants: Variants | None = None
 
+    def within(self, recording: Recording) -> frozenset[int] | None:
+        """Return None: a value bound otherwise can change any step reading it."""
+        return None
+
     def apply(self, profile: Profile) -> Profile:
         """Return a copy of ``profile`` with ``binding`` its value's one binding, and ``variants`` its sets over the value where given."""
         edited = profile.copy()
@@ -569,6 +635,10 @@ class LayOutState:
     touches: frozenset[int]
     refinement: Refinement = Refinement.EXACT
 
+    def within(self, recording: Recording) -> frozenset[int] | None:
+        """Return None: a state laid out otherwise can change any step walking it."""
+        return None
+
     def apply(self, profile: Profile) -> Profile:
         """Return a copy of ``profile`` with ``layout`` its buffer's one layout."""
         edited = profile.copy()
@@ -595,6 +665,10 @@ class Substitute:
     touches: frozenset[int]
     refinement: Refinement = Refinement.NO_WORSE
     entries: tuple[Entry, ...] = ()
+
+    def within(self, recording: Recording) -> frozenset[int] | None:
+        """Return None: a substitution can change any step it replaces and each it feeds."""
+        return None
 
     def apply(self, profile: Profile) -> Profile:
         """Return a copy of ``profile`` with ``substitution`` and ``entries`` added."""
@@ -8258,7 +8332,11 @@ def search(
             timing the host refuses is not surveyed): each shape's share of
             the calls' standalone step time (``survey.step_times``) puts its
             settings before the compositions, the costliest shape's first
-            (``candidates``' ``shares``), and a setting no faster than the
+            (``candidates``' ``shares``); the round's edits are then ordered
+            by the most each can save (``Headroom.order``), and one that can
+            save less in every call than any pricing so far has told from
+            its noise is passed over (``Headroom.out_of_reach``); a setting
+            no faster than the
             profile's own standalone (``autotune.time_shape``, cached; for
             ``screen_share`` of the budget left a round, its first shape
             timed whatever, a shape it has not reached or finished screened
@@ -8314,6 +8392,8 @@ def search(
     if hung is not None and hung.exists():
         tried.update(json.loads(line) for line in hung.read_text().splitlines())
     held = _Held(calls, device)
+    # Each version's least change a pricing has told from its noise so far.
+    floors: dict[Version, float] = {}
     # Each shape's settings timed alone, where by_share.
     screens = Screens()
     with set_current_device(device):
@@ -8342,15 +8422,16 @@ def search(
         later: Counter[str] = Counter()
         # A round's edits share their call-a-command profiles (``fit``).
         unbatched: dict[str, Fit] = {}
-        shares = None
+        headroom = None
         if by_share:
             try:
-                shares = _shares(calls, base, device, lock)
+                headroom = Headroom.surveyed(calls, base, device, lock)
             except (CpuWaitRefused, CheckTooLong) as e:
                 logger.warning(
                     "search: this round not surveyed, its timing refused: %s", e
                 )
-        edits = candidates(
+        shares = None if headroom is None else headroom.shares
+        edits: Iterator[Edit] = candidates(
             calls,
             base,
             device,
@@ -8358,6 +8439,21 @@ def search(
             hold=hold,
             shares=shares,
         )
+        out_of_reach = 0
+        if headroom is not None:
+            found: list[Edit] = []
+            try:
+                for proposed in edits:
+                    found.append(proposed)
+            except NotImplementedError as e:
+                logger.info("search: %s", e)
+            ordered = headroom.order(found)
+            logger.info(
+                "search: %d edits of round %d ordered by the most each can save",
+                len(ordered),
+                rounds,
+            )
+            edits = iter(ordered)
         # A region refused or waited on is a stepping stone: its held forms
         # are fitted in the same round, before the next edit.
         stones: list[Edit] = []
@@ -8404,6 +8500,9 @@ def search(
                 if repr(edit) in tried:
                     continue
                 tried.add(repr(edit))
+            if headroom is not None and headroom.out_of_reach(edit, floors):
+                out_of_reach += 1
+                continue
             judged = Alone(None)
             if by_share and alone is not None and alone not in tried and not screened:
                 try:
@@ -8520,6 +8619,11 @@ def search(
                 edit,
                 _per_call(measured),
             )
+            for c in measured.calls:
+                if c.noise_us is not None:
+                    floors[c.version] = min(
+                        floors.get(c.version, math.inf), CONFIDENCE * c.noise_us
+                    )
             if (
                 not stone
                 and not measured.gains
@@ -8665,6 +8769,13 @@ def search(
             or "not surveyed",
             ", ".join(f"{n} of {shape}" for shape, n in later.items()) or "none",
         )
+        if out_of_reach:
+            logger.info(
+                "search: %d edits of round %d passed over, each saving less "
+                "than a pricing can tell from its noise",
+                out_of_reach,
+                rounds,
+            )
         # Settings left to come are priced next round, even on this base.
         if incumbent is base and not later:
             break
@@ -8727,36 +8838,128 @@ def joined(
     return out
 
 
-def _shares(
-    calls: Sequence[Timed], profile: Profile, device: Device, lock: NpuLock | None
-) -> dict[Hashable, float]:
-    """Return each shape's largest share of a call's standalone step time under ``profile`` (``survey.step_times``, cached), by ``autotune.Shape.key``."""
-    out: dict[Hashable, float] = {}
-    for call in calls:
+@dataclass(frozen=True)
+class Headroom:
+    """The most an edit can save in each call, under a round's base.
+
+    An edit saves at most the standalone time of each step of a call it can
+    change (``Edit.within``; ``survey.step_times``) and a configuration
+    switch into each (``measure.switch_cost``, at the step's cores): it
+    runs a step in no less than no time, and moves no other step's run or
+    the switch into it.
+
+    Attributes:
+        recordings: Each call's recording as the base builds it.
+        runs_us: Each step's standalone microseconds a call, by call.
+        switches_us: Each step's switch into its configuration at most, by call.
+        shares: Each shape's largest share of a call's standalone step
+            time, by ``autotune.Shape.key``.
+    """
+
+    recordings: tuple[Recording, ...]
+    runs_us: tuple[tuple[float, ...], ...]
+    switches_us: tuple[tuple[float, ...], ...]
+    shares: Mapping[Hashable, float]
+
+    @classmethod
+    def surveyed(
+        cls,
+        calls: Sequence[Timed],
+        profile: Profile,
+        device: Device,
+        lock: NpuLock | None,
+    ) -> Headroom:
+        """Return ``calls``' headroom under ``profile``, each design timed alone (``survey.step_times``, cached) and the switch timed once (cached)."""
+        recordings, runs_us, switches_us = [], [], []
+        shares: dict[Hashable, float] = {}
         with set_current_device(device):
-            times = step_times(
-                call,
-                profile,
-                device,
-                full_elf=device.can_dispatch_full_elf,
-                timing=Timing(),
-                repeats=9,
-                cache=Cache.here(),
-                log=logger.info,
-                lock=lock,
+            fixed_us, per_core_us = switch_cost(
+                device, cache=Cache.here(), log=logger.info, lock=lock
             )
-            built, _, _ = call.under(profile, device)
-            named = {
-                (Shape(step.op).key, OperatorDesign(step.op.resolved(device)).name)
-                for step in built.recording.steps
-            }
-        total = sum(times.values())
-        per: dict[Hashable, float] = {}
-        for key, name in named:
-            per[key] = per.get(key, 0.0) + times.get(name, 0.0)
-        for key, us in per.items():
-            out[key] = max(out.get(key, 0.0), us / total if total else 0.0)
-    return out
+        for call in calls:
+            with set_current_device(device):
+                times = step_times(
+                    call,
+                    profile,
+                    device,
+                    full_elf=device.can_dispatch_full_elf,
+                    timing=Timing(),
+                    repeats=9,
+                    cache=Cache.here(),
+                    log=logger.info,
+                    lock=lock,
+                )
+                built, _, _ = call.under(profile, device)
+                ops = [step.op.resolved(device) for step in built.recording.steps]
+                names = [OperatorDesign(op).name for op in ops]
+                cores = [design_cores(op) for op in ops]
+            runs = Counter(names)
+            recordings.append(built.recording)
+            runs_us.append(tuple(times.get(n, 0.0) / runs[n] for n in names))
+            switches_us.append(tuple(fixed_us + per_core_us * c for c in cores))
+            total = sum(times.values())
+            per: dict[Hashable, float] = {}
+            for key, name in {
+                (Shape(step.op).key, name)
+                for step, name in zip(built.recording.steps, names)
+            }:
+                per[key] = per.get(key, 0.0) + times.get(name, 0.0)
+            for key, us in per.items():
+                shares[key] = max(shares.get(key, 0.0), us / total if total else 0.0)
+        return cls(tuple(recordings), tuple(runs_us), tuple(switches_us), shares)
+
+    def saved_us(self, edit: Edit) -> dict[Version, float] | None:
+        """Return the most ``edit`` can save in each call, by version; None where it can change any step."""
+        out: dict[Version, float] = {}
+        for recording, runs, switches in zip(
+            self.recordings, self.runs_us, self.switches_us
+        ):
+            steps = edit.within(recording)
+            if steps is None:
+                return None
+            out[recording.version] = sum(runs[s] + switches[s] for s in steps)
+        return out
+
+    def order(self, edits: Sequence[Edit]) -> list[Edit]:
+        """Return ``edits`` by the share of the calls' time each can save at most, the most first; one that can change any step after them, as given.
+
+        A share is each call's most saved over its steps' runs and switches,
+        summed over calls, as ``Measured.change`` counts every version alike.
+        Equal shares keep their order, so one shape's settings stay together.
+        """
+        totals = [sum(r) + sum(w) for r, w in zip(self.runs_us, self.switches_us)]
+        ranked: list[tuple[float, int, Edit]] = []
+        rest: list[Edit] = []
+        for k, edit in enumerate(edits):
+            saved = self.saved_us(edit)
+            if saved is None:
+                rest.append(edit)
+                continue
+            share = sum(
+                saved[r.version] / total
+                for r, total in zip(self.recordings, totals)
+                if total
+            )
+            ranked.append((-share, k, edit))
+        ranked.sort(key=lambda item: (item[0], item[1]))
+        return [edit for _, _, edit in ranked] + rest
+
+    def out_of_reach(self, edit: Edit, floors: Mapping[Version, float]) -> bool:
+        """Return whether ``edit`` can save less than ``floors`` in every call it can change: no pricing can tell its gain from the noise (``CallTime.gains``).
+
+        Args:
+            edit: The edit.
+            floors: Each version's least change a pricing has told from its
+                noise so far (``CONFIDENCE`` standard errors); a version
+                with none yet takes any edit.
+        """
+        saved = self.saved_us(edit)
+        if saved is None:
+            return False
+        return all(
+            us == 0.0 or (version in floors and us < floors[version])
+            for version, us in saved.items()
+        )
 
 
 @dataclass
