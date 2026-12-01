@@ -366,10 +366,8 @@ def test_a_resolve_derived_tunable_is_never_a_width(device):
 @pytest.mark.parametrize(
     "device,cls,case",
     [
-        # Decode's coded rows, written by the host, are not held no-worse yet.
-        pytest.param(
-            *p.values, id=p.id, marks=unbuilt if p.id.endswith("-Decode") else ()
-        )
+        # npu1's Decode has not run on its device yet.
+        pytest.param(*p.values, id=p.id, marks=unbuilt if p.id == "npu1-Decode" else ())
         for p in _PARAMS_WITH_TUNABLES
     ],
     indirect=["device"],

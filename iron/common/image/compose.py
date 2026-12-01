@@ -61,7 +61,13 @@ from aie.utils.compile.jit.compilabledesign import compile_context
 
 from ..declare import Operator
 from ..declare.composition import Switch, Unschedulable
-from ..declare.operand import Operand, Slicing, in_place, lane_streams
+from ..declare.operand import (
+    CoupledPacketFills,
+    Operand,
+    Slicing,
+    in_place,
+    lane_streams,
+)
 from ..declare.rtp import Rtp
 from ..design import (
     BuiltArray,
@@ -499,6 +505,90 @@ def placer_and_transport(
     return placer, dataclasses.replace(fusion, packets=packets, drains=drains), None
 
 
+def coupled_fills(
+    fusion: Fusion,
+    arrays: Mapping[int, BuiltArray],
+    depths: Mapping[Edge, int],
+    exempt: Collection[Edge],
+) -> tuple[str, list[tuple[int, str, int]]] | None:
+    """Return the host fills over packet flows that must not share a shim channel, and why; else None.
+
+    A shim channel sends each fill's call whole before the next. An on-chip
+    edge whose producer moves more objects a lane a call than its reader
+    holds (``depths``, the build's: chosen, else least, else 2) couples its
+    steps within a call, as do the edges chained to it. A fill whose lane
+    takes more objects a call than its fifo holds lands only as its core
+    consumes it; on a channel ahead of another fill into the coupled steps,
+    its call waits on that fill's consumer, which waits behind it. Where
+    such a fill and a second lane over packets feed coupled steps, every
+    such lane takes a channel of its own. An edge in ``exempt`` (a restage
+    whose pools hold the call) and a DDR edge couple nothing.
+
+    Returns:
+        Why, and each coupled step's fills over packets: its step, operand
+        and lanes; or None.
+    """
+    group = {j: frozenset([j]) for j in fusion.steps}
+    reasons: dict[frozenset[int], str] = {}
+    for e in fusion.edges:
+        if e.kind is EdgeKind.DDR or e in exempt:
+            continue
+        (source,) = [b for b in arrays[e.producer].op.buffers if b.name == e.output]
+        depth = depths.get(e, 2)
+        try:
+            moved = source.moved_per_lane(source.op.dev)
+        except ValueError:  # a count only the sequence knows: no depth holds it
+            moved = None
+        per_object = math.prod(source.obj_shape)
+        call = (
+            None if moved is None else max(-(-n // per_object) for n in moved.values())
+        )
+        if call is not None and call <= depth:
+            continue
+        merged = group[e.producer] | group[e.consumer]
+        reasons[merged] = (
+            f"{e} moves {'a per-call count of' if call is None else call} "
+            f"objects a lane a call, more than the {depth} its reader holds"
+        )
+        for j in merged:
+            group[j] = merged
+    found: list[tuple[int, str, int]] = []
+    why = []
+    for steps in sorted(set(group.values()), key=min):
+        reason = reasons.get(steps)
+        if reason is None:
+            continue
+        fills, past = [], []
+        for j in sorted(steps):
+            for b in arrays[j].op.buffers:
+                if not (b.fills and b.packeted):
+                    continue
+                fills.append((j, b.name, len(b.lane_fifos)))
+                # Moved by its operator's own sequence, in no object a fifo
+                # counts: its transfers' sizes are the sequence's.
+                if not b.streamed:
+                    continue
+                try:
+                    moved = b.moved_per_lane(b.op.dev)
+                except ValueError:  # a count only the sequence knows: unbounded
+                    moved = None
+                per_object = math.prod(b.obj_shape)
+                if moved is None or any(
+                    -(-moved.get(lane, 0) // per_object) > (f.depth or b.l1_depth)
+                    for lane, f in enumerate(b.lane_fifos)
+                ):
+                    past.append((j, b.name))
+        if past and sum(lanes for _, _, lanes in fills) > 1:
+            found += fills
+            why.append(
+                f"{reason}, so steps {sorted(steps)} advance together and their "
+                f"host fills {past} take more objects a call than their fifos hold"
+            )
+    if not found:
+        return None
+    return "; ".join(why), found
+
+
 def held_calls(
     edges: Sequence[Edge],
     order: Sequence[int],
@@ -550,6 +640,7 @@ def fused_configuration(
     independent: Mapping[str, BuiltArray] | None = None,
     device: Device | None = None,
     shared: Mapping[int, Collection[str]] | None = None,
+    spread: Mapping[int, Mapping[str, Sequence[tuple[int, int]]]] | None = None,
 ) -> tuple[DeviceConfiguration, list[BuiltArray]]:
     """Return ``fusion``'s members, ``designs`` in its step order, as one device configuration ``name`` and their arrays.
 
@@ -565,6 +656,9 @@ def fused_configuration(
     built for, as ``configuration`` takes it. ``shared`` names, by step, the
     operands whose ends share a channel on their cores (``Operand.shared_depths``);
     None leaves it to ``short_channels`` where ``fusion.packets`` is set, else none.
+    Host fills over packets into steps an on-chip edge couples within a call
+    (``coupled_fills``) take a shim channel per lane, ``spread`` naming each
+    lane's column and channel by step; None spreads them where they couple.
     A member dissolved into its neighbour's DMA (``Fusion.dissolved``) builds
     nothing and runs no sequence: its neighbour's operand moves the member's
     other buffer, its lanes' fifos at the edge's chosen depth. A ``bypassed``
@@ -574,6 +668,8 @@ def fused_configuration(
     Raises:
         NotImplementedError: A dissolved member's buffers another edge or the
             host also reads.
+        CoupledPacketFills: Coupled fills over packets with more lanes than
+            the device has shim sending channels.
     """
     through = fusion.dissolved([d.op for d in designs])
     read = fusion.read_through([d.op for d in designs])
@@ -910,6 +1006,7 @@ def fused_configuration(
                 if fusion.packets
                 else ()
             ),
+            spread=(spread or {}).get(j),
             shared=(shared or {}).get(j, ()),
             splices=[e.output for e in [*joined_in, *cascades] if e.producer == j],
             restaged_by={
@@ -953,6 +1050,49 @@ def fused_configuration(
             if producer == j:
                 (drained,) = [b for b in arrays[j].op.buffers if b.name == output]
                 drained.keeps_host = True
+    coupled = (
+        coupled_fills(fusion, arrays, {**least, **chosen}, later)
+        if fusion.packets and spread is None
+        else None
+    )
+    if coupled is not None:
+        # A shim channel sends each fill's call whole before the next: each
+        # coupled lane over packets takes a channel of its own, across the
+        # shims' columns first. Interleaving their calls object by object on
+        # one channel would be the sequence's to do.
+        why, fills = coupled
+        dev = designs[0].op.dev
+        assert dev is not None, "a fusion is built with a device bound"
+        channels = [
+            (column, channel)
+            for channel in range(
+                get_target_model(dev.resolve()).get_num_source_shim_mux_connections(
+                    0, 0, WireBundle.DMA
+                )
+            )
+            for column in range(dev.cols)
+        ]
+        lanes = [(j, operand) for j, operand, n in fills for _ in range(n)]
+        if len(lanes) > len(channels):
+            raise CoupledPacketFills(
+                f"{why}: their {len(lanes)} lanes over packet flows take a shim "
+                f"channel each, sent a whole call after another's on a shared "
+                f"one, past the device's {len(channels)} shim sending channels"
+            )
+        spread_of: dict[int, dict[str, list[tuple[int, int]]]] = {}
+        for (j, operand), at in zip(lanes, channels):
+            spread_of.setdefault(j, {}).setdefault(operand, []).append(at)
+        return fused_configuration(
+            name,
+            whole,
+            designs,
+            words,
+            dispatch,
+            independent,
+            device,
+            shared,
+            spread_of,
+        )
     before: dict[int, list[Worker]] = {}
     after: dict[int, list[Worker]] = {}
     relays: list[tuple[Worker, Worker]] = []

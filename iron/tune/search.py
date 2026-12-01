@@ -7316,23 +7316,12 @@ def _no_worse(
 
     Raises:
         NotImplementedError: The call carries a buffer or a state to the
-            next, or the host writes coded rows, which this does not hold
-            yet.
+            next, which this does not hold yet.
     """
     recording = call.recording
     if recording.states or recording.feedback:
         raise NotImplementedError(
             "holding a call that carries state to no-worse is not built yet"
-        )
-    hosted = {h.ref().root for h in recording.inputs}
-    if any(
-        b.coded and h.ref().root in hosted
-        for step in recording.steps
-        for b, h in zip(step.op.buffers, step.slots, strict=True)
-    ):
-        raise NotImplementedError(
-            "holding coded rows the host writes to no-worse (drawn as codes, "
-            "their reference decoding them) is not built yet"
         )
     with set_current_device(device):
         before, after = Applied.of(old, base, device), Applied.of(call, profile, device)

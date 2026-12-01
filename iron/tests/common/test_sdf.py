@@ -215,9 +215,32 @@ def test_a_later_phase_starts_once_the_earlier_one_has_finished():
     flow = Flow(
         [Channel(0, 1), Channel(2, 3, phase=1)],
         [write, drain, fill, read],
-        phases=[0, 0, 1, 1],
+        phases=[[0] * 8, [0] * 8, [1] * 8, [1] * 8],
     )
     costs = [[Fraction(0), Fraction(c)] * 4 for c in (2, 1, 1, 3)]
+    assert flow.period({0: 2, 1: 2}, costs) == (2 * 4 + 1) + (1 + 3 * 4)
+
+
+def test_a_core_running_steps_of_two_phases_takes_each_step_s_accesses_in_its_phase():
+    """A core writes four objects, drained by the host, then reads four the host fills a phase later: its reads wait on the drain, as a later phase's actor would.
+
+    The core writes at two each and reads at three each; the drain and the
+    fill move one each.
+    """
+    write = [Event(0, True, True, 1), Event(0, True, False, 1)] * 4
+    drain = [Event(0, False, True, 1), Event(0, False, False, 1)] * 4
+    fill = [Event(1, True, True, 1), Event(1, True, False, 1)] * 4
+    read = [Event(1, False, True, 1), Event(1, False, False, 1)] * 4
+    flow = Flow(
+        [Channel(0, 1), Channel(2, 0, phase=1)],
+        [write + read, drain, fill],
+        phases=[[0] * 8 + [1] * 8, [0] * 8, [1] * 8],
+    )
+    costs = [
+        [Fraction(0), Fraction(2)] * 4 + [Fraction(0), Fraction(3)] * 4,
+        [Fraction(0), Fraction(1)] * 4,
+        [Fraction(0), Fraction(1)] * 4,
+    ]
     assert flow.period({0: 2, 1: 2}, costs) == (2 * 4 + 1) + (1 + 3 * 4)
 
 

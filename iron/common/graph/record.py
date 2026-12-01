@@ -3682,8 +3682,13 @@ class Recording:
                     f"{self.name}: step {type(op).__name__} writes a view, which "
                     f"only a copy's walk does"
                 )
+            # Coded rows the host writes are read as the weight they code.
             inputs = {
-                b.name: logical[h.name] if h.name in logical else view(h)
+                b.name: (
+                    logical[h.name]
+                    if h.name in logical
+                    else b.logical_form(view(h)) if b.coded else view(h)
+                )
                 for b, h in declared
                 if b.fills
             }

@@ -50,8 +50,8 @@ from iron.common.declare import Operator, Profile
 from iron.common.declare.composition import Switch
 from iron.common.declare.operand import (
     DescriptorRefused,
-    PacketFillsPastShim,
     PastMemtile,
+    SharedChannelDeadlock,
 )
 from iron.common.declare.profile import Version
 from iron.common.design import OperatorDesign, configuration
@@ -595,14 +595,14 @@ def group_fit_verdict(
     takes invalidates it by construction, not only one to ``compose.py``'s own source.
     The placer runs in a process of its own (``compose.run_placement``): a compiler crash
     refuses the group, recorded in ``ledger`` where one is given. A transport
-    whose packet-shared fills pass a shim's channels (``PacketFillsPastShim``)
-    is refused as the build refuses it, the next tried; it is waited on only
-    where no placer places the group.
+    whose packet-shared fills may deadlock on a shared shim channel
+    (``SharedChannelDeadlock``) is refused as the build refuses it, the next
+    tried; it is waited on only where no placer places the group.
 
     Raises:
         NotImplementedError: Composing them is not built yet.
     """
-    unbuilt: list[PacketFillsPastShim] = []
+    unbuilt: list[SharedChannelDeadlock] = []
 
     def refusal(placer: str, packets: bool, drains: int) -> str | None:
         try:
@@ -626,7 +626,7 @@ def group_fit_verdict(
                 least,
                 held,
             )
-        except PacketFillsPastShim as e:
+        except SharedChannelDeadlock as e:
             # The build's ``compose.fits`` refuses this transport and tries the
             # next; fit too, waiting on it only where none places.
             unbuilt.append(e)

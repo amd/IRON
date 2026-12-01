@@ -1362,25 +1362,30 @@ class ProjectionGEMM(Operator):
             # cannot take in one descriptor, or that needs more of them than a
             # task queue holds, the compiler cuts into pieces and interleaves
             # with the other legs'.
+            fills = []
             for bi, (mega_col, active_cols) in enumerate(blocks):
                 for r, (tap, offset) in enumerate(a_legs):
-                    self.A.fill(
-                        tap,
-                        lane=r,
-                        offset_parameter=offset,
-                        repeat_parameter=self.units_repeat if bounded else None,
-                        managed=False,
+                    fills.append(
+                        self.A.fill(
+                            tap,
+                            lane=r,
+                            offset_parameter=offset,
+                            repeat_parameter=self.units_repeat if bounded else None,
+                            managed=False,
+                        )
                     )
                 for c in range(active_cols):
-                    self.B.fill(
-                        b_tap(mega_col, c, slab),
-                        lane=c,
-                        repeat_parameter=(
-                            self.units_repeat
-                            if bounded and not slab.b_resident
-                            else None
-                        ),
-                        managed=False,
+                    fills.append(
+                        self.B.fill(
+                            b_tap(mega_col, c, slab),
+                            lane=c,
+                            repeat_parameter=(
+                                self.units_repeat
+                                if bounded and not slab.b_resident
+                                else None
+                            ),
+                            managed=False,
+                        )
                     )
                 if bi == 0:
                     set_up()
@@ -1403,10 +1408,22 @@ class ProjectionGEMM(Operator):
                             last_c.append(task)
             for task in last_c:
                 task.await_()
+            # Each column's last C drained means its cores took every A and B
+            # the fills and memtile chains moved, which the compiler cannot see
+            # through the cores. A C fed on-chip proves nothing here.
+            if not last_c:
+                return []
+            return [t for t in fills if t is not None] + list(b_mt_tasks.values())
 
-        # Back to back: a slab returns only once its C has all drained.
+        # Back to back: a slab returns only once its C has all drained. Its
+        # tasks are freed after the last slab, so a run chained after this one
+        # recycles their buffer descriptors and this run's ids stay as they
+        # were.
+        done = []
         for slab in slabs:
-            emit_slab(slab)
+            done += emit_slab(slab)
+        for task in done:
+            task.free()
 
     def _single_slab(self) -> bool:
         """Whether ``sequence`` arms M in one slab.
