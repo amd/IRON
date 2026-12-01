@@ -1917,35 +1917,14 @@ class Staging:
                 if walk is None:
                     continue
                 # The memtile moves a round by the chain of descriptors its
-                # walk takes, one where it holds it. A dimension past its
-                # field is split, outermost first, for the chain to peel.
-                sizes, strides = list(walk.sizes), list(walk.strides)
-                splits = [(sizes, strides)] + [
-                    (
-                        [*sizes[:d], n // q, q, *sizes[d + 1 :]],
-                        [*strides[:d], strides[d] * q, strides[d], *strides[d + 1 :]],
+                # walk takes, one where it holds it.
+                try:
+                    bds = dev.objectfifo_walk_bds(
+                        0, row, walk, sink.dtype, length=joined.shape[1]
                     )
-                    for d, n in enumerate(sizes)
-                    for q in range(n - 1, 1, -1)
-                    if n % q == 0
-                ]
-                chained = None
-                for split_sizes, split_strides in splits:
-                    tried = TensorAccessPattern(
-                        (joined.shape[1],), 0, split_sizes, split_strides
-                    )
-                    try:
-                        bds = dev.objectfifo_walk_bds(
-                            0, row, tried, sink.dtype, length=joined.shape[1]
-                        )
-                    except ValueError as e:
-                        unwalked = unwalked or f"{walk}: {e}"
-                        continue
-                    chained = tried
-                    break
-                if chained is None:
+                except ValueError as e:
+                    unwalked = unwalked or f"{walk}: {e}"
                     continue
-                walk = chained
                 break
             else:
                 if unwalked is not None:

@@ -15,6 +15,7 @@ import aie.utils as aie_utils
 import numpy as np
 import pytest
 from aie import ir
+from aie.dialects.aie import get_target_model
 from aie.helpers.taplib import TensorAccessPattern
 from aie.passmanager import PassManager
 from aie.utils.verify import Tolerance, compare
@@ -359,20 +360,25 @@ def test_gemm_tiles_are_read_off_the_memtile_in_row_order():
     assert (walk.sizes, walk.strides) == ((64, 4, 32), (32, 2048, 1))
 
 
-def test_a_round_read_by_a_walk_past_a_memtile_descriptor_moves_as_a_chain():
-    """GEMM's two column lanes into RMSNorm's 128 rows: the memtile reads each round as a chain of two descriptors, which its pool's descriptors count.
+def test_a_round_read_by_a_walk_moves_as_the_chain_the_memtile_s_descriptors_take():
+    """GEMM's two column lanes into RMSNorm's 128 rows: each round read off the memtile by the chain mlir-aie gives its walk, counted in its pool.
 
-    The round's walk, its 128 rows past a memtile descriptor's outermost
-    field, is split into two runs of 64 for the chain to peel.
+    The round's 128 rows are the walk's outermost dimension, which a
+    memtile descriptor holds in its last field: one descriptor a round.
     """
     recording, _ = toys_edges.layout_transpose(rows=128, columns=2)
     gemm, norm = (s.op.resolved() for s in recording.steps)
     plan = Staging(gemm.C, norm.x)
     (walk,) = plan.walks
-    assert (walk.sizes, walk.strides) == ((2, 64, 2, 2, 32), (2048, 32, 4096, 8192, 1))
-    assert plan.round_bds == [2]
+    assert (walk.sizes, walk.strides) == ((128, 2, 2, 32), (32, 4096, 8192, 1))
+    dev = aie_utils.ensure_current_device()
+    model = get_target_model(dev.resolve())
+    row = next(r for r in range(model.rows()) if model.is_mem_tile(0, r))
+    ((_, taken, _, _),) = plan.groups
+    chain = dev.objectfifo_walk_bds(0, row, walk, norm.x.dtype, length=sum(taken))
+    assert plan.round_bds == [chain] == [1]
     # Two rounds deep: the join's memtile takes two lanes in and two slots
-    # out a round, 8; the walk's, one in and the chain of two out, 6.
+    # out a round, 8; the walk's, one in and one out, 4.
     assert plan.descriptors([2]) == 2 * (2 + 2)
 
 
