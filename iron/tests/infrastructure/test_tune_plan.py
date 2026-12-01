@@ -13,6 +13,7 @@ from ml_dtypes import bfloat16
 
 import iron
 from iron import Profile, Scratchpad
+from iron.common.declare.composition import Configuration, Entry, Member, Schedule
 from iron.common.graph.compiled import apply_profile
 from iron.common.image.step import FusionKind
 from iron.lm.tune import contexts
@@ -90,6 +91,28 @@ def test_a_weight_past_capacity_keeps_its_whole_array_plain():
     """``square`` refuses its rows; ``wide`` shares its array, so it stays plain too; ``narrow``'s array is coded alone."""
     seed = coded_seed(recorder("square"), aie_utils.ensure_current_device(), Profile())
     assert coded(seed) == {(E, E // 2): True}
+
+
+def test_the_seed_keeps_the_profile_s_compositions_as_they_are():
+    """A profile composing its steps (a configuration of the two shared arrays' shapes, a schedule) keeps them seeded: only its shape entries' coding moves."""
+    record = recorder("none")
+    [call] = record(Profile())
+    start = Profile()
+    start.add_entry(
+        Entry(
+            Configuration(
+                (
+                    Member(GEMV, {"M": 2 * E, "K": E}),
+                    Member(GEMV, {"M": E, "K": E}),
+                )
+            )
+        )
+    )
+    start.add_schedule(Schedule(call.recording.version, commands_in_flight=2))
+    seed = coded_seed(record, aie_utils.ensure_current_device(), start)
+    assert coded(seed) == {(2 * E, E): True, (E, E): True, (E, E // 2): True}
+    assert seed.entries() == start.entries()
+    assert seed.schedules() == start.schedules()
 
 
 def test_the_search_holds_a_coding_tunable_where_the_seed_set_it():

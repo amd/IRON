@@ -14,11 +14,16 @@ import dataclasses
 from collections.abc import Callable, Hashable, Sequence
 from typing import Any
 
+from aie.iron.device import Device
+
 from iron.common.declare import Profile
 from iron.common.declare.operator import coding_tunables
 
 from .autotune import Shape, Timed, merged, replacing
+from .fusions import Applied, Compared, compare_graphs
+from .measure import NpuLock, Timing
 from .packings import MIN_SWITCH_SHARE
+from .search import CallTime
 from .survey import Survey
 
 # A fold or fusion search runs where what it could remove is this share of a
@@ -65,7 +70,12 @@ class Coding:
                 self.arrays.setdefault(op.array_key(), set()).add(shape.key)
 
     def profile(self, keys) -> Profile:
-        """Return the profile with the shapes ``keys`` name coded, in their entries, fusions and packings."""
+        """Return the profile with the shapes ``keys`` name coded, in their entries, fusions and packings, its other choices as they are.
+
+        A composition entry's member keeps its coding flag as given: a build
+        reads coding as recorded (``Member.uncoded_tunables``), so the shape
+        entries' flags decide it.
+        """
         covering, held = replacing(self.base, [self.shapes[k] for k in keys])
         out = merged(
             self.base,
@@ -91,7 +101,64 @@ class Coding:
             out.add_packing(
                 [_coded_member(m, given) for m in packing.members], packing.versions
             )
+        for entry in self.base.entries():
+            out.add_entry(entry)
+        for schedule in self.base.schedules():
+            out.add_schedule(schedule)
+        for variants in self.base.variants():
+            out.add_variants(variants)
+        for binding in self.base.bindings():
+            out.add_binding(binding)
+        for layout in self.base.state_layouts():
+            out.add_state_layout(layout)
+        for substitution in self.base.substitutions():
+            out.add_substitution(substitution)
         return out
+
+    def seedable(
+        self,
+        record: Callable[[Profile], Sequence[Timed]],
+        dev,
+        log: Callable[[str], None] = print,
+    ) -> set[Hashable]:
+        """Return the shapes to code: each whose array codes whole.
+
+        A shape is coded only where every array its steps share with other
+        shapes (``array_key`` as the base runs them) holds shapes that all
+        record coded and whose coded weights all fit their rows' capacity
+        (``Recording.code_weights``). Coding part of an array would split it
+        into a coded and a plain one, more cores than it fits.
+        """
+        legal = self.recordable(record, dev, log)
+        fits = set(legal)
+        for call in record(self.profile(legal)):
+            recording = call.recording
+            recording.code_weights()
+            refused = set(recording.read_plain)
+            for step in recording.steps:
+                if any(h.ref().root in refused for h in step.slots):
+                    fits.discard(Shape(step.op).key)
+        for key in legal - fits:
+            log(f"coded: {self.shapes[key]} has a weight past its rows' capacity")
+        taken = self.whole(fits, log)
+        for key in taken:
+            log(f"coded: {self.shapes[key]}")
+        return taken
+
+    def whole(
+        self, keys: set[Hashable], log: Callable[[str], None] = print
+    ) -> set[Hashable]:
+        """Return ``keys`` less each shape sharing an array (``array_key``) with a shape left out of them: coding part of an array splits it."""
+        taken = set(keys)
+        mixed = [m for m in self.arrays.values() if m & taken and not m <= taken]
+        while mixed:
+            for key in mixed[0] & taken:
+                log(
+                    f"coded: {self.shapes[key]} shares an array with a shape kept plain"
+                )
+            taken -= mixed[0]
+            mixed = [m for m in self.arrays.values() if m & taken and not m <= taken]
+        return taken
 
     def recordable(
         self,
@@ -120,36 +187,84 @@ def coded_seed(
     profile: Profile,
     log: Callable[[str], None] = print,
 ) -> Profile:
-    """Return ``profile`` with every input a tunable can code coded wherever its array codes whole.
-
-    A shape is coded only where every array its steps share with other shapes
-    (``array_key`` as ``profile`` runs them) holds shapes that all record coded and
-    whose coded weights all fit their rows' capacity (``Recording.code_weights``).
-    Coding part of an array would split it into a coded and a plain one, more cores than
-    it fits.
-    """
+    """Return ``profile`` with every input a tunable can code coded wherever its array codes whole (``Coding.seedable``)."""
     coding = Coding(record(profile), dev, profile)
-    legal = coding.recordable(record, dev, log)
-    fits = set(legal)
-    for call in record(coding.profile(legal)):
-        recording = call.recording
-        recording.code_weights()
-        refused = set(recording.read_plain)
-        for step in recording.steps:
-            if any(h.ref().root in refused for h in step.slots):
-                fits.discard(Shape(step.op).key)
-    for key in legal - fits:
-        log(f"coded: {coding.shapes[key]} has a weight past its rows' capacity")
-    taken = set(fits)
-    mixed = [m for m in coding.arrays.values() if m & taken and not m <= taken]
-    while mixed:
-        for key in mixed[0] & taken:
-            log(f"coded: {coding.shapes[key]} shares an array with a shape kept plain")
-        taken -= mixed[0]
-        mixed = [m for m in coding.arrays.values() if m & taken and not m <= taken]
-    for key in taken:
-        log(f"coded: {coding.shapes[key]}")
+    taken = coding.seedable(record, dev, log)
     return coding.profile(taken) if taken else profile
+
+
+def seeded(
+    record: Callable[[Profile], Sequence[Timed]],
+    dev: Device,
+    start: Profile,
+    *,
+    timing: Timing = Timing(rounds=3, calls=10),
+    lock: NpuLock | None = None,
+    log: Callable[[str], None] = print,
+) -> Profile:
+    """Return the coded seed (``coded_seed``) where it gains end to end, else ``start``.
+
+    Each version the seed builds otherwise than ``start`` is timed against
+    ``start``'s at its call's shortest point (a weight read costs alike at
+    every point), held bit-identical (``compare_graphs``). A version slower
+    beyond its noise (``CallTime.loses``) takes ``start``'s coding back: the
+    shapes it runs read plain again, with every shape sharing an array with
+    one (``Coding.whole``), and the rest is timed again, until no changed
+    version loses. The seed is kept where one then gains.
+
+    Args:
+        record: The calls, recorded under a profile.
+        dev: The device.
+        start: The profile the tune starts from.
+        timing: How each version is timed end to end.
+        lock: Held around each timing on the NPU; none taken where None.
+        log: Where each version's time and each shape coded is logged.
+
+    Raises:
+        NotBitIdentical: A version coded is not bit-identical to it plain.
+    """
+    coding = Coding(record(start), dev, start)
+    taken = coding.seedable(record, dev, log)
+    old = {c.recording.version: c for c in record(start)}
+    while taken:
+        seed = coding.profile(taken)
+        times: list[CallTime] = []
+        for call in record(seed):
+            version = call.recording.version
+            was = Applied.of(old[version], start, dev)
+            now = Applied.of(call, seed, dev, required=True)
+            if was.fingerprint(dev) == now.fingerprint(dev):
+                continue
+            first = old[version].shortest()
+            known = Compared()
+            compare_graphs(
+                first,
+                was.built(dev),
+                now.built(dev),
+                timing=timing,
+                known=known,
+                lock=lock,
+                log=log,
+            )
+            found = known.weighted(first)
+            assert found is not None, "its one point is timed above"
+            base_us = sum(
+                weight * known.medians[tuple(sorted(values.items()))][0]
+                for weight, values in first.timed_points()
+            )
+            times.append(CallTime(version, base_us, *found))
+            log(f"coded seed: {call.recording.name} {times[-1]}")
+        lost = {t.version for t in times if t.loses}
+        if not lost:
+            return seed if any(t.gains for t in times) else start
+        plain = {
+            Shape(step.op).key
+            for call in record(seed)
+            if call.recording.version in lost
+            for step in call.recording.steps
+        }
+        taken = coding.whole(taken - plain, log)
+    return start
 
 
 @dataclasses.dataclass(frozen=True)
