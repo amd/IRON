@@ -500,6 +500,42 @@ def test_a_memtile_s_packet_flow_crossing_a_chain_of_another_component_is_refuse
     assert crossed_ports(routed.replace("{other}", "0")) is None
 
 
+def test_a_trace_stream_merging_onto_a_chained_lane_s_way_is_refused():
+    """A trace stream's packets merging onto a switch port a chained fill holds, short of any S2MM: refused, as no check follows that stream."""
+    routed = """module attributes {iron.chained_fills = {made_0 = 0 : i32}} {
+  aie.device(npu2) @routed {
+    %shim_noc_tile_0_0 = aie.tile(0, 0)
+    %switchbox_0_0 = aie.switchbox(%shim_noc_tile_0_0) {
+      %0 = aie.amsel<0> (0)
+      %1 = aie.masterset(North : 0, %0)
+      aie.packet_rules(South : 3) {
+        aie.rule(31, 0, %0)
+      }
+      {trace}
+    }
+    %switchbox_0_1 = aie.switchbox(%mem_tile_0_1) {
+      aie.connect<South : 0, North : 0>
+    }
+    %switchbox_0_2 = aie.switchbox(%tile_0_2) {
+      %0 = aie.amsel<0> (0)
+      %1 = aie.masterset(DMA : 0, %0)
+      aie.packet_rules(South : 0) {
+        aie.rule(31, 0, %0)
+      }
+    }
+    %shim_mux_0_0 = aie.shim_mux(%shim_noc_tile_0_0) {
+      aie.connect<DMA : 0, North : 3>
+    }
+    aie.shim_dma_allocation @made_0__shim_alloc(%shim_noc_tile_0_0, MM2S, 0, <pkt_id = 0>)
+  }
+}
+"""
+    trace = "aie.packet_rules(Trace : 0) {\n        aie.rule(31, 9, %0)\n      }"
+    refused = crossed_ports(routed.replace("{trace}", trace))
+    assert refused is not None and UNTRACED in refused and "North : 0" in refused
+    assert crossed_ports(routed.replace("{trace}", "")) is None
+
+
 def test_coupled_packet_fills_past_a_chain_s_queue_wait_naming_the_channels(device):
     """Eight adds chained on chip at the array's width: their coupled lanes over packets, nine operands of them, need chains longer than a channel's task queue, so the composer waits naming the channels.
 

@@ -773,8 +773,9 @@ def crossed_ports(routed: str) -> str | None:
     followed from its sending channel: a shim's (its fills), a memtile's
     or a core's MM2S (forwards, pieces, outputs over packets), across
     packet rules and circuits alike, its component its fifo's (one the
-    module does not name, a component of its own). A receiving S2MM fed
-    by a packet rule no such flow reaches takes a flow no check follows.
+    module does not name, a component of its own). A port a followed flow
+    holds, fed by a packet rule no followed flow reaching it matches,
+    takes a flow no check follows.
     """
     marked = re.search(rf"{CHAINED} = \{{([^}}]*)\}}", routed)
     if marked is None:
@@ -859,6 +860,8 @@ def crossed_ports(routed: str) -> str | None:
         "West": (-1, 0, "East"),
     }
     held: dict[tuple[tuple[int, int], str], list[int]] = {}
+    # The packet ids of followed flows reaching each switchbox's slave port.
+    arriving: dict[tuple[tuple[int, int], str], set[int]] = {}
     for k, (_, start, entry, pkt, _) in enumerate(flows):
         reach, seen = [(start, entry)], set()
         while reach:
@@ -866,6 +869,7 @@ def crossed_ports(routed: str) -> str | None:
             if (at, slave) in seen:
                 continue
             seen.add((at, slave))
+            arriving.setdefault((at, slave), set()).add(pkt)
             for into, mask, rule, ports in rules.get(at, []):
                 if into != slave or pkt & mask != rule & mask:
                     continue
@@ -875,19 +879,22 @@ def crossed_ports(routed: str) -> str | None:
                     if bundle in onward:
                         dx, dy, back = onward[bundle]
                         reach.append(((at[0] + dx, at[1] + dy), f"{back} : {number}"))
-    # A receiving S2MM fed by a rule no flow followed here reaches.
+    # A port a followed flow holds, fed by a packet rule that matches no
+    # followed flow reaching its slave port: a flow no check follows (a
+    # trace or control stream, a DMA printed in another form) merges there.
+    # A circuit carries what reached its slave, checked where it entered.
     for (at, port), ks in sorted(held.items()):
-        if not port.startswith("DMA"):
-            continue
-        arriving = {flows[k][3] for k in ks}
-        for _, mask, rule, ports in rules.get(at, []):
+        for into, mask, rule, ports in rules.get(at, []):
             if port in ports and not (
-                mask == 31 and rule in arriving or mask == 0 and rule == 0
+                mask == 0
+                or any(
+                    pkt & mask == rule & mask for pkt in arriving.get((at, into), ())
+                )
             ):
                 return (
-                    f"{flows[ks[0]][4]}'s receiving S2MM on tile {at}, {port}, "
-                    f"takes a packet flow from no sending channel the module "
-                    f"names, {UNTRACED}"
+                    f"{flows[ks[0]][4]}'s way on tile {at}, {port}, takes a "
+                    f"packet flow from {into} that no sending channel the "
+                    f"module names reaches, {UNTRACED}"
                 )
     for (at, port), ks in sorted(held.items()):
         for first, then in itertools.combinations(sorted(set(ks)), 2):
