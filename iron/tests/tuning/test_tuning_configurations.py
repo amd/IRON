@@ -139,15 +139,17 @@ def _decode_shapes(layers: int) -> tuple[Recording, list[Member]]:
     ]
 
 
-def test_a_configuration_naming_a_shape_past_its_runs_is_refused_by_name(device):
-    """A configuration of steps names a design for each run of a shape: one named twice where it runs once is refused by the counts, naming it, not raised."""
+@pytest.mark.parametrize("named", ["whole", "partly"])
+def test_a_configuration_naming_a_shape_past_its_runs_is_refused_by_name(named, device):
+    """A configuration of steps names a design for each run of a shape: GEMV named twice where it runs once, the second time by its dims or by fewer, is refused by the counts, naming it, not raised."""
     gemv, silu, mul = gemv_silu_mul(M=256, cols=4, tile=64)
     recording = gemv_silu_mul_recording("named_twice", gemv, silu, mul)
+    first = member(gemv) if named == "whole" else Member(GEMV, {"M": gemv.M})
     profile = Profile()
-    profile.add_entry(Entry(Configuration((member(gemv), member(gemv), member(silu)))))
+    profile.add_entry(Entry(Configuration((first, member(gemv), member(silu)))))
     result = fit(profile, [Timed(recording)], device)
     assert not result.ok and result.stage == "counts"
-    assert "GEMV" in result.why and "2 times" in result.why
+    assert "GEMV" in result.why and "take every run" in result.why
 
 
 @pytest.mark.parametrize("layers", [1, 2, 3])

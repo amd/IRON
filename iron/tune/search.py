@@ -2964,16 +2964,22 @@ def fit(
         if not (isinstance(root, Configuration) and root.by_shape):
             continue
         for call in calls:
-            runs = call.recording.runs(entry)
-            for k, run in enumerate(runs):
-                named = sum(r == run for r in runs)
-                if run and named > len(run):
-                    m = root.steps()[k]
+            found = call.recording.occurrences(entry)
+            if not found:
+                continue
+            present = [
+                m
+                for m, run in zip(root.steps(), call.recording.runs(entry), strict=True)
+                if run
+            ]
+            for k, s in enumerate(found[0]):
+                if s in found[0][:k]:
+                    m = present[k]
                     return Fit(
                         False,
                         "counts",
                         f"a configuration names {m.cls.__name__} {dict(m.dims)} "
-                        f"{named} times, more than its {len(run)} runs in "
+                        f"where its other members take every run of it in "
                         f"{call.recording.name}: it loads each run's design once",
                         held=False,
                     )
