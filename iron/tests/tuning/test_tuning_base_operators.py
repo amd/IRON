@@ -11,6 +11,8 @@ as the device leaves its activation no core, so the tuner narrows the two.
 from __future__ import annotations
 
 import dataclasses
+import re
+from collections import Counter
 
 import pytest
 
@@ -312,7 +314,8 @@ def test_gather_and_an_add_as_one_configuration_over_packet_fills_is_bit_identic
     Gather's pinned sends leave the shims too few output channels for the
     add's fills as circuits, so the build places the pack as fit does: its
     host fills over packets (``compose.placement``), a core's two fills on
-    channels of their own.
+    channels of their own, several cores' fills sharing one in the order the
+    sequence issues them.
     """
     recording = embedded()
     designs = {
@@ -334,7 +337,22 @@ def test_gather_and_an_add_as_one_configuration_over_packet_fills_is_bit_identic
         p.add_schedule(schedule)
     calls = [Timed(recording)]
     assert fit(profile, calls, device).ok
-    Applied.of(calls[0], profile, device, required=True).built(device)
+    built = Applied.of(calls[0], profile, device, required=True).built(device)
+    # Its built image's fills over packets, by the core output each feeds.
+    entries = [built.artifacts.entry, *(d.entry for d in built.artifacts.designs)]
+    lowered = {e.lowered_mlir for e in entries if e is not None and e.lowered_mlir}
+    by_core: dict[tuple[str, str], list[tuple[str, str]]] = {}
+    for path in lowered:
+        for shim, channel, output in re.findall(
+            r"shim_dma_allocation @\w+\(%(\w+), MM2S, (\d+), <pkt_id = \d+>\) "
+            r"\{consumed_by = \[#aie\.consumed_by<output = @(\w+)",
+            path.read_text(),
+        ):
+            by_core.setdefault((path.name, output), []).append((shim, channel))
+    sends = Counter(c for channels in by_core.values() for c in channels)
+    assert max(len(channels) for channels in by_core.values()) == 2, by_core
+    assert all(len(set(c)) == len(c) for c in by_core.values()), by_core
+    assert max(sends.values()) > 1, sends
     result = check(profile, base, calls, device, Refinement.EXACT)
     assert result.ok, result.why
 
