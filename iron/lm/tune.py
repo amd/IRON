@@ -754,7 +754,8 @@ def main(name: str, model: Any, argv: Sequence[str] | None = None) -> None:
     # test set the root's.
     iron_log = logging.getLogger("iron")
     handler = logging.StreamHandler()
-    handler.setFormatter(logging.Formatter(logging.BASIC_FORMAT))
+    # Timed, so a tune's log says where its hours went.
+    handler.setFormatter(logging.Formatter("%(asctime)s " + logging.BASIC_FORMAT))
     iron_log.addHandler(handler)
     try:
         logging.getLogger("iron.tune.search").setLevel(logging.INFO)
