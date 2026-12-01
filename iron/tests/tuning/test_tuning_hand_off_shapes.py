@@ -61,6 +61,7 @@ from iron.tests.support.toys_edges import (
     ratio_three_into_two_from_a_multiply,
     ratio_two_into_three,
     ratio_two_into_three_rows,
+    ratio_two_into_three_sliced_too,
     rows_into_rope,
     slices_qkv,
     split_in_two,
@@ -419,6 +420,19 @@ def test_a_fill_every_core_reads_shares_each_reader_s_channel_out_of_order(devic
         r"out_of_order = true>",
         text,
     )
+
+
+def test_an_output_a_slice_reads_too_delivers_no_slot_to_its_join_in_l1(device):
+    """The ratio held in L1, its GEMV's output read in part by a SiLU too: no lane delivers its slot, in fit as in the composer, so both wait on the slot gap."""
+    recording, region = ratio_two_into_three_sliced_too(device)
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    with pytest.raises(NotImplementedError, match="slot of several objects"):
+        fit(profile, [Timed(recording)], device)
+    _, (fusion,) = composed(recording, profile)
+    designs = [OperatorDesign(recording.steps[s].op.resolved()) for s in fusion.steps]
+    with pytest.raises(NotImplementedError, match="slot of several objects"):
+        fused_configuration("sliced_too", fusion, designs)
 
 
 def test_a_restage_held_in_l1_past_a_cores_memory_is_refused_before_any_build(

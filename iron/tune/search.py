@@ -4990,6 +4990,13 @@ def _restaged_on_cores(
                         for b in derivation.recorded[c_other][0].op.buffers
                         if b.name == other.input
                     ]
+                    # A slice's reader reads its own fifo, as the composer
+                    # builds it: the output delivers no slot.
+                    if (c_other, other.input) in {
+                        (k, name) for k, name, _ in derivation.slices
+                    }:
+                        slot = None
+                        continue
                     try:
                         if other.kind is EdgeKind.STAGED:
                             Staging(source, read, reading=slot)

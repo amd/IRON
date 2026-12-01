@@ -64,6 +64,7 @@ from ..declare.composition import Switch, Unschedulable
 from ..declare.operand import (
     CoupledPacketFills,
     Operand,
+    OutOfOrderSlots,
     Slicing,
     Staging,
     Unstageable,
@@ -838,7 +839,11 @@ def fused_configuration(
     slots: dict[tuple[int, str], set[Any]] = {}
     staged_readers: dict[tuple[int, str], list[Edge]] = {}
     for e in fusion.edges:
-        if e.kind is EdgeKind.STAGED and (e.producer, e.output) not in kept:
+        if (
+            e.kind is EdgeKind.STAGED
+            and (e.producer, e.output) not in kept
+            and (e.consumer, e.input) not in {(c, name) for c, name, _ in fusion.slices}
+        ):
             staged_readers.setdefault((e.producer, e.output), []).append(e)
             continue
         if (
@@ -922,7 +927,7 @@ def fused_configuration(
         except Unstageable:
             continue
         if lanes and (e.producer, e.output) in slotted:
-            raise NotImplementedError(
+            raise OutOfOrderSlots(
                 f"{e}: a held restage's lanes {sorted(lanes)} joined out of order, "
                 f"each delivering slots of several of its objects, which an "
                 f"out-of-order flow does not take, is not built yet"

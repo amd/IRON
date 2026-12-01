@@ -1652,7 +1652,22 @@ class Undescribed(NotImplementedError):
     """An operand its operator's own sequence moves, bounded per call with no word counting its tiles, whose lanes ``lane_transfers`` does not describe."""
 
 
-class SharedChannelDeadlock(NotImplementedError):
+class PacketsRefused(NotImplementedError):
+    """A fusion's packet transport the build refuses, as it refuses a placement.
+
+    The next transport and placer are tried, and it is waited on only where
+    none places.
+    """
+
+
+class OutOfOrderSlots(PacketsRefused):
+    """Whole lanes a held join takes over out-of-order flows, each delivering slots of several of its objects.
+
+    An out-of-order descriptor fills one whole receiving descriptor.
+    """
+
+
+class SharedChannelDeadlock(PacketsRefused):
     """Host fills over packet flows that may deadlock on a shared shim channel, refused for that transport.
 
     A shim channel sends each fill's call whole before the next, while their
