@@ -189,6 +189,9 @@ _BUILT_COMBOS = {
         # 16 locks on each lead core, their barriers homed on a core tile
         # beside them.
         (HandOff.SPLIT, "skip", "l1", "min", "same", "recorded"),
+        # Mul's two whole lanes join core 0's pool out of order on its shared
+        # input channel, its barriers homed beside it.
+        (HandOff.SLICES, "fan_in", "later_phase", "min", "same", "recorded"),
         *(
             (shape, "feedback", "l1", "min_minus_one", "same", "recorded")
             for shape in (HandOff.EQUAL, HandOff.JOIN, HandOff.SLICES, HandOff.SPLIT)
