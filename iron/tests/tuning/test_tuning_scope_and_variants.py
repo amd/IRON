@@ -71,6 +71,7 @@ from iron.tune.search import (
     Measured,
     Substitute,
     Switches,
+    _range_tops,
     built_alike,
     candidates,
     check,
@@ -1281,6 +1282,28 @@ def test_switches_follow_the_calls_order_where_the_varied_value_is_carried(devic
     assert drawn.rates == {small: pytest.approx(0.09), large: pytest.approx(0.09)}
 
 
+def test_switches_follow_the_calls_order_beside_a_split_scoped_to_another_version(
+    device,
+):
+    """The carried ``rows`` split for every version, and split again at 512 for a wider version alone: the calls are still stepped in order, by the one split their version reads."""
+    split = _split_at_256()
+    growing = _Growing().record(x=(2048, 256), w=(256, 256))
+    wider = _Growing().record(x=(4096, 256), w=(256, 256)).version
+    small, large = split.ranges[0][1], split.ranges[1][1]
+    profile = Profile()
+    profile.add_variants(split)
+    profile.add_variants(
+        Variants(
+            values=("rows",),
+            ranges=((((0, 512),), small), (((513, 4096),), large)),
+            versions=frozenset({wider}),
+        )
+    )
+    ordered = Switches.of(Timed(growing, values={"rows": 200}), profile)
+    assert ordered.ordered
+    assert ordered.rates[(split.ranges[1][0],)] == pytest.approx(1 / 1849)
+
+
 def test_one_value_varied_by_two_sets_of_variants_is_refused(device):
     """Two sets of variants over ``rows`` would each select a design for one call: refused before any build."""
     g = RangedPair(K=256, N=256)
@@ -1475,6 +1498,26 @@ def test_more_runtime_parameters_than_a_calls_scratchpad_is_refused(device):
     assert "scratchpad holds" in (result.why or "")
 
 
+def test_each_version_s_runtime_parameters_are_counted_against_its_own_scratchpad(
+    device,
+):
+    """A full scratchpad of run-time parameters for each of two versions, each set scoped to its own: no call's scratchpad is short, so fit counts on to the next check (these values no call gives)."""
+    g = RangedPair(K=256, N=256)
+    calls = [Timed(g.record(x=(2048, 256), w=(256, 256), y=(n,))) for n in (2048, 1024)]
+    profile = Profile()
+    for call in calls:
+        for i in range(SCRATCHPAD_WORDS):
+            profile.add_binding(
+                Binding(
+                    value=f"v{i}",
+                    how="runtime",
+                    versions=frozenset({call.recording.version}),
+                )
+            )
+    with pytest.raises(ValueError, match="which no call gives"):
+        fit(profile, calls, device)
+
+
 def test_a_compile_time_value_that_varies_within_its_range_without_variants_is_refused(
     device,
 ):
@@ -1634,7 +1677,7 @@ def test_an_entry_excepted_from_versions_round_trips_and_applies_in_the_rest(
 
 
 def test_a_set_of_variants_scoped_to_one_version_is_not_read_for_another(device):
-    """A split of ``rows`` scoped to the wider version: ``candidates`` reads it for that version alone, proposing ``rows`` splits for the narrower version as for one with none, and none for the wider."""
+    """A split of ``rows`` scoped to the wider version: ``candidates`` reads it for that version alone, proposing ``rows`` splits for the narrower version as for one with none, and none for the wider; fit's range tops and the switches priced follow it there alone."""
     g = RangedPair(K=256, N=256)
     values = {"rows": 256, "valid": 256}
     wide = Timed(g.record(x=(2048, 256), w=(256, 256), y=(2048,)), values=values)
@@ -1654,3 +1697,15 @@ def test_a_set_of_variants_scoped_to_one_version_is_not_read_for_another(device)
         for call in (wide, narrow)
     ]
     assert not splits[0] and splits[1]
+    points = (Point(0.5, {"rows": 64}), Point(0.5, {"rows": 1024}))
+    switching = [
+        any(
+            Switches.of(
+                dataclasses.replace(call, points=points), profile
+            ).rates.values()
+        )
+        for call in (wide, narrow)
+    ]
+    assert switching == [True, False]
+    tops = [_range_tops(call.recording, profile, {}) for call in (wide, narrow)]
+    assert len(tops[0]) == 2 and not tops[1]

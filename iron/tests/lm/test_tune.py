@@ -18,7 +18,8 @@ import pytest
 from ml_dtypes import bfloat16
 from safetensors.numpy import save_file
 
-from iron import Profile
+import iron
+from iron import Profile, Scratchpad
 from iron.applications.llama.model import Llama
 from iron.common.declare.composition import (
     Binding,
@@ -32,12 +33,14 @@ from iron.common.declare.composition import (
 )
 from iron.common.graph.record import Recording
 from iron.lm.tune import additions, given_up, lines, scoped_to, starts, tune_parser
+from iron.operators.copy import Copy
 from iron.operators.gemv import GEMV
 from iron.operators.silu import SiLU
 from iron.tests.support import sequences
 from iron.tests.support.fusable import gemv_silu_mul, gemv_silu_mul_recording
 from iron.tests.support.llama_model import PROFILE, SMALL, shapes
 from iron.tests.support.toys_edges import member
+from iron.tests.support.toys_settings import shared_kv_state
 from iron.tune.autotune import Timed
 from iron.tune.fusions import Applied
 from iron.tune.search import AddEntry, candidates, fit
@@ -209,6 +212,51 @@ def test_a_tune_of_one_graph_leaves_another_sharing_the_profile_as_it_was(npu2):
     seeded = Applied.of(Timed(graph_b), seed, npu2)
     assert leaked.fingerprint(npu2) != seeded.fingerprint(npu2)
     assert resumed.fingerprint(npu2) == seeded.fingerprint(npu2)
+
+
+def test_fit_lays_each_version_s_state_as_its_build_does(npu2):
+    """The tune's layout of ``kv`` added ahead of the seed's, which keeps each element alone (runs short of a word, refused): fit lays the tune's, as each version's build does, and so fits."""
+    graph = shared_kv_state(tile=32, positions=4)
+    calls = [Timed(graph.record(x=(256,))), Timed(graph.record(x=(512,)))]
+    every = frozenset(c.recording.version for c in calls)
+    seed = Profile()
+    seed.add_state_layout(StateLayout(buffer="kv", order=("element", "position")))
+    found = Profile()
+    found.add_state_layout(
+        StateLayout(buffer="kv", order=("position", "element"), tile=(32,))
+    )
+    out = scoped_to(found, seed, every, every)
+    assert [layout.versions is None for layout in out.state_layouts()] == [
+        False,
+        True,
+    ]
+    assert "4-byte words" in (fit(seed, calls, npu2).why or "")
+    verdict = fit(out, calls, npu2)
+    assert verdict.ok, verdict.why
+
+
+def test_fit_walks_each_version_s_state_as_its_build_lays_it(npu2):
+    """A row written at an element offset into ``cache``, which the seed lays in runs of 32 (a wait: the place moves inside a position) and the tune keeps as recorded: fit walks it as recorded, as the build lays it, and so fits."""
+    cache = iron.state((8, 64), name="cache")
+
+    class Within(iron.Graph):
+        def body(self, x, *, at: Scratchpad[np.int32]):
+            cache.reshape(512)[at : at + 32] = x
+            return Copy.step(cache.reshape(512))
+
+    calls = [Timed(Within().record(x=(32,)), values={"at": 32})]
+    every = frozenset({calls[0].recording.version})
+    seed = Profile()
+    seed.add_state_layout(
+        StateLayout(buffer="cache", order=("position", "element"), tile=(32,))
+    )
+    found = Profile()
+    found.add_state_layout(StateLayout(buffer="cache", order=("position", "element")))
+    out = scoped_to(found, seed, every, every)
+    with pytest.raises(NotImplementedError, match="whole positions"):
+        fit(seed, calls, npu2)
+    verdict = fit(out, calls, npu2)
+    assert verdict.ok, verdict.why
 
 
 def test_a_choice_given_up_applies_in_the_other_versions_and_a_layout_in_none():

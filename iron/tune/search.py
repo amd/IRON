@@ -3250,14 +3250,19 @@ def fit(
         )
         if kept
     ]
-    runtime = [b.value for b in profile.bindings() if b.how == "runtime"]
-    if len(runtime) > SCRATCHPAD_WORDS:
-        return Fit(
-            False,
-            "counts",
-            f"{len(runtime)} values are bound at run time, a scratchpad word each; "
-            f"a call's scratchpad holds {SCRATCHPAD_WORDS}",
-        )
+    for timed in calls:
+        runtime = [
+            b.value
+            for b in profile.for_version(timed.recording.version).bindings()
+            if b.how == "runtime"
+        ]
+        if len(runtime) > SCRATCHPAD_WORDS:
+            return Fit(
+                False,
+                "counts",
+                f"{len(runtime)} values are bound at run time, a scratchpad word "
+                f"each; a call's scratchpad holds {SCRATCHPAD_WORDS}",
+            )
     given = {v.name for timed in calls for v in timed.recording.values}
     for name in [b.value for b in profile.bindings()] + [
         n for variants in profile.variants() for n in variants.values
@@ -3283,6 +3288,13 @@ def fit(
                 f"shapes {sorted(states[layout.buffer])}; a layout is one for every "
                 f"version"
             )
+        laying = [
+            timed
+            for timed in calls
+            if layout in profile.for_version(timed.recording.version).state_layouts()
+        ]
+        if not laying:
+            continue
         (shape,) = states[layout.buffer]
         try:
             kept = layout.kept(shape)
@@ -3299,7 +3311,7 @@ def fit(
                 f"the shim's DMA moves whole 4-byte words, so no step's walk of it "
                 f"is a pattern",
             )
-        for timed in calls:
+        for timed in laying:
             found = _laid_fit(timed.recording, layout, device)
             if isinstance(found, Fit):
                 return found
@@ -3840,7 +3852,9 @@ def fit(
         # so, under its own runtime plan.
         try:
             with set_current_device(device):
-                recording = recording.laid(profile.state_layouts())
+                recording = recording.laid(
+                    profile.for_version(raw.version).state_layouts()
+                )
         except NotImplementedError as e:
             waiting.append(e)
         # Each call of a command reads the call's values under its own names.
@@ -7573,7 +7587,7 @@ class Switches:
         names = {v.name for v in recording.values}
         varied = [
             n
-            for variants in profile.variants()
+            for variants in profile.for_version(recording.version).variants()
             if set(variants.values) <= names
             for n in variants.values
         ]
@@ -8899,7 +8913,11 @@ def _range_tops(
     no set ranges over ``recording``'s values.
     """
     names = {v.name for v in recording.values}
-    sets = [v for v in profile.variants() if set(v.values) <= names]
+    sets = [
+        v
+        for v in profile.for_version(recording.version).variants()
+        if set(v.values) <= names
+    ]
     if not sets:
         return []
     top = {
