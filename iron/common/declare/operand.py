@@ -593,7 +593,14 @@ class Operand:
             sends = get_target_model(
                 self.op.dev.resolve()
             ).get_num_source_shim_mux_connections(0, 0, WireBundle.DMA)
-            port = Port.dma(fills.index(self.name) % sends if self.name in fills else 0)
+            if len(fills) > sends:
+                raise NotImplementedError(
+                    f"{type(self.op).__name__}'s {len(fills)} host fills over "
+                    f"packet flows, past a shim's {sends} sending channels: two of "
+                    f"one core's would share one, each sent a whole call after the "
+                    f"other, which deadlocks; spreading them is not built yet"
+                )
+            port = Port.dma(fills.index(self.name) if self.name in fills else 0)
         if self.packeted:
             objectfifo_kwargs.setdefault("transport", Transport.dma(packet=Packet()))
         shared = self.shared_depths
@@ -2688,6 +2695,8 @@ class Slicing(Staging):
     ) -> None:
         edge = f"{type(source.op).__name__}.{source.name}'s slices"
         self.source, self.held = source, held
+        # It slices its source's lanes (``source_fifos``), never a join's cores.
+        self.cores = None
         self.pairs = [(0, 0)]
         self.links: list[tuple[Any, ...]] = []
         self.sinks = sorted(sinks, key=lambda s: s[1])

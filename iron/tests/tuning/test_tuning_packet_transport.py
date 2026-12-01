@@ -15,9 +15,9 @@ from iron.common.declare.composition import Entry, Member, Refinement, Region
 from iron.common.declare.profile import Profile
 from iron.common.design import OperatorDesign
 from iron.common.graph.fusion import composed
-from iron.common.image.compose import fused_configuration
+from iron.common.image.compose import fused_configuration, packed_arrays
 from iron.common.image.step import Edge, EdgeKind
-from iron.tests.support import toys_schedule
+from iron.tests.support import toys_composition, toys_schedule
 from iron.tune.autotune import Timed
 from iron.tune.search import check, fit
 
@@ -121,3 +121,10 @@ def test_a_fill_on_a_shared_shim_channel_is_awaited_before_its_descriptor_is_fre
     assert checked
     for name in checked:
         assert tasks[name] in awaited, name
+
+
+def test_more_packet_shared_fills_of_one_operator_than_a_shim_sends_wait(device):
+    """A decode MHA's three host fills over packet flows: each pins a shim sending channel of its own, and a shim has two, so two of one core's would share one, a whole call after the other, and deadlock; its array waits, naming it."""
+    mha = toys_composition.decode_attention_operator(128, 64, 32).resolved(device)
+    with pytest.raises(NotImplementedError, match="sending channels: two of one core"):
+        packed_arrays({"0": OperatorDesign(mha)}, packets=True)

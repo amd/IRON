@@ -1272,7 +1272,11 @@ class Derivation:
                 _, fused = composed(self.recording, alone)
         except (NotImplementedError, ValueError):
             return None
-        (fusion,) = [f for f in fused if set(f.steps) == set(self.match)]
+        grouping = [f for f in fused if set(f.steps) == set(self.match)]
+        if not grouping:
+            # One step composes as no fusion: it runs alone, in one phase.
+            return [0] * len(self.match) if len(self.match) == 1 else None
+        (fusion,) = grouping
         try:
             with set_current_device(self.device):
                 step = compose.phases(fusion, ops)

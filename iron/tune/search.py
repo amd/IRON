@@ -2585,14 +2585,16 @@ def fit(
     overlapping, holding all of it; a value bound at compile time served
     by one design a value; a value bound per range ranged over by a set of
     variants, whose designs it selects; and no more images held at once than
-    ``max_images``, a version holding a design per range of each set of
-    variants over its values. Then each range's design at its capacity:
-    the call re-recorded from its graph where each value takes at most its
-    range's top (``Recording.selected``), which the range's entry must
-    match, fitted under that entry and the rest of the profile as its build
-    applies it (its compositions named at that capacity, each its capacity
-    matches; another version's schedules and values' bindings left to that
-    version), at its range's values alone; a design not legal there
+    ``max_images``, a version holding a design per combination of one
+    range from each set of variants over its values, as its build picks
+    each set's range at once (``Recording.ranges_at``). Then each
+    combination's design at its capacity: the call re-recorded from its
+    graph where each value takes at most its range's top
+    (``Recording.selected``), which each range's entry must match, fitted
+    under those entries and the rest of the profile as its build applies it
+    (its compositions named at that capacity, each its capacity matches;
+    another version's schedules and values' bindings left to that version),
+    at its ranges' values alone; a design not legal there
     (``NotLegalAtCapacity``) is refused by the counts, or as its own fit
     refuses it.
 
@@ -2779,7 +2781,7 @@ def fit(
                 waiting.append(found)
     images = 0
     versions: set[Version] = set()
-    ranged: list[tuple[Timed, Variants]] = []
+    ranged: list[Timed] = []
     # The knee's rates, read once a region is analysed (``candidates``).
     ceiling: Ceiling | None = None
     looked = False
@@ -2827,10 +2829,11 @@ def fit(
                     f"the ranges over {', '.join(variants.values)} in "
                     f"{recording.name} do not tile what a call may take: {why}",
                 )
-            designs += len(variants.ranges) - 1
-            ranged.append((timed, variants))
+            designs *= len(variants.ranges)
             for k, name in enumerate(variants.values):
                 spans.setdefault(name, []).extend(box[k] for box in boxes)
+        if spans:
+            ranged.append(timed)
         images += designs
         for binding in profile.bindings():
             if binding.how == "per_range" and binding.value in names:
@@ -2871,20 +2874,11 @@ def fit(
     built_or_waiting: set[int] = set()
     apart_from: list[tuple[str, tuple[int, ...]]] = []
     first_apart: dict[int, tuple[str, tuple[int, ...]]] = {}
-    for timed, variants in ranged:
+    for timed in ranged:
         recording = timed.recording
-        top = {
-            v.name: span[1]
-            for v in recording.values
-            if (span := recording.value_range(v.name)) is not None
-        }
-        # The profile but its other sets of variants and another version's
-        # schedules: each range's design is fitted with what the profile
-        # composes, at the range's capacity.
+        # The profile but another version's schedules: each combination's
+        # design is fitted with what the profile composes, at its capacity.
         alone = profile.copy()
-        for other in profile.variants():
-            if other != variants:
-                alone.remove_variants(other)
         for number, schedule in enumerate(profile.schedules()):
             if schedule.version != recording.version:
                 alone.remove_schedule(schedule)
@@ -2895,8 +2889,11 @@ def fit(
                 recording.ranges_at(alone, values)
         except NotImplementedError as e:
             waiting.append(e)
-        for box, _ in variants.ranges:
-            at = {**top, **{n: hi for n, (_, hi) in zip(variants.values, box)}}
+        for picked, at in _range_tops(recording, profile, {}):
+            where = (
+                f"its range{'s' if len(picked) > 1 else ''} "
+                f"{' and '.join(str(box) for _, box in picked)}"
+            )
             try:
                 with set_current_device(device):
                     variant, chosen = recording.selected(alone, at)
@@ -2922,6 +2919,7 @@ def fit(
                         *variant.limits,
                         *(
                             Limit(Affine(per_call[n]), lo, hi + 1, f"its range {box}")
+                            for variants, box in picked
                             for n, (lo, hi) in zip(variants.values, box)
                         ),
                     ],
@@ -2937,10 +2935,10 @@ def fit(
                 waiting.append(e)
                 continue
             except NotLegalAtCapacity as e:
-                return Fit(False, "counts", f"its range {box}: {e}")
+                return Fit(False, "counts", f"{where}: {e}")
             if not fitted.ok:
                 return dataclasses.replace(
-                    fitted, why=f"{recording.name}, its range {box}: {fitted.why}"
+                    fitted, why=f"{recording.name}, {where}: {fitted.why}"
                 )
     model = get_target_model(device.resolve())
     rows = range(model.rows())
@@ -3103,7 +3101,7 @@ def fit(
                 substituting.add(n)
         # A call its variants range over runs only its ranges' designs, each
         # fitted above as its build applies the profile.
-        if any(t is timed for t, _ in ranged):
+        if any(t is timed for t in ranged):
             continue
         try:
             with set_current_device(device):
@@ -3264,7 +3262,7 @@ def fit(
         except (Unresolvable, Unschedulable) as e:
             return Fit(False, "counts", f"{single.name} as its schedule builds it: {e}")
         # Packaged as built: its configurations torn down and entered alike.
-        streams = False
+        streams = torn = False
         try:
             elf, torn, switch = packaged(single, profile)
         except NotImplementedError as e:
@@ -3509,6 +3507,7 @@ def fit(
                     pins,
                     kept_lanes,
                     streams,
+                    torn,
                     designed,
                 )
                 if isinstance(verdict, Fit):
@@ -4763,6 +4762,19 @@ def _held_past(
     return None
 
 
+def _takes_turns(handle: ObjectFifoHandle) -> bool:
+    """Return whether ``handle``'s end may take turns on one of its core's channels with others, as the placer gives them.
+
+    Its peer is a memtile link and the dialect lets its fifo take turns
+    (``object_fifo_can_take_turns``).
+    """
+    producer, *consumers = handle.all_of_endpoints()
+    peer = producer if handle.handle_type == "cons" else consumers[0]
+    return isinstance(peer, ObjectFifoLink) and object_fifo_can_take_turns(
+        handle.object_fifo.op.operation
+    )
+
+
 def _spliced_on_cores(
     derivation: Derivation, edge: Edge, model
 ) -> tuple[str, str] | None:
@@ -4771,9 +4783,12 @@ def _spliced_on_cores(
     Each core runs its producer's body and the spliced step's stage
     (``Derivation.spliced``): a fifo with an end off the array or in a
     memtile takes a channel on it, one both ends of which it holds none.
-    Past a core's channels by its producer's own fifos, it is refused; past
-    them only with the stage's, it waits: the stage's fifos may share a
-    channel with them over packets or by turns, which is not counted yet.
+    Ends that may take turns (``_takes_turns``) hold one channel between
+    them, as ``_bds_past`` counts ends of several steps' programs on one
+    core, the placer stage deciding. Past a core's channels by its
+    producer's own fifos, it is refused; past them only with the stage's,
+    it waits: the stage's fifos may share a channel with them over packets,
+    which is not counted yet.
 
     Args:
         derivation: The region's derivation.
@@ -4805,14 +4820,15 @@ def _spliced_on_cores(
     for k, (writer, stage, _) in enumerate(derivation.spliced[edge]):
         handles = [*writer.fifos, *stage.fifos]
         here = Counter(h.object_fifo for h in handles)
-        taken, own = (
-            Counter(
-                h.handle_type
-                for h in side
-                if h.object_fifo in off and here[h.object_fifo] == 1
-            )
-            for side in (handles, writer.fifos)
-        )
+        taken, own = Counter(), Counter()
+        for side, count in ((handles, taken), (writer.fifos, own)):
+            ends = [
+                h for h in side if h.object_fifo in off and here[h.object_fifo] == 1
+            ]
+            for kind in ("cons", "prod"):
+                of_kind = [h for h in ends if h.handle_type == kind]
+                turning = sum(_takes_turns(h) for h in of_kind)
+                count[kind] = len(of_kind) - max(turning - 1, 0)
         for kind, what in (("cons", "input channels"), ("prod", "output channels")):
             if own[kind] > most[kind]:
                 return what, (
@@ -4825,7 +4841,7 @@ def _spliced_on_cores(
                     f"{edge}, spliced into its producer's cores, takes "
                     f"{taken[kind]} {what} on core {k} of its steps' worker, of "
                     f"{most[kind]}: its stage's sharing one of its producer's "
-                    f"over packets or by turns is not built yet"
+                    f"over packets is not built yet"
                 )
     return None
 
@@ -5565,14 +5581,7 @@ def _bds_past(
                     gap = None
                 elif gap is None:
                     gap = "an end the build does not share a call deep"
-                producer, *consumers = h.all_of_endpoints()
-                peer = producer if h.handle_type == "cons" else consumers[0]
-                turns = (
-                    worker
-                    if isinstance(peer, ObjectFifoLink)
-                    and object_fifo_can_take_turns(fifo.op.operation)
-                    else None
-                )
+                turns = worker if _takes_turns(h) else None
                 item = bfp.itemsize(h.dtype)
                 pool = max(h.depth, -(-(count or 0) // math.prod(h.shape)))
                 ends.setdefault((key, h.handle_type), []).append(
@@ -5930,6 +5939,7 @@ def _configuration_fit(
     pins: Mapping[str, tuple[int, ...]],
     held: Sequence[KeptLane],
     streams: bool,
+    torn: bool,
     designed: Designs | None = None,
 ) -> Fit | list[str]:
     """Return ``configuration``'s refusal at ``match``, its steps in ``recording``, or what is not fitted of it yet.
@@ -5962,6 +5972,8 @@ def _configuration_fit(
             them.
         streams: Its image loads each configuration as control packets, the
             overlay placed and routed beside it.
+        torn: Its image tears its configurations down, any of them asking
+            (``packaged``).
         designed: The member designs its analysis builds alone (``Designs``).
 
     Returns:
@@ -6067,6 +6079,13 @@ def _configuration_fit(
                 f"buffers resident on chip on {device.name}, which dispatches "
                 f"no full ELF,",
                 configuration.resident and not device.can_dispatch_full_elf,
+            ),
+            (
+                # The build runs it wrong on npu2 (COMPILER-FAILURES): aiecc's
+                # teardown skips draining cores whose loops have no end.
+                "buffers resident on chip in an image torn down between its "
+                "configurations,",
+                configuration.resident and torn and len(recording.steps) > 1,
             ),
         )
         if kept
@@ -6511,21 +6530,16 @@ def _batched(
     the first call's, the Emit giving the rest), ``calls`` a command and
     ``commands_in_flight`` commands in flight; apart each an ordinary call.
     Every returned output of each call within its bound, and every state
-    after the last, must be bit-identical.
-
-    Raises:
-        NotImplementedError: ``base`` batches the version's calls too.
+    after the last, must be bit-identical. A base that batches the version's
+    calls too runs them one at a time (``_one_at_a_time``): a fault both
+    batchings share does not pass.
     """
     recording = call.recording
+    one, _ = _one_at_a_time(base, old.recording.version)
     with set_current_device(device):
         graphs = (
-            Applied.of(old, base, device).built(device),
+            Applied.of(old, one, device).built(device),
             Applied.of(call, profile, device).built(device),
-        )
-    if graphs[0].recording.calls > 1:
-        raise NotImplementedError(
-            "checking a batched schedule against a base that batches too is not "
-            "built yet"
         )
     per, depth = graphs[1].recording.calls, schedule.commands_in_flight
     draws = [drawn_inputs(recording, seed) for seed in range(per * (2 * depth + 1))]
@@ -7489,6 +7503,53 @@ def built_alike(
         )
 
 
+def _range_tops(
+    recording: Recording, profile: Profile, values: Mapping[str, int]
+) -> list[
+    tuple[tuple[tuple[Variants, tuple[tuple[int, int], ...]], ...], dict[str, int]]
+]:
+    """Return each combination of one range from each set of ``profile``'s variants over ``recording``'s values, with the values at its top.
+
+    The build picks each set's range at once (``Recording.ranges_at``), so
+    each combination is a design. Its values are ``values``, each value
+    ``recording`` bounds at the top of its range, and each value a set
+    ranges over at the top of the combination's range; there are none where
+    no set ranges over ``recording``'s values.
+    """
+    names = {v.name for v in recording.values}
+    sets = [v for v in profile.variants() if set(v.values) <= names]
+    if not sets:
+        return []
+    top = {
+        **values,
+        **{
+            v.name: span[1]
+            for v in recording.values
+            if (span := recording.value_range(v.name)) is not None
+        },
+    }
+    out = []
+    for combination in itertools.product(*(v.ranges for v in sets)):
+        picked = tuple(
+            (variants, box)
+            for variants, (box, _) in zip(sets, combination, strict=True)
+        )
+        out.append(
+            (
+                picked,
+                {
+                    **top,
+                    **{
+                        n: hi
+                        for variants, box in picked
+                        for n, (_, hi) in zip(variants.values, box, strict=True)
+                    },
+                },
+            )
+        )
+    return out
+
+
 def pruned(profile: Profile, calls: Sequence[Timed], device: Device) -> Profile:
     """Return ``profile`` without each entry it builds alike without (``built_alike``).
 
@@ -7511,45 +7572,21 @@ def pruned(profile: Profile, calls: Sequence[Timed], device: Device) -> Profile:
     once (``Recording.ranges_at``).
     """
     parts = sorted({e.scope.device_part for e in profile.entries()} - {None}, key=str)
-    whole = []
-    for call in calls:
-        recording = call.recording
-        names = {v.name for v in recording.values}
-        sets = [v for v in profile.variants() if set(v.values) <= names]
-        top = {
-            **call.timed_points()[0][1],
-            **{
-                v.name: span[1]
-                for v in recording.values
-                if (span := recording.value_range(v.name)) is not None
-            },
-        }
-        whole.append(
-            dataclasses.replace(
-                call,
-                points=(
-                    *(Point(weight, values) for weight, values in call.timed_points()),
-                    *(
-                        Point(
-                            0.0,
-                            {
-                                **top,
-                                **{
-                                    n: hi
-                                    for variants, (box, _) in zip(sets, combination)
-                                    for n, (_, hi) in zip(
-                                        variants.values, box, strict=True
-                                    )
-                                },
-                            },
-                        )
-                        for combination in (
-                            itertools.product(*(v.ranges for v in sets)) if sets else ()
-                        )
-                    ),
+    whole = [
+        dataclasses.replace(
+            call,
+            points=(
+                *(Point(weight, values) for weight, values in call.timed_points()),
+                *(
+                    Point(0.0, at)
+                    for _, at in _range_tops(
+                        call.recording, profile, call.timed_points()[0][1]
+                    )
                 ),
-            )
+            ),
         )
+        for call in calls
+    ]
     kept = profile
     for entry in profile.entries():
         without = kept.copy()
