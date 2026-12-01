@@ -985,3 +985,11 @@ def test_a_strided_part_of_a_state_restaged_into_wider_objects_is_slices(device)
     (edge,) = region.edges
     assert analyze(region, recording, device).hand_off[edge] is HandOff.SLICES
 
+
+def test_a_strided_part_of_a_state_restaged_waits_where_staging_plans_none(device):
+    """The same edge composed: ``Staging`` plans no restage of lanes writing part of a buffer, so fit waits, naming it, rather than raising."""
+    recording, region = strided_state_written_then_read()
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    with pytest.raises(NotImplementedError, match="visit each element once"):
+        fit(profile, [Timed(recording)], device)

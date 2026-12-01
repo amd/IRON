@@ -52,6 +52,7 @@ from iron.common.declare.operand import (
     DescriptorRefused,
     PastMemtile,
     SharedChannelDeadlock,
+    Unstageable,
 )
 from iron.common.declare.profile import Version
 from iron.common.design import OperatorDesign, configuration
@@ -764,7 +765,8 @@ def _fit_record(
     a bug, and raises.
 
     Raises:
-        NotImplementedError: Composing them is not built yet.
+        NotImplementedError: Composing them is not built yet, a restage
+            ``Staging`` does not plan among them.
     """
     designs = {str(i): OperatorDesign(op.resolved()) for i, op in enumerate(ops)}
     try:
@@ -796,6 +798,10 @@ def _fit_record(
         Unresolvable,
     ) as e:
         return str(e)
+    except Unstageable as e:
+        raise NotImplementedError(
+            f"a restage Staging does not plan is not built yet: {e}"
+        ) from e
     short = memtile_shortfall(module, ops[0].dev)
     if short is not None:
         return short
