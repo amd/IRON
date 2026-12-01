@@ -23,7 +23,7 @@ from ml_dtypes import bfloat16
 import iron
 from iron import Profile, Scratchpad
 from iron.common import Built, Operator, Rtp, Unresolvable, Value, Xclbin
-from iron.common.declare.composition import StateLayout
+from iron.common.declare.composition import Scope, StateLayout
 from iron.common.declare.operand import active_runtime, axis_of, viewed
 from iron.common.design import OperatorDesign, OperatorRuntime
 from iron.operators.mha import MHA
@@ -376,6 +376,28 @@ def test_a_profile_fills_the_tunables_a_call_leaves_open():
     assert MV(M=1024, K=128).columns is None and MV(M=1024, K=128).tile_out == 64
     assert p.tunables_for(MV, dict(M=1024, K=256)) == {"columns": 4, "tile_out": 16}
     assert len(p) == 2
+
+
+def test_a_shape_entry_scoped_to_a_version_applies_there_alone_over_one_that_is_not():
+    """An entry scoped to a graph version gives its tunables in that version alone, over an unscoped one naming the same dims; outside any version only unscoped entries apply."""
+    here, there = ((("x", (8,), "bfloat16"),), (("x", (4,), "bfloat16"),))
+    only_here = Scope(versions=frozenset({here}))
+    p = Profile()
+    p.add(MV, columns=4, tile_out=32)
+    p.add(MV, only_here, tile_out=16)
+    assert p.make(MV, version=here, M=1024, K=128).tile_out == 16
+    assert p.make(MV, version=there, M=1024, K=128).tile_out == 32
+    assert p.make(MV, M=1024, K=128).tile_out == 32
+    p.put(MV, only_here, columns=2)
+    p.put(MV, tile_out=64)
+    assert len(p) == 2
+    dims = dict(M=1024, K=128)
+    assert p.tunables_for(MV, dims, here) == {"columns": 2, "tile_out": 16}
+    assert p.tunables_for(MV, dims, there) == {"columns": 4, "tile_out": 64}
+    p.remove(MV, {}, only_here)
+    assert p.tunables_for(MV, dims, here) == {"columns": 4, "tile_out": 64}
+    with pytest.raises(ValueError, match="graph versions alone"):
+        p.add(MV, Scope(occurrences=(0,)), columns=2)
 
 
 def test_a_tunable_given_as_none_is_left_to_the_profile():

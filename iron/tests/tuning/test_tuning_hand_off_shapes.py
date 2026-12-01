@@ -61,6 +61,7 @@ from iron.tests.support.toys_edges import (
     ratio_three_into_two_from_a_multiply,
     ratio_two_into_three,
     ratio_two_into_three_rows,
+    ratio_two_into_three_sliced_too,
     rows_into_rope,
     slices_qkv,
     split_in_two,
@@ -378,7 +379,6 @@ def test_slices_held_in_l1_sharing_a_core_s_output_channel_are_refused_by_its_de
     assert "a buffer descriptor each" in (result.why or "")
 
 
-@unbuilt
 @pytest.mark.supported_devices("npu1", "npu2")
 def test_a_restage_held_in_l1_on_a_core_taking_three_inputs_is_bit_identical(device):
     """A ratio held in L1 whose joining core takes three inputs of its own is bit-identical to its steps run apart.
@@ -386,15 +386,54 @@ def test_a_restage_held_in_l1_on_a_core_taking_three_inputs_is_bit_identical(dev
     The core runs GEMV's first core and the multiply's first lane: GEMV's
     ``A`` and ``B`` and the multiply's ``b`` each reach it by DMA. ``A``
     shared a call deep is past a memtile's descriptors, so ``B``, a host
-    fill every GEMV core reads, shares a channel with ``b`` instead, an
-    out-of-order packet broadcast onto each reader's channel: not built
-    yet, so fit waits on it.
+    fill every GEMV core reads, shares a channel with ``b`` instead: a
+    memtile broadcasts it out of order onto each reader's input channel 0.
     """
     recording, region = held_in_l1(*ratio_two_into_three(device))
     profile = Profile()
     profile.add_entry(Entry(region))
     result = check(profile, Profile(), [Timed(recording)], device, Refinement.EXACT)
     assert result.ok, result.why
+
+
+def test_a_fill_every_core_reads_shares_each_reader_s_channel_out_of_order(device):
+    """The ratio held in L1, its joining core taking three inputs: GEMV's ``B``, every core's, fits broadcast out of order onto each reader's input channel 0.
+
+    Fit counts it shared on core 0 beside the multiply's ``b``, ``A`` alone
+    on the other channel, and the build broadcasts it from a memtile so.
+    """
+    recording, region = held_in_l1(*ratio_two_into_three(device))
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    result = fit(profile, [Timed(recording)], device)
+    assert result.ok, result.why
+    (fusion,) = result.fused
+    designs = [OperatorDesign(recording.steps[s].op.resolved()) for s in fusion.steps]
+    _, fusion, refused = placer_and_transport(fusion, designs)
+    assert refused is None, refused
+    configured, _ = fused_configuration("ratio", fusion, designs)
+    text = str(
+        Program.compose([configured], entry=configured.runtimes[0]).resolve_program()
+    )
+    assert re.search(
+        r"cons_ports = \[#aie\.end_port<DMA : 0>(, #aie\.end_port<DMA : 0>)+\], "
+        r"transport = #aie\.transport<dma, packet = #aie\.packet_info<>, "
+        r"out_of_order = true>",
+        text,
+    )
+
+
+def test_an_output_a_slice_reads_too_delivers_no_slot_to_its_join_in_l1(device):
+    """The ratio held in L1, its GEMV's output read in part by a SiLU too: no lane delivers its slot, in fit as in the composer, so both wait on the slot gap."""
+    recording, region = ratio_two_into_three_sliced_too(device)
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    with pytest.raises(NotImplementedError, match="slot of several objects"):
+        fit(profile, [Timed(recording)], device)
+    _, (fusion,) = composed(recording, profile)
+    designs = [OperatorDesign(recording.steps[s].op.resolved()) for s in fusion.steps]
+    with pytest.raises(NotImplementedError, match="slot of several objects"):
+        fused_configuration("sliced_too", fusion, designs)
 
 
 def test_a_restage_held_in_l1_past_a_cores_memory_is_refused_before_any_build(

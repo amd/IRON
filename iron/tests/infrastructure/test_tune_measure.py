@@ -9,6 +9,7 @@ import math
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 import aie.utils as aie_utils
 import numpy as np
@@ -19,13 +20,16 @@ from iron.common.image.callable import WAIT_PER_DISPATCH_US
 from iron.operators.elementwise_add import ElementwiseAdd
 from iron.operators.relu import ReLU
 from iron.operators.silu import SiLU
+from iron.tests.support.busy_host import BusyHost, in_child
 from iron.tests.support.graphs import Adds
 from iron.tune.measure import (
     Budget,
     Cache,
     CheckTooLong,
+    CpuWaitRefused,
     Measurement,
     NpuLock,
+    Standalone,
     Timing,
     measure,
     sized,
@@ -155,3 +159,82 @@ def test_measure_stops_a_setting_far_behind_after_one_round(floor_us, stopped):
     assert len(m[0].round_us) == 4
     assert (len(m[1].round_us) == 1) == stopped, m[1].round_us
     assert m[0].output != "" and m[1].output == m[0].output
+
+
+def _a_refusal_kept_then_sixteen_probes(tmp: Path) -> dict:
+    """``in_child``'s: two settings timed on a busy host and refused, the refusal kept, then sixteen probes of the default and seven more settings loaded and run."""
+    default, narrow, *others = (
+        ReLU(size=2**22, num_aie_columns=c, num_channels=ch, tile_size=t).resolved()
+        for c, ch, t in (
+            (8, 1, None),
+            (1, 1, None),
+            (2, 1, None),
+            (4, 1, None),
+            (1, 2, None),
+            (2, 2, None),
+            (4, 2, None),
+            (8, 2, None),
+            (8, 1, 512),
+        )
+    )
+    with BusyHost():
+        try:
+            measure([default, narrow], full_elf=True, log=lambda _: None)
+        except CpuWaitRefused as e:
+            # Kept to the end, as a log handler keeps a record's arguments.
+            refused = e
+        else:
+            return {"refused": False}
+    loaded = [
+        Standalone(f"loaded{n}_{k}", [op] * n)
+        for k, op in enumerate([default, *others])
+        for n in (1, 2)
+    ]
+    matched = []
+    for probe in loaded:
+        probe.digest()
+        for k in range(len(probe.steps)):
+            (x,) = probe.inputs(k).values()
+            (y,) = probe.written(k).values()
+            matched.append(bool(np.array_equal(y, np.maximum(x, 0))))
+    return {"refused": refused.__traceback__ is not None, "matched": matched}
+
+
+@pytest.mark.supported_devices("npu2")
+def test_a_batch_refused_on_a_busy_host_leaves_the_next_batch_its_contexts(tmp_path):
+    """In a child process, two settings timed on a busy host are refused and the refusal kept: sixteen probes of the default and seven more settings still load and run, as the device holds sixteen contexts."""
+    got = in_child(
+        "iron.tests.infrastructure.test_tune_measure:_a_refusal_kept_then_sixteen_probes",
+        tmp_path,
+    )
+    assert got["refused"]
+    assert len(got["matched"]) == 24 and all(got["matched"])
+
+
+def _timed_alone(tmp: Path) -> dict:
+    """``in_child``'s: one ReLU's setting timed, and how long that took, the guard's refusal included."""
+    op = ReLU(size=2**16, num_aie_columns=1).resolved()
+    begun = time.perf_counter()
+    try:
+        measure([op], full_elf=True, log=lambda _: None)
+    except CpuWaitRefused:
+        pass  # the host's load, not a wait on the parent
+    return {"timed_s": time.perf_counter() - begun}
+
+
+@pytest.mark.supported_devices("npu2")
+def test_a_child_s_timing_does_not_wait_on_a_full_elf_this_process_holds(tmp_path):
+    """A full ELF's probe run here and kept alive across in_child: its run is released first, so the child's timing returns well inside its timeout rather than waiting on this process, and the probe runs again after, matching numpy."""
+    op = ReLU(size=2**16, num_aie_columns=1).resolved()
+    kept = Standalone("kept", [op])
+    kept.digest()
+    got = in_child(
+        "iron.tests.infrastructure.test_tune_measure:_timed_alone",
+        tmp_path,
+        timeout_s=120,
+    )
+    assert got["timed_s"] < 60
+    kept.digest()
+    (x,) = kept.inputs(0).values()
+    (y,) = kept.written(0).values()
+    assert np.array_equal(y, np.maximum(x, 0))

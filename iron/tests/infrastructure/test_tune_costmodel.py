@@ -76,3 +76,18 @@ def test_a_calibrated_model_is_pulled_toward_its_measured_switch():
     assert model.predict({"switches": 2, "switch_cores": 10}) == pytest.approx(110.0)
     model.add({"switches": -1, "switch_cores": -1, "packed_steps": 0}, -43.0)
     assert model.terms["switches"] == pytest.approx(40.0, rel=0.2)
+
+
+def test_samples_saved_keep_what_another_saved_meanwhile(tmp_path):
+    """A search's samples saved (``CostModel.saved``) onto the file as it is now: another search's sample and the DDR curves saved meanwhile stay, and its own are added after them."""
+    other = CostModel()
+    other.add({"switches": -2, "switch_cores": -8}, -90.0)
+    other.ddr["NPU Strix Halo"] = {"turbo": {"mhz": 1800.0}}
+    other.save("npu3", tmp_path)
+    mine = CostModel()
+    mine.add({"switches": -4, "switch_cores": -20, "packed_steps": 8}, -300.0)
+    saved = CostModel.saved("npu3", mine.samples, tmp_path)
+    loaded = CostModel.load("npu3", tmp_path)
+    assert loaded == saved
+    assert loaded.samples == [*other.samples, *mine.samples]
+    assert loaded.ddr == other.ddr

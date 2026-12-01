@@ -9,6 +9,7 @@ And ``feed()``'s refusal of a held (``replicate``) input.
 import aie.utils as aie_utils
 import numpy as np
 import pytest
+from aie.dialects.aie import Port
 from aie.iron import Program
 from aie.iron.kernels import sample as sample_kernel
 from aie.utils.compile.jit.compilabledesign import CompilableDesign
@@ -103,18 +104,28 @@ def test_fifos_refuses_readers_on_an_output():
         op.layout().y.fifos(readers=2)
 
 
-@pytest.mark.parametrize(
-    "form", [{"readers": 2}, {"tiles": [None]}], ids=["readers", "tiles"]
-)
-def test_fifos_waits_on_a_lane_sharing_its_core_s_channel_in_a_form_not_built(form):
-    """A lane chosen to share its core's channel a call deep is refused, not left on its own channel, where ``fifos()`` takes several readers or tiles."""
+def test_fifos_waits_on_a_lane_sharing_its_core_s_channel_in_a_form_not_built():
+    """A lane chosen to share its core's channel a call deep is refused, not left on its own channel, where ``fifos()`` takes given tiles."""
     op = Clamp(
         size=2048, num_aie_columns=1, tile_size=2048, low=0.0, high=1.0
     ).resolved()
     x = op.layout().x
     x.shared_depths = [1]
     with pytest.raises(NotImplementedError, match="sharing its core's channel"):
-        x.fifos(**form)
+        x.fifos(tiles=[None])
+
+
+def test_fifos_broadcasts_a_lane_sharing_its_readers_channels_out_of_order():
+    """A lane several readers take, chosen to share its core's channel a call deep: one fifo out of order onto each reader's input channel 0."""
+    op = Clamp(
+        size=2048, num_aie_columns=1, tile_size=2048, low=0.0, high=1.0
+    ).resolved()
+    x = op.layout().x
+    x.shared_depths = [1]
+    ((first, second),) = x.fifos(readers=2)
+    assert first.object_fifo is second.object_fifo
+    assert first.port == second.port == Port.dma(0)
+    assert first.object_fifo.transport.out_of_order
 
 
 def test_fifos_refuses_a_tiles_length_mismatch():

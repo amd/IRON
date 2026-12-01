@@ -170,13 +170,17 @@ class Timed:
         return dataclasses.replace(self, recording=recording), fused, packing
 
     def shortest(self) -> Timed:
-        """Return this call at its first point alone, weighing all of it.
+        """Return this call at its shortest point alone, weighing all of it: the one whose values sum least, the first of equals.
 
         Where an end-to-end check decides: a packing's or a fold's gain is a fixed cost
         per call, which the shortest point shows as well as every point does.
         """
-        first = [Point(1.0, self.points[0].values)] if self.points else []
-        return dataclasses.replace(self, points=first)
+        if not self.points:
+            return dataclasses.replace(self, points=[])
+        least = min(
+            self.points, key=lambda p: sum({**self.values, **p.values}.values())
+        )
+        return dataclasses.replace(self, points=[Point(1.0, least.values)])
 
     def timed_points(self) -> list[tuple[float, dict[str, int]]]:
         """Return where the whole call is timed, as ``(weight, values)`` pairs.
@@ -393,10 +397,22 @@ class Shape:
 
         ``named``'s less ``drop`` (those a host sizes); where that names another shape
         of ``resolved`` too, the derived ones its calls gave as well, and then ``drop``'s;
-        each JSON can hold (``_json_safe``).
+        and where those still do, each a call constructs it with at its default too
+        (a GEMV's ``num_batches`` of one beside one of two), less ``drop``, then with
+        it; each JSON can hold (``_json_safe``).
         """
         plain = self.named(covering)
         every = self.named(covering, derived=True)
+        params = self.cls.declaration.params
+        # Every dimension a call constructs it with, a default one too.
+        constructed = {
+            n: v
+            for n, v in self.dims.items()
+            if n in every
+            or n in self.given
+            or params[n].derive is None
+            and not isinstance(params[n].default, FunctionType)
+        }
         for kept in (
             {n: v for n, v in plain.items() if n not in drop},
             {
@@ -405,6 +421,8 @@ class Shape:
                 if (n in plain or n in self.given) and n not in drop
             },
             every,
+            {n: v for n, v in constructed.items() if n not in drop},
+            constructed,
         ):
             if not any(
                 isinstance(r, self.cls)
@@ -455,6 +473,7 @@ def time_shape(
     log: Callable[[str], None] = print,
     lock: NpuLock | None = None,
     ledger: Ledger | None = None,
+    raise_hang: bool = False,
 ) -> list[Trial]:
     """Each setting of ``shape`` timed, the recorded one first.
 
@@ -464,7 +483,9 @@ def time_shape(
     is no faster than the fastest taken so far is not timed. None where its operators
     share no setting (each held to its own pinned ones): it stays as recorded. Each
     dispatch is under ``lock`` where given; a batch that hangs the device is refused,
-    and recorded in ``ledger`` where given.
+    and recorded in ``ledger`` where given. With ``raise_hang``, as a search
+    times a shape, its timeout is raised once recorded: the device stays hung
+    until the process ends.
     """
     found = settings(shape.members[0][0], dev, shape.pinned)
     for op, _, _ in shape.members[1:]:
@@ -534,6 +555,7 @@ def time_shape(
             lock,
             dev,
             ledger,
+            raise_hang,
         )
         for s, t in zip(todo, trials):
             tried[_frozen(s)] = t
@@ -589,12 +611,14 @@ def _time(
     lock: NpuLock | None,
     dev: Device,
     ledger: Ledger | None,
+    raise_hang: bool,
 ) -> tuple[list[Trial], float]:
     """``found``'s settings timed and judged, and the recorded one's weighted step time.
 
     Timed and judged at each point of each of ``shape``'s operators, the
     recorded one first; one that does not build is refused, and every one where the
-    batch hangs the device, recorded in ``ledger`` where given.
+    batch hangs the device, recorded in ``ledger`` where given; with
+    ``raise_hang`` the timeout is raised once recorded.
     """
     try:
         return _time_batch(
@@ -603,7 +627,10 @@ def _time(
     except Exception as e:
         if not device_timeout(e):
             raise
-        return refused_hang(e, shape, found, dev, ledger, log), 0.0
+        refused = refused_hang(e, shape, found, dev, ledger, log)
+        if raise_hang:
+            raise
+        return refused, 0.0
 
 
 def refused_hang(
@@ -739,7 +766,7 @@ def replacing(
     """
     covering: dict[Hashable, list[Mapping[str, Any]]] = {s.key: [] for s in found}
     held: dict[Hashable, dict[str, Any]] = {s.key: {} for s in found}
-    for cls, matched, tunables in profile or ():
+    for cls, matched, tunables, _ in profile or ():
         for s in found:
             if issubclass(s.cls, cls) and Profile.matches(matched, s.dims):
                 covering[s.key].append(matched)
@@ -759,12 +786,12 @@ def merged(
     gave.
     """
     out = Profile()
-    for cls, matched, tunables in profile or ():
+    for cls, matched, tunables, scope in profile or ():
         if not any(
             cls is c and matched.keys() == d.keys() and Profile.matches(matched, d)
             for c, d, _ in new
         ):
-            out.add(cls, **matched, **tunables)
+            out.add(cls, scope, **matched, **tunables)
     for cls, dims, tunables in new:
         out.add(cls, **dims, **tunables)
     return out

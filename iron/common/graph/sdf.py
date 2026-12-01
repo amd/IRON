@@ -797,6 +797,10 @@ class Derivation:
     ) -> None:
         if designs is None:
             designs = Designs()
+        # A given match is checked as it is: enumerating a region of steps
+        # alone runs to every ordered choice of their runs.
+        if match is not None and not recording.holds(Entry(region), match):
+            raise ValueError(f"the region does not match steps {list(match)}")
         if match is None:
             matches = recording.occurrences(Entry(region))
             if not matches:

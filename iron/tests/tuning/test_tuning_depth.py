@@ -49,7 +49,6 @@ from iron.tests.support.toys_edges import member
 from iron.tune.autotune import Timed
 from iron.tune.fusions import Applied, _composed_module
 from iron.tune.search import (
-    GAINS,
     AddEntry,
     DepthEdge,
     Fit,
@@ -862,4 +861,4 @@ def test_each_depth_up_to_the_knee_is_measured_against_the_next(device):
     knee_profile.add_entry(Entry(root=at_knee))
     past = Profile()
     past.add_entry(Entry(root=toys.add_silu_mul_region(add, silu, mul, depth=knee + 1)))
-    assert measure(past, knee_profile, calls, device).ratio > GAINS
+    assert not measure(past, knee_profile, calls, device).gains

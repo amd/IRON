@@ -9,11 +9,11 @@ Every profile so far was written by hand: Section 7 gave `AXPY` a
 `tile_size` and `num_aie_columns` by eye, and Section 9 named a fusion
 itself. A model's profile has an entry for every shape its decoder builds,
 too many to pick by hand, so `python -m iron.lm.tune <application>` does it
-on the attached NPU: it times each operator's tunables, then prices the
-packings and fusions the graph admits, and writes `profiles/<device>.json`
-back. This section runs that same search, first on one operator with
-`python -m iron.tune.cli`, then on a whole toy graph with
-`iron.tune.cli.tune`, the call `iron.lm.tune` itself makes.
+on the attached NPU, searching the compositions its calls admit, and writes
+`profiles/<device>.json` back. This section tunes one operator with
+`python -m iron.tune.cli`, then a whole toy graph with
+`iron.tune.cli.tune`, which times each operator's tunables, then prices the
+packings and fusions the graph admits.
 
 ## Tuning one operator
 
@@ -87,9 +87,8 @@ def record(profile: Profile) -> list[Timed]:
     return [Timed(graph.record(x=(HIDDEN,)))]
 ```
 
-`main` passes it straight to `iron.tune.cli.tune`, the function
-`iron.lm.tune`'s own `main` calls once it has built the same kind of
-`record`:
+`main` passes it straight to `iron.tune.cli.tune`, which times, prices
+and checks the calls `record` returns:
 
 ```python
 parser = tune_cli.parser("Section 10: tuning a toy graph")
@@ -171,9 +170,8 @@ The packing entry above carries `"versions": [{"x": [[64], "bfloat16"]}]`:
 it names the call's one input shape. A decoder's decode step and its prompt
 chunk run the same arrays at very different extents, so a grouping timed
 on one is scoped to it; `Profile.add_packing(members, versions=...)` takes
-the same scope by hand, and `python -m iron.lm.tune <application>
---packings-only` finds and scopes it for every version a model's graph
-builds.
+the same scope by hand, and `iron.tune.packings.price_packings` finds and
+scopes it for every version a model's graph builds.
 
 ## Coded weights
 
@@ -185,8 +183,8 @@ decode step whose time is mostly its weight reads gets faster for it.
 `MiniMLP`'s weight is a few dozen kilobytes, nowhere near large enough for
 the read to dominate the way a real decoder's does. Checking a checkpoint
 fits and setting it is [AGENTS.md](../../AGENTS.md)'s "Coded weights" walkthrough; from a
-profile with it set, `python -m iron.lm.tune <application> --packings-only`
-re-groups around the smaller weight and `python -m iron.lm.validate
+profile with it set, `python -m iron.lm.tune <application>` searches
+around the smaller weight and `python -m iron.lm.validate
 <application> --checkpoint DIR --candidate PROFILE_DIR` checks the result
 bit-identical on real weights.
 
