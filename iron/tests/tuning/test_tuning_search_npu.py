@@ -14,12 +14,13 @@ busy host refuses.
 import dataclasses
 import fcntl
 import logging
+import logging.handlers
 import math
-import os
-import subprocess
-import sys
+import queue
 import threading
+from pathlib import Path
 
+import aie.utils as aie_utils
 import numpy as np
 import pytest
 from ml_dtypes import bfloat16
@@ -41,14 +42,16 @@ from iron.operators.gemv import GEMV
 from iron.operators.mha import MHA
 from iron.operators.silu import SiLU
 from iron.tests.support import sequences
+from iron.tests.support.busy_host import BusyHost, in_child
 from iron.tests.support.fusable import gemv_silu_mul, gemv_silu_mul_recording
 from iron.tests.support.toys_composition import prefill_attention_operator_recording
 from iron.tests.support.toys_edges import member
 from iron.tune.autotune import Point, Timed
+from iron.tune.cli import preflight
 from iron.tune.costmodel import PRIOR, CostModel
 from iron.tune.failures import Kind, Ledger
 from iron.tune.fusions import Applied
-from iron.tune.measure import NpuLock
+from iron.tune.measure import NpuLock, Timing
 from iron.tune.plan import seeded
 from iron.tune.search import (
     PRICING,
@@ -345,43 +348,45 @@ def test_each_measurement_holds_the_npu_lock_and_leaves_it_free(tmp_path, device
         fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
-def test_a_timing_a_busy_host_refuses_is_no_gain_and_confirms_nothing(
-    tmp_path, device, caplog
-):
-    """The test pinned to one CPU beside a busy loop, a batch thread there: measure's CPU-wait guard refuses, so search passes its first edit over without filing it as a build failure, and confirmed keeps none of what that edit adds."""
+def _search_and_confirmation_on_a_busy_host(tmp: Path) -> dict:
+    """``in_child``'s: search and confirmed over GEMV -> SiLU -> mul from a blank profile, timed on a busy host."""
+    device = aie_utils.get_current_device()
     calls = [Timed(_gemv_silu_mul(device, "busy"))]
     first = next(candidates(calls, Profile(), device))
     found = first.apply(Profile())
-    # Compiled unpinned: a compile pinned would share the busy CPU.
+    # Compiled before pinning: a compile pinned would share the busy CPU.
     for profile in (found, Profile()):
         Applied.of(calls[0], profile, device).built(device)
-    mask = os.sched_getaffinity(0)
-    policy = os.sched_getscheduler(0)
-    cpu = min(mask)
-    ledger = Ledger(tmp_path)
-    os.sched_setaffinity(0, {cpu})
-    busy = subprocess.Popen([sys.executable, "-c", "while True: pass"])
-    try:
-        os.sched_setaffinity(busy.pid, {cpu})
-        # Woken, a batch thread never preempts the loop: it waits out its slice.
-        os.sched_setscheduler(0, os.SCHED_BATCH, os.sched_param(0))
-        with caplog.at_level(logging.WARNING, logger="iron.tune.search"):
-            caplog.clear()
-            searched = search(calls, Profile(), device, budget_s=1, ledger=ledger)
-            refusals = [
-                r.getMessage() for r in caplog.records if r.name == "iron.tune.search"
-            ]
+    ledger = Ledger(tmp)
+    warned: queue.SimpleQueue[logging.LogRecord] = queue.SimpleQueue()
+    logging.getLogger("iron.tune.search").addHandler(
+        logging.handlers.QueueHandler(warned)
+    )
+    with BusyHost():
+        searched = search(calls, Profile(), device, budget_s=1, ledger=ledger)
+        refusals = [warned.get().getMessage() for _ in range(warned.qsize())]
         kept, times = confirmed(found, Profile(), calls, device, lock=None, log=print)
-    finally:
-        os.sched_setscheduler(0, policy, os.sched_param(0))
-        busy.kill()
-        busy.wait()
-        os.sched_setaffinity(0, mask)
-    assert refusals[0].startswith(f"search: not priced, its timing refused: {first}: ")
-    assert all("not priced, its timing refused" in m for m in refusals)
-    assert not additions(searched, Profile())
-    assert not ledger.entries()
-    assert times == () and not additions(kept, Profile())
+    return {
+        "first": str(first),
+        "refusals": refusals,
+        "added": [len(additions(p, Profile())) for p in (searched, kept)],
+        "ledger": len(ledger.entries()),
+        "times": len(times),
+    }
+
+
+def test_a_timing_a_busy_host_refuses_is_no_gain_and_confirms_nothing(tmp_path, device):
+    """Timed on a busy host, in a child process: measure's CPU-wait guard refuses, so search passes its first edit over without filing it as a build failure, and confirmed keeps none of what that edit adds."""
+    got = in_child(
+        "iron.tests.tuning.test_tuning_search_npu:"
+        "_search_and_confirmation_on_a_busy_host",
+        tmp_path,
+    )
+    refused = f"search: not priced, its timing refused: {got['first']}: "
+    assert got["refusals"][0].startswith(refused)
+    assert all("not priced, its timing refused" in m for m in got["refusals"])
+    assert got["added"] == [0, 0]
+    assert (got["ledger"], got["times"]) == (0, 0)
 
 
 class _Wide(iron.Graph):
@@ -409,8 +414,9 @@ def test_the_seed_codes_a_weight_only_where_it_holds_bit_identical(tmp_path, dev
     assert all(c is GEMV for c, _, _, _ in kept)
 
 
-def test_a_coded_seed_a_busy_host_refuses_to_time_is_not_kept(device):
-    """The wide GEMV's coded seed timed pinned beside a busy loop as a batch thread: the guard refuses it, so its coding is taken back and the tune starts plain."""
+def _coded_seed_on_a_busy_host(tmp: Path) -> dict:
+    """``in_child``'s: the wide GEMV's coded seed, seeded once to compile its builds, then timed on a busy host."""
+    device = aie_utils.get_current_device()
     rng = np.random.default_rng(0)
     graph = _Wide((rng.standard_normal((4096, 2048)) * 0.05).astype(bfloat16))
 
@@ -418,22 +424,80 @@ def test_a_coded_seed_a_busy_host_refuses_to_time_is_not_kept(device):
         graph.profile = profile
         return [Timed(graph.record(x=(1, 2048)))]
 
-    # Its builds compiled unpinned, by a first seeding.
     seeded(record, device, Profile(), log=lambda _: None)
     logged: list[str] = []
-    mask = os.sched_getaffinity(0)
-    policy = os.sched_getscheduler(0)
-    cpu = min(mask)
-    os.sched_setaffinity(0, {cpu})
-    busy = subprocess.Popen([sys.executable, "-c", "while True: pass"])
-    try:
-        os.sched_setaffinity(busy.pid, {cpu})
-        os.sched_setscheduler(0, os.SCHED_BATCH, os.sched_param(0))
+    with BusyHost():
         kept = seeded(record, device, Profile(), log=logged.append)
-    finally:
-        os.sched_setscheduler(0, policy, os.sched_param(0))
-        busy.kill()
-        busy.wait()
-        os.sched_setaffinity(0, mask)
-    assert any("not confirmed, its timing refused" in line for line in logged)
-    assert kept.dumps() == Profile().dumps()
+    return {"logged": logged, "plain": kept.dumps() == Profile().dumps()}
+
+
+def test_a_coded_seed_a_busy_host_refuses_to_time_is_not_kept(tmp_path, device):
+    """The wide GEMV's coded seed timed on a busy host, in a child process: the guard refuses it, so its coding is taken back and the tune starts plain."""
+    got = in_child(
+        "iron.tests.tuning.test_tuning_search_npu:_coded_seed_on_a_busy_host",
+        tmp_path,
+    )
+    assert any("not confirmed, its timing refused" in line for line in got["logged"])
+    assert got["plain"]
+
+
+def _survey_on_a_busy_host(tmp: Path) -> dict:
+    """``in_child``'s, on a cold cache: a search by share over one add, its round's survey timed on a busy host."""
+    device = aie_utils.get_current_device()
+    add = ElementwiseAdd(size=512, tile_size=64, num_aie_columns=1).resolved(device)
+    warned: queue.SimpleQueue[logging.LogRecord] = queue.SimpleQueue()
+    logging.getLogger("iron.tune.search").addHandler(
+        logging.handlers.QueueHandler(warned)
+    )
+    with BusyHost():
+        searched = search(
+            [Timed(Recording.of_step(add))],
+            Profile(),
+            device,
+            budget_s=5,
+            by_share=True,
+        )
+    return {
+        "warned": [warned.get().getMessage() for _ in range(warned.qsize())],
+        "added": len(additions(searched, Profile())),
+    }
+
+
+def test_a_survey_a_busy_host_refuses_leaves_the_round_unsurveyed(tmp_path, device):
+    """A search by share in a child process on a cold cache (``NPU_CACHE_HOME`` a fresh directory), its survey timed on a busy host: the round goes on unsurveyed rather than stopping the search."""
+    got = in_child(
+        "iron.tests.tuning.test_tuning_search_npu:_survey_on_a_busy_host",
+        tmp_path,
+        env={"NPU_CACHE_HOME": str(tmp_path / "cache")},
+    )
+    assert any("not surveyed, its timing refused" in m for m in got["warned"])
+    assert got["added"] == 0
+
+
+def _preflight_on_a_busy_host(tmp: Path) -> dict:
+    """``in_child``'s: the pre-flight of GEMV -> SiLU -> mul, its steps timed uncached on a busy host."""
+    device = aie_utils.get_current_device()
+    recording = _gemv_silu_mul(device, "preflight")
+    with BusyHost():
+        try:
+            preflight(
+                lambda profile: [Timed(recording)],
+                Profile(),
+                device,
+                timing=Timing(),
+                repeats=9,
+                cache=None,
+                log=lambda _: None,
+            )
+        except SystemExit as e:
+            return {"exit": str(e)}
+    return {"exit": None}
+
+
+def test_a_pre_flight_a_busy_host_refuses_says_so(tmp_path, device):
+    """The pre-flight's step timings refused on a busy host, in a child process: it stops the tune saying the host is busy, not with the guard's traceback."""
+    got = in_child(
+        "iron.tests.tuning.test_tuning_search_npu:_preflight_on_a_busy_host",
+        tmp_path,
+    )
+    assert "host busy" in got["exit"] and "retry when quieter" in got["exit"]

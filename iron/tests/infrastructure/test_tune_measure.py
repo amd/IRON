@@ -6,10 +6,10 @@
 import functools
 import json
 import math
-import os
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 import aie.utils as aie_utils
 import numpy as np
@@ -20,6 +20,7 @@ from iron.common.image.callable import WAIT_PER_DISPATCH_US
 from iron.operators.elementwise_add import ElementwiseAdd
 from iron.operators.relu import ReLU
 from iron.operators.silu import SiLU
+from iron.tests.support.busy_host import BusyHost, in_child
 from iron.tests.support.graphs import Adds
 from iron.tune.measure import (
     Budget,
@@ -160,9 +161,8 @@ def test_measure_stops_a_setting_far_behind_after_one_round(floor_us, stopped):
     assert m[0].output != "" and m[1].output == m[0].output
 
 
-@pytest.mark.supported_devices("npu2")
-def test_a_batch_refused_on_a_busy_host_leaves_the_next_batch_its_contexts():
-    """Two settings timed pinned beside a busy loop, refused, the refusal kept: sixteen probes of the default and seven more settings still load and run, as the device holds sixteen contexts."""
+def _a_refusal_kept_then_sixteen_probes(tmp: Path) -> dict:
+    """``in_child``'s: two settings timed on a busy host and refused, the refusal kept, then sixteen probes of the default and seven more settings loaded and run."""
     default, narrow, *others = (
         ReLU(size=2**22, num_aie_columns=c, num_channels=ch, tile_size=t).resolved()
         for c, ch, t in (
@@ -177,31 +177,35 @@ def test_a_batch_refused_on_a_busy_host_leaves_the_next_batch_its_contexts():
             (8, 1, 512),
         )
     )
-    mask = os.sched_getaffinity(0)
-    policy = os.sched_getscheduler(0)
-    cpu = min(mask)
-    os.sched_setaffinity(0, {cpu})
-    busy = subprocess.Popen([sys.executable, "-c", "while True: pass"])
-    try:
-        os.sched_setaffinity(busy.pid, {cpu})
-        os.sched_setscheduler(0, os.SCHED_BATCH, os.sched_param(0))
-        # Kept to the end, as a log handler keeps a record's arguments.
-        with pytest.raises(CpuWaitRefused) as refused:
+    with BusyHost():
+        try:
             measure([default, narrow], full_elf=True, log=lambda _: None)
-    finally:
-        os.sched_setscheduler(0, policy, os.sched_param(0))
-        busy.kill()
-        busy.wait()
-        os.sched_setaffinity(0, mask)
+        except CpuWaitRefused as e:
+            # Kept to the end, as a log handler keeps a record's arguments.
+            refused = e
+        else:
+            return {"refused": False}
     loaded = [
         Standalone(f"loaded{n}_{k}", [op] * n)
         for k, op in enumerate([default, *others])
         for n in (1, 2)
     ]
+    matched = []
     for probe in loaded:
         probe.digest()
         for k in range(len(probe.steps)):
             (x,) = probe.inputs(k).values()
             (y,) = probe.written(k).values()
-            assert np.array_equal(y, np.maximum(x, 0))
-    assert refused.value.__traceback__ is not None
+            matched.append(bool(np.array_equal(y, np.maximum(x, 0))))
+    return {"refused": refused.__traceback__ is not None, "matched": matched}
+
+
+@pytest.mark.supported_devices("npu2")
+def test_a_batch_refused_on_a_busy_host_leaves_the_next_batch_its_contexts(tmp_path):
+    """In a child process, two settings timed on a busy host are refused and the refusal kept: sixteen probes of the default and seven more settings still load and run, as the device holds sixteen contexts."""
+    got = in_child(
+        "iron.tests.infrastructure.test_tune_measure:_a_refusal_kept_then_sixteen_probes",
+        tmp_path,
+    )
+    assert got["refused"]
+    assert len(got["matched"]) == 24 and all(got["matched"])

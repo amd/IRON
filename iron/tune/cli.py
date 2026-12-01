@@ -55,10 +55,12 @@ from .costmodel import CostModel
 from .failures import Ledger
 from .fusions import price_fusions
 from .measure import (
+    CPU_WAIT_TRIES,
     WATCHDOG,
     WATCHDOG_HEADROOM,
     Budget,
     Cache,
+    CpuWaitRefused,
     NpuLock,
     Timing,
     measure,
@@ -404,7 +406,8 @@ def preflight(
 
     The calls must record under ``profile`` (a model sizes them to hold two builds
     in memory, and raises where even one prompt chunk does not fit), the NPU must be
-    idle (``other_npu_users``), and the driver's watchdog (``watchdog_s``)
+    idle (``other_npu_users``), the host idle enough that the steps' timings pass
+    the CPU-wait guard (``CpuWaitRefused``), and the driver's watchdog (``watchdog_s``)
     must allow ``WATCHDOG_HEADROOM`` times the longest command a call issues at its
     last point: on a full ELF the whole call, else its longest step, each step's
     standalone time (``measure``, cached for the tune).
@@ -426,25 +429,31 @@ def preflight(
         )
     full_elf = dev.can_dispatch_full_elf
     longest_us = 0.0
-    for call in calls:
-        last = [Point(1.0, call.points[-1].values)] if call.points else []
-        at = dataclasses.replace(call, points=last)
-        steps = [
-            measure(
-                [op],
-                full_elf=full_elf,
-                timing=timing,
-                repeats=repeats,
-                values=values,
-                inputs=inputs,
-                cache=cache,
-                log=log,
-                lock=lock,
-            )[0].t_step_us
-            for op, points, inputs in step_points(at, profile, dev)
-            for _, values in points
-        ]
-        longest_us = max(longest_us, sum(steps) if full_elf else max(steps))
+    try:
+        for call in calls:
+            last = [Point(1.0, call.points[-1].values)] if call.points else []
+            at = dataclasses.replace(call, points=last)
+            steps = [
+                measure(
+                    [op],
+                    full_elf=full_elf,
+                    timing=timing,
+                    repeats=repeats,
+                    values=values,
+                    inputs=inputs,
+                    cache=cache,
+                    log=log,
+                    lock=lock,
+                )[0].t_step_us
+                for op, points, inputs in step_points(at, profile, dev)
+                for _, values in points
+            ]
+            longest_us = max(longest_us, sum(steps) if full_elf else max(steps))
+    except CpuWaitRefused as e:
+        raise SystemExit(
+            f"pre-flight: host busy, a step's timing refused {CPU_WAIT_TRIES} times "
+            f"({e}); retry when quieter"
+        ) from e
     limit = watchdog_s(watchdog)
     longest = (
         f"the longest command this tune issues takes about {longest_us / 1e6:.2f} s"

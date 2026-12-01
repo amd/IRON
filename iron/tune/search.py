@@ -7684,8 +7684,9 @@ def measure(
             configurations ``profile`` changes (``switch_features``), its
             change no smaller than its noise: the change, with its time
             beyond what its steps' standalone times move
-            (``survey.step_times``, at the points it was timed at), as the
-            staged packer refitted it; None gives none.
+            (``survey.step_times``, at the points it was timed at; none
+            where the host refuses that timing), as the staged packer
+            refitted it; None gives none.
 
     Raises:
         ValueError: ``profile`` does not fit.
@@ -7788,24 +7789,30 @@ def measure(
             was, now = (switch_features(a, device) for a in pairs[0][1])
             change = {f: now[f] - was[f] for f in was}
             if any(change.values()):
-                with set_current_device(device):
-                    alone = [
-                        sum(
-                            step_times(
-                                call,
-                                held,
-                                device,
-                                full_elf=device.can_dispatch_full_elf,
-                                timing=Timing(),
-                                repeats=9,
-                                cache=Cache.here(),
-                                log=logger.info,
-                                lock=lock,
-                            ).values()
-                        )
-                        for held in (base, profile)
-                    ]
-                model.add(change, delta_us - (alone[1] - alone[0]))
+                try:
+                    with set_current_device(device):
+                        alone = [
+                            sum(
+                                step_times(
+                                    call,
+                                    held,
+                                    device,
+                                    full_elf=device.can_dispatch_full_elf,
+                                    timing=Timing(),
+                                    repeats=9,
+                                    cache=Cache.here(),
+                                    log=logger.info,
+                                    lock=lock,
+                                ).values()
+                            )
+                            for held in (base, profile)
+                        ]
+                except (CpuWaitRefused, CheckTooLong) as e:
+                    logger.warning(
+                        "search: no cost-model sample, its timing refused: %s", e
+                    )
+                else:
+                    model.add(change, delta_us - (alone[1] - alone[0]))
     return Measured(
         weighted / base_seconds if base_seconds else 1.0,
         seconds,
@@ -8227,7 +8234,8 @@ def search(
         ledger: Where each edit that does not build, hangs the device, or
             builds wrong (priced, or at its check) is recorded with its
             profile (``Ledger.refused``); none kept where None.
-        by_share: Survey each round's profile first: each shape's share of
+        by_share: Survey each round's profile first (a round whose survey
+            timing the host refuses is not surveyed): each shape's share of
             the calls' standalone step time (``survey.step_times``) puts its
             settings before the compositions, the costliest shape's first
             (``candidates``' ``shares``), and a setting no faster than the
@@ -8284,13 +8292,21 @@ def search(
         priced: list[tuple[float, Edit]] = []
         # A round's edits share their call-a-command profiles (``fit``).
         unbatched: dict[str, Fit] = {}
+        shares = None
+        if by_share:
+            try:
+                shares = _shares(calls, base, device, lock)
+            except (CpuWaitRefused, CheckTooLong) as e:
+                logger.warning(
+                    "search: this round not surveyed, its timing refused: %s", e
+                )
         edits = candidates(
             calls,
             base,
             device,
             designed=designed,
             hold=hold,
-            shares=_shares(calls, base, device, lock) if by_share else None,
+            shares=shares,
         )
         # A region refused or waited on is a stepping stone: its held forms
         # are fitted in the same round, before the next edit.
