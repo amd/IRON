@@ -11,6 +11,7 @@ the small Llama's tune calls recorded on a synthetic checkpoint of
 import argparse
 import dataclasses
 import functools
+import logging
 from pathlib import Path
 
 import numpy as np
@@ -32,7 +33,15 @@ from iron.common.declare.composition import (
     StateLayout,
 )
 from iron.common.graph.record import Recording
-from iron.lm.tune import additions, given_up, lines, scoped_to, starts, tune_parser
+from iron.lm.tune import (
+    additions,
+    given_up,
+    lines,
+    main,
+    scoped_to,
+    starts,
+    tune_parser,
+)
 from iron.operators.copy import Copy
 from iron.operators.gemv import GEMV
 from iron.operators.silu import SiLU
@@ -70,6 +79,19 @@ def test_the_command_line_takes_the_model_s_flags_and_the_search_s(tmp_path):
     assert args.profiles == Path(Small.profile)
     with pytest.raises(SystemExit):
         command.parse_args(["--checkpoint", str(tmp_path), "--blank", "--resume"])
+
+
+def test_the_search_s_lines_reach_stderr_once_however_often_a_tune_runs(
+    tmp_path, capsys
+):
+    """Under pytest, whose root handlers leave basicConfig nothing to do: each tune (here two, refused for a missing --resume progress) leaves one handler of its own on ``iron``, which writes the search's lines to stderr once."""
+    argv = ["--checkpoint", str(tmp_path), "--profiles", str(tmp_path), "--resume"]
+    for _ in range(2):
+        with pytest.raises(SystemExit):
+            main("llama", Small, argv)
+    capsys.readouterr()
+    logging.getLogger("iron.tune.search").info("search: priced")
+    assert capsys.readouterr().err.count("INFO:iron.tune.search:search: priced") == 1
 
 
 def test_a_report_lists_each_choice_a_profile_holds_once():

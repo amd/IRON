@@ -750,7 +750,14 @@ def main(name: str, model: Any, argv: Sequence[str] | None = None) -> None:
     args = parse_args(command, argv)
     log = functools.partial(print, flush=True)
     # The search logs each edit it prices: hours long, and usually redirected.
-    logging.basicConfig()
+    # Its own handler: basicConfig does nothing where a test set the root's.
+    iron_log = logging.getLogger("iron")
+    for held in [h for h in iron_log.handlers if h.get_name() == __name__]:
+        iron_log.removeHandler(held)
+    handler = logging.StreamHandler()
+    handler.set_name(__name__)
+    handler.setFormatter(logging.Formatter(logging.BASIC_FORMAT))
+    iron_log.addHandler(handler)
     logging.getLogger("iron.tune.search").setLevel(logging.INFO)
     dev = require_device()
     path = args.profiles / f"{dev.name}.json"
