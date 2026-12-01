@@ -5,10 +5,14 @@
 
 import itertools
 import multiprocessing
+import os
 import re
+import time
 
+import aie.utils as aie_utils
 import numpy as np
 import pytest
+from ml_dtypes import bfloat16
 from aie.dialects.aie import get_target_model
 from aie.iron.dataflow.objectfifo import ObjectFifoHandle
 from aie.utils import set_current_device
@@ -45,7 +49,6 @@ from iron.tests.support.toys_edges import member
 from iron.tune.autotune import Timed
 from iron.tune.fusions import Applied, _composed_module
 from iron.tune.search import (
-    GAINS,
     AddEntry,
     DepthEdge,
     Fit,
@@ -328,11 +331,26 @@ def test_skip_diamond_minimum_depth_runs_bit_identical(device):
 
 _HANG_S = 60
 
+#: Set to run the checks that hang the NPU on purpose: each wedges the device
+#: until its child is killed, so no sweep runs one unless asked.
+HANG_CHECKS = "IRON_HANG_CHECKS"
+
+# After a deliberate hang the NPU comes back some minutes after the hung
+# process exits, and a run meeting it sooner hangs too and holds it longer:
+# each fresh known-good run waits this long untouched first.
+_RECOVERY_IDLE_S = 600
+_RECOVERY_RUNS = 2
+
+# The rate skip in tiles past what its route holds in flight: one fifo
+# broadcasts the add's tiles to the memtile and the skip in lockstep, so a
+# 64-element tile waiting in stream switch words lets it run one shallower.
+_WIDE_SKIP = dict(tile=256, row=1024, size=8192)
+
 
 def _run_rate_skip(device_name: str, depth: int) -> None:
-    """Build ``toys.rate_skip`` at skip depth ``depth`` and run it once on ``device_name``'s NPU: the target a hang-safe child runs."""
+    """Build the wide ``toys.rate_skip`` at skip depth ``depth`` and run it once on ``device_name``'s NPU: the target a hang-safe child runs."""
     device = DEVICES[device_name]()
-    region, recording = toys.rate_skip(depth=depth)
+    region, recording = toys.rate_skip(depth=depth, **_WIDE_SKIP)
     profile = Profile()
     profile.add_entry(Entry(region))
     rng = np.random.default_rng(0)
@@ -341,6 +359,38 @@ def _run_rate_skip(device_name: str, depth: int) -> None:
         graph = Applied.of(Timed(recording), profile, device).built(device)
         graph(*inputs)
         graph.release()
+
+
+def _send_attached(conn) -> None:
+    """Send the attached NPU's name down ``conn``, "" where none is: the target of the child the hang check asks, so its own process never opens the device."""
+    runtime = aie_utils.DefaultNPURuntime
+    conn.send("" if runtime is None else runtime.device().resolve().name)
+    conn.close()
+
+
+def _run_known_good(device_name: str) -> None:
+    """Add two vectors of small integers on ``device_name``'s NPU and hold the sum to numpy's: the target each recovery run's fresh child runs.
+
+    Raises:
+        AssertionError: The device's sum is not numpy's.
+    """
+    device = DEVICES[device_name]()
+    add = ElementwiseAdd(size=2048, num_aie_columns=1, tile_size=256)
+    recording = Recording.of_steps(
+        "recovered", sequences.steps((add, "a", "b", "y")), ["a", "b"], ["y"]
+    )
+    rng = np.random.default_rng(0)
+    a, b = (rng.integers(-8, 8, 2048).astype(bfloat16) for _ in range(2))
+    with set_current_device(device):
+        graph = Applied.of(Timed(recording), Profile(), device).built(device)
+        try:
+            graph(a, b)
+            (y,) = recording.returned
+            got = np.array(graph.read(y))
+        finally:
+            graph.release()
+    want = (a.astype(np.float32) + b.astype(np.float32)).astype(bfloat16)
+    assert np.array_equal(got.view(np.uint16), want.view(np.uint16))
 
 
 @pytest.mark.supported_devices("npu1", "npu2")
@@ -651,31 +701,86 @@ def test_a_rate_skip_with_no_chosen_depth_runs_bit_identical(device):
     assert result.ok, result.why
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="the analysis counts a reading end alone, not its producer's own "
-    "buffers: on npu2 this skip runs read three deep and hangs at two, one "
-    "below the analysis's minimum of four",
-)
 @pytest.mark.extensive
-@pytest.mark.supported_devices("npu1", "npu2")
+@pytest.mark.parametrize(
+    "device",
+    [
+        pytest.param(
+            name,
+            id=f"device_{name}",
+            # npu1's has not run on its device yet.
+            marks=(
+                ()
+                if name == "npu2"
+                else pytest.mark.xfail(
+                    strict=True,
+                    raises=AssertionError,
+                    reason="the analysis counts a reading end alone, not its "
+                    "producer's own buffers: on npu2 this skip runs read three deep "
+                    "and hangs at two, one below the analysis's minimum of four",
+                )
+            ),
+        )
+        for name in sorted(DEVICES)
+    ],
+    indirect=True,
+)
+@pytest.mark.skipif(
+    not os.environ.get(HANG_CHECKS),
+    reason=f"hangs the NPU on purpose, then waits up to "
+    f"{_RECOVERY_RUNS * (_RECOVERY_IDLE_S + _HANG_S) // 60} min for it to recover; "
+    f"opt in with {HANG_CHECKS}=1, run alone under the device lock",
+)
 def test_rate_skip_deadlocks_one_below_its_minimum_opt_in_device_check(device):
     """One below the analysis's minimum really deadlocks on the device, confirming the analysis is tight and not merely safe.
 
-    Run in a spawned child killed past ``_HANG_S``: the deliberate exception
-    to "a hang always fails a test".
+    In tiles wider than its route holds in flight (``_WIDE_SKIP``). Run in a
+    spawned child killed past ``_HANG_S``: the deliberate exception to "a
+    hang always fails a test". The device is then left untouched and a
+    known-good add run in a fresh child until it is back, so no later test
+    meets it wedged. This process never opens the device (no
+    ``supported_devices``): a child says which NPU is attached.
     """
-    region, recording = toys.rate_skip()
+    spawn = multiprocessing.get_context("spawn")
+    name = device.resolve().name
+    ours, theirs = spawn.Pipe(duplex=False)
+    asked = spawn.Process(target=_send_attached, args=(theirs,))
+    asked.start()
+    asked.join(_HANG_S)
+    if asked.is_alive():
+        asked.kill()
+        asked.join()
+    attached = ours.recv() if ours.poll() else ""
+    if attached != name:
+        pytest.skip(
+            f"Not supported on {attached or 'a host with no NPU'}: needs {name}"
+        )
+    region, recording = toys.rate_skip(**_WIDE_SKIP)
     minimum = analyze(region, recording, device).min_depth[region.edges[1]]
-    child = multiprocessing.get_context("spawn").Process(
-        target=_run_rate_skip, args=(device.resolve().name, minimum - 1)
-    )
+    child = spawn.Process(target=_run_rate_skip, args=(name, minimum - 1))
     child.start()
     child.join(_HANG_S)
     hung = child.is_alive()
     if hung:
         child.kill()
+        child.join()
+        for _ in range(_RECOVERY_RUNS):
+            time.sleep(_RECOVERY_IDLE_S)
+            probe = spawn.Process(target=_run_known_good, args=(name,))
+            probe.start()
+            probe.join(_HANG_S)
+            if probe.is_alive():
+                probe.kill()
+                probe.join()
+            elif probe.exitcode == 0:
+                break
+        else:
+            pytest.fail(
+                f"the NPU did not come back after the deliberate hang: "
+                f"{_RECOVERY_RUNS} fresh runs of a known-good add, each after "
+                f"{_RECOVERY_IDLE_S} s untouched, failed or hung; any later run on "
+                f"it is no result until a canary passes"
+            )
     assert hung, f"skip depth {minimum - 1} ran; the analysis's minimum is {minimum}"
 
 
@@ -756,4 +861,4 @@ def test_each_depth_up_to_the_knee_is_measured_against_the_next(device):
     knee_profile.add_entry(Entry(root=at_knee))
     past = Profile()
     past.add_entry(Entry(root=toys.add_silu_mul_region(add, silu, mul, depth=knee + 1)))
-    assert measure(past, knee_profile, calls, device).ratio > GAINS
+    assert not measure(past, knee_profile, calls, device).gains

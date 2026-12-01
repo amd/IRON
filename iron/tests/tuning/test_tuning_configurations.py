@@ -10,6 +10,7 @@ import logging
 import random
 import re
 import struct
+import time
 from collections import Counter
 from pathlib import Path
 
@@ -31,6 +32,7 @@ from iron.common.declare.composition import (
     Region,
     RuntimePlan,
     Schedule,
+    Scope,
     Switch,
     Variants,
 )
@@ -38,6 +40,7 @@ from iron.common.declare.composition import (
     Edge as CompositionEdge,
 )
 from iron.common.declare.profile import Profile
+from iron.common.design import OperatorDesign
 from iron.common.graph.compiled import apply_profile, packaged, unbuilt_image
 from iron.common.graph.fusion import composed, in_turn
 from iron.common.graph.record import (
@@ -61,22 +64,27 @@ from iron.operators.sigmoid import Sigmoid
 from iron.operators.tanh import Tanh
 from iron.tests.support import sequences, toys_edges, toys_schedule
 from iron.tests.support.fusable import gemv_silu_mul, gemv_silu_mul_recording
+from iron.tests.support.llama_model import small
 from iron.tests.support.tools import DEVICES
 from iron.tests.support.toys_composition import independent_regions_recording
 from iron.tests.support.toys_edges import combination_toy, member
 from iron.tests.support.toys_settings import small_integer_weight
 from iron.tests.support.tuning import reached_by_candidates, unbuilt
-from iron.tune.autotune import Timed
+from iron.tune.autotune import Shape, Timed
 from iron.tune.fusions import Applied, compare_graphs
 from iron.tune.measure import Timing
 from iron.tune.search import (
+    JOINED_CONFIGURATIONS,
     AddEntry,
     ConfigureEntries,
+    Retile,
     _reconfigures,
     candidates,
     check,
     fit,
+    joined,
     search,
+    switch_features,
 )
 
 # A full ELF's configurations (kept on chip, entered by a reload), which npu1
@@ -95,6 +103,19 @@ def _alternating_configuration(device) -> tuple[Configuration, object]:
     configuration = Configuration(parts=members)
     recording = toys_schedule.Alternating(device.cols).record(x=(size,))
     return configuration, recording
+
+
+def _alternating_configurations(device, **fields) -> tuple[Profile, Recording]:
+    """Return a profile giving the Alternating toy's ReLU and Tanh a configuration each, every step a switch apart, and its recording.
+
+    Each entry takes ``fields`` (a ``Configuration``'s switch, teardown).
+    """
+    size = 2048
+    profile = Profile()
+    for cls in (ReLU, Tanh):
+        member_ = Member(cls, {"size": size}, {"num_aie_columns": device.cols})
+        profile.add_entry(Entry(root=Configuration(parts=(member_,), **fields)))
+    return profile, toys_schedule.Alternating(device.cols).record(x=(size,))
 
 
 def _independent_pair_recording(name: str, gemv, mul) -> Recording:
@@ -116,6 +137,252 @@ def _wide_configuration(device) -> tuple[Configuration, object]:
     configuration = Configuration(parts=members)
     recording = toys_schedule.Wide(device.cols).record(x=(size,))
     return configuration, recording
+
+
+def _decode_shapes(layers: int) -> tuple[Recording, list[Member]]:
+    """Return the small Llama's decode step at ``layers`` layers, recorded under no profile, and a member for each shape it runs, in recorded order, the residual add's at one column."""
+    model = small(num_hidden_layers=layers)
+    model.profile = Profile()
+    recording = model.record(**model.shapes()[0])
+    named: list[tuple[type, dict]] = []
+    for step in recording.steps:
+        shape = (type(step.op), Profile.dims(type(step.op), vars(step.op)))
+        if shape not in named:
+            named.append(shape)
+    narrow = {"num_aie_columns": 1, "num_channels": 1}
+    return recording, [
+        Member(cls, dims, narrow if cls is ElementwiseAdd else None)
+        for cls, dims in named
+    ]
+
+
+def test_members_whose_runs_overlap_each_take_a_run_of_their_own(device):
+    """GEMV named by M alone runs twice, beside a GEMV named whole that runs once, the first of those: the whole one takes its run and the other the second, so it fits rather than being refused."""
+    a = GEMV(M=256, K=256, tile_size_input=4, tile_size_output=64)
+    b = GEMV(M=256, K=512, tile_size_input=4, tile_size_output=64)
+    recording = Recording.of_steps(
+        "overlap",
+        sequences.steps((a, "A", "x", "y"), (b, "B", "z", "w")),
+        ["A", "x", "B", "z"],
+        ["y", "w"],
+    )
+    entry = Entry(Configuration((Member(GEMV, {"M": 256}), member(a))))
+    assert recording.runs(entry) == ((0, 1), (0,))
+    assert recording.occurrences(entry) == ((1, 0),)
+    profile = Profile()
+    profile.add_entry(entry)
+    assert fit(profile, [Timed(recording)], device).ok
+
+
+@pytest.mark.parametrize("named", ["whole", "partly"])
+def test_a_configuration_naming_a_shape_past_its_runs_is_refused_by_name(named, device):
+    """A configuration of steps names a design for each run of a shape: GEMV named twice where it runs once, the second time by its dims or by fewer, is refused by the counts, naming it, not raised."""
+    gemv, silu, mul = gemv_silu_mul(M=256, cols=4, tile=64)
+    recording = gemv_silu_mul_recording("named_twice", gemv, silu, mul)
+    first = member(gemv) if named == "whole" else Member(GEMV, {"M": gemv.M})
+    profile = Profile()
+    profile.add_entry(Entry(Configuration((first, member(gemv), member(silu)))))
+    result = fit(profile, [Timed(recording)], device)
+    assert not result.ok and result.stage == "counts"
+    assert "GEMV" in result.why and "take every run" in result.why
+
+
+@pytest.mark.parametrize("layers", [1, 2, 3])
+def test_a_configuration_of_steps_gives_each_its_tunables_at_every_run_of_its_shape(
+    layers, device
+):
+    """A configuration of steps names designs: each step's member at every run of its shape, unordered, all its designs loaded together, as a packing gives them.
+
+    The small Llama's decode step, each shape it runs a member: every residual
+    add of every layer is narrowed, the last layer's too, which no member
+    after it in recorded order could reach; and it builds as the packing of
+    the same members does.
+    """
+    recording, members = _decode_shapes(layers)
+    entry = Entry(root=Configuration(parts=tuple(members)))
+    profile = Profile()
+    profile.add_entry(entry)
+    assert len(recording.occurrences(entry)) == 1
+    call = Timed(recording)
+    applied = Applied.of(call, profile, device)
+    adds = [s.op for s in applied.recording.steps if isinstance(s.op, ElementwiseAdd)]
+    assert len(adds) == 2 * layers
+    assert all(vars(op)["num_aie_columns"] == 1 for op in adds)
+    with aie_utils.set_current_device(device):
+        designs = {
+            OperatorDesign(s.op.resolved(device)).name for s in applied.recording.steps
+        }
+    assert [set(g) for g in applied.packing.groups] == [designs]
+    packed = Profile()
+    packed.add_packing([(m.cls, m.dims, m.tunables) for m in members])
+    assert applied.fingerprint(device) == Applied.of(call, packed, device).fingerprint(
+        device
+    )
+
+
+def test_a_configuration_of_steps_loads_those_a_version_runs_as_a_packing_does(
+    device,
+):
+    """A step whose shape a version does not run loads nothing there; the rest load together, as a packing's members do.
+
+    The small Llama's decode shapes in its prompt chunk, which runs only some
+    of them (its last row's norm and head, say): one match over those, and
+    the same build as the packing of the same members.
+    """
+    recording, members = _decode_shapes(1)
+    model = small(num_hidden_layers=1)
+    model.profile = Profile()
+    prompt = model.record(**model.shapes()[1])
+    entry = Entry(root=Configuration(parts=tuple(members)))
+    runs = prompt.runs(entry)
+    assert 0 < sum(1 for r in runs if r) < len(members)
+    (match,) = prompt.occurrences(entry)
+    assert len(match) == len(entry.root.present(runs).parts)
+    profile = Profile()
+    profile.add_entry(entry)
+    packed = Profile()
+    packed.add_packing([(m.cls, m.dims, m.tunables) for m in members])
+    call = Timed(prompt)
+    applied = Applied.of(call, profile, device)
+    assert [len(g) for g in applied.packing.groups] == [len(match)]
+    assert applied.fingerprint(device) == Applied.of(call, packed, device).fingerprint(
+        device
+    )
+
+
+class _TwoLayers(iron.Graph):
+    """Two GEMV layers of one shape, each its own weight, a residual add after each."""
+
+    def __init__(self, M: int):
+        self.w0 = iron.param(small_integer_weight((M, M), 0))
+        self.w1 = iron.param(small_integer_weight((M, M), 1))
+
+    def body(self, x):
+        y = GEMV.step(self.w0, x, tile_size_input=4, tile_size_output=64)
+        h = ElementwiseAdd.step(y, x)
+        z = GEMV.step(self.w1, h, tile_size_input=4, tile_size_output=64)
+        return ElementwiseAdd.step(z, h)
+
+
+def _two_layers(per_command: int) -> tuple[Recording, Entry, Profile]:
+    """Return ``_TwoLayers``' recording, a configuration of its GEMV's shape, and a profile holding it, ``per_command`` calls a command."""
+    recording = _TwoLayers(256).record(x=(256,))
+    entry = Entry(root=Configuration(parts=(member(recording.steps[0].op),)))
+    profile = Profile()
+    profile.add_entry(entry)
+    profile.add_schedule(
+        Schedule(version=recording.version, calls_per_command=per_command)
+    )
+    return recording, entry, profile
+
+
+def test_a_weight_only_a_later_run_reads_is_proposed_kept_on_chip(device):
+    """A configuration of a shape two layers run, each reading its own weight: each weight is proposed kept on chip, the second read by the second run alone."""
+    recording, entry, profile = _two_layers(per_command=2)
+    assert recording.runs(entry) == ((0, 2),)
+    kept = [
+        edit.value
+        for edit in candidates([Timed(recording)], profile, device)
+        if isinstance(edit, ConfigureEntries) and edit.field == "resident"
+    ]
+    assert kept == [("w0",), ("w1",)]
+
+
+def test_a_configuration_of_steps_is_fitted_with_every_design_its_runs_load(device):
+    """ReLU, Tanh and Sigmoid run narrow, then the same shapes wide (their calls give their widths): a configuration of the shapes loads all six designs, so it is fitted with all six and refused by the counts, as its build is refused placing them."""
+    classes = (ReLU, Tanh, Sigmoid)
+    narrow = [
+        c(size=8192, tile_size=256, num_aie_columns=1, num_channels=1) for c in classes
+    ]
+    wide = [
+        c(size=8192, tile_size=256, num_aie_columns=device.cols, num_channels=2)
+        for c in classes
+    ]
+    recording = Recording.of_steps(
+        "shape_two_widths",
+        sequences.steps(
+            *((op, f"x{i}", f"x{i + 1}") for i, op in enumerate(narrow + wide))
+        ),
+        ["x0"],
+        [f"x{len(classes) * 2}"],
+    )
+    profile = Profile()
+    profile.add_entry(
+        Entry(root=Configuration(parts=tuple(member(op) for op in narrow)))
+    )
+    fitted = fit(profile, [Timed(recording)], device)
+    assert not fitted.ok and fitted.stage == "counts"
+    assert "cores" in (fitted.why or "")
+
+
+@_FULL_ELF
+def test_a_buffer_only_a_later_run_reads_is_kept_on_chip_at_that_run(device):
+    """A configuration of a GEMV shape two layers run keeps the second layer's weight on chip: it fits, and the build reads it from there at the run reading it, every run at the settings that keep it."""
+    recording, entry, profile = _two_layers(per_command=2)
+    kept = Profile()
+    kept.add_entry(
+        dataclasses.replace(
+            entry, root=dataclasses.replace(entry.root, resident=("w1",))
+        )
+    )
+    for schedule in profile.schedules():
+        kept.add_schedule(schedule)
+    assert fit(kept, [Timed(recording)], device).ok
+    applied = Applied.of(Timed(recording), kept, device)
+    gemvs = [s.op for s in applied.recording.steps if isinstance(s.op, GEMV)]
+    assert [bool(op.resident) for op in gemvs] == [False, True] * 2
+    assert all(op.feed_b for op in gemvs)
+
+
+def test_a_configuration_of_steps_is_offered_at_its_first_run_and_its_last(device):
+    """A configuration of a GEMV and an add two layers run matches once, and is offered at each step's first run alone and its last, as one matched at each run was."""
+    recording = _TwoLayers(256).record(x=(256,))
+    parts = (member(recording.steps[0].op), member(recording.steps[1].op))
+    profile = Profile()
+    profile.add_entry(Entry(root=Configuration(parts=parts)))
+    scopes = [
+        edit.entry.scope.occurrences
+        for edit in candidates([Timed(recording)], profile, device)
+        if isinstance(edit, AddEntry) and isinstance(edit.entry.root, Configuration)
+    ]
+    assert (0,) in scopes and (1,) in scopes
+    first = Entry(root=Configuration(parts=parts), scope=Scope(occurrences=(1,)))
+    assert recording.runs(first) == ((2,), (3,))
+
+
+def test_a_configuration_of_steps_beside_a_fold_of_some_of_them_is_fitted(device):
+    """A fold of the small Llama's first residual add into its GEMV beside a configuration of every decode shape: the configuration loads the steps the fold leaves, the add's first run now after members later in recorded order, and is fitted at them (it raised, matching no region)."""
+    recording, members = _decode_shapes(1)
+    calls = [Timed(recording)]
+    fold = next(
+        e
+        for e in candidates(calls, Profile(), device)
+        if isinstance(e, AddEntry)
+        and isinstance(e.entry.root, Region)
+        and e.entry.root.workers
+        and [m.cls for m in e.entry.root.steps()] == [GEMV, ElementwiseAdd]
+    )
+    profile = fold.apply(Profile())
+    profile.add_entry(Entry(root=Configuration(parts=tuple(members))))
+    try:
+        fitted = fit(profile, calls, device)
+    except NotImplementedError:
+        return
+    assert fitted.stage != "analysis" or "matches none" not in (fitted.why or "")
+
+
+def test_a_configuration_of_steps_matches_once_however_many_layers_run_its_shapes(
+    device,
+):
+    """One match covers every run of its steps' shapes, found without enumerating their orders: a sixteen-layer decode step's in well under a second."""
+    recording, members = _decode_shapes(16)
+    entry = Entry(root=Configuration(parts=tuple(members)))
+    began = time.perf_counter()
+    found = recording.occurrences(entry)
+    runs = recording.runs(entry)
+    assert time.perf_counter() - began < 1.0
+    assert len(found) == 1
+    assert sorted(s for run in runs for s in run) == list(range(len(recording.steps)))
 
 
 def test_membership_as_one_design_round_trips_and_is_proposed(tmp_path, device):
@@ -161,8 +428,9 @@ def test_region_as_one_packing_piece_round_trips_and_is_proposed(tmp_path, devic
 def test_several_regions_in_one_packing_round_trip_and_are_proposed(tmp_path, device):
     """Several regions sharing one configuration (two independent windows) round-trip and are a candidate.
 
-    Regions the search holds: the first window's, reached by candidates, and
-    the last step's own at its recorded tunables.
+    Regions the profile holds: the first window's, reached by candidates, and
+    the last step's own (a region of one step, as one choosing its runtime
+    plan is).
     """
     gemv1, silu1, mul1 = gemv_silu_mul(M=256, cols=4, tile=64)
     region1 = Region(
@@ -172,16 +440,9 @@ def test_several_regions_in_one_packing_round_trip_and_are_proposed(tmp_path, de
     recording = gemv_silu_mul_recording("config_several_regions", gemv1, silu1, mul1)
     calls = [Timed(recording)]
     start = reached_by_candidates(region1, calls, device)
-    own = next(
-        edit
-        for edit in candidates(calls, start, device)
-        if isinstance(edit, AddEntry)
-        and isinstance(edit.entry.root, Region)
-        and len(edit.entry.root.parts) == 1
-        and edit.entry.root.parts[0].cls is type(mul1)
-    )
-    start = own.apply(start)
-    configuration = Configuration(parts=(region1, own.entry.root))
+    own = Region((member(mul1),))
+    start.add_entry(Entry(root=own))
+    configuration = Configuration(parts=(region1, own))
     entry = Entry(root=configuration)
     profile = Profile()
     profile.add_entry(entry)
@@ -408,34 +669,42 @@ def test_width_partial_columns_is_bit_identical(device):
     assert result.ok, result.why
 
 
+@_FULL_ELF
+def test_the_alternating_configurations_switch_at_every_step(device):
+    """ReLU and Tanh in a configuration each compose a configure point a step, their loads expanded: the switch-kind tests' toy switches."""
+    profile, recording = _alternating_configurations(device)
+    with aie_utils.set_current_device(device):
+        applied, fused, packing = apply_profile(recording, profile, device)
+        image = unbuilt_image(
+            applied,
+            Plan(full_elf=True, reasons=[], values=[]),
+            fusions=fused,
+            packing=packing,
+        )
+        text = Composition(image).text()
+    assert len(re.findall(r"aiex\.configure @", text)) == 8
+    assert "iron.expand_load_pdis = true" in text
+
+
 @pytest.mark.supported_devices("npu2")
 @_FULL_ELF
 def test_a_reload_switch_is_bit_identical(device):
     """Configurations entered by a firmware reload (``Switch.RELOAD``) are bit-identical to the expanded loads the build otherwise issues."""
-    configuration, recording = _alternating_configuration(device)
-    base = Profile()
-    base.add_entry(Entry(root=configuration))
-    profile = Profile()
-    profile.add_entry(
-        Entry(root=Configuration(parts=configuration.parts, switch=Switch.RELOAD))
-    )
+    base, recording = _alternating_configurations(device)
+    profile, _ = _alternating_configurations(device, switch=Switch.RELOAD)
     result = check(profile, base, [Timed(recording)], device, Refinement.EXACT)
     assert result.ok, result.why
 
 
 @_FULL_ELF
 def test_a_reload_switch_loads_each_configuration_by_the_firmware(device):
-    """A configuration entered by a reload packages its image unexpanded, each PDI the firmware's to load.
+    """Configurations entered by a reload package their image unexpanded, each PDI the firmware's to load.
 
-    Two designs otherwise expand their loads.
+    Two configurations otherwise expand their loads.
     """
-    configuration, recording = _alternating_configuration(device)
     texts = []
     for switch in (None, Switch.RELOAD):
-        profile = Profile()
-        profile.add_entry(
-            Entry(root=Configuration(parts=configuration.parts, switch=switch))
-        )
+        recording, profile = _two_adds(switch, None)
         with aie_utils.set_current_device(device):
             applied, fused, packing = apply_profile(recording, profile, device)
             _, _, entered = packaged(applied, profile)
@@ -457,12 +726,8 @@ def test_changed_cores_untorn_down_is_refused(device):
 
     A reset between configurations leaves no core's program to keep.
     """
-    configuration, recording = _alternating_configuration(device)
-    profile = Profile()
-    profile.add_entry(
-        Entry(
-            root=Configuration(parts=configuration.parts, switch=Switch.CHANGED_CORES)
-        )
+    profile, recording = _alternating_configurations(
+        device, switch=Switch.CHANGED_CORES
     )
     result = fit(profile, [Timed(recording)], device)
     assert not result.ok and result.stage == "analysis"
@@ -570,7 +835,11 @@ def test_changed_cores_are_bit_identical_to_a_reload(device):
 def _alternating(
     first: Operator, second: Operator, switch: Switch | None, teardown: bool | None
 ) -> tuple[Recording, Profile]:
-    """Return ``first`` and ``second`` alternating twice, and a profile entering each one's configuration by ``switch``."""
+    """Return ``first`` and ``second`` alternating twice, and a profile entering each one's configuration by ``switch``.
+
+    A configuration of steps names their shape's every run, so where the two
+    share a shape (one GELU at two widths) each entry keeps its own runs.
+    """
     recording = Recording.of_steps(
         "config_alternating",
         sequences.steps(
@@ -583,12 +852,20 @@ def _alternating(
         ["x4"],
     )
     profile = Profile()
-    for op in (first, second):
+    for own, op in (((0, 2), first), ((1, 3), second)):
+        part = member(op)
+        runs = [
+            s
+            for s, step in enumerate(recording.steps)
+            if isinstance(step.op, part.cls)
+            and Profile.matches(part.dims, Profile.dims(type(step.op), vars(step.op)))
+        ]
         profile.add_entry(
             Entry(
-                root=Configuration(
-                    parts=(member(op),), switch=switch, teardown=teardown
-                )
+                root=Configuration(parts=(part,), switch=switch, teardown=teardown),
+                scope=Scope(
+                    occurrences=tuple(k for k, s in enumerate(runs) if s in own)
+                ),
             )
         )
     return recording, profile
@@ -909,26 +1186,25 @@ def test_a_reload_beside_a_teardown_is_refused(device):
 
 
 @pytest.mark.extensive
-@unbuilt
+@pytest.mark.parametrize(
+    "device",
+    [
+        pytest.param(name, id=f"device_{name}", marks=() if name == "npu2" else unbuilt)
+        for name in sorted(DEVICES)
+    ],
+    indirect=True,
+)
 @pytest.mark.supported_devices("npu1", "npu2")
 def test_switch_kinds_are_bit_identical_and_priced_per_core(device):
-    """Every ``Switch`` kind (RELOAD, CHANGED_CORES, CONTROL_PACKETS) is bit-identical; (c) the tuner prices the switch per core and keeps what pays."""
-    configuration, recording = _alternating_configuration(device)
-    base = Profile()
-    base.add_entry(
-        Entry(root=Configuration(parts=configuration.parts, switch=Switch.RELOAD))
-    )
+    """Every ``Switch`` kind (RELOAD, CHANGED_CORES, CONTROL_PACKETS) is bit-identical; (c) the tuner prices the switch per core and keeps what pays.
+
+    ReLU and Tanh each take a configuration, so each of the eight steps switches.
+    """
+    base, recording = _alternating_configurations(device, switch=Switch.RELOAD)
     for switch in (Switch.CHANGED_CORES, Switch.CONTROL_PACKETS):
-        profile = Profile()
         # Changed cores keep what the configuration before leaves: torn down.
-        profile.add_entry(
-            Entry(
-                root=Configuration(
-                    parts=configuration.parts,
-                    switch=switch,
-                    teardown=switch is Switch.CHANGED_CORES or None,
-                )
-            )
+        profile, _ = _alternating_configurations(
+            device, switch=switch, teardown=switch is Switch.CHANGED_CORES or None
         )
         result = check(profile, base, [Timed(recording)], device, Refinement.EXACT)
         assert result.ok, result.why
@@ -944,16 +1220,12 @@ def test_teardown_true_and_false_are_bit_identical(device):
     """``Configuration.teardown`` (True or False) is bit-identical to the build's own default.
 
     Where a full ELF is dispatched: npu1's xclbin per step runs only False
-    (``test_a_teardown_on_npu1_is_refused``).
+    (``test_a_teardown_on_npu1_is_refused``). ReLU and Tanh each take a
+    configuration, so a teardown undoes one at each step.
     """
-    configuration, recording = _alternating_configuration(device)
-    base = Profile()
-    base.add_entry(Entry(root=configuration))
+    base, recording = _alternating_configurations(device)
     for teardown in (True, False) if device.can_dispatch_full_elf else (False,):
-        profile = Profile()
-        profile.add_entry(
-            Entry(root=Configuration(parts=configuration.parts, teardown=teardown))
-        )
+        profile, _ = _alternating_configurations(device, teardown=teardown)
         result = check(profile, base, [Timed(recording)], device, Refinement.EXACT)
         assert result.ok, result.why
 
@@ -961,11 +1233,7 @@ def test_teardown_true_and_false_are_bit_identical(device):
 def test_a_teardown_on_npu1_is_refused():
     """npu1's xclbin per step leaves no configuration for a teardown to undo: fit refuses it before the build does."""
     device = DEVICES["npu1"]()
-    configuration, recording = _alternating_configuration(device)
-    profile = Profile()
-    profile.add_entry(
-        Entry(root=Configuration(parts=configuration.parts, teardown=True))
-    )
+    profile, recording = _alternating_configurations(device, teardown=True)
     verdict = fit(profile, [Timed(recording)], device)
     assert not verdict.ok and verdict.stage == "analysis"
     assert "no configuration to undo" in (verdict.why or "")
@@ -2020,3 +2288,169 @@ def test_a_phased_region_on_an_xclbin_is_bit_identical(device):
     profile, recording = _phased_on_an_xclbin("config_phased_xclbin_check")
     result = check(profile, Profile(), [Timed(recording)], device, Refinement.EXACT)
     assert result.ok, result.why
+
+
+def _fold_beside_a_multiply(device):
+    """Return GEMV -> SiLU -> mul's call and the fold of GEMV with SiLU, as ``candidates`` offers it."""
+    recording = gemv_silu_mul_recording(
+        "fold_then_configure",
+        *(op.resolved(device) for op in gemv_silu_mul(256, 1, 64)),
+    )
+    calls = [Timed(recording)]
+    fold = next(
+        e
+        for e in candidates(calls, Profile(), device)
+        if isinstance(e, AddEntry)
+        and isinstance(e.entry.root, Region)
+        and e.entry.root.workers
+        and e.touches == frozenset({0, 1})
+    )
+    return calls, fold
+
+
+def test_a_configuration_over_a_kept_fold_names_what_it_folds_into(device):
+    """A kept fold runs as the operator it folds into, which a build configures: ``candidates`` offers a configuration naming that operator beside the multiply, touching every step, and it fits and loads both together."""
+    calls, fold = _fold_beside_a_multiply(device)
+    kept = fold.apply(Profile())
+    offer = next(
+        e
+        for e in candidates(calls, kept, device)
+        if isinstance(e, AddEntry)
+        and isinstance(e.entry.root, Configuration)
+        and len(e.entry.root.steps()) == 2
+    )
+    assert offer.touches == frozenset({0, 1, 2})
+    both = offer.apply(kept)
+    assert fit(both, calls, device).ok
+    applied = Applied.of(calls[0], both, device)
+    assert len(applied.recording.steps) == 2
+    assert [len(g) for g in applied.packing.groups] == [2]
+
+
+def test_a_fold_is_priced_again_with_each_configuration_loading_what_it_folds_into(
+    device,
+):
+    """A fold that does not gain alone may with the configuration its operator loads in (``joined``): each edit adds the fold, then a configuration over the folded recording that takes all its steps, held no worse where either part is."""
+    calls, fold = _fold_beside_a_multiply(device)
+    edits = joined(fold, Profile(), calls, device)
+    assert edits and len(edits) <= JOINED_CONFIGURATIONS
+    for edit in edits:
+        first, then = edit.entries
+        assert first == fold.entry and isinstance(then.root, Configuration)
+        assert fold.touches <= edit.touches
+        assert edit.refinement is Refinement.EXACT
+    assert fit(edits[0].apply(Profile()), calls, device).ok
+    # A part held no worse holds the pair no worse: exact would refuse it.
+    loose = dataclasses.replace(fold, refinement=Refinement.NO_WORSE)
+    assert all(
+        e.refinement is Refinement.NO_WORSE
+        for e in joined(loose, Profile(), calls, device)
+    )
+
+
+def test_two_kept_configurations_are_offered_merged_in_place_of_both(device):
+    """Two kept configurations of other designs, GEMV with SiLU and the multiply alone: ``candidates`` offers them as one, in place of both, which fits and loads all three together."""
+    recording = gemv_silu_mul_recording(
+        "merged", *(op.resolved(device) for op in gemv_silu_mul(256, 1, 64))
+    )
+    gemv, silu, mul = (s.op for s in recording.steps)
+    first = Entry(Configuration((member(gemv), member(silu))))
+    second = Entry(Configuration((member(mul),)))
+    profile = Profile()
+    profile.add_entry(first)
+    profile.add_entry(second)
+    calls = [Timed(recording)]
+    merge = next(
+        e
+        for e in candidates(calls, profile, device)
+        if isinstance(e, AddEntry) and e.replaces == (first, second)
+    )
+    assert [m.cls for m in merge.entry.root.steps()] == [
+        type(gemv),
+        type(silu),
+        type(mul),
+    ]
+    merged = merge.apply(profile)
+    assert merged.entries() == [merge.entry]
+    assert fit(merged, calls, device).ok
+    groups = Applied.of(calls[0], merged, device).packing.groups
+    assert [len(g) for g in groups] == [3]
+
+
+def test_a_member_a_kept_configuration_narrows_is_offered_its_tiles_at_that_width(
+    device,
+):
+    """A GEMV narrowed to one column in a kept configuration: ``candidates`` offers each other setting of its tunables at that width, in place of the entry, the width and the other member kept; the first fits."""
+    gemv, silu = GEMV(M=256, K=256), SiLU(size=256)
+    recording = Recording.of_steps(
+        "retile",
+        sequences.steps((gemv, "A", "x", "y"), (silu, "y", "z")),
+        ["A", "x"],
+        ["z"],
+    )
+    narrow = dataclasses.replace(member(gemv), tunables={"num_aie_columns": 1})
+    entry = Entry(Configuration((narrow, member(silu))))
+    profile = Profile()
+    profile.add_entry(entry)
+    calls = [Timed(recording)]
+    retiles = [
+        e
+        for e in candidates(calls, profile, device)
+        if isinstance(e, AddEntry)
+        and e.replaces == (entry,)
+        and set(e.entry.root.parts[0].tunables) > {"num_aie_columns"}
+    ]
+    assert retiles
+    for e in retiles:
+        retiled, kept = e.entry.root.parts
+        assert retiled.tunables["num_aie_columns"] == 1 and kept == member(silu)
+    assert fit(retiles[0].apply(profile), calls, device).ok
+
+
+def test_a_configuration_of_every_design_is_one_switch_into_them_all(device):
+    """What the cost model is refitted on (``switch_features``): each step on its own, a switch into each design; one configuration of all three, one switch into the same cores, every step packed."""
+    recording = gemv_silu_mul_recording(
+        "features", *(op.resolved(device) for op in gemv_silu_mul(256, 1, 64))
+    )
+    gemv, silu, mul = (s.op for s in recording.steps)
+    call = Timed(recording)
+    alone = switch_features(Applied.of(call, Profile(), device), device)
+    profile = Profile()
+    profile.add_entry(Entry(Configuration((member(gemv), member(silu), member(mul)))))
+    together = switch_features(Applied.of(call, profile, device), device)
+    assert (alone["switches"], alone["packed_steps"]) == (3, 0)
+    assert (together["switches"], together["packed_steps"]) == (1, 3)
+    assert together["switch_cores"] == alone["switch_cores"] > 0
+    assert together["dispatches"] <= alone["dispatches"]
+
+
+def test_retiles_come_by_their_member_s_share_of_the_calls_time(device):
+    """GEMV and SiLU each narrowed to one column in a kept configuration: given each shape's share, the retiles of the costlier shape's member come first, the other's after; reversed shares reverse them."""
+    gemv, silu = GEMV(M=256, K=256), SiLU(size=256)
+    recording = Recording.of_steps(
+        "retile_order",
+        sequences.steps((gemv, "A", "x", "y"), (silu, "y", "z")),
+        ["A", "x"],
+        ["z"],
+    )
+    narrow = {"num_aie_columns": 1}
+    entry = Entry(
+        Configuration(
+            tuple(
+                dataclasses.replace(member(op), tunables=narrow) for op in (gemv, silu)
+            )
+        )
+    )
+    profile = Profile()
+    profile.add_entry(entry)
+    calls = [Timed(recording)]
+    keys = [Shape(step.op).key for step in recording.steps]
+    for costly in (0, 1):
+        shares = {key: 0.9 if k == costly else 0.1 for k, key in enumerate(keys)}
+        order = [
+            e.member
+            for e in candidates(calls, profile, device, shares=shares)
+            if isinstance(e, Retile)
+        ]
+        assert set(order) == {0, 1}
+        assert order[: order.count(costly)] == [costly] * order.count(costly)

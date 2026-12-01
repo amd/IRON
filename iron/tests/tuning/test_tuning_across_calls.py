@@ -23,17 +23,17 @@ from iron.common.declare.composition import (
 )
 from iron.common.declare.profile import Profile
 from iron.common.graph.packing import merges
+from iron.common.graph.record import Recording
 from iron.common.image.compose import Packing
-from iron.common.image.step import EdgeKind, FusionKind
-from iron.operators import GEMV
-from iron.tests.support import hang, toys_schedule
+from iron.common.image.step import BufferRef, EdgeKind, FusionKind, SequenceStep
+from iron.operators import GEMV, ElementwiseAdd, ElementwiseMul, ReLU
+from iron.tests.support import hang, sequences, toys_schedule
 from iron.tests.support.tools import DEVICES
 from iron.tests.support.toys_edges import kv_write_then_read, member
 from iron.tests.support.toys_settings import shared_kv_state
 from iron.tests.support.tuning import scheduled_by_candidates, unbuilt
 from iron.tune.autotune import Timed
-from iron.tune.cli import WATCHDOG_HEADROOM, watchdog_s
-from iron.tune.measure import Cache, Timing
+from iron.tune.measure import WATCHDOG_HEADROOM, Cache, Timing, watchdog_s
 from iron.tune.measure import measure as time_steps
 from iron.tune.search import check, fit, measure, search
 
@@ -275,26 +275,144 @@ def test_per_call_values_of_calls_in_one_command_are_each_their_own(
 
 @pytest.mark.supported_devices("npu1", "npu2")
 @pytest.mark.parametrize(
-    "device",
+    ("device", "packaging"),
     [
-        # Commands in flight on npu1's xclbin per step are not built yet.
-        pytest.param(d, id=f"device_{d}", marks=unbuilt if d != "npu2" else ())
-        for d in sorted(DEVICES)
+        # npu1's xclbin per step is checked on its NPU (host 203).
+        pytest.param("npu1", "xclbin", id="device_npu1-xclbin", marks=unbuilt),
+        pytest.param("npu2", "full_elf", id="device_npu2-full_elf"),
+        pytest.param("npu2", "xclbin", id="device_npu2-xclbin"),
     ],
-    indirect=True,
+    indirect=["device"],
 )
-def test_commands_in_flight_are_bit_identical_to_one_at_a_time(device):
-    """1, 2 and 3 commands in flight from the host are bit-identical to one command finishing before the next is submitted."""
+def test_commands_in_flight_are_bit_identical_to_one_at_a_time(packaging, device):
+    """1, 2 and 3 commands in flight are bit-identical to one finishing before the next is submitted, in a full ELF and as an xclbin per step."""
     recording = _decode_recording()
     base = Profile()
-    base.add_schedule(Schedule(version=recording.version, commands_in_flight=1))
+    base.add_schedule(
+        Schedule(version=recording.version, commands_in_flight=1, packaging=packaging)
+    )
     for commands_in_flight in (2, 3):
         profile = Profile()
         profile.add_schedule(
-            Schedule(version=recording.version, commands_in_flight=commands_in_flight)
+            Schedule(
+                version=recording.version,
+                commands_in_flight=commands_in_flight,
+                packaging=packaging,
+            )
         )
         result = check(profile, base, [Timed(recording)], device, Refinement.EXACT)
         assert result.ok, result.why
+
+
+class _SliceOfInput(iron.Graph):
+    """ReLU of the first half of ``x``: ``x`` is pinned, read in part, and staged each call."""
+
+    def body(self, x):
+        return ReLU.step(x[:2048])
+
+
+class _SliceOfParent(iron.Graph):
+    """ReLU of the first half of a ReLU: the inner one's output is pinned, read in part."""
+
+    def body(self, x):
+        return ReLU.step(ReLU.step(x)[:2048])
+
+
+def _halves_recording():
+    """``x + x`` and ``y + y`` written into the two halves of ``out``, then ``out + out``: ``out`` is pinned, written in parts and returned."""
+    half = ElementwiseAdd(size=2048, num_aie_columns=1, tile_size=1024)
+    whole = ElementwiseAdd(size=4096, num_aie_columns=1, tile_size=1024)
+    steps = [
+        *(
+            SequenceStep(
+                half, (BufferRef(name), BufferRef(name), BufferRef("out", at, 4096))
+            )
+            for name, at in (("x", 0), ("y", 4096))
+        ),
+        SequenceStep(whole, (BufferRef("out"), BufferRef("out"), BufferRef("z"))),
+    ]
+    return Recording.of_steps(
+        "in_flight_halves", steps, ["x", "y"], ["out", "z"], pinned={"out": 8192}
+    )
+
+
+def _feedback_recording():
+    """``acc + x``, fed back into the next call's ``acc``, times ``up``."""
+    add = ElementwiseAdd(size=4096, num_aie_columns=1, tile_size=1024)
+    mul = ElementwiseMul(size=4096, num_aie_columns=1, tile_size=1024)
+    steps = sequences.steps((add, "acc", "x", "acc"), (mul, "acc", "up", "out"))
+    return Recording.of_steps(
+        "in_flight_feedback", steps, ["x", "up"], ["out"], feedback=["acc"]
+    )
+
+
+_IN_FLIGHT = {
+    "slice_of_input": lambda: _SliceOfInput().record(x=(4096,)),
+    "slice_of_parent": lambda: _SliceOfParent().record(x=(4096,)),
+    "halves": _halves_recording,
+    "feedback": _feedback_recording,
+}
+
+# What each toy holds from one call to the next (``Recording.carried``), which
+# an xclbin per step's commands in flight wait on by name.
+_CARRIED = {"slice_of_parent": "holding relu0", "feedback": "holding acc"}
+
+
+@pytest.mark.supported_devices("npu2")
+@pytest.mark.parametrize("packaging", ["full_elf", "xclbin"])
+@pytest.mark.parametrize("toy", sorted(_IN_FLIGHT))
+def test_commands_in_flight_keep_each_command_s_own_pinned_buffers(
+    toy, packaging, device
+):
+    """A pinned buffer a step writes or a call stages is each command's own: 2 and 3 in flight are bit-identical to one at a time.
+
+    On an xclbin per step, each dispatch runs every command's in turn, so a
+    buffer one call leaves for the next is waited on, by name.
+    """
+    recording = _IN_FLIGHT[toy]()
+    base = Profile()
+    base.add_schedule(
+        Schedule(version=recording.version, commands_in_flight=1, packaging=packaging)
+    )
+    for commands_in_flight in (2, 3):
+        profile = Profile()
+        profile.add_schedule(
+            Schedule(
+                version=recording.version,
+                commands_in_flight=commands_in_flight,
+                packaging=packaging,
+            )
+        )
+        if packaging == "xclbin" and toy in _CARRIED:
+            with pytest.raises(NotImplementedError, match=_CARRIED[toy]):
+                fit(profile, [Timed(recording)], device)
+            continue
+        assert fit(profile, [Timed(recording)], device).ok
+        result = check(profile, base, [Timed(recording)], device, Refinement.EXACT)
+        assert result.ok, result.why
+
+
+class _Peeked(iron.Graph):
+    """ReLU twice, the host reading the first between them."""
+
+    def __init__(self):
+        self.seen = []
+
+    def body(self, x):
+        y = ReLU.step(x)
+        iron.on_host(self.seen.append, y)
+        return ReLU.step(y)
+
+
+def test_commands_in_flight_on_an_xclbin_per_step_wait_on_a_host_step(device):
+    """A host step between an xclbin per step's dispatches, which only reads, is waited on at 2 in flight; each command's runs would pass it."""
+    recording = _Peeked().record(x=(4096,))
+    profile = Profile()
+    profile.add_schedule(
+        Schedule(version=recording.version, commands_in_flight=2, packaging="xclbin")
+    )
+    with pytest.raises(NotImplementedError, match="around a host step"):
+        fit(profile, [Timed(recording)], device)
 
 
 @pytest.mark.supported_devices("npu2")

@@ -12,7 +12,9 @@ composition contract before any compile, build or device use; a test is ``@unbui
 from __future__ import annotations
 
 import dataclasses
+import re
 
+import aie.utils as aie_utils
 import numpy as np
 import pytest
 from aie import ir
@@ -29,11 +31,13 @@ from iron.common.declare.composition import (
     Region,
     Schedule,
 )
+from iron.common.graph.compiled import unbuilt_image
 from iron.common.graph.fusion import composed
 from iron.common.graph.record import Recording
 from iron.common.graph.sdf import Derivation
 from iron.common.image.compose import Composition, phases, places
 from iron.common.image.link import FullELF, FusedDesign, PerStep
+from iron.common.image.packaging import plan
 from iron.common.image.sequence import Image
 from iron.common.image.step import Edge, EdgeKind, Fusion, FusionKind, HandOff
 from iron.common.image.step import Edge as CompositionEdge
@@ -56,6 +60,7 @@ from iron.tests.support.toys_edges import (
     rope_row_into_cache,
 )
 from iron.tune.autotune import Timed
+from iron.tune.fusions import Applied
 from iron.tune.search import HoldEdge, candidates, check, fit, search
 
 TABLE_ROWS = 8
@@ -143,6 +148,36 @@ def test_write_then_read_is_bit_identical_to_the_steps_run_apart(position, devic
     profile.add_entry(Entry(region))
     base = Profile()
     result = check(profile, base, [call], device, Refinement.EXACT)
+    assert result.ok, result.why
+
+
+@pytest.mark.supported_devices("npu2")
+def test_a_command_of_the_region_s_calls_configures_one_device(device):
+    """Four calls a command of the write-then-read region configure one device, each call's sequences over it, bit-identical to the steps run apart.
+
+    Each call's fusion reads its own per-call value, so its design is its own,
+    but its members build the arrays the other calls' do.
+    """
+    call, region = _region(POSITIONS["middle"])
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    profile.add_schedule(Schedule(version=call.recording.version, calls_per_command=4))
+    with aie_utils.set_current_device(device):
+        applied = Applied.of(call, profile, device)
+        planned = plan(device, applied.recording, fusions=applied.fused)
+        text = Composition(
+            unbuilt_image(
+                applied.recording,
+                planned,
+                fusions=applied.fused,
+                packing=applied.packing,
+            )
+        ).text()
+    assert len(applied.fused) == 4
+    assert len(re.findall(r"aiex\.configure @", text)) == 1
+    assert len(re.findall(r"aiex\.run @", text)) == 8
+    assert "iron.expand_load_pdis" not in text
+    result = check(profile, Profile(), [call], device, Refinement.EXACT)
     assert result.ok, result.why
 
 

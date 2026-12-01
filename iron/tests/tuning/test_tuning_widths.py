@@ -23,8 +23,9 @@ from iron.common.declare.composition import (
 from iron.common.declare.composition import Edge as CompositionEdge
 from iron.common.declare.profile import Profile
 from iron.common.design import OperatorDesign
+from iron.common.graph.fusion import composed
 from iron.common.graph.record import Recording
-from iron.common.image.compose import SHIM_SHORT, fits
+from iron.common.image.compose import SHIM_SHORT, fits, fused_configuration
 from iron.common.image.step import Edge, EdgeKind, Fusion, FusionKind
 from iron.operators.elementwise_mul import ElementwiseMul
 from iron.operators.gemv import GEMV
@@ -323,6 +324,27 @@ def test_a_width_over_the_arrays_columns_is_refused_by_counts(device):
     assert not result.ok
     assert result.stage == "counts"
     assert "column" in (result.why or "") or "core" in (result.why or "")
+
+
+@pytest.mark.parametrize(
+    "device", [pytest.param("npu2", id="device_npu2")], indirect=True
+)
+def test_a_window_s_fills_over_packets_spread_only_where_the_ends_it_binds_couple_them(
+    device,
+):
+    """C's narrow window (npu2's 4 cores, 4 streams) composed at its analysis's least depths, every fill over packets, builds.
+
+    The least of 1 binds no end below a lane's own 2, which holds GEMV's two
+    objects a lane a call: only SiLU and Mul advance together, so only Mul's
+    4 lanes take shim channels of their own and GEMV's 16 share the rest.
+    """
+    region, recording = _window(columns=4, channels=4, kind=EdgeKind.STAGED)
+    profile = Profile()
+    profile.add_entry(Entry(root=region))
+    _, (fusion,) = composed(recording, profile, device)
+    assert 1 in fusion.least
+    designs = [OperatorDesign(recording.steps[j].op.resolved()) for j in fusion.steps]
+    fused_configuration("window", dataclasses.replace(fusion, packets=True), designs)
 
 
 @pytest.mark.supported_devices("npu2")

@@ -1382,7 +1382,8 @@ class Recording:
 
         The graph must still record this recording at its own shapes: the
         same steps (``design_key``), the same weights (one object, or equal
-        contents for one its body makes) and the same states.
+        contents for one its body makes) and the same states. Its steps take
+        the profile's entries for this version, whose part it records.
 
         Raises:
             Unschedulable: It was built of steps rather than recorded from a
@@ -1433,10 +1434,11 @@ class Recording:
             )
         try:
             return self.graph.record(
+                self.version,
                 **{
                     h.name: (tuple(shapes.get(h.name, h.shape)), h.dtype)
                     for h in self.inputs
-                }
+                },
             )
         except (ValueError, IndexError) as e:
             raise NotLegalAtCapacity(
@@ -1675,7 +1677,7 @@ class Recording:
         """
         names = {v.name for v in self.values}
         held = []
-        for variants in profile.variants():
+        for variants in profile.for_version(self.version).variants():
             if not set(variants.values) <= names:
                 continue
             missing = [n for n in variants.values if n not in values]
@@ -1733,6 +1735,7 @@ class Recording:
                 the host or is split by fission, or ``at_capacity`` does not
                 build its capacity.
         """
+        profile = profile.for_version(self.version)
         chosen = profile.copy()
         for variants in profile.variants():
             chosen.remove_variants(variants)
@@ -1784,11 +1787,14 @@ class Recording:
                 if not found or recording.occurrences(entry):
                     continue
                 moved: list[Entry] = []
+                root = entry.root
+                if isinstance(root, Configuration) and root.by_shape:
+                    root = root.present(self.runs(entry))
                 for match in found:
                     named = dataclasses.replace(
                         entry,
                         root=_rematched(
-                            entry.root, iter(recording.steps[i].op for i in match)
+                            root, iter(recording.steps[i].op for i in match)
                         ),
                     )
                     if named not in moved:
@@ -1835,7 +1841,8 @@ class Recording:
         """
         shapes = {h.name: h.shape for _, h in self.states.values()}
         laid = {
-            layout.buffer: layout
+            # Where it applies is the profile's to decide, not the design's.
+            layout.buffer: dataclasses.replace(layout, versions=None)
             for layout in layouts
             if layout.buffer in shapes and not layout.kept(shapes[layout.buffer])
         }
@@ -1949,7 +1956,8 @@ class Recording:
             if isinstance(root, Configuration) and root.resident:
                 for match in self.occurrences(entry):
                     together.append(set(root.resident))
-                    for s in match:
+                    every = self.runs(entry) if root.by_shape else [match]
+                    for s in (s for steps in every for s in steps):
                         kept.setdefault(s, set()).update(root.resident)
         if not kept:
             return self
@@ -2495,13 +2503,24 @@ class Recording:
 
         Each entry in turn, at each match no entry before it took a step of,
         as the composer builds them: an entry of one step one part, each
-        other one each of its root's parts, depth-first.
+        other one each of its root's parts, depth-first; a configuration
+        naming designs (``Configuration.by_shape``) each step part's every
+        run (``runs``).
         """
         found: list[tuple[tuple[int, ...], tuple[int, ...]]] = []
         taken: set[int] = set()
         for entry in profile.entries():
             root = entry.root
             for match in self.occurrences(entry):
+                if isinstance(root, Configuration) and root.by_shape:
+                    # Each step part is every run of its shape.
+                    runs = self.runs(entry)
+                    match = tuple(s for run in runs for s in run)
+                    if taken & set(match):
+                        continue
+                    taken.update(match)
+                    found += [(match, run) for run in runs]
+                    continue
                 if taken & set(match):
                     continue
                 taken.update(match)
@@ -2953,7 +2972,7 @@ class Recording:
                 its graph does not take, or the graph records it other than
                 through its operators' bounds.
         """
-        chosen = profile.substitutions()
+        chosen = profile.for_version(self.version).substitutions()
         if not chosen:
             return self
         taken = {h.ref().root for step in self.steps for h in step.slots}
@@ -3067,6 +3086,14 @@ class Recording:
         its shape it names; its device part is the build's to apply
         (``Profile.for_part``).
 
+        A configuration that names designs (``Configuration.by_shape``) has
+        one match, a run of its own for each step whose shape runs here: its
+        earliest free run, else one an earlier step gives up for another of
+        its runs (a step to a run each, where any assignment gives one); a
+        step no assignment frees a run for takes its first, which ``fit``
+        refuses by name. Its configuration is then
+        ``Configuration.present``; ``runs`` gives the rest.
+
         Raises:
             ValueError: A step's dims name one of its class's tunables, or
                 an edge or an inflow names an operand its step's class does
@@ -3080,32 +3107,47 @@ class Recording:
                     f"{m.cls.__name__}'s dims name its tunables {named}; an "
                     f"entry sets those in tunables"
                 )
-        if (
-            entry.scope.versions is not None
-            and self.version not in entry.scope.versions
-        ):
+        if not entry.scope.applies(self.version):
             return ()
+        if isinstance(entry.root, Configuration) and entry.root.by_shape:
+            # Each step on a run of its own, as an ordered match puts two
+            # steps of one shape on two runs: a bipartite matching, each step
+            # in turn taking its earliest free run, else the end of the
+            # shortest path of steps each giving up its run for another.
+            runs = [r for r in self.runs(entry) if r]
+            assigned: dict[int, int] = {}
+            owner: dict[int, int] = {}
+            for k in range(len(runs)):
+                came: dict[int, int] = {}
+                frontier, free = [k], None
+                while frontier and free is None:
+                    later = []
+                    for j in frontier:
+                        for r in runs[j]:
+                            if r in came:
+                                continue
+                            came[r] = j
+                            if r not in owner:
+                                free = r
+                                break
+                            later.append(owner[r])
+                        if free is not None:
+                            break
+                    frontier = later
+                while free is not None:
+                    j = came[free]
+                    given_up = assigned.get(j)
+                    assigned[j], owner[free] = free, j
+                    free = None if j == k else given_up
+            match = tuple(assigned.get(k, run[0]) for k, run in enumerate(runs))
+            return (match,) if match else ()
+        fits = self._fitting(members)
         wired, fed = entry.root.wiring()
         edges = [(p, e.output, c, e.input) for e, p, c in wired]
         inflows = [(i.buffer, c, i.input) for i, c in fed]
         names = [
             {b.name: ref.root for ref, b in zip(step.refs(), step.op.buffers)}
             for step in self.steps
-        ]
-        # A part of a step split by fission is matched by the step it is a
-        # part of, and only by a member naming that part.
-        whole = [step.op if step.whole is None else step.whole for step in self.steps]
-        fits = [
-            [
-                s
-                for s, step in enumerate(self.steps)
-                if step.part == m.part
-                and isinstance(whole[s], m.cls)
-                and Profile.matches(
-                    m.dims, Profile.dims(type(whole[s]), vars(whole[s]))
-                )
-            ]
-            for m in members
         ]
         for producer, output, consumer, input in edges:
             for i, name in ((producer, output), (consumer, input)):
@@ -3146,6 +3188,80 @@ class Recording:
         if entry.scope.occurrences is None:
             return tuple(found)
         return tuple(found[k] for k in entry.scope.occurrences if k < len(found))
+
+    def holds(self, entry: Entry, match: Sequence[int]) -> bool:
+        """Return whether ``match`` puts ``entry``'s steps, depth-first, on steps of their shapes, as ``occurrences`` matches it, its recorded order aside.
+
+        Each step distinct, of its member's class and dims (``_fitting``),
+        each edge's producer writing through its output the buffer its
+        consumer reads through its input, and each inflow's consumer
+        reading its buffer; found without enumerating the entry's matches.
+        """
+        members = entry.root.steps()
+        if len(match) != len(members) or len(set(match)) != len(match):
+            return False
+        fits = self._fitting(members)
+        if any(s not in fit for s, fit in zip(match, fits, strict=True)):
+            return False
+        names = [
+            {b.name: ref.root for ref, b in zip(step.refs(), step.op.buffers)}
+            for step in self.steps
+        ]
+        wired, fed = entry.root.wiring()
+        return all(
+            names[match[p]].get(e.output) is not None
+            and names[match[p]].get(e.output) == names[match[c]].get(e.input)
+            for e, p, c in wired
+        ) and all(names[match[c]].get(i.input) == i.buffer for i, c in fed)
+
+    def _fitting(self, members: Sequence[Member]) -> list[list[int]]:
+        """Return the steps each of ``members`` may be: of its class, its dims named, ascending.
+
+        A part of a step split by fission is matched by the step it is a
+        part of, and only by a member naming that part.
+        """
+        whole = [step.op if step.whole is None else step.whole for step in self.steps]
+        return [
+            [
+                s
+                for s, step in enumerate(self.steps)
+                if step.part == m.part
+                and isinstance(whole[s], m.cls)
+                and Profile.matches(
+                    m.dims, Profile.dims(type(whole[s]), vars(whole[s]))
+                )
+            ]
+            for m in members
+        ]
+
+    def runs(self, entry: Entry) -> tuple[tuple[int, ...], ...]:
+        """Return the steps each of ``entry``'s steps runs as here, depth-first, at every match (``occurrences``); empty where it matches none.
+
+        A configuration that names designs (``Configuration.by_shape``)
+        loads every run of each step's shape, in any order: every step of
+        its class whose dims it names; ``entry.scope``'s runs keep those of
+        each, by index. A step whose shape runs nowhere here loads none; the
+        configuration matches none where none of its steps runs.
+        """
+        root = entry.root
+        if not (isinstance(root, Configuration) and root.by_shape):
+            found = self.occurrences(entry)
+            return (
+                tuple(
+                    tuple(dict.fromkeys(match[k] for match in found))
+                    for k in range(len(root.steps()))
+                )
+                if found
+                else ()
+            )
+        if not entry.scope.applies(self.version):
+            return ()
+        kept = entry.scope.occurrences
+        runs = tuple(
+            tuple(f if kept is None else (f[k] for k in kept if k < len(f)))
+            for f in self._fitting(root.steps())
+        )
+        return runs if any(runs) else ()
 
     @property
     def reads(self) -> set[str]:
@@ -3287,6 +3403,35 @@ class Recording:
             | set(self.pinned)
             | set(self.residents)
         )
+
+    def carried(self) -> list[tuple[str, int]]:
+        """Return each buffer root a step writes that outlasts the call, and the first step writing it.
+
+        Feedback, states, inputs, residents and pinned buffers, but a
+        returned output each step reads only where this call already wrote
+        it: the host's after each call, though pinned as written in parts.
+        """
+        readers, writers = self.users()
+        handed = self.reads_only_written(
+            {
+                root
+                for root in {h.ref().root for h in self.returned}
+                if -1 not in writers.get(root, [-1]) + readers.get(root, [])
+            }
+        )
+        persist = (
+            set(self.feedback)
+            | {h.ref().root for _, h in self.states.values()}
+            | {h.ref().root for h in self.inputs}
+            | set(self.pinned) - handed
+            | set(self.residents)
+        )
+        return [
+            (root, w)
+            for root, ws in writers.items()
+            if root in persist
+            for w in sorted(set(ws) - {-1})[:1]
+        ]
 
     def users(self) -> tuple[dict[str, list[int]], dict[str, list[int]]]:
         """Return the steps reading and writing each buffer root, a host step's index -1.
@@ -3560,8 +3705,13 @@ class Recording:
                     f"{self.name}: step {type(op).__name__} writes a view, which "
                     f"only a copy's walk does"
                 )
+            # Coded rows the host writes are read as the weight they code.
             inputs = {
-                b.name: logical[h.name] if h.name in logical else view(h)
+                b.name: (
+                    logical[h.name]
+                    if h.name in logical
+                    else b.logical_form(view(h)) if b.coded else view(h)
+                )
                 for b, h in declared
                 if b.fills
             }
@@ -3717,7 +3867,11 @@ def _gather_reference(step: Step, ids: np.ndarray, view) -> None:
 
 
 class Recorder:
-    """Records operator calls on handles while a graph's body runs."""
+    """Records operator calls on handles while a graph's body runs.
+
+    Each step it constructs takes ``profile``'s entries for graph version
+    ``version`` (``Profile.make``).
+    """
 
     def __init__(
         self,
@@ -3726,9 +3880,11 @@ class Recorder:
         held: Mapping[int, tuple[str, object]] | None = None,
         inputs: Iterable[str] = (),
         coded: dict[Hashable, CodedWeight] | None = None,
+        version: Version | None = None,
     ) -> None:
         self.name = name
         self.profile = profile
+        self.version = version
         # The graph's coded weights, shared by its versions, so each is
         # encoded once.
         self.coded = {} if coded is None else coded
@@ -3991,7 +4147,7 @@ class Recorder:
         if self.profile is None:
             op = GatherRows(**given)
         else:
-            op = self.profile.make(GatherRows, **given)
+            op = self.profile.make(GatherRows, version=self.version, **given)
         bound = ids.valid.get(0)
         if bound is not None:
             self._bind(op, "valid_rows", bound)
@@ -4067,7 +4223,7 @@ class Recorder:
         )
         given = {**kwargs, **inferred}
         if self.profile is not None:
-            return self.profile.make(cls, **given)
+            return self.profile.make(cls, version=self.version, **given)
         pinned = frozenset(
             name
             for name, value in given.items()

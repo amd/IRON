@@ -49,8 +49,8 @@ def test_validate_battery_on_small_llama():
     # prompt chunk, which the fusion never touches, would build differently
     # from stock's for that reason alone.
     candidate_profile = Profile()
-    for cls, dims, tunables in stock.profile:
-        candidate_profile.add(cls, **dims, **tunables)
+    for cls, dims, tunables, scope in stock.profile:
+        candidate_profile.add(cls, scope, **dims, **tunables)
     candidate_profile.add_fusion(*entry)
     candidate = small(seed=seed)
     candidate.random_weights = seed

@@ -15,6 +15,7 @@ from iron.common.declare import Profile
 from iron.common.declare.composition import (
     Configuration,
     Edge as CompositionEdge,
+    EdgeWaits,
     Entry,
     Member,
     Refinement,
@@ -285,6 +286,25 @@ def test_a_gemv_a_decode_feeds_streams_its_vector_on_its_own(device):
     assert region.step_tunables()[1]["feed_b"] is True
 
 
+def test_a_decode_into_a_gemv_reading_its_weight_once_a_batch_waits_naming_the_reads(
+    device,
+):
+    """A ``Decode`` fed on chip into a batched ``GEMV``, which reads its A once a batch, waits naming how often: its producer would run once a read.
+
+    Nothing rides A's lanes (``feed_b``), so the extra objects are A's own.
+    """
+    weight = small_integer_weight((128, 128), 0)
+    recording = coded_consumer_recording_with_weight(
+        rows=1, num_aie_columns=1, weight=weight, num_batches=4
+    )
+    profile = Profile()
+    profile.add_entry(
+        Entry(root=_coded_region(M=128, K=128, rows=1, num_aie_columns=1, workers=()))
+    )
+    with pytest.raises(EdgeWaits, match="A is read 4 times a call"):
+        fit(profile, [Timed(recording)], device)
+
+
 def test_lossy_coding_is_never_proposed(device):
     """Coding is lossless by declaration (``Decode.tolerance`` is exact); a lossy encoding is never among the candidates."""
     decode, gemv = coded_consumer(M=128, K=128, rows=1, num_aie_columns=1)
@@ -363,7 +383,7 @@ def test_fit_s_image_keeps_a_coded_entry_at_its_recorded_value(device):
     profile = Profile()
     profile.add(GEMV, M=2048, K=2048, coded_a=True)
     with aie_utils.set_current_device(device):
-        assert "coded_a" not in profile.moved(gemv)
+        assert "coded_a" not in profile.moved(gemv, recording.version)
         fitted = profile.tuned(image_recording(recording, profile))
         built, _, _ = apply_profile(recording, profile, device)
     assert fitted.steps[0].op.coded_a == gemv.coded_a

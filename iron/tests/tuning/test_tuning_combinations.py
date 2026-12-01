@@ -6,6 +6,10 @@
 from __future__ import annotations
 
 import dataclasses
+import os
+import re
+import subprocess
+import sys
 
 import aie.utils as aie_utils
 import pytest
@@ -27,7 +31,7 @@ from iron.common.image.compose import (
     places,
 )
 from iron.common.image.link import FusedDesign
-from iron.common.image.step import HandOff
+from iron.common.image.step import EdgeKind, HandOff
 from iron.tests.support.tools import DEVICES
 from iron.tests.support.toys_edges import (
     all_combinations,
@@ -42,6 +46,34 @@ from iron.tune.search import _restaged_on_cores, check, fit, search
 
 COMBOS = all_combinations()
 AXES = ("shape", "role", "held", "depth", "rate", "size")
+
+# Prints RATIO fan_out later_phase min's fused configuration on npu2.
+_RATIO_MODULE = """
+import aie.utils as aie_utils
+from aie.iron import Program
+
+from iron.common.declare import Profile
+from iron.common.declare.composition import Entry
+from iron.common.design import OperatorDesign
+from iron.common.graph.fusion import composed
+from iron.common.image.compose import fused_configuration
+from iron.common.image.step import HandOff
+from iron.tests.support.tools import DEVICES
+from iron.tests.support.toys_edges import combination_toy
+
+dev = DEVICES["npu2"]()
+with aie_utils.set_current_device(dev):
+    _, recording, region, _ = combination_toy(
+        dev, HandOff.RATIO, "fan_out", "later_phase", "min", "same", "recorded"
+    )
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    _, fused = composed(recording, profile)
+    (fusion,) = [f for f in fused if len(f.steps) > 1]
+    designs = [OperatorDesign(recording.steps[s].op.resolved()) for s in fusion.steps]
+    configured, _ = fused_configuration("fused", fusion, designs)
+    print(Program.compose([configured], entry=configured.runtimes[0]).resolve_program())
+"""
 
 # Each device's combos the composer builds bit-identical, or that fit refuses
 # below the minimum, or where the analysis finds no depth that runs, there;
@@ -199,6 +231,11 @@ _REFUSED_COMBOS = {
         (HandOff.SPLIT, "chain", "later_phase", "more", "same", "recorded"): (
             "takes 20 locks"
         ),
+        # Five inputs on the diamond's one core: a fill sharing a channel holds
+        # its call of a GEMV's weights on a memtile, past its memory.
+        (HandOff.EQUAL, "diamond", "later_phase", "knee", "same", "recorded"): (
+            "input channels"
+        ),
     },
 }
 
@@ -224,6 +261,7 @@ _REFUSED_AT_ANALYSIS = dict.fromkeys(
         (HandOff.SPLIT, "diamond", "l1", "min_minus_one", "different", "smaller"),
         (HandOff.RATIO, "skip", "l1", "min", "same", "smaller"),
         (HandOff.JOIN, "fan_in", "ddr", "knee", "same", "smaller"),
+        (HandOff.BROADCAST, "feedback", "later_phase", "more", "same", "smaller"),
     ),
     "at n = 0,",
 )
@@ -478,6 +516,90 @@ def test_a_fusion_only_the_annealing_placer_places_builds_as_an_xclbin_per_step(
     assert result.ok, result.why
 
 
+@pytest.mark.parametrize(
+    "combo",
+    [
+        (HandOff.JOIN, "chain", "l1", "min_minus_one", "same", "recorded"),
+        (HandOff.LAYOUT, "fan_in", "l1", "min_minus_one", "same", "recorded"),
+    ],
+    ids=_combo_id,
+)
+@pytest.mark.supported_devices("npu2")
+def test_a_toy_the_table_holds_below_its_least_depth_is_bit_identical_at_it(
+    combo, device
+):
+    """A toy whose L1 join takes whole source lanes over packets, tabled only below its least depth, is bit-identical at that least depth.
+
+    Its held join's whole lanes ride out-of-order packet flows onto the
+    joining tile's one shared input channel (``Staging.whole_joined``).
+    """
+    _, recording, region, index = combination_toy(device, *combo)
+    call = Timed(
+        recording,
+        values={
+            v.name: limit.hi - 1 for v, limit in zip(recording.values, recording.limits)
+        },
+    )
+    ceiling = Ceiling.stored(device.name)
+    least = analyze(
+        region,
+        recording,
+        device,
+        call.values,
+        None if ceiling is None else ceiling.mixed,
+    ).min_depth[region.edges[index]]
+    profile = Profile()
+    profile.add_entry(Entry(with_resolved_depth(region, index, least)))
+    result = check(profile, Profile(), [call], device, Refinement.EXACT)
+    assert result.ok, result.why
+
+
+@pytest.mark.parametrize(
+    "device", [pytest.param("npu2", id="device_npu2")], indirect=True
+)
+def test_an_output_restages_read_in_l1_and_through_memtiles_delivers_both_its_slots(
+    device,
+):
+    """skip_join later_phase more different: Add's ``y``, joined in L1 for RMSNorm and restaged through memtiles for the later Add, delivers each lane's 192-element slot to both.
+
+    The region's staged edge stays staged in the fusion: its reader restages
+    through memtiles, taking the slot as ``y``'s object. Fit then waits on
+    the join's seven DMA lanes past its core's channels: over packets each
+    would ride an out-of-order flow, whose one descriptor fills one whole
+    receiving descriptor, not a slot of two objects.
+    """
+    combo = (HandOff.JOIN, "skip", "later_phase", "more", "different", "recorded")
+    _, recording, region, _ = combination_toy(device, *combo)
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    _, fused = composed(recording, profile)
+    (fusion,) = [f for f in fused if len(f.steps) > 1]
+    assert EdgeKind.STAGED in {e.kind for e in fusion.edges}
+    designs = [OperatorDesign(recording.steps[s].op.resolved()) for s in fusion.steps]
+    configured, _ = fused_configuration("skip_join", fusion, designs)
+    text = str(
+        Program.compose([configured], entry=configured.runtimes[0]).resolve_program()
+    )
+    delivered = re.findall(
+        r"objectfifo @\w+\(%\w+, \{%\w+, %\w+\}, [^)]*\) : "
+        r"!aie\.objectfifo<memref<96xbf16>>\s+-> !aie\.objectfifo<memref<192xbf16>>",
+        text,
+    )
+    assert len(delivered) == 8, delivered
+    with pytest.raises(NotImplementedError, match="an out-of-order flow does not"):
+        fused_configuration(
+            "skip_join", dataclasses.replace(fusion, packets=True), designs
+        )
+    call = Timed(
+        recording,
+        values={
+            v.name: limit.hi - 1 for v, limit in zip(recording.values, recording.limits)
+        },
+    )
+    with pytest.raises(NotImplementedError, match="an out-of-order flow does not take"):
+        fit(profile, [call], device)
+
+
 @pytest.mark.extensive
 @pytest.mark.parametrize("combo", COMBOS, ids=_combo_id)
 @pytest.mark.supported_devices("npu1", "npu2")
@@ -648,3 +770,25 @@ def test_an_xclbin_build_places_its_fusion_as_fit_chose(device):
     )
     assert "logical_tile" not in str(module)
     assert places(module, SEQUENTIAL) is None
+
+
+@pytest.mark.parametrize(
+    "device", [pytest.param("npu2", id="device_npu2")], indirect=True
+)
+def test_a_fused_module_s_text_is_the_same_under_any_hash_seed(device):
+    """RATIO fan_out later_phase min, one output restaged in L1 for two readers, composes one module text under two hash seeds.
+
+    The composer declares each restage in its fusion's edge order.
+    """
+    texts = [
+        subprocess.run(
+            [sys.executable, "-c", _RATIO_MODULE],
+            env={**os.environ, "PYTHONHASHSEED": seed},
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        for seed in ("1", "2")
+    ]
+    assert "objectfifo.allocate" in texts[0]
+    assert texts[0] == texts[1]

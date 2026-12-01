@@ -40,6 +40,7 @@ from ..image.callable import (
     FullELFCallable,
     FullELFRun,
     PerStepCallable,
+    PerStepSlot,
     ScratchArena,
 )
 from ..image.compose import Packing
@@ -442,10 +443,16 @@ class Graph:
                 setattr(parent, key, tensors[path + n])
         self._bound = True
 
-    def record(self, **shapes) -> Recording:
+    def record(self, version: Version | None = None, /, **shapes) -> Recording:
         """Run ``body`` on handles of the given shapes.
 
         An optional input given none is None.
+
+        Args:
+            version: The graph version whose profile entries its steps take
+                (``Profile.make``), for a part of that version recorded at
+                other shapes; None for the version ``shapes`` make.
+            **shapes: Each input's shape and dtype, by name.
         """
         shapes = {k: v for k, v in shapes.items() if v is not None}
         params = self._parameters
@@ -469,7 +476,16 @@ class Graph:
             args.append(inputs[-1])
         values = [PerCall(n, kind, dtype) for n, (kind, dtype) in params.values.items()]
         with Recorder(
-            self.name, self._profile(), self.held(), params.inputs, self._coded
+            self.name,
+            self._profile(),
+            self.held(),
+            params.inputs,
+            self._coded,
+            (
+                version_key({h.name: (h.shape, h.dtype) for h in inputs})
+                if version is None
+                else version
+            ),
         ) as recorder:
             given = {v.name: v for v in values}
             # A value's declared range holds every call to it.
@@ -654,7 +670,9 @@ class Graph:
         designs: list[tuple[tuple[tuple[str, tuple[int, int]], ...], Recording, Any]]
         designs = [((), recording, profile)]
         if not check and profile is not None:
-            profile = profile.for_part(attached_part())
+            profile = profile.for_part(attached_part()).for_version(
+                recording.version
+            )
             names = {v.name for v in recording.values}
             sets = [v for v in profile.variants() if set(v.values) <= names]
             if sets or any(
@@ -911,7 +929,7 @@ def image_recording(
         ValueError: A substitution, its schedule, its order or a fold
             refuses it.
     """
-    profile = profile.for_part(attached_part())
+    profile = profile.for_part(attached_part()).for_version(recording.version)
     recording = recording.substituted(profile)
     recording = recording.scheduled(profile) if batched else recording.ordered(profile)
     folds = profile_folds(recording, profile)
@@ -931,9 +949,10 @@ def apply_profile(
     (``Profile.as_built``), its fusions and their steps'
     tunables, and its packings and configurations (``configured``). A
     fusion entry's fusion overlapping a composed region gives way to it. A
-    region of one step whose runtime plan chooses a burst length or a
-    transfer size gives them to its step's operator
-    (``Operator.burst_length``, ``Operator.transfer_bytes``). A buffer a
+    region of one step whose runtime plan chooses a burst length, a
+    transfer size, chunks or tasks in flight gives them to its step's
+    operator (``Operator.burst_length``, ``Operator.transfer_bytes``,
+    ``Operator.transfer_chunks``, ``Operator.transfers_in_flight``). A buffer a
     configuration keeps on chip is read from there by its steps
     (``Recording.resided``). An entry scoped to a device part applies only
     on that part (``attached_part``); where no runtime reads the part, none
@@ -950,17 +969,17 @@ def apply_profile(
                 len(scoped),
                 sorted({str(e.scope.device_part) for e in scoped}),
             )
-    profile = profile.for_part(part)
+    profile = profile.for_part(part).for_version(recording.version)
     recording = image_recording(recording, profile, batched)
     tunables, regions = composed(recording, profile, dev)
     built = {
-        i: profile.as_built(step.op, tunables.get(i, {}))
+        i: profile.as_built(step.op, tunables.get(i, {}), recording.version)
         for i, step in enumerate(recording.steps)
     }
     recording = rebuild(recording, {i: t for i, t in built.items() if t}, dev)
-    # A region of one step whose runtime plan chooses a burst length or a
-    # transfer size: its operator's sequence takes them, the first entry
-    # naming the step winning.
+    # A region of one step whose runtime plan chooses a burst length, a
+    # transfer size, chunks or tasks in flight: its operator's sequence takes
+    # them, the first entry naming the step winning.
     access: dict[int, dict[str, int]] = {}
     for entry in profile.entries():
         root = entry.root
@@ -972,6 +991,8 @@ def apply_profile(
             for name, value in (
                 ("burst_length", plan.burst),
                 ("transfer_bytes", plan.transfer_bytes),
+                ("transfer_chunks", None if plan.chunks == 1 else plan.chunks),
+                ("transfers_in_flight", plan.in_flight),
             )
             if value is not None
         }
@@ -1249,13 +1270,16 @@ class CompiledGraph:
         tensor,
         release: Callable[[np.ndarray], None] | None = None,
         piece_bytes: int = UPLOAD_PIECE,
-        run: FullELFRun | None = None,
+        run: FullELFRun | PerStepSlot | None = None,
     ) -> None:
         call = self.callable
         if run is None:
             storage = call.get_storage(name)
-        else:
+        elif isinstance(run, FullELFRun):
             assert isinstance(call, FullELFCallable), "a run is a full ELF's"
+            storage = call.get_storage(name, run)
+        else:
+            assert isinstance(call, PerStepCallable), "a slot is an xclbin per step's"
             storage = call.get_storage(name, run)
         _store(storage.numpy_view()[: np.size(tensor)], tensor, release, piece_bytes)
 
@@ -1327,10 +1351,11 @@ class CompiledGraph:
             call(idle=idle, between=between)
         else:
             call(
+                idle=self.plan.idle(self.recording.steps, values, call.starts),
                 between={
                     at: functools.partial(self._host, held, values)
                     for at, held in hosted.items()
-                }
+                },
             )
         outputs = [self.callable.get_buffer(h.ref()) for h in self.recording.returned]
         if not self.recording.carry:
@@ -1387,15 +1412,22 @@ class CompiledGraph:
         start = h.ref().start // bfp.itemsize(h.dtype)
         return whole[start : start + h.elements].reshape(h.shape)
 
-    def returned(self, run: FullELFRun | None = None) -> dict[str, np.ndarray]:
+    def returned(
+        self, run: FullELFRun | PerStepSlot | None = None
+    ) -> dict[str, np.ndarray]:
         """Return a copy of each output the last call returned, by name, from ``run``'s own buffers where it holds them."""
         call = self.callable
         out = {}
         for h in self.recording.returned:
             if run is None:
                 buf = call.get_buffer(h.ref())
-            else:
+            elif isinstance(run, FullELFRun):
                 assert isinstance(call, FullELFCallable), "a run is a full ELF's"
+                buf = call.get_buffer(h.ref(), run)
+            else:
+                assert isinstance(
+                    call, PerStepCallable
+                ), "a slot is an xclbin per step's"
                 buf = call.get_buffer(h.ref(), run)
             out[h.name] = np.array(buf.numpy()[: int(np.prod(h.shape))]).reshape(
                 h.shape
@@ -1418,6 +1450,25 @@ class CompiledGraph:
         assert isinstance(call, FullELFCallable), "a run is a full ELF's"
         call.start(run, idle=self.plan.idle(self.recording.steps, values))
 
+    def stage(self, slot: PerStepSlot, /, *tensors, **values) -> None:
+        """Write a call of this xclbin per step into ``slot``, to run with others in flight (``PerStepCallable.run_in_flight``).
+
+        Its buffers, and the dispatches the call leaves without work
+        (``Plan.idle``), which the slot does not start.
+
+        Raises:
+            ValueError: A host step runs between its dispatches.
+        """
+        if self.recording.host:
+            raise ValueError(
+                f"{self.recording.name}: a host step runs between its dispatches; "
+                f"call it, which waits on each"
+            )
+        self._stage(tensors, values, slot)
+        call = self.callable
+        assert isinstance(call, PerStepCallable), "a slot is an xclbin per step's"
+        slot.idle = self.plan.idle(self.recording.steps, values, call.starts)
+
     def emit_to(self, target: CompiledGraph) -> None:
         """Program this version's Emit to start a call of ``target``."""
         if self.emit is None:
@@ -1436,7 +1487,9 @@ class CompiledGraph:
         )
         self.write(self.emit.program, program)
 
-    def _stage(self, tensors, values, run: FullELFRun | None = None) -> None:
+    def _stage(
+        self, tensors, values, run: FullELFRun | PerStepSlot | None = None
+    ) -> None:
         if len(tensors) != len(self.recording.inputs):
             raise TypeError(
                 f"{self.recording.name} takes {len(self.recording.inputs)} input(s), "
@@ -1504,7 +1557,9 @@ class CompiledGraph:
                 nxt[name] = int(buf.numpy().reshape(-1)[0])
         return Carry(**nxt)
 
-    def _write_values(self, values, run: FullELFRun | None = None) -> None:
+    def _write_values(
+        self, values, run: FullELFRun | PerStepSlot | None = None
+    ) -> None:
         if self.emit is not None:
             n = len(self.emit.carried)
             head = self._storage(self.emit.carry).numpy_view()

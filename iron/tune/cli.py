@@ -10,7 +10,10 @@ directory, whose ``<device>.json`` it rewrites. A model's is ``iron.lm.tune``
 (``python -m iron.lm.tune <application>``).
 
 One operator is timed at every setting it tunes to by this module's own
-command line, its fields as a profile entry names them:
+command line, its fields as a profile entry names them, and its call alone
+(``Recording.of_step``) is then searched as a model's are
+(``search.search``), the profile it keeps printed (and written with
+``--out``):
 
 ```bash
 python -m iron.tune.cli GEMV M=2048 K=8192
@@ -24,6 +27,7 @@ import argparse
 import dataclasses
 import functools
 import json
+import logging
 import math
 from collections.abc import Callable, Hashable, Sequence
 from pathlib import Path
@@ -34,6 +38,7 @@ from aie.utils.benchmark import other_npu_users
 from iron import operators
 from iron.common.declare import Profile
 from iron.common.declare.operator import coding_tunables
+from iron.common.graph.record import Recording
 from iron.common.image.packaging import require_device
 
 from .autotune import (
@@ -49,28 +54,25 @@ from .autotune import (
 from .costmodel import CostModel
 from .failures import Ledger
 from .fusions import price_fusions
-from .measure import Budget, Cache, NpuLock, Timing, measure, pmode, switch_cost
+from .measure import (
+    CPU_WAIT_TRIES,
+    WATCHDOG,
+    WATCHDOG_HEADROOM,
+    Budget,
+    Cache,
+    CpuWaitRefused,
+    NpuLock,
+    Timing,
+    measure,
+    pmode,
+    switch_cost,
+    watchdog_s,
+)
 from .packings import price_folds_before_packing, price_packings
 from .plan import coded_seed, searches
+from .search import search
 from .survey import Survey, step_points, step_times, survey
 from .verify import Phases, entries, verify, write_report
-
-# Where amdxdna keeps its parameters, its command timeout among them.
-WATCHDOG = Path("/sys/module/amdxdna/parameters")
-
-# Where modprobe reads the options it loads a module with, in its own order of
-# precedence (modprobe.d(5)).
-MODPROBE = (
-    Path("/etc/modprobe.d"),
-    Path("/run/modprobe.d"),
-    Path("/usr/local/lib/modprobe.d"),
-    Path("/usr/lib/modprobe.d"),
-    Path("/lib/modprobe.d"),
-)
-
-# The watchdog must allow this many times the longest command a tune times at
-# the starting profile: a narrowed setting runs slower.
-WATCHDOG_HEADROOM = 2.0
 
 
 def parser(description: str) -> argparse.ArgumentParser:
@@ -388,50 +390,6 @@ def tune(
     return path
 
 
-def watchdog_s(
-    directory: Path = WATCHDOG, options: Sequence[Path] = MODPROBE
-) -> float | None:
-    """Return the driver's command timeout, seconds; None where it is neither readable nor set, or 0 (no timeout).
-
-    amdxdna's ``tdr_timeout_ms`` on newer drivers, ``timeout_in_sec`` on older,
-    read from the module's parameters in ``directory``. Where those are
-    root's alone (``-r--------``, as amdxdna 2.25 makes them), the value an
-    ``options amdxdna`` line in a modprobe configuration under ``options``
-    loads the module with, the first directory's that sets it.
-
-    Args:
-        directory: The module's parameters.
-        options: Modprobe's configuration directories, by precedence.
-    """
-    timeouts = (("tdr_timeout_ms", 1e-3), ("timeout_in_sec", 1.0))
-    for name, seconds in timeouts:
-        try:
-            limit = int((directory / name).read_text())
-        except (OSError, ValueError):
-            continue
-        return limit * seconds or None
-    for folder in options:
-        try:
-            conf = sorted(folder.glob("*.conf"))
-        except OSError:
-            continue
-        for path in conf:
-            try:
-                lines = path.read_text().splitlines()
-            except OSError:
-                continue
-            for line in lines:
-                words = line.split("#", 1)[0].split()
-                if words[:2] != ["options", "amdxdna"]:
-                    continue
-                for word in words[2:]:
-                    name, _, value = word.partition("=")
-                    for timeout, seconds in timeouts:
-                        if name == timeout and value.isdigit():
-                            return int(value) * seconds or None
-    return None
-
-
 def preflight(
     record: Callable[[Profile], Sequence[Timed]],
     profile: Profile,
@@ -448,7 +406,8 @@ def preflight(
 
     The calls must record under ``profile`` (a model sizes them to hold two builds
     in memory, and raises where even one prompt chunk does not fit), the NPU must be
-    idle (``other_npu_users``), and the driver's watchdog (``watchdog_s``)
+    idle (``other_npu_users``), the host idle enough that the steps' timings pass
+    the CPU-wait guard (``CpuWaitRefused``), and the driver's watchdog (``watchdog_s``)
     must allow ``WATCHDOG_HEADROOM`` times the longest command a call issues at its
     last point: on a full ELF the whole call, else its longest step, each step's
     standalone time (``measure``, cached for the tune).
@@ -470,25 +429,31 @@ def preflight(
         )
     full_elf = dev.can_dispatch_full_elf
     longest_us = 0.0
-    for call in calls:
-        last = [Point(1.0, call.points[-1].values)] if call.points else []
-        at = dataclasses.replace(call, points=last)
-        steps = [
-            measure(
-                [op],
-                full_elf=full_elf,
-                timing=timing,
-                repeats=repeats,
-                values=values,
-                inputs=inputs,
-                cache=cache,
-                log=log,
-                lock=lock,
-            )[0].t_step_us
-            for op, points, inputs in step_points(at, profile, dev)
-            for _, values in points
-        ]
-        longest_us = max(longest_us, sum(steps) if full_elf else max(steps))
+    try:
+        for call in calls:
+            last = [Point(1.0, call.points[-1].values)] if call.points else []
+            at = dataclasses.replace(call, points=last)
+            steps = [
+                measure(
+                    [op],
+                    full_elf=full_elf,
+                    timing=timing,
+                    repeats=repeats,
+                    values=values,
+                    inputs=inputs,
+                    cache=cache,
+                    log=log,
+                    lock=lock,
+                )[0].t_step_us
+                for op, points, inputs in step_points(at, profile, dev)
+                for _, values in points
+            ]
+            longest_us = max(longest_us, sum(steps) if full_elf else max(steps))
+    except CpuWaitRefused as e:
+        raise SystemExit(
+            f"pre-flight: host busy, a step's timing refused {CPU_WAIT_TRIES} times "
+            f"({e}); retry when quieter"
+        ) from e
     limit = watchdog_s(watchdog)
     longest = (
         f"the longest command this tune issues takes about {longest_us / 1e6:.2f} s"
@@ -604,8 +569,10 @@ def _save_packings(
 
 
 def main() -> None:
-    """Time one operator at each of its settings and print them."""
-    p = parser("Time one operator at every setting it tunes to")
+    """Time one operator at each of its settings and print them, then search its call alone and print the profile kept."""
+    p = parser(
+        "Time one operator at every setting it tunes to, then search its call alone"
+    )
     p.add_argument("operator", choices=operators.CATALOG)
     p.add_argument(
         "fields",
@@ -620,6 +587,12 @@ def main() -> None:
         default=[],
         metavar="NAME=INT",
         help="a per-call value the operator is written at",
+    )
+    p.add_argument(
+        "--out",
+        type=Path,
+        metavar="PATH",
+        help="write the profile the search keeps to PATH (default: printed only)",
     )
     args = p.parse_args()
     fields = {}
@@ -653,6 +626,27 @@ def main() -> None:
         why = "" if t.refused is None else f"  refused: {t.refused}"
         mark = "  (recorded)" if t is tried[0] else ""
         print(f"{t.tunables}: {t.delta_us:+9.2f}{noise} us{mark}{why}")
+    # The search logs each edit it prices.
+    logging.basicConfig()
+    logging.getLogger("iron.tune.search").setLevel(logging.INFO)
+    call = Timed(
+        Recording.of_step(op), values, points=[Point(1.0, values)] if values else ()
+    )
+    found = search(
+        [call],
+        Profile(),
+        dev,
+        budget_s=args.budget,
+        timing=Timing(args.rounds, args.calls),
+        hold=frozenset(operators.CATALOG[n] for n in args.hold),
+        lock=args.npu_lock,
+        ledger=Ledger() if args.record_failures else None,
+        by_share=True,
+    )
+    print(found.dumps(), end="")
+    if args.out is not None:
+        found.save(args.out)
+        print(f"wrote {args.out}")
 
 
 if __name__ == "__main__":

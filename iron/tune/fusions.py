@@ -50,7 +50,7 @@ from iron.common.declare import Operator, Profile
 from iron.common.declare.composition import Switch
 from iron.common.declare.operand import (
     DescriptorRefused,
-    PacketFillsPastShim,
+    PacketsRefused,
     PastMemtile,
 )
 from iron.common.declare.profile import Version
@@ -594,15 +594,18 @@ def group_fit_verdict(
     ``autotune.refusal`` keeps a single design's): a change to any code path composing
     takes invalidates it by construction, not only one to ``compose.py``'s own source.
     The placer runs in a process of its own (``compose.run_placement``): a compiler crash
-    refuses the group, recorded in ``ledger`` where one is given. A transport
-    whose packet-shared fills pass a shim's channels (``PacketFillsPastShim``)
-    is refused as the build refuses it, the next tried; it is waited on only
-    where no placer places the group.
+    refuses the group, recorded in ``ledger`` where one is given. A packet
+    transport the composer refuses (``PacketsRefused``: fills that may
+    deadlock on a shared shim channel, or slots no out-of-order flow
+    carries) is refused as the build refuses it, the next tried; it is
+    waited on only where no placer places the group, at the placer, in
+    fit's own words.
 
     Raises:
-        NotImplementedError: Composing them is not built yet.
+        NotImplementedError: Composing them is not built yet, or no transport
+            places them and a deadlocking one waits on what is not built.
     """
-    unbuilt: list[PacketFillsPastShim] = []
+    unbuilt: list[PacketsRefused] = []
 
     def refusal(placer: str, packets: bool, drains: int) -> str | None:
         try:
@@ -626,7 +629,7 @@ def group_fit_verdict(
                 least,
                 held,
             )
-        except PacketFillsPastShim as e:
+        except PacketsRefused as e:
             # The build's ``compose.fits`` refuses this transport and tries the
             # next; fit too, waiting on it only where none places.
             unbuilt.append(e)
@@ -688,7 +691,9 @@ def group_fit_verdict(
         tries = [(False, 1)]
     chosen = placement(tries, refusal, dev, placers)
     if isinstance(chosen, str) and unbuilt:
-        raise unbuilt[0]
+        raise NotImplementedError(
+            f"the placer refuses it under every transport: {chosen}"
+        ) from unbuilt[0]
     return chosen if isinstance(chosen, str) else None
 
 
@@ -1361,6 +1366,7 @@ def compare_graphs(
     known: Compared | None = None,
     cap_s: float = math.inf,
     exact: bool = True,
+    curtail: bool = False,
 ) -> tuple[float, float | None]:
     """How much longer ``after`` takes than ``before``, two builds of ``call``'s recording.
 
@@ -1369,6 +1375,10 @@ def compare_graphs(
     released after. A point ``known`` holds is checked bit-identical but not timed
     again; one timed is added to it. Its timing takes at most ``cap_s``, each point
     not yet timed an equal share of what is left (``sized``).
+
+    With ``curtail``, a point whose first round finds ``after`` past
+    ``timing.first_cutoff`` times ``before`` (``Timing.first_round_stops``) is
+    timed no further, its difference that round's and its error unknown.
 
     Raises:
         NotBitIdentical: ``exact``, and ``after``'s outputs, each within its
@@ -1472,10 +1482,45 @@ def compare_graphs(
                 # Half the rounds each way round: the second run of a round
                 # finds the device warmer, which would favour one side.
                 ahead = -(-fitted.rounds // 2)
-                times = time_interleaved(
-                    runs, dataclasses.replace(fitted, rounds=ahead), log=log, lock=lock
-                )
-                samples = [list(times[0].samples_us), list(times[1].samples_us)]
+                samples: list[list[float]] = [[], []]
+                forward = ahead
+                # A first round where after is clearly the slower ends it there.
+                if curtail and fitted.rounds > 1:
+                    first = time_interleaved(
+                        runs, dataclasses.replace(fitted, rounds=1), log=log, lock=lock
+                    )
+                    samples = [list(first[0].samples_us), list(first[1].samples_us)]
+                    stops = timing.first_round_stops(
+                        [statistics.median(samples[0]), statistics.median(samples[1])]
+                    )
+                    if stops:
+                        known.points[point] = (
+                            statistics.median(samples[1])
+                            - statistics.median(samples[0]),
+                            None,
+                        )
+                        known.medians[point] = (
+                            statistics.median(samples[0]),
+                            statistics.median(samples[1]),
+                        )
+                        known.ratios[point] = known.medians[point][1] / (
+                            known.medians[point][0]
+                        )
+                        log(
+                            f"{recording.name}: after is past {timing.first_cutoff:g}x "
+                            f"before in a first round at {values}: timed no further"
+                        )
+                        continue
+                    forward -= 1
+                if forward:
+                    times = time_interleaved(
+                        runs,
+                        dataclasses.replace(fitted, rounds=forward),
+                        log=log,
+                        lock=lock,
+                    )
+                    samples[0] += times[0].samples_us
+                    samples[1] += times[1].samples_us
                 if fitted.rounds > ahead:
                     back = time_interleaved(
                         runs[::-1],
@@ -1564,8 +1609,8 @@ def confirm_fusions(
             # included: a fusion that pays alone can cost the packing it
             # splits, and only the packed version shows it.
             trial_profile = Profile()
-            for cls, dims, tunables in profile:
-                trial_profile.add(cls, **dims, **tunables)
+            for cls, dims, tunables, scope in profile:
+                trial_profile.add(cls, scope, **dims, **tunables)
             for f in profile.fusions():
                 trial_profile.add_fusion(f.kind, f.steps, f.edges, f.versions, f.phased)
             for group in active:
@@ -1644,8 +1689,8 @@ def _checkpoint(
     whoever is waiting on it can see the decisions so far.
     """
     out = Profile()
-    for cls, dims, tunables in profile or ():
-        out.add(cls, **dims, **tunables)
+    for cls, dims, tunables, scope in profile or ():
+        out.add(cls, scope, **dims, **tunables)
     for group in select_rewrites(priced, log=lambda _: None):
         out.add_fusion(
             group.kind, group.dims(combos.get(group)), group.edges, group.versions
@@ -1805,8 +1850,8 @@ def price_fusions(
     priced_dict = dict(priced)
 
     out = Profile()
-    for cls, dims, tunables in profile or ():
-        out.add(cls, **dims, **tunables)
+    for cls, dims, tunables, scope in profile or ():
+        out.add(cls, scope, **dims, **tunables)
     for entry in profile.packings() if profile is not None else ():
         out.add_packing(entry.members, entry.versions)
 

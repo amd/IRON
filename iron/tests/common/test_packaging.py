@@ -10,7 +10,7 @@ from aie.iron.device import NPU1, NPU2, NPU1Col1, from_name
 from ml_dtypes import bfloat16
 
 import iron
-from iron import Carried, Scratchpad
+from iron import Carried, Precision, Scratchpad
 from iron.common.graph.compiled import _step_words
 from iron.common.graph.record import Recording
 from iron.common.image.compose import Composition
@@ -18,6 +18,7 @@ from iron.common.image.link import FullELF
 from iron.common.image.packaging import SCRATCHPAD_WORDS, Kind, plan
 from iron.common.image.sequence import Image
 from iron.common.image.step import Fusion, FusionKind
+from iron.operators.gemm import GEMM
 from iron.operators.mha import MHA
 from iron.operators.relu import ReLU
 from iron.tests.support.graphs import Chain
@@ -205,6 +206,37 @@ def test_a_call_skips_the_commands_its_values_leave_without_work(npu2):
     assert p.commands == (1,)
     assert p.idle(recording.steps, dict(n=0)) == {1}
     assert p.idle(recording.steps, dict(n=1)) == set()
+
+
+class ShrinksOnChip(iron.Graph):
+    def body(self, x, *, n: Scratchpad[np.int32]):
+        return ReLU.step(ReLU.step(x)[:n])
+
+
+def test_an_xclbin_per_step_skips_the_dispatches_its_values_leave_without_work(npu2):
+    recording = ShrinksOnChip().record(x=(4096,))
+    p = plan(npu2, recording)
+    # One command runs the whole ReLU too; a dispatch a step leaves the second.
+    assert p.commands == ()
+    assert p.idle(recording.steps, dict(n=0)) == set()
+    assert p.idle(recording.steps, dict(n=0), (0, 1)) == {1}
+    assert p.idle(recording.steps, dict(n=1), (0, 1)) == set()
+
+
+class BoundedProduct(iron.Graph):
+    def body(self, a, b, *, n: Scratchpad[np.int32], k: Scratchpad[np.int32]):
+        return GEMM.step(a[:n, :k], b[:k], precision=Precision.HIGHEST)
+
+
+def test_a_reduction_bounded_to_nothing_runs_its_step_and_rows_bounded_to_nothing_do_not(
+    npu2,
+):
+    recording = BoundedProduct().record(a=(128, 256), b=(256, 128))
+    p = plan(npu2, recording, full_elf=False)
+    # An empty reduction still writes C, zeros; no rows of C write nothing.
+    assert p.idle(recording.steps, dict(n=128, k=0), (0,)) == set()
+    assert p.idle(recording.steps, dict(n=0, k=256), (0,)) == {0}
+    assert p.idle(recording.steps, dict(n=0, k=0), (0,)) == {0}
 
 
 def test_a_host_step_within_a_fusion_is_refused(npu2):

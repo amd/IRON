@@ -7,10 +7,12 @@ import aie.utils as aie_utils
 import numpy as np
 import pytest
 from aie.dialects._aie_enum_gen import AIEArch
+from aie.helpers.taplib import PerCall
 from aie.utils.verify import Tolerance
 from ml_dtypes import bfloat16
 
 from iron.common import Precision
+from iron.common.image.packaging import Kind
 from iron.common.testing import run_test, vectors
 from iron.operators.flm.gemm.design import (
     M_TILE,
@@ -24,6 +26,7 @@ from iron.operators.flm.gemm.design import (
 from iron.operators.flm.gemm.op import ProjectionGEMM
 from iron.tests.support.shipped import Shipped
 from iron.tests.support.tools import DEVICES
+from iron.tune.measure import Standalone
 
 # Unpacked so the parameter tables below stay column-aligned.
 NONE, GELU, SILU, SIGMOID = Epilogue
@@ -490,6 +493,38 @@ def test_gemm_k_tile_of_few_chunks(K, tile_n, k_tile, ct_k, precision):
         tolerance=Tolerance.exact(note="integers, exact in every sum"),
     )
     assert not errors, errors
+
+
+@pytest.mark.supported_devices("npu2")
+@pytest.mark.parametrize("K,runs", [(1024, 3), (2048, 2)])
+@pytest.mark.parametrize("rows", [256, 100])
+def test_runs_chained_in_one_sequence_reuse_their_descriptors(
+    K, runs, rows, eight_column_npu2
+):
+    """Check runs chained in one full ELF sequence, as a tune's probe chains them.
+
+    A prompt chunk's projection, its bound reaching all 256 rows or 100. Each
+    run frees its fills and memtile chains once its C has drained; at K = 1024
+    three runs, and at K = 2048 two, need more memtile BDs than the 24 there
+    are unless a run reuses the ones the run before it freed. Every run must
+    match one run alone on its inputs, bit for bit, and the reference.
+    """
+    op = ProjectionGEMM(M=256, K=K, N=512, b_col_maj=True, precision=Precision.MEDIUM)
+    op.use_value("valid", PerCall("rows", Kind.SCRATCHPAD, np.int32).affine())
+    op = op.resolved()
+    values = {op: {"valid": rows}}
+    chain = Standalone("chain", [op] * runs, values=values)
+    chain.callable()
+    for k in range(runs):
+        given, wrote = chain.inputs(k), chain.written(k)
+        alone = Standalone("alone", [op], values=values, inputs={op: given})
+        alone.callable()
+        assert np.array_equal(
+            wrote["C"].view(np.uint8), alone.written()["C"].view(np.uint8)
+        ), f"run {k} differs from one run alone"
+        reached = dict(given, A=given["A"][:rows])
+        for name, verdict in op.judge(reached, wrote, op.tolerance()).items():
+            assert verdict, f"run {k}, {name}: {verdict.detail}"
 
 
 @pytest.mark.supported_devices("npu1", "npu2")

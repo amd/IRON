@@ -123,19 +123,20 @@ class Flow:
     Args:
         channels: The edges.
         programs: Per actor, its accesses in order.
-        phases: Per actor, the phase whose sequence runs it, as the build
-            groups its steps' transfers; None where that is not known.
+        phases: Per actor, each access's phase, the phase whose sequence runs
+            the step it is of, as the build groups its steps' transfers; None
+            where that is not known.
     """
 
     def __init__(
         self,
         channels: Sequence[Channel],
         programs: Sequence[Sequence[Event]],
-        phases: Sequence[int] | None = None,
+        phases: Sequence[Sequence[int]] | None = None,
     ) -> None:
         self.channels = tuple(channels)
         self.programs = tuple(tuple(p) for p in programs)
-        self.phases = None if phases is None else tuple(phases)
+        self.phases = None if phases is None else tuple(tuple(q) for q in phases)
 
     def written(self, channel: int) -> int:
         """Return the objects a call writes on ``channel``."""
@@ -249,21 +250,22 @@ class Flow:
         between the last two calls' ends. An edge holds at least its
         ``floor``.
 
-        A phased call runs its phases in turn, once: an actor of a later
-        phase starts only once every actor of an earlier one has finished,
-        as the build awaits each phase's transfers before it issues the
-        next's, and a call's command ends before the next call's starts.
+        A phased call runs its phases in turn, once: an access of a later
+        phase starts only once every access of an earlier one has run, as
+        the build awaits each phase's transfers before it issues the next's,
+        and a call's command ends before the next call's starts. A core
+        running steps of two phases takes each step's accesses in its phase.
 
         Raises:
             NotImplementedError: An edge runs in a later phase where the
-                actors' phases are not known.
+                accesses' phases are not known.
         """
-        phases = self.phases or (0,) * len(self.programs)
         if any(c.phase for c in self.channels) and self.phases is None:
             raise NotImplementedError(
                 "a period over phases the composer does not group is not modelled yet"
             )
-        if any(phases):
+        phases = self.phases or tuple((0,) * len(p) for p in self.programs)
+        if any(q for program in phases for q in program):
             calls = 1
         depths = {e: max(depths[e], c.floor) for e, c in enumerate(self.channels)}
         filled = [c.initial for c in self.channels]
@@ -272,19 +274,22 @@ class Flow:
         at = [0] * len(self.programs)
         ends = [Fraction(0)] * calls
         lengths = [len(p) for p in self.programs]
-        # Per actor, the actors of an earlier phase it waits to finish.
-        earlier = [
-            [b for b, q in enumerate(phases) if q < p and lengths[b]] for p in phases
-        ]
+        # Per phase, the accesses the call has yet to run and when its last
+        # ran: a phased call runs once.
+        left = Counter(q for program in phases for q in program)
+        done: dict[int, Fraction] = {}
         while True:
             best: tuple[Fraction, int] | None = None
             for a, program in enumerate(self.programs):
                 if at[a] == lengths[a] * calls:
                     continue
-                if any(at[b] < lengths[b] * calls for b in earlier[a]):
-                    continue
-                start = max((clock[b] for b in earlier[a]), default=Fraction(0))
                 i = at[a] % lengths[a]
+                phase = phases[a][i]
+                if any(left[q] for q in left if q < phase):
+                    continue
+                start = max(
+                    (t for q, t in done.items() if q < phase), default=Fraction(0)
+                )
                 event = program[i]
                 e = event.channel
                 cost = costs[a][i]
@@ -305,11 +310,14 @@ class Flow:
                 return None
             when, a = best
             event = self.programs[a][at[a] % lengths[a]]
+            phase = phases[a][at[a] % lengths[a]]
             e = event.channel
             if not event.acquire:
                 filled[e] += event.count if event.producer else -event.count
                 changed[e] = when
             clock[a] = when
+            left[phase] -= 1
+            done[phase] = max(done.get(phase, Fraction(0)), when)
             at[a] += 1
             if at[a] % lengths[a] == 0:
                 k = at[a] // lengths[a] - 1
@@ -456,13 +464,15 @@ class Analysis:
                 (``kernel_cycles``), or the call runs in phases and the
                 device's DDR rates are not measured.
         """
-        phases = self.flow.phases or (0,) * len(self.flow.programs)
-        if any(phases) and self.rates is None:
+        accesses = self.flow.phases or tuple((0,) * len(p) for p in self.flow.programs)
+        if any(q for program in accesses for q in program) and self.rates is None:
             raise NotImplementedError(
                 f"a period over phases waits on {self.device}'s measured DDR rates "
                 f"(python -m iron.tune.ddr, in its power mode)"
             )
-        streams = Counter(phases[a] for a in self.transfers)
+        # A host stream runs in one phase, its sequence's.
+        phases = {a: max(accesses[a], default=0) for a in self.transfers}
+        streams = Counter(phases.values())
         measured = sorted(self.rates.items()) if self.rates else []
         costs = []
         for kernels, calls, work, fired, program in zip(
@@ -773,6 +783,10 @@ class Derivation:
     ) -> None:
         if designs is None:
             designs = Designs()
+        # A given match is checked as it is: enumerating a region of steps
+        # alone runs to every ordered choice of their runs.
+        if match is not None and not recording.holds(Entry(region), match):
+            raise ValueError(f"the region does not match steps {list(match)}")
         if match is None:
             matches = recording.occurrences(Entry(region))
             if not matches:
@@ -1289,43 +1303,65 @@ class Derivation:
         grouped: Sequence[int] | None,
         of_step: Sequence[int],
         channels: Sequence[Channel],
-        actors: int,
+        events: Sequence[Sequence[Event]],
         hosted: Collection[int],
-        made_by: Sequence[Sequence[int]],
-    ) -> list[int] | None:
-        """Return each actor's phase, its steps' phases ``grouped`` (``_step_phases``), or None where no one phase holds each actor.
+        makers: Sequence[Sequence[int]],
+    ) -> list[list[int]] | None:
+        """Return each actor's accesses' phases, their steps' phases ``grouped`` (``_step_phases``), or None where the composer does not group the steps.
 
-        A core or memtile link is its step's. A host stream the analysis adds
-        (``hosted``) is that of the actors it writes to, or, writing to none,
-        of those it reads from, as its sequence issues it. A memtile restaging
-        an edge is that of the actors it reads from: no sequence issues its
-        links, so it runs once they write. None where the composer does not
-        group the steps, or a core runs steps of two phases in turn
-        (``made_by``, the cores its accesses are).
+        A core's or memtile link's access is its step's (``makers``, the core
+        or link each access is of), so a core running steps of two phases
+        takes each step's in its phase. Any other actor runs in one phase,
+        read off the accesses at its channels' other ends: a host stream the
+        analysis adds (``hosted``) in that of the accesses it writes to, or,
+        writing to none, of those it reads from, as its sequence issues it;
+        a memtile restaging an edge in that of the accesses it reads from: no
+        sequence issues its links, so it runs once they write.
         """
-        if grouped is None or any(
-            len({grouped[of_step[m]] for m in made_by[a]}) > 1
-            for a in range(len(of_step))
-        ):
+        if grouped is None:
             return None
-        phase = {a: grouped[i] for a, i in enumerate(of_step)}
-        while len(phase) < actors:
+        phase = {
+            a: [grouped[of_step[m]] for m in makers[a]] for a in range(len(of_step))
+        }
+        while len(phase) < len(events):
             known = dict(phase)
-            for a in range(actors):
-                readers = {c.consumer for c in channels if c.producer == a}
-                writers = {c.producer for c in channels if c.consumer == a}
+            for a in range(len(events)):
                 if a in known:
                     continue
+                # The phases of the accesses at each channel's other end, by
+                # whether it writes to this actor; None where not yet known.
+                ends = [
+                    (
+                        c.consumer == a,
+                        (
+                            None
+                            if b not in known
+                            else [
+                                q
+                                for ev, q in zip(events[b], known[b], strict=True)
+                                if ev.channel == e
+                            ]
+                        ),
+                    )
+                    for e, c in enumerate(channels)
+                    if a in (c.producer, c.consumer)
+                    for b in (c.producer if c.consumer == a else c.consumer,)
+                ]
+                writers = [qs for into, qs in ends if into]
+                readers = [qs for into, qs in ends if not into]
                 if a not in hosted:
-                    if writers and writers <= known.keys():
-                        phase[a] = max(known[w] for w in writers)
-                elif readers and readers <= known.keys():
-                    phase[a] = min(known[r] for r in readers)
-                elif not readers and writers and writers <= known.keys():
-                    phase[a] = max(known[w] for w in writers)
+                    if writers and None not in writers:
+                        one = max((q for qs in writers for q in qs), default=0)
+                        phase[a] = [one] * len(events[a])
+                elif readers and None not in readers:
+                    one = min((q for qs in readers for q in qs), default=0)
+                    phase[a] = [one] * len(events[a])
+                elif not readers and writers and None not in writers:
+                    one = max((q for qs in writers for q in qs), default=0)
+                    phase[a] = [one] * len(events[a])
             if phase == known:
                 return None
-        return [phase[a] for a in range(actors)]
+        return [phase[a] for a in range(len(events))]
 
     def _evaluate(self, recording: Recording, expression: Any) -> int:
         """Return graph ``expression`` at this call: its value as the call gives it, else the largest every limit of the recording on it admits.
@@ -2751,11 +2787,10 @@ class Derivation:
                     continue
                 outs, produced = self._made(p, edge.output)
                 ins = self.lanes[c].get(edge.input, [])
-                # A call neither step's cores run (bounded at 0) joins nothing.
-                cores = [a for a, s in enumerate(actor_step) if s in (p, c)]
-                if {actor_step[a] for a in cores} == {p, c} and not any(
-                    programs[a] for a in cores
-                ):
+                # A call the reader's cores run none of (bounded at 0) joins
+                # nothing: they read none of what the edge moves.
+                cores = [a for a, s in enumerate(actor_step) if s == c]
+                if cores and not any(programs[a] for a in cores):
                     continue
                 if (
                     any(not readers.get(f) for f in ins)
@@ -3006,19 +3041,33 @@ class Derivation:
                     + (f" from its element {at}" if sliced else "")
                     + " are not one buffer"
                 )
-            # More objects than its own buffer holds; a call bounded short of
-            # it moves fewer.
+            # More objects than its own buffer holds (another input riding its
+            # fifos, or the buffer read again); a call bounded short of it
+            # moves fewer.
+            moved = (
+                sum(self.objects[f] for f in ins)
+                if all(f in self.objects for f in ins)
+                else None
+            )
             if (
                 sizes[1] is not None
-                and all(f in self.objects for f in ins)
-                and sum(self.objects[f] for f in ins) > sink.elements // sizes[1]
+                and moved is not None
+                and moved > sink.elements // sizes[1]
             ):
-                raise EdgeWaits(
-                    f"{edge}: {sink.name}'s fifos carry another buffer's objects "
-                    f"too (it rides them); an edge into it is not modelled yet",
-                    edge,
-                    type(self.ops[c]),
+                riders = [
+                    b.name
+                    for b in self.recorded[c][0].op.buffers
+                    if b.fills and not b.streamed
+                ]
+                why = (
+                    f"{sink.name}'s fifos carry {riders[0]}'s objects too (it "
+                    f"rides them); an edge into it is not modelled yet"
+                    if riders
+                    else f"{sink.name} is read {moved * sizes[1] / sink.elements:g} "
+                    f"times a call, each read the whole buffer; an edge into it, "
+                    f"its producer run once a read, is not built yet"
                 )
+                raise EdgeWaits(f"{edge}: {why}", edge, type(self.ops[c]))
             if any(not readers.get(f) for f in ins):
                 raise EdgeWaits(
                     f"{edge}: no core of {type(self.ops[c]).__name__} reads "
@@ -3209,6 +3258,8 @@ class Derivation:
         given_of += [{}] * (len(programs) - len(given_of))
         made_by += [[a] * len(programs[a]) for a in range(len(made_by), len(programs))]
         events: list[list[Event]] = []
+        # Per actor, the core or link each expanded event is of.
+        makers: list[list[int]] = []
         work: list[list[int]] = []
         fired: list[list[tuple[int, ...]]] = []
         priced: list[list[tuple[tuple[int, tuple], ...] | None]] = []
@@ -3219,6 +3270,7 @@ class Derivation:
             outputs: dict[int, list[int]] = {}
             inputs: dict[int, list[int]] = {}
             follows: list[tuple[int, ...]] = []
+            by: list[int] = []
             # Per expanded event, the access it is of.
             origin: list[int] = []
             for n, ((fifo, producer, acquire, count), ks, maker) in enumerate(
@@ -3235,8 +3287,10 @@ class Derivation:
                     )
                 expanded += [Event(e, producer, acquire, count) for e in ends]
                 follows += [ks] * len(ends)
+                by += [maker] * len(ends)
                 origin += [n] * len(ends)
             events.append(expanded)
+            makers.append(by)
             work.append(
                 sorted(
                     i
@@ -3269,9 +3323,7 @@ class Derivation:
         flow = Flow(
             channels,
             events,
-            self._actor_phases(
-                grouped, of_step, channels, len(events), hosted, made_by
-            ),
+            self._actor_phases(grouped, of_step, channels, events, hosted, makers),
         )
         why = flow.balance()
         depths, deadlock = flow.minimum_depths(fixed)

@@ -905,6 +905,43 @@ def ratio_two_into_three(dev: Device, size=288):
     return recording, region
 
 
+def ratio_two_into_three_sliced_too(dev: Device, size=384):
+    """``ratio_two_into_three``, held in L1, its GEMV's output also read in halves by two SiLUs, off a memtile."""
+    producers, consumers = lane_counts(HandOff.RATIO, dev.cols)
+    gemv = GEMV(M=size, K=size, num_aie_columns=producers, feed_b=True)
+    mul = ElementwiseMul(
+        size=size, num_aie_columns=consumers, tile_size=size // consumers
+    )
+    halves = [
+        SiLU(size=size // 2, num_aie_columns=1, tile_size=size // 2) for _ in range(2)
+    ]
+    half = size // 2 * np.dtype(bfloat16).itemsize
+    steps = sequences.steps(
+        (gemv, "A", "B", "mid"),
+        (mul, "mid", "up", "out"),
+        *(
+            (silu, BufferRef("mid", k * half, half), name)
+            for k, (silu, name) in enumerate(zip(halves, ("head", "tail")))
+        ),
+    )
+    recording = Recording.of_steps(
+        "toy_ratio_sliced_too", steps, ["A", "B", "up"], ["out", "head", "tail"]
+    )
+    region = (
+        Region(
+            (member(gemv), member(mul), *(member(silu) for silu in halves)),
+            (
+                Edge(0, "C", 1, "a", kind=EdgeKind.STAGED),
+                Edge(0, "C", 2, "x", kind=EdgeKind.STAGED),
+                Edge(0, "C", 3, "x", kind=EdgeKind.STAGED),
+            ),
+        )
+        .held(0, Hold.L1)
+        .deepened(0, 2)
+    )
+    return recording, region
+
+
 def ratio_three_into_two(dev: Device, size=288):
     """Return the reverse of ``ratio_two_into_three``: a multiply at three quarters of ``dev``'s columns into an add at half.
 
@@ -1112,10 +1149,10 @@ def rows_into_rope(cols=256, streamed=False):
     return recording, Region(tuple(member(op) for op in ops), edges)
 
 
-def join_of_sums_into_one(size=256):
-    """Return an add's two lanes joined into one SiLU lane: the add's own two host inputs take both of the joining core's input channels."""
-    add = ElementwiseAdd(size=2 * size, num_aie_columns=2, tile_size=size)
-    silu = SiLU(size=2 * size, num_aie_columns=1, tile_size=2 * size)
+def join_of_sums_into_one(size=256, lanes=2):
+    """Return an add's ``lanes`` lanes joined into one SiLU lane: the add's own two host inputs take both of the joining core's input channels."""
+    add = ElementwiseAdd(size=lanes * size, num_aie_columns=lanes, tile_size=size)
+    silu = SiLU(size=lanes * size, num_aie_columns=1, tile_size=lanes * size)
     steps = sequences.steps((add, "a", "b", "mid"), (silu, "mid", "out"))
     recording = Recording.of_steps("toy_join_of_sums", steps, ["a", "b"], ["out"])
     region = Region((member(add), member(silu)), (Edge(0, "y", 1, "x"),))

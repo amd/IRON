@@ -134,8 +134,8 @@ def fold_profile(base: Profile, calls: Sequence[Timed]) -> Profile:
     calling this again on its own output adds nothing new.
     """
     out = Profile()
-    for cls, dims, tunables in base:
-        out.add(cls, **dims, **tunables)
+    for cls, dims, tunables, scope in base:
+        out.add(cls, scope, **dims, **tunables)
     for f in base.fusions():
         out.add_fusion(f.kind, f.steps, f.edges, f.versions, f.phased)
     for entry in base.packings():

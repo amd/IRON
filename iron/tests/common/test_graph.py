@@ -26,13 +26,14 @@ from ml_dtypes import bfloat16
 import iron
 import iron.functional as F
 from iron import Carried, Precision, Profile, Range, Scratchpad
-from iron.common.declare.composition import Schedule
+from iron.common.declare.composition import Schedule, Scope
 from iron.common.graph import Handle
 from iron.common.graph.handle import Dense
 from iron.common.graph.record import Recording
 from iron.common.image.packaging import Kind
 from iron.common.image.step import BufferRef
 from iron.operators.copy import Copy
+from iron.operators.decode import Decode
 from iron.operators.elementwise_add import ElementwiseAdd
 from iron.operators.elementwise_mul import ElementwiseMul
 from iron.operators.flm.gemm.design import Epilogue
@@ -47,7 +48,7 @@ from iron.operators.softmax import Softmax
 from iron.tests.support import sequences
 from iron.tests.support.graphs import Chain, Walk
 from iron.tests.support.llama_model import llama_1b, small
-from iron.tests.support.toys_settings import RangedPair
+from iron.tests.support.toys_settings import RangedPair, small_integer_weight
 from iron.tests.support.xrt import without_xrt
 
 E, H = 2048, 8192
@@ -780,6 +781,17 @@ def test_the_trace_records_the_range_each_per_call_index_and_bound_holds():
         assert m.expression.evaluate(dict(chunk=3, rows=C, pos=L - 2)) < m.hi
     (outside,) = [m for m in t.limits if str(m.expression) == "pos + 1"]
     assert outside.expression.evaluate(dict(pos=L - 1)) == outside.hi
+
+
+def test_the_reference_reads_coded_rows_the_host_writes_as_the_weight_they_code(npu2):
+    """A ``Decode`` recorded alone, its coded rows the host's input: the reference returns the weight they code."""
+    op = Decode(M=64, K=128, num_aie_columns=1, rows=1).resolved(npu2)
+    recording = Recording.of_step(op)
+    weight = small_integer_weight((64, 128), 0)
+    (coded,) = [b for b in op.buffers if b.fills]
+    (a,) = recording.inputs
+    (out,), _ = recording.reference({a.name: coded.device_form(weight)}, {})
+    assert np.array_equal(np.asarray(out).view(np.uint16), weight.view(np.uint16))
 
 
 def test_the_reference_writes_a_given_output_of_an_operator_that_returns_one(npu2):
@@ -1887,6 +1899,21 @@ def test_a_half_chunk_runs_each_half_of_the_rows_as_a_call_of_its_own():
         halves.split(2)
     with pytest.raises(ValueError, match="do not divide"):
         _TwoProjections().record(x=(3, 256)).split(2)
+
+
+def test_a_shape_entry_scoped_to_a_version_reaches_its_steps_and_its_half_chunks_alone():
+    """A graph's entry scoped to its eight-row version: those steps take it, and so does each half of that version's half chunk, recorded at four rows; the four-row version's own steps do not."""
+    graph = _TwoProjections()
+    version = graph.record(x=(8, 256)).version
+    profile = Profile()
+    profile.add(GEMV, Scope(versions=frozenset({version})), tile_size_output=16)
+    profile.add_schedule(Schedule(version=version, size="half_chunk"))
+    graph.profile = profile
+    eight, four = graph.record(x=(8, 256)), graph.record(x=(4, 256))
+    assert [s.op.tile_size_output for s in eight.steps] == [16, 16]
+    assert [s.op.tile_size_output for s in four.steps] == [None, None]
+    halves = eight.scheduled(profile)
+    assert [s.op.tile_size_output for s in halves.steps] == [16] * 4
 
 
 def test_only_a_graph_s_recording_is_recorded_again_and_its_graph_is_no_part_of_it():

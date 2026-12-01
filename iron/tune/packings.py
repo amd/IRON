@@ -604,8 +604,8 @@ class Packer:
 def _profile(base: Profile, packings: Sequence[PackingEntry]) -> Profile:
     """``base``'s entries and fusions with ``packings`` as its only packings."""
     out = Profile()
-    for cls, dims, tunables in base:
-        out.add(cls, **dims, **tunables)
+    for cls, dims, tunables, scope in base:
+        out.add(cls, scope, **dims, **tunables)
     for f in base.fusions():
         out.add_fusion(f.kind, f.steps, f.edges, f.versions, f.phased)
     for p in packings:
@@ -856,8 +856,8 @@ def _with_fusions(base: Profile, fusions: Sequence[FusionEntry]) -> Profile:
     packings.
     """
     out = Profile()
-    for cls, dims, tunables in base:
-        out.add(cls, **dims, **tunables)
+    for cls, dims, tunables, scope in base:
+        out.add(cls, scope, **dims, **tunables)
     for f in fusions:
         out.add_fusion(f.kind, f.steps, f.edges, f.versions, f.phased)
     for entry in base.packings():

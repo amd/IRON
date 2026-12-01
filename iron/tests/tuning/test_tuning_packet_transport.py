@@ -12,19 +12,23 @@ import pytest
 from aie.iron import Program
 
 from iron.common.declare.composition import Entry, Member, Refinement, Region
+from iron.common.declare.operand import CoupledPacketFills
 from iron.common.declare.profile import Profile
 from iron.common.design import OperatorDesign
 from iron.common.graph.fusion import composed
+from iron.common.graph.record import Recording
 from iron.common.image.compose import (
     fits,
     fused_configuration,
     packed_arrays,
     placement,
+    placer_and_transport,
 )
-from iron.common.image.step import Edge, EdgeKind
+from iron.common.image.step import Edge, EdgeKind, HandOff
 from iron.operators.elementwise_add import ElementwiseAdd
-from iron.tests.support import toys_composition, toys_schedule
+from iron.tests.support import sequences, toys_composition, toys_schedule
 from iron.tests.support.toys_base_operators import embedded
+from iron.tests.support.toys_edges import combination_toy, member
 from iron.tune.autotune import Timed
 from iron.tune.fusions import group_fit_verdict
 from iron.tune.search import check, fit
@@ -170,3 +174,56 @@ def test_a_pack_whose_packet_fills_pass_a_shim_is_fitted_as_the_build_places_it(
             group_fit_verdict(ops, tmp_path)
     else:
         assert group_fit_verdict(ops, tmp_path) is None
+
+
+@pytest.mark.parametrize(
+    "device", [pytest.param("npu2", id="device_npu2")], indirect=True
+)
+def test_coupled_steps_whose_packet_fills_each_land_a_call_build_over_packets(device):
+    """A ratio held in L1 fanning in, bit-identical on npu2 over packets: its coupled steps' fills each land a call, so the build takes packets.
+
+    An edge couples its steps past its depth, but each host fill over
+    packets lands a whole call in its fifo, waiting behind no other's.
+    """
+    _, recording, region, _ = combination_toy(
+        device, HandOff.RATIO, "fan_in", "l1", "more", "same", "recorded"
+    )
+    profile = Profile()
+    profile.add_entry(Entry(root=region))
+    _, (fusion,) = composed(recording, profile)
+    designs = [OperatorDesign(recording.steps[j].op.resolved()) for j in fusion.steps]
+    _, chosen, refused = placer_and_transport(fusion, designs)
+    assert refused is None, refused
+    assert chosen.packets
+
+
+def test_coupled_packet_fills_past_the_device_s_shim_channels_wait_naming_them(device):
+    """Two adds chained on chip at the array's width, every fill over packets: their coupled lanes outnumber the shim channels, so the build waits naming both.
+
+    Each coupled lane over packets takes a shim channel of its own. Fit waits
+    at the placer in its own words, the composer's refusal inside.
+    """
+    kw = dict(size=8192 * device.cols, num_aie_columns=device.cols, tile_size=1024)
+    first, second = ElementwiseAdd(**kw), ElementwiseAdd(**kw)
+    recording = Recording.of_steps(
+        "coupled_adds",
+        sequences.steps((first, "a", "b", "y"), (second, "y", "c", "z")),
+        ["a", "b", "c"],
+        ["z"],
+    )
+    region = Region(
+        parts=(member(first), member(second)),
+        edges=(Edge(0, "y", 1, "a", kind=EdgeKind.STREAM),),
+    )
+    profile = Profile()
+    profile.add_entry(Entry(root=region))
+    _, (fusion,) = composed(recording, profile)
+    designs = [OperatorDesign(recording.steps[j].op.resolved()) for j in fusion.steps]
+    with pytest.raises(CoupledPacketFills, match="shim sending channels"):
+        fused_configuration(
+            "coupled_adds", dataclasses.replace(fusion, packets=True), designs
+        )
+    with pytest.raises(NotImplementedError, match="under every transport") as waited:
+        fit(profile, [Timed(recording)], device)
+    assert waited.type is NotImplementedError
+    assert "shim sending channels" in str(waited.value)

@@ -101,7 +101,7 @@ def test_a_tuned_entry_names_no_dimension_a_host_sizes(tmp_path):
         cache=Cache(report["Name"], report["Power Mode"], root=tmp_path / "c"),
         log=lambda _: None,
     )
-    named = {cls: dims for cls, dims, _ in profile}
+    named = {cls: dims for cls, dims, _, _ in profile}
     assert "size" not in named[SiLU]
     assert named[ElementwiseAdd]["size"] == SIZE
 
@@ -129,7 +129,9 @@ def test_an_entry_a_tune_only_outranks_still_serves_what_it_did_not_time(tmp_pat
     assert profile.tunables_for(SiLU, {"size": 4 * SIZE}) == {"tile_size": TILE}
 
 
-def test_one_operator_is_timed_from_the_command_line(tmp_path):
+def test_one_operator_is_timed_and_searched_from_the_command_line(tmp_path):
+    """Each setting timed and printed, then the call searched alone (``search``), the profile it keeps printed and written."""
+    out = tmp_path / "found.json"
     run = subprocess.run(
         [
             sys.executable,
@@ -140,6 +142,8 @@ def test_one_operator_is_timed_from_the_command_line(tmp_path):
             f"tile_size={TILE}",
             "--rounds=1",
             "--calls=5",
+            "--budget=60",
+            f"--out={out}",
         ],
         env=os.environ | {"NPU_CACHE_HOME": str(tmp_path / "cache")},
         capture_output=True,
@@ -149,6 +153,8 @@ def test_one_operator_is_timed_from_the_command_line(tmp_path):
     printed = [line for line in run.stdout.splitlines() if " us" in line]
     assert len(printed) > 1
     assert sum("(recorded)" in line for line in printed) == 1
+    assert '{"entries": [' in run.stdout
+    assert Profile.load(out).dumps() in run.stdout
 
 
 def test_a_setting_cached_as_the_default_is_judged_against_the_next_one(tmp_path):
@@ -191,7 +197,7 @@ def test_only_a_shape_that_weighs_in_a_version_is_searched(tmp_path):
         shares={keys[SiLU]: 0.5, keys[ElementwiseAdd]: 0.001},
         log=lambda _: None,
     )
-    assert {cls for cls, _, _ in profile} == {SiLU}
+    assert {cls for cls, _, _, _ in profile} == {SiLU}
 
 
 def test_a_kernel_is_traced_once_per_device(tmp_path):

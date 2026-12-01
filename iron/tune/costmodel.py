@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 import numpy as np
@@ -101,6 +101,24 @@ class CostModel:
             prior=data["prior"],
             ddr=data.get("ddr", {}),
         )
+
+    @classmethod
+    def saved(
+        cls,
+        device: str,
+        samples: Sequence[tuple[Mapping[str, float], float]],
+        directory: Path = REFITS,
+    ) -> CostModel:
+        """Return ``device``'s model as ``directory`` holds it now (``load``), ``samples`` added, saved back.
+
+        Read again first, so what was saved meanwhile stays: another
+        search's samples, or the DDR curves ``ddr.py`` measured.
+        """
+        model = cls.load(device, directory) or cls()
+        for change, extra_us in samples:
+            model.add(change, extra_us)
+        model.save(device, directory)
+        return model
 
     def save(self, device: str, directory: Path = REFITS) -> Path:
         """Write ``device``'s model to ``directory``; return its path."""

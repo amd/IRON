@@ -119,8 +119,8 @@ def test_verify_live_and_changed_versions_see_a_candidates_live_fusion():
     # sizes, moving the prompt chunk, which the fusion never touches, off
     # stock's build for that reason alone.
     candidate_profile = Profile()
-    for cls, dims, tunables in stock_model.profile:
-        candidate_profile.add(cls, **dims, **tunables)
+    for cls, dims, tunables, scope in stock_model.profile:
+        candidate_profile.add(cls, scope, **dims, **tunables)
     candidate_profile.add_fusion(entry.kind, entry.steps, entry.edges)
     candidate_model = small()
     candidate_model.profile = candidate_profile
@@ -252,3 +252,40 @@ def test_a_bisection_reports_the_mismatch_of_the_prefix_it_keeps():
 
     best, mismatch = validate.smallest_failing_prefix(list("abcdefgh"), [9], fourth)
     assert best == list("abcd") and mismatch == [4]
+
+
+# A stock battery's accuracy against its golden, as ``validate`` reports it.
+STOCK = {"Mean": 0.01, "P90": 0.02, "Max": 0.05, "top1_mismatches": 1}
+
+
+@pytest.mark.parametrize(
+    "candidate, verdict",
+    [
+        (STOCK, True),
+        ({**STOCK, "Mean": 0.009, "Max": 0.04, "top1_mismatches": 0}, True),
+        ({**STOCK, "Max": 0.0500001}, False),
+        ({**STOCK, "top1_mismatches": 2}, False),
+    ],
+    ids=["equal", "better", "worse_max", "more_mismatches"],
+)
+def test_a_candidate_is_no_worse_where_no_statistic_exceeds_the_stock_s(
+    candidate, verdict
+):
+    """Each KL statistic and the top-1 mismatches at most the stock's on the one battery, with no slack."""
+    report = {"accuracy": candidate, "stock_accuracy": STOCK}
+    assert validate.no_worse(report) is verdict
+
+
+def test_accuracy_not_judged_is_never_no_worse():
+    """A shallow model's battery judges no accuracy (its golden is the full model's): nothing is no worse."""
+    assert not validate.no_worse({"accuracy": STOCK})
+    assert not validate.no_worse({})
+
+
+def test_another_model_is_no_worse_where_each_changed_version_is():
+    """An encoder's battery judges version by version: each bit-identical or no worse against its reference (``compare_versions``, ``exact`` False)."""
+    same = {"bit_identical": True, "no_worse": True}
+    held = {"bit_identical": False, "no_worse": True}
+    worse = {"bit_identical": False, "no_worse": False}
+    assert validate.no_worse({"versions": {"one": same, "two": held}})
+    assert not validate.no_worse({"versions": {"one": same, "two": worse}})
