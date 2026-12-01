@@ -30,7 +30,7 @@ from iron.tests.support import hang, toys_schedule
 from iron.tests.support.tools import DEVICES
 from iron.tests.support.toys_edges import kv_write_then_read, member
 from iron.tests.support.toys_settings import shared_kv_state
-from iron.tests.support.tuning import scheduled_by_candidates, unbuilt
+from iron.tests.support.tuning import scheduled_by_candidates
 from iron.tune.autotune import Timed
 from iron.tune.cli import WATCHDOG_HEADROOM, watchdog_s
 from iron.tune.measure import Cache, Timing
@@ -415,19 +415,12 @@ def test_a_command_of_many_calls_is_fitted_in_seconds_with_no_step_time_to_hold_
 
 
 @pytest.mark.supported_devices("npu1", "npu2")
-@pytest.mark.parametrize(
-    "device",
-    [
-        # Passes on npu2; npu1's runs only on host 203.
-        pytest.param(d, id=f"device_{d}", marks=unbuilt if d != "npu2" else ())
-        for d in sorted(DEVICES)
-    ],
-    indirect=True,
-)
-def test_a_command_longer_than_the_watchdog_is_refused(device):
+@pytest.mark.parametrize("packaging", [None, "xclbin"])
+def test_a_command_longer_than_the_watchdog_is_refused(packaging, device):
     """A command of more calls than the driver's watchdog allows (IRON's preflight holds 2x the longest) is refused at the counts.
 
     Each step's standalone time is measured into the cost cache fit reads,
+    packaged as the schedule runs it (npu1's default is an xclbin per step),
     and the command takes one call more than the watchdog allows at them.
     """
     limit = watchdog_s()
@@ -441,7 +434,7 @@ def test_a_command_longer_than_the_watchdog_is_refused(device):
     total_us = sum(
         time_steps(
             [step.op.resolved(device)],
-            full_elf=True,
+            full_elf=device.can_dispatch_full_elf and packaging != "xclbin",
             timing=Timing(rounds=2, calls=8),
             values=dict(Timed(recording).values),
             cache=cache,
@@ -450,7 +443,11 @@ def test_a_command_longer_than_the_watchdog_is_refused(device):
     )
     calls = math.floor(limit / (WATCHDOG_HEADROOM * total_us / 1e6)) + 1
     profile = Profile()
-    profile.add_schedule(Schedule(version=recording.version, calls_per_command=calls))
+    profile.add_schedule(
+        Schedule(
+            version=recording.version, calls_per_command=calls, packaging=packaging
+        )
+    )
     result = fit(profile, [Timed(recording)], device)
     assert not result.ok
     assert result.stage == "counts"
