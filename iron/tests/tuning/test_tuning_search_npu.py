@@ -7,12 +7,17 @@ Each edit held to the untuned build (``check``) and timed against its base
 (``measure``): a shape setting scoped to one version, a fusion of steps a
 context sizes, a fold with the configuration it enables, two configurations
 merged, a narrowed member retiled, the cost model refitted, a version
-confirmed, the seed's coding, and the lock held around each.
+confirmed, the seed's coding, the lock held around each, and a timing a
+busy host refuses.
 """
 
 import dataclasses
 import fcntl
+import logging
 import math
+import os
+import subprocess
+import sys
 import threading
 
 import numpy as np
@@ -30,7 +35,7 @@ from iron.common.declare.composition import (
     Scope,
 )
 from iron.common.graph.record import Recording
-from iron.lm.tune import confirmed
+from iron.lm.tune import additions, confirmed
 from iron.operators.elementwise_add import ElementwiseAdd
 from iron.operators.gemv import GEMV
 from iron.operators.mha import MHA
@@ -42,6 +47,7 @@ from iron.tests.support.toys_edges import member
 from iron.tune.autotune import Point, Timed
 from iron.tune.costmodel import PRIOR, CostModel
 from iron.tune.failures import Kind, Ledger
+from iron.tune.fusions import Applied
 from iron.tune.measure import NpuLock
 from iron.tune.plan import seeded
 from iron.tune.search import (
@@ -54,6 +60,7 @@ from iron.tune.search import (
     check,
     joined,
     measure,
+    search,
 )
 
 pytestmark = [
@@ -336,6 +343,45 @@ def test_each_measurement_holds_the_npu_lock_and_leaves_it_free(tmp_path, device
     assert lock.depth == 0
     with open(path, "a+") as f:
         fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def test_a_timing_a_busy_host_refuses_is_no_gain_and_confirms_nothing(
+    tmp_path, device, caplog
+):
+    """The test pinned to one CPU beside a busy loop, a batch thread there: measure's CPU-wait guard refuses, so search passes its first edit over without filing it as a build failure, and confirmed keeps none of what that edit adds."""
+    calls = [Timed(_gemv_silu_mul(device, "busy"))]
+    first = next(candidates(calls, Profile(), device))
+    found = first.apply(Profile())
+    # Compiled unpinned: a compile pinned would share the busy CPU.
+    for profile in (found, Profile()):
+        Applied.of(calls[0], profile, device).built(device)
+    mask = os.sched_getaffinity(0)
+    policy = os.sched_getscheduler(0)
+    cpu = min(mask)
+    ledger = Ledger(tmp_path)
+    os.sched_setaffinity(0, {cpu})
+    busy = subprocess.Popen([sys.executable, "-c", "while True: pass"])
+    try:
+        os.sched_setaffinity(busy.pid, {cpu})
+        # Woken, a batch thread never preempts the loop: it waits out its slice.
+        os.sched_setscheduler(0, os.SCHED_BATCH, os.sched_param(0))
+        with caplog.at_level(logging.WARNING, logger="iron.tune.search"):
+            caplog.clear()
+            searched = search(calls, Profile(), device, budget_s=1, ledger=ledger)
+            refusals = [
+                r.getMessage() for r in caplog.records if r.name == "iron.tune.search"
+            ]
+        kept, times = confirmed(found, Profile(), calls, device, lock=None, log=print)
+    finally:
+        os.sched_setscheduler(0, policy, os.sched_param(0))
+        busy.kill()
+        busy.wait()
+        os.sched_setaffinity(0, mask)
+    assert refusals[0].startswith(f"search: not priced, its timing refused: {first}: ")
+    assert all("not priced, its timing refused" in m for m in refusals)
+    assert not additions(searched, Profile())
+    assert not ledger.entries()
+    assert times == () and not additions(kept, Profile())
 
 
 class _Wide(iron.Graph):
