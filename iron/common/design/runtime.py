@@ -653,17 +653,20 @@ class OperatorRuntime(Runtime):
                 )
             )
         on_channel = self.on_channel.get(symbol, 0)
+        device = self.op.array_device()
+        assert device is not None, "a built operator's device is bound"
+        depth = get_target_model(device.resolve()).get_dma_task_queue_depth()
+        # Tasks in flight at the queue's depth or past it hold nothing back:
+        # the transfer builds as it does uncapped.
+        capped = 0 < self.transfers_in_flight < depth
         cuts = self.transfer_bytes or self.transfer_chunks > 1
-        if (cuts or self.transfers_in_flight) and not pinned:
+        if (cuts or capped) and not pinned:
             # Cut into tasks, every task on a lane's channel is this runtime's,
             # awaited at the sequence's end (``await_queues``), none the
             # caller's: at most the queue's depth issued, the rest of the
             # channel's tasks held, in order, past every other transfer.
-            device = self.op.array_device()
-            assert device is not None, "a built operator's device is bound"
-            depth = get_target_model(device.resolve()).get_dma_task_queue_depth()
-            if self.transfers_in_flight:
-                depth = min(depth, self.transfers_in_flight)
+            if capped:
+                depth = self.transfers_in_flight
             holding = any(h[0] == symbol for h in self.held)
             if (offset_parameter, length_parameter, repeat_parameter) != (None,) * 3:
                 if holding or on_channel >= depth:

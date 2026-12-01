@@ -410,13 +410,13 @@ def _prefetch_region(prefetch=True, phased=True, rows_a_tile=8, first_columns=8)
     )
 
 
-def _sequences(region, recording, device) -> list[set[str]]:
-    """Return the fifos each runtime sequence of the region's composed full ELF transfers, its main one last."""
+def _composed(region, recording, device) -> str:
+    """Return the region's full ELF composed over ``recording``, as text."""
     profile = Profile()
     profile.add_entry(Entry(root=region))
     with aie_utils.set_current_device(device):
         applied = Applied.of(Timed(recording), profile, device)
-        text = Composition(
+        return Composition(
             unbuilt_image(
                 applied.recording,
                 plan(device, applied.recording, fusions=applied.fused),
@@ -424,9 +424,15 @@ def _sequences(region, recording, device) -> list[set[str]]:
                 packing=applied.packing,
             )
         ).text()
+
+
+def _sequences(region, recording, device) -> list[set[str]]:
+    """Return the fifos each runtime sequence of the region's composed full ELF transfers, its main one last."""
     return [
         set(re.findall(r"dma_configure_task_for @(\w+)", body))
-        for body in text.split("aie.runtime_sequence")[1:]
+        for body in _composed(region, recording, device).split("aie.runtime_sequence")[
+            1:
+        ]
     ]
 
 
@@ -482,6 +488,19 @@ def test_prefetch_is_bit_identical_with_no_hang(device):
     profile.add_entry(Entry(root=region))
     result = check(profile, Profile(), [Timed(recording)], device, Refinement.EXACT)
     assert result.ok, result.why
+
+
+@pytest.mark.parametrize("device", ["npu2"], indirect=True)
+def test_tasks_in_flight_at_the_queue_s_depth_build_as_uncapped(device):
+    """A cap at the channel's queue depth holds nothing back: the window's tasks, tokens and awaits are those it composes uncapped."""
+    region, recording = _window_region()
+    depth = get_target_model(device.resolve()).get_dma_task_queue_depth()
+    texts = [
+        _composed(dataclasses.replace(region, runtime=runtime), recording, device)
+        for runtime in (None, RuntimePlan(in_flight=depth))
+    ]
+    for op in ("dma_configure_task_for", "issue_token = true", "dma_await_task"):
+        assert texts[0].count(op) == texts[1].count(op), op
 
 
 def test_chunks_across_phases_wait(device):
