@@ -4462,9 +4462,14 @@ def fit(
                 f"building a schedule's {what} is not built yet"
                 for what, kept in (
                     ("calls overlapped", schedule.calls_overlapped),
+                    # Each dispatch runs every command's in turn: a state a
+                    # later step writes would reach the next call's earlier
+                    # step late.
                     (
-                        "commands in flight on an xclbin per step",
+                        "commands in flight on an xclbin per step holding state "
+                        "from one call to the next",
                         schedule.commands_in_flight != 1
+                        and bool(recording.states)
                         and (
                             schedule.packaging == "xclbin"
                             or not device.can_dispatch_full_elf

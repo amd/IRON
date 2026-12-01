@@ -275,23 +275,30 @@ def test_per_call_values_of_calls_in_one_command_are_each_their_own(
 
 @pytest.mark.supported_devices("npu1", "npu2")
 @pytest.mark.parametrize(
-    "device",
+    ("device", "packaging"),
     [
-        # Commands in flight on npu1's xclbin per step are not built yet.
-        pytest.param(d, id=f"device_{d}", marks=unbuilt if d != "npu2" else ())
-        for d in sorted(DEVICES)
+        # npu1's xclbin per step is checked on its NPU (host 203).
+        pytest.param("npu1", "xclbin", id="device_npu1-xclbin", marks=unbuilt),
+        pytest.param("npu2", "full_elf", id="device_npu2-full_elf"),
+        pytest.param("npu2", "xclbin", id="device_npu2-xclbin"),
     ],
-    indirect=True,
+    indirect=["device"],
 )
-def test_commands_in_flight_are_bit_identical_to_one_at_a_time(device):
-    """1, 2 and 3 commands in flight from the host are bit-identical to one command finishing before the next is submitted."""
+def test_commands_in_flight_are_bit_identical_to_one_at_a_time(packaging, device):
+    """1, 2 and 3 commands in flight from the host are bit-identical to one command finishing before the next is submitted, in a full ELF and as an xclbin per step."""
     recording = _decode_recording()
     base = Profile()
-    base.add_schedule(Schedule(version=recording.version, commands_in_flight=1))
+    base.add_schedule(
+        Schedule(version=recording.version, commands_in_flight=1, packaging=packaging)
+    )
     for commands_in_flight in (2, 3):
         profile = Profile()
         profile.add_schedule(
-            Schedule(version=recording.version, commands_in_flight=commands_in_flight)
+            Schedule(
+                version=recording.version,
+                commands_in_flight=commands_in_flight,
+                packaging=packaging,
+            )
         )
         result = check(profile, base, [Timed(recording)], device, Refinement.EXACT)
         assert result.ok, result.why
