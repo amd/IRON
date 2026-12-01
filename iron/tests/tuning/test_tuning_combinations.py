@@ -15,7 +15,7 @@ from aie.iron import Port, Program
 from aie.iron.dataflow.objectfifo import ObjectFifoHandle
 
 from iron.common.declare import Profile
-from iron.common.declare.composition import Entry, Refinement
+from iron.common.declare.composition import Entry, Refinement, Schedule
 from iron.common.design import OperatorDesign
 from iron.common.graph.fusion import composed
 from iron.common.graph.sdf import Derivation, analyze
@@ -50,6 +50,7 @@ _BUILT_COMBOS = {
     "npu1": {
         (HandOff.RATIO, "fan_out", "later_phase", "min_minus_one", "same", "recorded"),
         (HandOff.RATIO, "fan_in", "l1", "more", "same", "recorded"),
+        (HandOff.SLICES, "fan_out", "l1", "more", "same", "recorded"),
         *(
             (shape, "through_memory", "l1", "min_minus_one", "same", "recorded")
             for shape in (
@@ -200,11 +201,15 @@ _REFUSED_COMBOS = {
 
 # Each device's combos within fit's counts, a lower bound, whose placement
 # every placer fit may try refuses, and what the placers name: fit waits on
-# the placers it does not try. The split held in L1 across the skip: its
-# restage's lock pairs, with the other pools' the placer homes, past every
-# core tile's.
+# the placers it does not try. The broadcast (npu1) or split (npu2) held in L1
+# across the skip: its restage's lock pairs, with the other pools' the placer
+# homes, past every core tile's.
 _PLACED_PAST = {
-    "npu1": {},
+    "npu1": {
+        (HandOff.BROADCAST, "skip", "l1", "knee", "same", "recorded"): (
+            "lock capacity unsatisfiable"
+        ),
+    },
     "npu2": {
         (HandOff.SPLIT, "skip", "l1", "min", "same", "recorded"): (
             "lock capacity unsatisfiable"
@@ -451,6 +456,27 @@ def test_each_toy_is_bit_identical_or_refused_below_the_minimum_depth(
     assert verdict.ok, verdict.why
     base = Profile()
     result = check(profile, base, [call], device, Refinement.EXACT)
+    assert result.ok, result.why
+
+
+@pytest.mark.supported_devices("npu2")
+def test_a_fusion_only_the_annealing_placer_places_builds_as_an_xclbin_per_step(
+    device,
+):
+    """The fan-out of slices held in L1 at its least depth, an xclbin per step: bit-identical to the steps apart.
+
+    The sequential placer finds no core beside the owner of the slices' shared
+    L1 buffer for every reader; the annealing one places them all, as a full
+    ELF's build does.
+    """
+    combo = (HandOff.SLICES, "fan_out", "l1", "more", "same", "recorded")
+    _, recording, region, index = combination_toy(device, *combo)
+    least = analyze(region, recording, device).min_depth[region.edges[index]]
+    profile, base = Profile(), Profile()
+    profile.add_entry(Entry(with_resolved_depth(region, index, least)))
+    for p in (profile, base):
+        p.add_schedule(Schedule(version=recording.version, packaging="xclbin"))
+    result = check(profile, base, [Timed(recording)], device, Refinement.EXACT)
     assert result.ok, result.why
 
 

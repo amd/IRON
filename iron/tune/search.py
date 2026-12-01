@@ -2559,9 +2559,10 @@ def fit(
     residency; its calls a command (``Recording.repeated``) must write no
     more scratchpad words than a command holds, nor, where the driver's
     watchdog is readable and every step has a cached standalone time
-    (``measure.Cache``), outrun the watchdog over ``WATCHDOG_HEADROOM`` as
-    the tuner's preflight holds a command; where either is unknown, as
-    there, nothing is refused and the log says which. A pack (a region of
+    (``measure.Cache``, packaged as the schedule runs it), outrun the
+    watchdog over ``WATCHDOG_HEADROOM`` as the tuner's preflight holds a
+    command; where either is unknown, as there, nothing is refused and the
+    log says which. A pack (a region of
     no edges) on an xclbin per step reads no per-call value at run time: a
     dispatch parameter, which a pack's one sequence does not carry. A phased
     region on an xclbin per step (a device with no full ELF, or a schedule
@@ -3214,9 +3215,13 @@ def fit(
                     cache = Cache.here()
                 except (OSError, subprocess.CalledProcessError, RuntimeError):
                     unknown = "xrt-smi reports no platform to key cached times"
+            # Each step timed as the schedule packages it.
+            elf = device.can_dispatch_full_elf and schedule.packaging != "xclbin"
             for i, step in enumerate(recording.steps if unknown is None else ()):
                 with set_current_device(device):
-                    measured = cache.get(cache.key(step.op, dict(timed.values)))
+                    measured = cache.get(
+                        cache.key(step.op, dict(timed.values), full_elf=elf)
+                    )
                 if measured is None:
                     unknown = f"step {i} has no cached standalone time"
                     break
@@ -3431,7 +3436,11 @@ def fit(
                 for s in profile.schedules()
             )
             for part in (region, *(() if isinstance(region, Member) else region.parts)):
-                if xclbin and isinstance(part, Configuration) and part.teardown:
+                if (
+                    (xclbin or not device.can_dispatch_full_elf)
+                    and isinstance(part, Configuration)
+                    and part.teardown
+                ):
                     return Fit(
                         False,
                         "analysis",
