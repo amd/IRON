@@ -2248,16 +2248,15 @@ class Composition:
         self.steps = steps
         used = {name for name, _ in steps}
         self.designs = {name: design for name, design in named.items() if name in used}
-        # A full ELF configures the array at every call where it runs more
-        # than one design: one design is configured by the first dispatch
+        # A full ELF configures the array at every call where it loads more
+        # than one configuration: one is configured by the first dispatch
         # alone, as the firmware skips an unexpanded load of the PDI it has
         # loaded, unless the build is traced or asks to reconfigure. Its loads
         # expand into writes, or stream as control packets (CONTROL_PACKETS).
-        reconfigures = (
-            len(self.designs) + len(self.fusions) > 1
-            or seq.traced
-            or full_elf.reconfigure
-        )
+        # Only ``text`` knows which designs share a configuration, so
+        # ``expands`` holds wherever more than one design runs; ``text`` narrows it.
+        self.reconfigure = seq.traced or full_elf.reconfigure
+        reconfigures = len(self.designs) + len(self.fusions) > 1 or self.reconfigure
         self.streams = reconfigures and full_elf.switch is Switch.CONTROL_PACKETS
         self.expands = reconfigures and full_elf.switch not in (
             Switch.RELOAD,
@@ -2775,12 +2774,14 @@ class Composition:
             for k, command in enumerate(commands)
         ]
         main = DeviceConfiguration(self.device, device, runtimes=entries)
+        expands = self.expands and (len(configurations) > 1 or self.reconfigure)
+        teardown = self.teardown and (expands or self.streams)
         module = Program.compose(
             [*configurations.values(), main],
             entry=entries[0],
-            expand_load_pdis=self.expands or None,
+            expand_load_pdis=expands or None,
             # aiecc tears down control-packet loads unless told not to.
-            reconfig_teardown=self.teardown if self.streams else self.teardown or None,
+            reconfig_teardown=teardown if self.streams else teardown or None,
             load_pdi_to_ctrl_pkt=self.streams or None,
         ).resolve_program()
         # aiecc places the rest with its default placer; these route only so.

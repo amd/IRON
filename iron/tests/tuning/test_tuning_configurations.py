@@ -425,17 +425,13 @@ def test_a_reload_switch_is_bit_identical(device):
 
 @_FULL_ELF
 def test_a_reload_switch_loads_each_configuration_by_the_firmware(device):
-    """A configuration entered by a reload packages its image unexpanded, each PDI the firmware's to load.
+    """Configurations entered by a reload package their image unexpanded, each PDI the firmware's to load.
 
-    Two designs otherwise expand their loads.
+    Two configurations otherwise expand their loads.
     """
-    configuration, recording = _alternating_configuration(device)
     texts = []
     for switch in (None, Switch.RELOAD):
-        profile = Profile()
-        profile.add_entry(
-            Entry(root=Configuration(parts=configuration.parts, switch=switch))
-        )
+        recording, profile = _two_adds(switch, None)
         with aie_utils.set_current_device(device):
             applied, fused, packing = apply_profile(recording, profile, device)
             _, _, entered = packaged(applied, profile)

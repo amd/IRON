@@ -511,6 +511,39 @@ def test_one_design_is_configured_once():
 
 
 @pytest.mark.supported_devices("npu1", "npu2")
+def test_designs_of_one_array_are_configured_once():
+    """Check that two designs over one array, configured as one device, build no expanded load.
+
+    The second step's shim bursts are part of its design, not its array. Every
+    dispatch after the first still computes on its new inputs.
+    """
+    if not aie_utils.get_current_device().can_dispatch_full_elf:
+        pytest.skip("composed dispatch needs a full ELF, which this device lacks")
+    relu = _relu()
+    recording = Recording.of_steps(
+        "infra_full_elf_one_array_two_designs",
+        sequences.steps(
+            (relu, "a", "temp"), (relu.replace(burst_length=256), "temp", "out")
+        ),
+        ["a"],
+        ["out"],
+    )
+    seq = Image(recording, FullELF()).compile()
+    assert len(seq.unique_designs()[0]) == 2
+    assert not _expanded_pdis(seq)
+
+    run = seq.get_callable()
+    rng = np.random.default_rng(0)
+    for rep in range(4):
+        a = _centered(rng, _ADD_RELU_SIZE)
+        _set_input(run, "a", a)
+        run()
+        out = run.get_buffer(BufferRef("out")).numpy()[:_ADD_RELU_SIZE]
+        verdict = compare(out, np.maximum(a, 0), RELATIVE)
+        assert verdict, f"rep {rep}: out: {verdict.detail}"
+
+
+@pytest.mark.supported_devices("npu1", "npu2")
 def test_one_design_reconfigures_after_another_image():
     """Check that two one-design images dispatched in turn each configure the array again.
 
