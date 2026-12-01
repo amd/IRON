@@ -209,3 +209,32 @@ def test_a_batch_refused_on_a_busy_host_leaves_the_next_batch_its_contexts(tmp_p
     )
     assert got["refused"]
     assert len(got["matched"]) == 24 and all(got["matched"])
+
+
+def _refused_alone(tmp: Path) -> dict:
+    """``in_child``'s: one ReLU's setting timed on a busy host."""
+    op = ReLU(size=2**16, num_aie_columns=1).resolved()
+    with BusyHost():
+        try:
+            measure([op], full_elf=True, log=lambda _: None)
+        except CpuWaitRefused:
+            return {"refused": True}
+    return {"refused": False}
+
+
+@pytest.mark.supported_devices("npu2")
+def test_a_child_s_timing_does_not_wait_on_a_full_elf_this_process_holds(tmp_path):
+    """A full ELF's probe run here and kept alive across in_child: its run is released first, so the child's timing on a busy host is refused rather than waiting on this process, and the probe runs again after, matching numpy."""
+    op = ReLU(size=2**16, num_aie_columns=1).resolved()
+    kept = Standalone("kept", [op])
+    kept.digest()
+    got = in_child(
+        "iron.tests.infrastructure.test_tune_measure:_refused_alone",
+        tmp_path,
+        timeout_s=120,
+    )
+    assert got["refused"]
+    kept.digest()
+    (x,) = kept.inputs(0).values()
+    (y,) = kept.written(0).values()
+    assert np.array_equal(y, np.maximum(x, 0))

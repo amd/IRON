@@ -81,17 +81,14 @@ def test_the_command_line_takes_the_model_s_flags_and_the_search_s(tmp_path):
         command.parse_args(["--checkpoint", str(tmp_path), "--blank", "--resume"])
 
 
-def test_the_search_s_lines_reach_stderr_once_however_often_a_tune_runs(
-    tmp_path, capsys
-):
-    """Under pytest, whose root handlers leave basicConfig nothing to do: each tune (here two, refused for a missing --resume progress) leaves one handler of its own on ``iron``, which writes the search's lines to stderr once."""
+def test_a_tune_s_handler_on_iron_ends_with_it(tmp_path):
+    """Each tune (here two, refused for a missing --resume progress) gives ``iron`` a handler of its own for its run, in place of basicConfig's, which pytest's root handlers leave doing nothing, and removes it on return: none is left behind holding a stale stderr."""
+    held = list(logging.getLogger("iron").handlers)
     argv = ["--checkpoint", str(tmp_path), "--profiles", str(tmp_path), "--resume"]
     for _ in range(2):
         with pytest.raises(SystemExit):
             main("llama", Small, argv)
-    capsys.readouterr()
-    logging.getLogger("iron.tune.search").info("search: priced")
-    assert capsys.readouterr().err.count("INFO:iron.tune.search:search: priced") == 1
+    assert logging.getLogger("iron").handlers == held
 
 
 def test_a_report_lists_each_choice_a_profile_holds_once():

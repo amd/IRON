@@ -429,6 +429,12 @@ class FullELFCallable(ImageCallable):
             made.bind(self._argument_index[kind], tensor.buffer_object())
         return made
 
+    @classmethod
+    def release_all(cls) -> None:
+        """Free every callable's run and unload its image (``release(force=True)``), however long the callables live on: a later call loads it again."""
+        for held in list(cls._holding.values()):
+            held.release(force=True)
+
     def release(self, *, force: bool = False) -> bool:
         """Free ``run`` and unload the image, returning True unless it is in use.
 

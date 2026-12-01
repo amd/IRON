@@ -3282,20 +3282,26 @@ def fit(
             raise ValueError(
                 f"the profile lays out {layout.buffer!r}, which no call holds as state"
             )
-        if len(states[layout.buffer]) > 1:
-            raise ValueError(
-                f"the profile lays out {layout.buffer!r}, which the calls hold at "
-                f"shapes {sorted(states[layout.buffer])}; a layout is one for every "
-                f"version"
-            )
         laying = [
             timed
             for timed in calls
             if layout in profile.for_version(timed.recording.version).state_layouts()
         ]
-        if not laying:
+        held = {
+            h.shape
+            for timed in laying
+            for _, h in timed.recording.states.values()
+            if h.name == layout.buffer
+        }
+        if not held:
             continue
-        (shape,) = states[layout.buffer]
+        if len(held) > 1:
+            raise ValueError(
+                f"the profile lays out {layout.buffer!r}, which the calls it applies "
+                f"in hold at shapes {sorted(held)}; a layout is one for every "
+                f"version it applies in"
+            )
+        (shape,) = held
         try:
             kept = layout.kept(shape)
         except ValueError as e:
@@ -4016,7 +4022,9 @@ def fit(
                     and len(part.steps()) > 1
                 ):
                     compiled = {
-                        b.value for b in profile.bindings() if b.how == "compile"
+                        b.value
+                        for b in profile.for_version(recording.version).bindings()
+                        if b.how == "compile"
                     }
                     for s in found[0]:
                         op = recording.steps[s].op

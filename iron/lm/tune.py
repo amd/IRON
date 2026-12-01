@@ -750,132 +750,138 @@ def main(name: str, model: Any, argv: Sequence[str] | None = None) -> None:
     args = parse_args(command, argv)
     log = functools.partial(print, flush=True)
     # The search logs each edit it prices: hours long, and usually redirected.
-    # Its own handler: basicConfig does nothing where a test set the root's.
+    # Its own handler, for this tune alone: basicConfig does nothing where a
+    # test set the root's.
     iron_log = logging.getLogger("iron")
-    for held in [h for h in iron_log.handlers if h.get_name() == __name__]:
-        iron_log.removeHandler(held)
     handler = logging.StreamHandler()
-    handler.set_name(__name__)
     handler.setFormatter(logging.Formatter(logging.BASIC_FORMAT))
     iron_log.addHandler(handler)
-    logging.getLogger("iron.tune.search").setLevel(logging.INFO)
-    dev = require_device()
-    path = args.profiles / f"{dev.name}.json"
-    found_path = path.with_suffix(".found.json")
-    shipped = Profile.load(path) if path.exists() else Profile()
-    lock = None if args.npu_lock is None else NpuLock(args.npu_lock)
-
-    def record(profile: Profile) -> list[Timed]:
-        return model.tune_calls(command, args, profile)
-
     try:
-        start, origin = starts(args, found_path, shipped, record, dev)
-    except FileNotFoundError as e:
-        command.error(
-            f"--resume: no {e.filename}, which the tune it resumes writes as it begins"
-        )
+        logging.getLogger("iron.tune.search").setLevel(logging.INFO)
+        dev = require_device()
+        path = args.profiles / f"{dev.name}.json"
+        found_path = path.with_suffix(".found.json")
+        shipped = Profile.load(path) if path.exists() else Profile()
+        lock = None if args.npu_lock is None else NpuLock(args.npu_lock)
 
-    log(f"power mode: {pmode()}")
-    preflight(
-        record,
-        start,
-        dev,
-        timing=Timing(),
-        repeats=9,
-        cache=Cache.here(),
-        log=log,
-        lock=lock,
-    )
-    begun = time.perf_counter()
-    ledger = Ledger() if args.record_failures else None
-    seed = seeded(record, dev, start, lock=lock, log=log, ledger=ledger)
-    calls = record(seed)
-    left = (
-        None
-        if args.budget is None
-        else (1 - RESERVE_SHARE) * args.budget - (time.perf_counter() - begun)
-    )
-    found = search(
-        calls,
-        seed,
-        dev,
-        budget_s=None if left is None else max(left, 0.0),
-        timing=Timing(rounds=args.rounds, calls=args.calls),
-        hold=frozenset(CATALOG[n] for n in args.hold),
-        lock=lock,
-        ledger=ledger,
-        progress=found_path,
-        by_share=True,
-        hung=found_path.with_suffix(".hung.json"),
-    )
-    final: tuple[CallTime, ...] = ()
-    # What it adds to where it began (a resumed tune's earlier progress too,
-    # though this run keeps nothing more) applies in the versions it priced
-    # alone, ahead of the start's entries, which other graphs keep.
-    searched = frozenset(c.recording.version for c in calls)
-    every = frozenset().union(searched, *(c.versions for c in calls))
-    scoped = scoped_to(found, origin, searched, every)
-    if found is not seed:
-        scoped, final = confirmed(scoped, seed, calls, dev, lock=lock, log=log)
-        for c in final:
-            log(f"against the seed: {c}")
-    found = scoped
-    path.parent.mkdir(parents=True, exist_ok=True)
-    found.save(found_path)
-    log(f"wrote {found_path}")
-    report = {
-        "profile": str(path),
-        "start": "blank" if args.blank else "resumed" if args.resume else "shipped",
-        "added": sorted(lines(found) - lines(shipped)),
-        "dropped": sorted(lines(shipped) - lines(found)),
-        "against the seed": [repr(c) for c in final],
-        "seconds": time.perf_counter() - begun,
-        "budget": args.budget,
-    }
-    if found.dumps() == shipped.dumps():
-        log(f"the tune kept nothing new; {path} stays as it was")
-    elif found.dumps() == origin.dumps():
-        log(f"the tune kept nothing beyond its start; {path} stays as it was")
-    else:
-        battery = validate(
-            model, args.checkpoint, found, origin, config=dict(args.config), exact=False
+        def record(profile: Profile) -> list[Timed]:
+            return model.tune_calls(command, args, profile)
+
+        try:
+            start, origin = starts(args, found_path, shipped, record, dev)
+        except FileNotFoundError as e:
+            command.error(
+                f"--resume: no {e.filename}, which the tune it resumes writes as it begins"
+            )
+
+        log(f"power mode: {pmode()}")
+        preflight(
+            record,
+            start,
+            dev,
+            timing=Timing(),
+            repeats=9,
+            cache=Cache.here(),
+            log=log,
+            lock=lock,
         )
-        report["validate"] = battery
-        if not battery["bit_identical"]:
-            # A change kept as bit-identical stays so; one kept no worse is
-            # held no worse than the start on real weights.
-            ran = partition(found, calls, dev)[0], partition(seed, calls, dev)[0]
-            exact = check(*ran, calls, dev, Refinement.EXACT, lock=lock).ok
-            if (
-                exact
-                or not check(*ran, calls, dev, Refinement.NO_WORSE, lock=lock).ok
-                or not no_worse(battery)
-            ):
-                raise NotBitIdentical(
-                    f"{name}: the tuned profile is not bit-identical to its "
-                    f"start's"
-                    + ("" if exact else ", nor no worse than it")
-                    + f"; it stays in {found_path}"
-                )
-            report["held"] = "no worse"
-        found.save(path)
-        log(f"wrote {path}")
-    path.with_suffix(".report.json").write_text(
-        json.dumps(report, indent=2, default=str) + "\n"
-    )
-    path.with_suffix(".report.txt").write_text(
-        "\n".join(
-            [f"tune of {path}, from the {report['start']} profile", "", "added:"]
-            + [f"  {line}" for line in report["added"]]
-            + ["dropped:"]
-            + [f"  {line}" for line in report["dropped"]]
-            + ["against the seed, each version:"]
-            + [f"  {line}" for line in report["against the seed"]]
-            + [f"{report['seconds']:.0f} s, budget {report['budget']}"]
+        begun = time.perf_counter()
+        ledger = Ledger() if args.record_failures else None
+        seed = seeded(record, dev, start, lock=lock, log=log, ledger=ledger)
+        calls = record(seed)
+        left = (
+            None
+            if args.budget is None
+            else (1 - RESERVE_SHARE) * args.budget - (time.perf_counter() - begun)
         )
-        + "\n"
-    )
-    log(f"wrote {path.with_suffix('.report.txt')}")
+        found = search(
+            calls,
+            seed,
+            dev,
+            budget_s=None if left is None else max(left, 0.0),
+            timing=Timing(rounds=args.rounds, calls=args.calls),
+            hold=frozenset(CATALOG[n] for n in args.hold),
+            lock=lock,
+            ledger=ledger,
+            progress=found_path,
+            by_share=True,
+            hung=found_path.with_suffix(".hung.json"),
+        )
+        final: tuple[CallTime, ...] = ()
+        # What it adds to where it began (a resumed tune's earlier progress too,
+        # though this run keeps nothing more) applies in the versions it priced
+        # alone, ahead of the start's entries, which other graphs keep.
+        searched = frozenset(c.recording.version for c in calls)
+        every = frozenset().union(searched, *(c.versions for c in calls))
+        scoped = scoped_to(found, origin, searched, every)
+        if found is not seed:
+            scoped, final = confirmed(scoped, seed, calls, dev, lock=lock, log=log)
+            for c in final:
+                log(f"against the seed: {c}")
+        found = scoped
+        path.parent.mkdir(parents=True, exist_ok=True)
+        found.save(found_path)
+        log(f"wrote {found_path}")
+        report = {
+            "profile": str(path),
+            "start": "blank" if args.blank else "resumed" if args.resume else "shipped",
+            "added": sorted(lines(found) - lines(shipped)),
+            "dropped": sorted(lines(shipped) - lines(found)),
+            "against the seed": [repr(c) for c in final],
+            "seconds": time.perf_counter() - begun,
+            "budget": args.budget,
+        }
+        if found.dumps() == shipped.dumps():
+            log(f"the tune kept nothing new; {path} stays as it was")
+        elif found.dumps() == origin.dumps():
+            log(f"the tune kept nothing beyond its start; {path} stays as it was")
+        else:
+            battery = validate(
+                model,
+                args.checkpoint,
+                found,
+                origin,
+                config=dict(args.config),
+                exact=False,
+            )
+            report["validate"] = battery
+            if not battery["bit_identical"]:
+                # A change kept as bit-identical stays so; one kept no worse is
+                # held no worse than the start on real weights.
+                ran = partition(found, calls, dev)[0], partition(seed, calls, dev)[0]
+                exact = check(*ran, calls, dev, Refinement.EXACT, lock=lock).ok
+                if (
+                    exact
+                    or not check(*ran, calls, dev, Refinement.NO_WORSE, lock=lock).ok
+                    or not no_worse(battery)
+                ):
+                    raise NotBitIdentical(
+                        f"{name}: the tuned profile is not bit-identical to its "
+                        f"start's"
+                        + ("" if exact else ", nor no worse than it")
+                        + f"; it stays in {found_path}"
+                    )
+                report["held"] = "no worse"
+            found.save(path)
+            log(f"wrote {path}")
+        path.with_suffix(".report.json").write_text(
+            json.dumps(report, indent=2, default=str) + "\n"
+        )
+        path.with_suffix(".report.txt").write_text(
+            "\n".join(
+                [f"tune of {path}, from the {report['start']} profile", "", "added:"]
+                + [f"  {line}" for line in report["added"]]
+                + ["dropped:"]
+                + [f"  {line}" for line in report["dropped"]]
+                + ["against the seed, each version:"]
+                + [f"  {line}" for line in report["against the seed"]]
+                + [f"{report['seconds']:.0f} s, budget {report['budget']}"]
+            )
+            + "\n"
+        )
+        log(f"wrote {path.with_suffix('.report.txt')}")
+    finally:
+        iron_log.removeHandler(handler)
 
 
 def cli() -> None:
