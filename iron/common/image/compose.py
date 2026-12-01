@@ -832,17 +832,22 @@ def fused_configuration(
     # their objects: each lane's fifo delivers its slot (``Staging.delivers``).
     # Offered before the producer builds, which may join its cores instead.
     slotted: set[tuple[int, str]] = set()
+    # An output several restages held in L1 read delivers them one slot, the
+    # same to each; one restaged through memtiles takes it as the output's
+    # object (``Staging``'s ``reading``).
+    slots: dict[tuple[int, str], set[Any]] = {}
+    staged_readers: dict[tuple[int, str], list[Edge]] = {}
     for e in fusion.edges:
+        if e.kind is EdgeKind.STAGED and (e.producer, e.output) not in kept:
+            staged_readers.setdefault((e.producer, e.output), []).append(e)
+            continue
         if (
             e.kind is not EdgeKind.STREAM
             or (e.producer, e.output) in kept
             or (e.consumer, e.input) in {(c, name) for c, name, _ in fusion.slices}
             or not any({e.producer, e.consumer} <= set(g) for g in fusion.workers)
-            or sum(
-                (d.producer, d.output) == (e.producer, e.output) for d in fusion.edges
-            )
-            != 1
         ):
+            slots[(e.producer, e.output)] = {None}
             continue
         (made,) = [
             b
@@ -855,14 +860,34 @@ def fused_configuration(
             if b.name == e.input
         ]
         if made.join is not None or taken.mismatch(made, taken.op.dev) is None:
+            slots[(e.producer, e.output)] = {None}
             continue
         try:
             slot = Staging(made, taken, held=True, delivered=True).delivers
         except Unstageable:
+            slot = None
+        slots.setdefault((e.producer, e.output), set()).add(slot)
+    for made_by, offered in slots.items():
+        if len(offered) != 1 or None in offered:
             continue
-        if slot is not None:
-            delivered[(e.producer, e.output)] = slot
-            slotted.add((e.producer, e.output))
+        (slot,) = offered
+        made = next(
+            b
+            for b in designs[fusion.steps.index(made_by[0])].op.buffers
+            if b.name == made_by[1]
+        )
+        try:
+            for e in staged_readers.get(made_by, ()):
+                (later_input,) = [
+                    b
+                    for b in designs[fusion.steps.index(e.consumer)].op.buffers
+                    if b.name == e.input
+                ]
+                Staging(made, later_input, reading=slot)
+        except Unstageable:
+            continue
+        delivered[made_by] = slot
+        slotted.add(made_by)
     # Over packets, the whole lanes a held restage's join takes by DMA ride
     # out-of-order flows onto its tile's one shared input channel
     # (``Staging.whole_joined``), as its distributed pieces do.

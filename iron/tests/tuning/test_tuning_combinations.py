@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import dataclasses
 import os
+import re
 import subprocess
 import sys
 
@@ -30,7 +31,7 @@ from iron.common.image.compose import (
     places,
 )
 from iron.common.image.link import FusedDesign
-from iron.common.image.step import HandOff
+from iron.common.image.step import EdgeKind, HandOff
 from iron.tests.support.tools import DEVICES
 from iron.tests.support.toys_edges import (
     all_combinations,
@@ -549,6 +550,46 @@ def test_a_toy_the_table_holds_below_its_least_depth_is_bit_identical_at_it(
     profile.add_entry(Entry(with_resolved_depth(region, index, least)))
     result = check(profile, Profile(), [call], device, Refinement.EXACT)
     assert result.ok, result.why
+
+
+@pytest.mark.parametrize(
+    "device", [pytest.param("npu2", id="device_npu2")], indirect=True
+)
+def test_an_output_restages_read_in_l1_and_through_memtiles_delivers_both_its_slots(
+    device,
+):
+    """skip_join later_phase more different: Add's ``y``, joined in L1 for RMSNorm and restaged through memtiles for the later Add, delivers each lane's 192-element slot to both.
+
+    The region's staged edge stays staged in the fusion: its reader restages
+    through memtiles, taking the slot as ``y``'s object. Fit then waits on
+    the placers, no longer on the slot.
+    """
+    combo = (HandOff.JOIN, "skip", "later_phase", "more", "different", "recorded")
+    _, recording, region, _ = combination_toy(device, *combo)
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    _, fused = composed(recording, profile)
+    (fusion,) = [f for f in fused if len(f.steps) > 1]
+    assert EdgeKind.STAGED in {e.kind for e in fusion.edges}
+    designs = [OperatorDesign(recording.steps[s].op.resolved()) for s in fusion.steps]
+    configured, _ = fused_configuration("skip_join", fusion, designs)
+    text = str(
+        Program.compose([configured], entry=configured.runtimes[0]).resolve_program()
+    )
+    delivered = re.findall(
+        r"objectfifo @\w+\(%\w+, \{%\w+, %\w+\}, [^)]*\) : "
+        r"!aie\.objectfifo<memref<96xbf16>>\s+-> !aie\.objectfifo<memref<192xbf16>>",
+        text,
+    )
+    assert len(delivered) == 8, delivered
+    call = Timed(
+        recording,
+        values={
+            v.name: limit.hi - 1 for v, limit in zip(recording.values, recording.limits)
+        },
+    )
+    with pytest.raises(NotImplementedError, match="the placer refuses it"):
+        fit(profile, [call], device)
 
 
 @pytest.mark.extensive

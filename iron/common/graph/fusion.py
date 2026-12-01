@@ -667,7 +667,8 @@ def composed(
     first entry naming each one winning. A
     region of consecutive steps runs as one stream or staged fusion where
     its on-chip edges are all streams, as one staged fusion where any is
-    staged (its stream edges fed as they are), and as a pack where it has no
+    staged (its stream edges fed as they are, a staged edge restaged through
+    memtiles even between steps of one worker), and as a pack where it has no
     edge and no two of its steps depend. A DDR edge's consumer reads what its
     producer wrote to host memory a phase or more later (a phased fusion,
     ``Fusion.waits``), and so does the later of two steps that depend
@@ -1077,8 +1078,8 @@ def composed(
                                 match[e.consumer],
                                 e.input,
                                 kind=(
-                                    EdgeKind.CASCADE
-                                    if e.kind is EdgeKind.CASCADE
+                                    e.kind
+                                    if e.kind in (EdgeKind.CASCADE, EdgeKind.STAGED)
                                     else EdgeKind.STREAM
                                 ),
                                 depth=e.depth,

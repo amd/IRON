@@ -4965,15 +4965,55 @@ def _restaged_on_cores(
         joined = (p, edge.output) in derivation.per_core
         try:
             with set_current_device(derivation.device):
-                # Its lanes deliver their slots where it alone reads the
-                # output, as the composer offers them (``Staging.delivers``).
                 staging = Staging(
                     source,
                     sink,
                     held=True,
                     cores=source.join if joined else None,
-                    delivered=not fanned and not kept,
+                    delivered=not kept,
                 )
+                # Its lanes deliver their slots as the composer offers them
+                # (``Staging.delivers``): one slot to each restage held in L1
+                # reading the output, which one through memtiles takes as
+                # the output's object.
+                slot = staging.delivers
+                for other, _, c_other in derivation.wired:
+                    if slot is None:
+                        break
+                    if (other.producer, other.output) != (
+                        edge.producer,
+                        edge.output,
+                    ) or other == edge:
+                        continue
+                    (read,) = [
+                        b
+                        for b in derivation.recorded[c_other][0].op.buffers
+                        if b.name == other.input
+                    ]
+                    try:
+                        if other.kind is EdgeKind.STAGED:
+                            Staging(source, read, reading=slot)
+                        elif not (
+                            other.kind is EdgeKind.STREAM
+                            and any(
+                                {other.producer, other.consumer} <= set(group)
+                                for group in region.workers
+                            )
+                            and Staging(
+                                source, read, held=True, delivered=True
+                            ).delivers
+                            == slot
+                        ):
+                            slot = None
+                    except Unstageable:
+                        slot = None
+                if slot is None and staging.delivers is not None:
+                    staging = Staging(
+                        source,
+                        sink,
+                        held=True,
+                        cores=source.join if joined else None,
+                    )
         except Unstageable as e:
             raise NotImplementedError(
                 f"{edge}: a restage held in L1 that Staging does not plan is not "
