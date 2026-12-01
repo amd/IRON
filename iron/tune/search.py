@@ -2495,6 +2495,69 @@ def _chosen(
                             continue
                         offered.append((entry, name, value))
                         yield ConfigureEntries((entry,), name, value, touches)
+                # Each member it narrows (``num_aie_columns``) at each other
+                # setting of its tunables at that width: what tiles best at
+                # the full width need not at the narrowed one.
+                present = (
+                    [j for j, run in enumerate(recording.runs(entry)) if run]
+                    if root.by_shape
+                    else []
+                )
+                for j, s in zip(present, found[0]):
+                    m = root.parts[j]
+                    assert isinstance(m, Member), "a configuration naming designs"
+                    if "num_aie_columns" not in (m.tunables or {}):
+                        continue
+                    op = steps[s].op._with_tunables(**m.uncoded_tunables())
+                    held_names = frozenset(
+                        {"num_aie_columns", *coding_tunables(type(op))}
+                    )
+                    try:
+                        with set_current_device(device):
+                            at_width = settings(op, device, held_names)
+                            now = op.resolved(device)
+                    except ValueError:
+                        continue  # it does not resolve at that width
+                    for setting in at_width[1:]:
+                        moved = {
+                            n: v
+                            for n, v in setting.items()
+                            if n not in held_names and vars(now)[n] != v
+                        }
+                        if not moved:
+                            continue
+                        revised = Entry(
+                            dataclasses.replace(
+                                root,
+                                parts=tuple(
+                                    (
+                                        dataclasses.replace(
+                                            m, tunables={**(m.tunables or {}), **moved}
+                                        )
+                                        if i == j
+                                        else p
+                                    )
+                                    for i, p in enumerate(root.parts)
+                                ),
+                            ),
+                            entry.scope,
+                        )
+                        if ("tile", revised) in offered:
+                            continue
+                        offered.append(("tile", revised))
+                        yield AddEntry(
+                            revised,
+                            touches,
+                            (
+                                Refinement.NO_WORSE
+                                if any(
+                                    refinement(type(op), n) is Refinement.NO_WORSE
+                                    for n in moved
+                                )
+                                else Refinement.EXACT
+                            ),
+                            replaces=(entry,),
+                        )
                 # Each buffer its steps only read, read at least twice a
                 # command (a weight once a call), kept on chip, where each
                 # step reading it reads it alone on its lanes (``kept_on_chip``).

@@ -2328,3 +2328,33 @@ def test_two_kept_configurations_are_offered_merged_in_place_of_both(device):
     assert fit(merged, calls, device).ok
     groups = Applied.of(calls[0], merged, device).packing.groups
     assert [len(g) for g in groups] == [3]
+
+
+def test_a_member_a_kept_configuration_narrows_is_offered_its_tiles_at_that_width(
+    device,
+):
+    """A GEMV narrowed to one column in a kept configuration: ``candidates`` offers each other setting of its tunables at that width, in place of the entry, the width and the other member kept; the first fits."""
+    gemv, silu = GEMV(M=256, K=256), SiLU(size=256)
+    recording = Recording.of_steps(
+        "retile",
+        sequences.steps((gemv, "A", "x", "y"), (silu, "y", "z")),
+        ["A", "x"],
+        ["z"],
+    )
+    narrow = dataclasses.replace(member(gemv), tunables={"num_aie_columns": 1})
+    entry = Entry(Configuration((narrow, member(silu))))
+    profile = Profile()
+    profile.add_entry(entry)
+    calls = [Timed(recording)]
+    retiles = [
+        e
+        for e in candidates(calls, profile, device)
+        if isinstance(e, AddEntry)
+        and e.replaces == (entry,)
+        and set(e.entry.root.parts[0].tunables) > {"num_aie_columns"}
+    ]
+    assert retiles
+    for e in retiles:
+        retiled, kept = e.entry.root.parts
+        assert retiled.tunables["num_aie_columns"] == 1 and kept == member(silu)
+    assert fit(retiles[0].apply(profile), calls, device).ok
