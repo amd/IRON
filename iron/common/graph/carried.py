@@ -20,7 +20,7 @@ from aie.helpers.taplib import Affine
 
 from ...operators.emit import ROW, UNCLAMPED, Emit
 from ..image.artifacts import Parameter
-from ..image.callable import FullELFCallable, FullELFRun
+from ..image.callable import FullELFCallable, FullELFRun, PerStepCallable, PerStepSlot
 from .handle import Dense, Handle, State
 from .record import CALL_SUFFIX, Recording, Step
 
@@ -200,8 +200,11 @@ class CarriedLoop:
     calls a command takes the batch that many at a time: back to back
     (``Recording.repeated``), each call's tensors and values its own; merged
     into one (``Recording.merged``), each input the calls' stacked and each
-    output split back. An xclbin per step runs ``calls`` one command at a
-    time, carrying no values: it has no Emit and keeps no run in flight.
+    output split back. An xclbin per step runs ``calls`` ``depth`` commands
+    at a time, each on buffers of its own, each dispatch's runs for them
+    started back to back (``PerStepCallable.run_in_flight``); it carries no
+    values (it has no Emit), and with several in flight holds no state from
+    one call to the next, whose dispatches would run in another order.
     """
 
     def __init__(self, first: CompiledGraph, body: CompiledGraph, depth: int = 2):
@@ -212,11 +215,20 @@ class CarriedLoop:
                     f"loops; this one has no Emit step (compile one that takes a "
                     f"tensor with feeds= the version it starts)"
                 )
-            if not version.plan.full_elf and (depth > 1 or version.recording.carry):
+            if not version.plan.full_elf and version.recording.carry:
                 raise ValueError(
                     f"{version.recording.name}: an xclbin per step dispatches each "
-                    f"step; a loop's runs in flight, and its carried values, are a "
-                    f"full ELF's"
+                    f"step; a loop's carried values are a full ELF's"
+                )
+            carried = version.recording.carried()
+            if not version.plan.full_elf and depth > 1 and carried:
+                root, w = carried[0]
+                raise NotImplementedError(
+                    f"{version.recording.name}: commands in flight on an xclbin per "
+                    f"step holding {root}, which step {w} writes, from one call to "
+                    f"the next are not built yet: each dispatch runs every "
+                    f"command's in turn, so a later call's step would read it "
+                    f"before an earlier call's step writes it"
                 )
         if first.arena is not body.arena:
             raise ValueError("first and body are versions of one graph")
@@ -235,8 +247,9 @@ class CarriedLoop:
         # body's first copy, then body's depth copies, never 1 + depth.
         self._runs: list[FullELFRun] | None = None
         # calls()'s runs, each with its own input and output buffers, built on
-        # its first batch and kept for the next.
+        # its first batch and kept for the next; an xclbin per step's slots.
         self._batch_runs: list[FullELFRun] = []
+        self._batch_slots: list[PerStepSlot] = []
 
     def calls(
         self, batch: Sequence[tuple[Sequence[np.ndarray], Mapping[str, int]]]
@@ -258,11 +271,17 @@ class CarriedLoop:
                 flight would write over, or runs a host step between its
                 commands.
         """
-        layout = self.body.callable.op.layout
+        call = self.body.callable
+        # A full ELF's runs own their input and output buffers; an xclbin per
+        # step's slots every buffer but those they share.
         shared = [
             h.name
             for h in self.body.recording.returned
-            if layout[h.ref().root][0] not in ("input", "output")
+            if (
+                h.ref().root in call.shared_by_slots
+                if isinstance(call, PerStepCallable)
+                else call.op.layout[h.ref().root][0] not in ("input", "output")
+            )
         ]
         if self.depth > 1 and shared:
             raise NotImplementedError(
@@ -313,14 +332,23 @@ class CarriedLoop:
             )
             for k in range(0, len(batch), per)
         ]
-        call = self.body.callable
         results: list[dict[str, np.ndarray]] = []
-        if not isinstance(call, FullELFCallable):
-            # An xclbin per step: each command its dispatches, one at a time.
-            for tensors, values in batch:
-                self.body(*tensors, **values)
-                results.append(self.body.returned())
+        if isinstance(call, PerStepCallable):
+            if self.depth == 1:
+                for tensors, values in batch:
+                    self.body(*tensors, **values)
+                    results.append(self.body.returned())
+                return self._per_call(results, per, stacked)
+            if not self._batch_slots:
+                self._batch_slots = [call.new_slot() for _ in range(self.depth)]
+            for k in range(0, len(batch), self.depth):
+                slots = self._batch_slots[: len(batch[k : k + self.depth])]
+                for slot, (tensors, values) in zip(slots, batch[k : k + self.depth]):
+                    self.body.stage(slot, *tensors, **values)
+                call.run_in_flight(slots)
+                results += [self.body.returned(slot) for slot in slots]
             return self._per_call(results, per, stacked)
+        assert isinstance(call, FullELFCallable), "an image is a full ELF or per step"
         if not self._batch_runs:
             self._batch_runs = [
                 call.new_run(owned=("input", "output")) for _ in range(self.depth)
