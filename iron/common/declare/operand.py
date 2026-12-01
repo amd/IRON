@@ -883,7 +883,9 @@ class Operand:
         # however its lanes meet.
         cores = source.join if held and source.splices else None
         if mismatch is not None or cores is not None:
-            self.restage = Staging(source, self, held, later, cores)
+            self.restage = Staging(
+                source, self, held, later, cores, delivered=source.delivers is not None
+            )
             self.staged = self.restage.build()
         self.fed_from = source
         source.feeds.append(self)
@@ -1687,6 +1689,10 @@ class Staging:
     lanes instead, each its own fifo (``source_fifos``) moving its slot of
     each of a lane's objects (``Join.core_streams``): its join is not built.
 
+    ``delivered``, its source's lanes may deliver it their slots of a round
+    (``delivers``): the composer offers them to an output this restage alone
+    reads, the host's drain none.
+
     Held, each walk is a core tile objectfifo end's, which the dialect
     moves as a chain of descriptors where one does not hold it
     (``walk_bds``, ``Device.objectfifo_walk_bds``); what the dialect leaves
@@ -1728,8 +1734,10 @@ class Staging:
         held: bool = False,
         later: bool = False,
         cores: Join | None = None,
+        delivered: bool = False,
     ) -> None:
         self.source, self.sink, self.held, self.later = source, sink, held, later
+        self.delivered = delivered
         edge = (
             f"{type(source.op).__name__}.{source.name} -> "
             f"{type(sink.op).__name__}.{sink.name}"
@@ -2504,7 +2512,8 @@ class Staging:
         """
         slots = {t for _, taken, _, _ in self.groups for t in taken}
         if (
-            self.cores is not None
+            not self.delivered
+            or self.cores is not None
             or len(self.source.obj_shape) != 1
             or len(slots) != 1
             or slots == {self.produce}

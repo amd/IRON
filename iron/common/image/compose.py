@@ -857,7 +857,7 @@ def fused_configuration(
         if made.join is not None or taken.mismatch(made, taken.op.dev) is None:
             continue
         try:
-            slot = Staging(made, taken, held=True).delivers
+            slot = Staging(made, taken, held=True, delivered=True).delivers
         except Unstageable:
             continue
         if slot is not None:

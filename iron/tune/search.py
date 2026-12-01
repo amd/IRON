@@ -4965,8 +4965,14 @@ def _restaged_on_cores(
         joined = (p, edge.output) in derivation.per_core
         try:
             with set_current_device(derivation.device):
+                # Its lanes deliver their slots where it alone reads the
+                # output, as the composer offers them (``Staging.delivers``).
                 staging = Staging(
-                    source, sink, held=True, cores=source.join if joined else None
+                    source,
+                    sink,
+                    held=True,
+                    cores=source.join if joined else None,
+                    delivered=not fanned and not kept,
                 )
         except Unstageable as e:
             raise NotImplementedError(
