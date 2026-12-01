@@ -263,7 +263,7 @@ class Packer:
         }
         own = self.op(key, {})
         # Resolved afresh but for coding: a weight's coded rows are bound before any search.
-        coding = coding_tunables(first)
+        coding = coding_tunables(type(first))
         others = {
             n: None
             for n in first.declaration.tunables
@@ -403,7 +403,7 @@ class Packer:
                 if type(op) is not type(self.recorded(key)):
                     continue
                 # Its coding stays: a weight's coded rows are bound before any search.
-                coding = coding_tunables(self.recorded(key))
+                coding = coding_tunables(type(self.recorded(key)))
                 aligned = {
                     n: vars(op)[n]
                     for n in op.declaration.tunables
@@ -489,7 +489,9 @@ class Packer:
         """
         recorded = self.recorded(key)
         shape = Shape(recorded)
-        shape.pinned = frozenset(width_tunables(recorded)) | coding_tunables(recorded)
+        shape.pinned = frozenset(width_tunables(recorded)) | coding_tunables(
+            type(recorded)
+        )
         shape.members = [
             (
                 op._with_tunables(**setting),

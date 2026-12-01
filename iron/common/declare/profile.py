@@ -343,15 +343,28 @@ class Profile:
         """Return the composition entries, in the order they were added."""
         return list(self._compositions)
 
-    def for_part(self, part: str | None) -> Profile:
+    def for_part(self, part: str | None, *, unscoped: bool = False) -> Profile:
         """Return a copy holding only the composition entries that apply on device part ``part``.
 
         An entry scoped to another part is left out; ``part`` None (no
         runtime reads one) leaves out every entry scoped to a part.
+
+        Args:
+            part: The device part.
+            unscoped: Clear the part of each entry kept, so the copy builds
+                on any host as ``part`` builds it.
         """
         kept = self.copy()
         kept._compositions = [
-            e for e in self._compositions if e.scope.device_part in (None, part)
+            (
+                dataclasses.replace(
+                    e, scope=dataclasses.replace(e.scope, device_part=None)
+                )
+                if unscoped
+                else e
+            )
+            for e in self._compositions
+            if e.scope.device_part in (None, part)
         ]
         return kept
 
@@ -743,7 +756,7 @@ class Profile:
         ``Recording.code_weights``, not by a shape entry.
         """
         given = {n: vars(op)[n] for n in op.given}
-        coding = coding_tunables(op)
+        coding = coding_tunables(type(op))
         return {
             n: v
             for n, v in self.tunables_for(type(op), given).items()

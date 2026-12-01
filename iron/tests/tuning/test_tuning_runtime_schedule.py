@@ -12,6 +12,7 @@ import aie.utils as aie_utils
 import pytest
 from aie.dialects.aie import get_target_model
 from aie.helpers.taplib import TensorAccessPattern
+from aie.iron.dataflow.objectfifo import ObjectFifoHandle
 from aie.iron.device import from_name
 
 from iron.common.declare.composition import (
@@ -835,13 +836,31 @@ def test_a_kept_output_read_a_phase_later_whose_lanes_meet_fits_at_its_least_dep
 ):
     """The kept add's output with no chosen depth, its lanes meeting: no memtile restages it, so its reader's end holds the least depth, 6, as when 6 is chosen.
 
-    Not a memtile pool's default two rounds.
+    Not a memtile pool's default two rounds. fit takes it, and the composer
+    builds the multiply's end of each lane 6 deep.
     """
     region, recording = _add_into_mul_a_phase_later(16384, 1024, 1024, depth, kept=True)
     profile = Profile()
     profile.add_entry(Entry(root=region))
     result = fit(profile, [Timed(recording)], device)
     assert result.ok, result.why
+    with aie_utils.set_current_device(device):
+        _, (fusion,) = composed(recording, profile, device)
+        designs = [
+            OperatorDesign(recording.steps[s].op.resolved(device)) for s in fusion.steps
+        ]
+        _, arrays = fused_configuration("kept_later", fusion, designs, device=device)
+    (y,) = [b for b in arrays[0].op.buffers if b.name == "y"]
+    assert not [b for b in arrays[1].op.buffers if b.name == "a" and b.staged]
+    reads = [
+        h.depth
+        for w in arrays[1].workers
+        for h in w.fifos
+        if isinstance(h, ObjectFifoHandle)
+        and h.handle_type == "cons"
+        and h.object_fifo in y.lane_fifos
+    ]
+    assert reads and set(reads) == {6}
 
 
 def test_a_stream_read_a_phase_later_holds_the_call_in_its_reader_s_end(device):

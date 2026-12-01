@@ -54,6 +54,7 @@ from iron.common.image.step import EdgeKind, HandOff
 from iron.operators import GEMV, SiLU
 from iron.operators.copy import Copy
 from iron.operators.elementwise_add import ElementwiseAdd
+from iron.operators.elementwise_mul import ElementwiseMul
 from iron.operators.gelu import GELU
 from iron.operators.relu import ReLU
 from iron.operators.sigmoid import Sigmoid
@@ -1686,6 +1687,139 @@ def test_a_kept_lane_past_a_memtile_counts_its_stream_and_is_refused(device):
     assert not result.ok and result.stage == "counts"
     assert "no memtile assignment holds" in (result.why or "")
     assert "the largest 1048576" in (result.why or "")
+
+
+def test_a_resident_configuration_member_s_coding_tunable_is_left_at_its_recorded_value():
+    """A kept ``A`` whose member sets ``coded_a`` true, the ``GEMV`` recorded plain, is pinned at its plain, larger bytes.
+
+    Coding is decided per array before the search: a configuration member, as
+    a region member's (``Region.step_tunables``), leaves it at its recorded
+    value. The member's coded bytes (487424) would fit npu2's one 512 KiB
+    memtile; its plain, recorded bytes (557056) do not, so fit refuses it the
+    same as an unset member's.
+    """
+    npu2 = from_name("npu2", n_cols=1)
+    gemv = GEMV(
+        M=1088, K=256, tile_size_input=4, tile_size_output=1088, num_aie_columns=1
+    )
+    recording = Recording.of_steps(
+        "config_resident_coded",
+        sequences.steps((gemv, "A", "B", "C")),
+        ["A", "B"],
+        ["C"],
+    )
+    profile = Profile()
+    profile.add_entry(
+        Entry(
+            Configuration(
+                parts=(dataclasses.replace(member(gemv), tunables={"coded_a": True}),),
+                resident=("A",),
+            )
+        )
+    )
+    result = fit(profile, [Timed(recording)], npu2, placements=("sequential",))
+    assert not result.ok and result.stage == "counts"
+    assert "no memtile assignment holds" in (result.why or "")
+
+
+def test_a_packed_region_member_s_coding_tunable_is_left_at_its_recorded_value():
+    """A packing's region member setting ``coded_a`` illegal for its real ``K`` does not stop ``candidates`` proposing it.
+
+    ``K`` (224) is not a multiple of 64, illegal for ``coded_a=True``: resolving
+    the member's raw tunable would raise, silently dropping the whole packing
+    candidate. Left at its recorded (plain, legal) value, as a region member's
+    (``Region.step_tunables``), it resolves and prices the plain array's cores,
+    so the packing is still proposed.
+    """
+    npu2 = from_name("npu2", n_cols=4)
+    with aie_utils.set_current_device(npu2):
+        gemv = GEMV(
+            M=256, K=224, tile_size_input=4, tile_size_output=64, num_aie_columns=4
+        )
+        silu = SiLU(size=256, tile_size=64, num_aie_columns=4)
+        mul = ElementwiseMul(size=256, tile_size=64, num_aie_columns=4)
+        coded = dataclasses.replace(member(gemv), tunables={"coded_a": True})
+        region = Region(
+            parts=(coded, member(silu)),
+            edges=(CompositionEdge(0, "C", 1, "x", kind=EdgeKind.STREAM),),
+        )
+        entry = Entry(Configuration(parts=(region, member(mul))))
+        recording = gemv_silu_mul_recording("config_region_coded", gemv, silu, mul)
+        calls = [Timed(recording)]
+        reached = Profile()
+        reached.add_entry(Entry(region))
+        assert any(
+            isinstance(edit, AddEntry) and edit.entry == entry
+            for edit in candidates(calls, reached, npu2)
+        )
+
+
+def test_a_narrowed_configuration_member_s_coding_tunable_is_left_at_its_recorded_value():
+    """A member of a configuration narrowed to 2 columns setting ``coded_a`` illegal for its ``K`` (224) is narrowed, fitted and built as at its recorded plain value."""
+    npu2 = from_name("npu2", n_cols=4)
+    with aie_utils.set_current_device(npu2):
+        gemv = GEMV(
+            M=256, K=224, tile_size_input=4, tile_size_output=64, num_aie_columns=4
+        )
+        mul = ElementwiseMul(size=256, tile_size=64, num_aie_columns=4)
+        recording = Recording.of_steps(
+            "narrowed_coded",
+            sequences.steps((gemv, "A", "B", "C"), (mul, "C", "u", "out")),
+            ["A", "B", "u"],
+            ["out"],
+        )
+        verdicts, built = [], []
+        for tunables in ({"coded_a": True}, None):
+            part = dataclasses.replace(member(gemv), tunables=tunables)
+            profile = Profile()
+            profile.add_entry(
+                Entry(Configuration(parts=(part, member(mul)), columns=2))
+            )
+            verdicts.append(
+                fit(profile, [Timed(recording)], npu2, placements=("sequential",)).ok
+            )
+            graph, _, _ = apply_profile(recording, profile, npu2)
+            built.append(
+                [
+                    (vars(s.op).get("num_aie_columns"), vars(s.op).get("coded_a"))
+                    for s in graph.steps
+                ]
+            )
+    assert verdicts == [True, True]
+    assert built[0] == built[1] == [(2, False), (2, None)]
+
+
+def test_a_concurrent_configuration_member_s_coding_tunable_is_left_at_its_recorded_value():
+    """Two GEMVs (``K`` 224) as configurations running at once, one member setting ``coded_a`` illegal for its ``K``: fitted and built as at its recorded plain value."""
+    npu2 = from_name("npu2", n_cols=4)
+    with aie_utils.set_current_device(npu2):
+        gemvs = [
+            GEMV(
+                M=256, K=224, tile_size_input=4, tile_size_output=64, num_aie_columns=2
+            )
+            for _ in range(2)
+        ]
+        recording = Recording.of_steps(
+            "concurrent_coded",
+            sequences.steps((gemvs[0], "A0", "B0", "C0"), (gemvs[1], "A1", "B1", "C1")),
+            ["A0", "B0", "A1", "B1"],
+            ["C0", "C1"],
+        )
+        verdicts, built = [], []
+        for tunables in ({"coded_a": True}, None):
+            first = dataclasses.replace(member(gemvs[0]), tunables=tunables)
+            profile = Profile()
+            profile.add_entry(Entry(Configuration(parts=(first,), concurrent=1)))
+            profile.add_entry(
+                Entry(Configuration(parts=(member(gemvs[1]),), concurrent=1))
+            )
+            verdicts.append(
+                fit(profile, [Timed(recording)], npu2, placements=("sequential",)).ok
+            )
+            graph, _, _ = apply_profile(recording, profile, npu2)
+            built.append([vars(s.op).get("coded_a") for s in graph.steps])
+    assert verdicts == [True, True]
+    assert built[0] == built[1] == [False, False]
 
 
 @_FULL_ELF

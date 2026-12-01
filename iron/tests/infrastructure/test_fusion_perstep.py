@@ -7,6 +7,9 @@ Its steps link as one ``FusedDesign``, one xclbin dispatched once with every mem
 buffers and per-call values; device-free below "On the device" and "npu1: device-free".
 """
 
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -244,7 +247,7 @@ def test_packed_members_of_one_design_take_their_own_dispatch_parameters(npu2):
     """Two Copies of one design share their per-call symbol, so a fused xclbin gives each member its own, written from it."""
     k, v = _cache_write().resolved(), _cache_write().resolved()
     (symbol,) = {val.symbol for op in (k, v) for val in op.values}
-    design = FusedDesign(Fusion(FusionKind.PACK, (0, 1)), [k, v], npu2)
+    design = FusedDesign(Fusion(FusionKind.PACK, (0, 1)), [k, v])
     assert design.symbols == {f"{symbol}_0": symbol, f"{symbol}_1": symbol}
     design.module(**{name: 0 for name in design.symbols})
 
@@ -264,7 +267,7 @@ def test_a_pack_of_projections_on_a_shared_xclbin_builds_per_step(npu2):
     )
     ops = [prompt.steps[i].op.resolved() for i in pack.steps]
     assert all(op.xclbin_operator() is not op for op in ops)
-    design = FusedDesign(Fusion(FusionKind.PACK, (0, 1, 2)), ops, npu2)
+    design = FusedDesign(Fusion(FusionKind.PACK, (0, 1, 2)), ops)
     design.module(**{name: 0 for name in design.symbols})
 
 
@@ -416,11 +419,11 @@ def test_gemv_fusions_build_an_xclbin_per_fused_step_on_npu1(npu1):
     )
 
 
-def test_a_phased_fusion_builds_one_xclbin_and_a_stream_a_phase_on_npu1(npu1):
-    """The multiply into the down projection, a phase each: one xclbin, the later phase its own stream, dispatched after the first."""
-    mul = ElementwiseMul(size=8192, num_aie_columns=4, tile_size=1024)
-    down = GEMV(M=2048, K=8192, feed_b=True)
-    img = Image(
+def _phased_mul_down(size: int, rows: int) -> Image:
+    """Return a ``size``-element multiply into a ``rows``-row down projection, one fusion of a phase each, an xclbin per step."""
+    mul = ElementwiseMul(size=size, num_aie_columns=4, tile_size=1024)
+    down = GEMV(M=rows, K=size, feed_b=True)
+    return Image(
         Recording.of_steps(
             "npu1_phased",
             sequences.steps((mul, "g", "u", "mid"), (down, "W", "mid", "out")),
@@ -432,6 +435,11 @@ def test_a_phased_fusion_builds_one_xclbin_and_a_stream_a_phase_on_npu1(npu1):
             Fusion(FusionKind.STAGED, (0, 1), (Edge(0, "y", 1, "B"),), phased=True),
         ),
     )
+
+
+def test_a_phased_fusion_builds_one_xclbin_and_a_stream_a_phase_on_npu1(npu1):
+    """The multiply into the down projection, a phase each: one xclbin, the later phase its own stream, dispatched after the first."""
+    img = _phased_mul_down(8192, 2048)
     img.compile()
     link = img.packaging.step_links[0]
     (later,) = link.phases
@@ -439,6 +447,53 @@ def test_a_phased_fusion_builds_one_xclbin_and_a_stream_a_phase_on_npu1(npu1):
     assert later.kernel_name == link.kernel.kernel_name
     first, second = (Path(k.insts_path).read_bytes() for k in (link.kernel, later))
     assert first and second and first != second
+
+
+def test_a_phased_fusion_whose_build_names_no_later_entries_is_refused_at_link_on_npu1(
+    tmp_path,
+):
+    """The phased multiply into the down projection, its build's manifest then naming no entries: linking it again raises, naming its fused design.
+
+    Not its chain's generic kernel name, and not its first phase run alone.
+    Built and rebuilt in a private cache of its own (``NPU_CACHE_HOME``), a
+    subprocess of its own, so editing the manifest never leaves the shared
+    cache's entry broken for another agent or test if this one is killed
+    between the edit and its restore.
+    """
+    script = (
+        "import json\n"
+        "from pathlib import Path\n"
+        "import aie.utils as aie_utils\n"
+        "from aie.iron.device import from_name\n"
+        "from aie.utils.compile.jit._manifest import MANIFEST_NAME\n"
+        "from iron.tests.infrastructure.test_fusion_perstep import _phased_mul_down\n"
+        "with aie_utils.set_current_device(from_name('npu1', n_cols=4)):\n"
+        "    img = _phased_mul_down(4096, 1024)\n"
+        "    img.compile()\n"
+        "    (later,) = img.packaging.step_links[0].phases\n"
+        "    manifest = Path(later.insts_path).parent / MANIFEST_NAME\n"
+        "    payload = json.loads(manifest.read_text())\n"
+        "    del payload['entries']\n"
+        "    manifest.write_text(json.dumps(payload))\n"
+        "    try:\n"
+        "        _phased_mul_down(4096, 1024).compile()\n"
+        "    except RuntimeError as e:\n"
+        "        print('RAISED', str(e))\n"
+        "    else:\n"
+        "        print('NOT_RAISED')\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        env={**os.environ, "NPU_CACHE_HOME": str(tmp_path)},
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert result.stdout.startswith("RAISED "), result.stdout + result.stderr
+    message = result.stdout.removeprefix("RAISED ").strip()
+    assert "a phased fusion of 2 phases, but its build records 0" in message
+    assert not message.startswith("MLIR_AIE:"), message
 
 
 def test_a_phased_fusion_reading_per_call_values_builds_a_library_a_phase_on_npu1(npu1):
