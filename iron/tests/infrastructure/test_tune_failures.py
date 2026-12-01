@@ -12,6 +12,7 @@ import sys
 import pytest
 from aie.utils.hostruntime.hostruntime import HostRuntimeError
 
+from iron.common.declare import Profile
 from iron.common.design import OperatorDesign
 from iron.common.image.compose import _FIT_PIPELINE, SEQUENTIAL, run_placement
 from iron.operators.relu import ReLU
@@ -116,6 +117,36 @@ def test_a_failure_seen_twice_is_one_entry_reopened_once_fixed(tmp_path):
     ledger._write(entries)
     again = ledger.record(Kind.BUILD, "npu2", "error: no tile 5", "packing decode")
     assert len(ledger.entries()) == 1 and again.status == "open"
+
+
+def test_a_refused_profile_is_kept_beside_its_entry(tmp_path):
+    """An edit search refuses is recorded with the profile it was built under, saved beside the ledger by its contents' hash, as its repro."""
+    ledger = Ledger(tmp_path)
+    profile = Profile()
+    profile.add(ReLU, size=2048, num_aie_columns=1)
+    entry = ledger.refused(
+        Kind.BUILD, "npu2", "error: 'aie.core' op ...", "search: an edit", profile
+    )
+    (saved,) = (tmp_path / "profiles").iterdir()
+    assert f"profiles/{saved.name}" in entry.context
+    assert Profile.load(saved).dumps() == profile.dumps()
+    assert ledger.entries() == [entry]
+
+
+class _Unlisted(ReLU):
+    """A ReLU no catalog names, as a test or a script declares one: no profile naming it saves."""
+
+
+def test_a_refusal_whose_profile_does_not_save_is_still_recorded(tmp_path):
+    """A profile naming an operator the catalog does not is not saved; its refusal is recorded all the same, saying why."""
+    ledger = Ledger(tmp_path)
+    profile = Profile()
+    profile.add(_Unlisted, size=2048, num_aie_columns=1)
+    entry = ledger.refused(
+        Kind.BUILD, "npu2", "error: no tile", "search: an edit", profile
+    )
+    assert "profile not saved" in entry.context
+    assert ledger.entries() == [entry]
 
 
 def test_recheck_marks_a_crash_the_current_toolchain_no_longer_hits_fixed(

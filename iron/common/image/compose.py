@@ -1014,7 +1014,7 @@ def fused_configuration(
     # A lane's first reader of several objects run a phase after its producer
     # holds the producer's call: at its end, or restaged, in memtile pools (a
     # slice's memtile holds the whole output already).
-    later: set[Edge] = set()
+    later: list[Edge] = []
     phase = dict(
         zip(fusion.steps, fusion.phases or [0] * len(fusion.steps), strict=True)
     )
@@ -1042,7 +1042,7 @@ def fused_configuration(
             fusion.kind is FusionKind.STAGED
             and sink.mismatch(source, sink.op.dev) is not None
         ):
-            later.add(e)
+            later.append(e)
             continue
         per_object = math.prod(source.obj_shape)
         call = max(
@@ -1112,12 +1112,47 @@ def fused_configuration(
         if made.join is not None or taken.mismatch(made, taken.op.dev) is None:
             continue
         try:
-            slot = Staging(made, taken, held=True).delivers
+            slot = Staging(made, taken, held=True, delivered=True).delivers
         except Unstageable:
             continue
         if slot is not None:
             delivered[(e.producer, e.output)] = slot
             slotted.add((e.producer, e.output))
+    # Over packets, the whole lanes a held restage's join takes by DMA ride
+    # out-of-order flows onto its tile's one shared input channel
+    # (``Staging.whole_joined``), as its distributed pieces do.
+    out_of_order: dict[tuple[int, str], set[int]] = {}
+    for e in fusion.edges if fusion.packets else ():
+        if (
+            e.kind is not EdgeKind.STREAM
+            or (e.producer, e.output) in kept
+            or (e.consumer, e.input) in {(c, name) for c, name, _ in fusion.slices}
+            or not any({e.producer, e.consumer} <= set(g) for g in fusion.workers)
+        ):
+            continue
+        (made,) = [
+            b
+            for b in designs[fusion.steps.index(e.producer)].op.buffers
+            if b.name == e.output
+        ]
+        (taken,) = [
+            b
+            for b in designs[fusion.steps.index(e.consumer)].op.buffers
+            if b.name == e.input
+        ]
+        if made.join is not None or taken.mismatch(made, taken.op.dev) is None:
+            continue
+        try:
+            lanes = Staging(
+                made,
+                taken,
+                held=True,
+                delivered=(e.producer, e.output) in slotted,
+            ).whole_joined
+        except Unstageable:
+            continue
+        if lanes:
+            out_of_order.setdefault((e.producer, e.output), set()).update(lanes)
     arrays: dict[int, BuiltArray] = {}
     scalars = [None] * len(designs) if dispatch is None else dispatch
     # A member's buffers on-chip edges carry stay circuits: fed inputs, and
@@ -1130,12 +1165,12 @@ def fused_configuration(
     )
     # A stream within one worker group whose producer joins its cores' fifos
     # in a memtile: its consumer's kernel is spliced into those cores.
-    joined_in = {
+    joined_in = [
         e
         for e in fusion.edges
         if e.kind is EdgeKind.STREAM
         and any({e.producer, e.consumer} <= set(group) for group in fusion.workers)
-    }
+    ]
     spliced: dict[int, Spliced] = {}
     spliced_from: dict[int, int] = {}
     slice_at = {(c, name): at for c, name, at in fusion.slices}
@@ -1325,6 +1360,7 @@ def fused_configuration(
                 else None
             ),
             delivers={o: t for (p, o), t in delivered.items() if p == j},
+            out_of_order={o: k for (p, o), k in out_of_order.items() if p == j},
             drain_depths={
                 e.output: e.depth
                 for e in through
@@ -1604,6 +1640,8 @@ def fused_configuration(
         burst=fusion.burst,
         transfer_bytes=fusion.transfer_bytes,
         device=device,
+        chunks=fusion.chunks,
+        in_flight=fusion.in_flight,
         tenants={
             tenant: {str(j): own[str(j)] for j in running}
             for tenant, own in hosted.items()
@@ -2041,15 +2079,16 @@ def call_ends(
 ) -> Iterator[tuple[Operand, ObjectFifo, str, int]]:
     """Yield each of ``array``'s lane fifo ends a core's DMA channel may share a call deep: its operand, fifo, side and bytes a call.
 
-    An input its step reads off the host (each lane read on one core),
-    another core or a memtile, or an output its core releases, each lane's
-    call count known (not ``Operator.repeated``) and its lanes built plain
-    (not ``Operand.formed``): each pool may hold a call, so none waits on
-    another sharing its channel. A reader beside its writer, on its core,
-    stays on its edge's own fifo: where the fifo moves by DMA (its output
-    kept) it takes a channel, never shared. ``short_channels``
-    shares a core's channel among them, and fit
-    (``search._bds_past``, ``search._restaged_on_cores``) counts them alike.
+    An input its step reads off the host (each lane read on one core, or
+    broadcast to its ``readers``), another core or a memtile, or an output
+    its core releases, each lane's call count known (not
+    ``Operator.repeated``) and its lanes built plain (not
+    ``Operand.formed``): each pool may hold a call, so none waits on another
+    sharing its channel. A reader beside its writer, on its core, stays on
+    its edge's own fifo: where the fifo moves by DMA (its output kept) it
+    takes a channel, never shared. ``short_channels`` shares a core's
+    channel among them, and fit (``search._bds_past``,
+    ``search._restaged_on_cores``) counts them alike.
 
     Args:
         array: A step's array.
@@ -2081,7 +2120,7 @@ def call_ends(
             # its feed's, built plain there however its own were formed.
             fifos = b.lane_fifos
         elif b.fills and b.fed_from is None:
-            fifos = [f for f in b.lane_fifos if on_cores[id(f)] == 1]
+            fifos = [f for f in b.lane_fifos if on_cores[id(f)] in (1, b.readers or 1)]
         else:
             fifos = []
         if not b.drains:

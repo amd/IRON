@@ -6,6 +6,9 @@
 from __future__ import annotations
 
 import dataclasses
+import os
+import subprocess
+import sys
 
 import aie.utils as aie_utils
 import pytest
@@ -42,6 +45,34 @@ from iron.tune.search import _restaged_on_cores, check, fit, search
 
 COMBOS = all_combinations()
 AXES = ("shape", "role", "held", "depth", "rate", "size")
+
+# Prints RATIO fan_out later_phase min's fused configuration on npu2.
+_RATIO_MODULE = """
+import aie.utils as aie_utils
+from aie.iron import Program
+
+from iron.common.declare import Profile
+from iron.common.declare.composition import Entry
+from iron.common.design import OperatorDesign
+from iron.common.graph.fusion import composed
+from iron.common.image.compose import fused_configuration
+from iron.common.image.step import HandOff
+from iron.tests.support.tools import DEVICES
+from iron.tests.support.toys_edges import combination_toy
+
+dev = DEVICES["npu2"]()
+with aie_utils.set_current_device(dev):
+    _, recording, region, _ = combination_toy(
+        dev, HandOff.RATIO, "fan_out", "later_phase", "min", "same", "recorded"
+    )
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    _, fused = composed(recording, profile)
+    (fusion,) = [f for f in fused if len(f.steps) > 1]
+    designs = [OperatorDesign(recording.steps[s].op.resolved()) for s in fusion.steps]
+    configured, _ = fused_configuration("fused", fusion, designs)
+    print(Program.compose([configured], entry=configured.runtimes[0]).resolve_program())
+"""
 
 # Each device's combos the composer builds bit-identical, or that fit refuses
 # below the minimum, or where the analysis finds no depth that runs, there;
@@ -482,6 +513,44 @@ def test_a_fusion_only_the_annealing_placer_places_builds_as_an_xclbin_per_step(
     assert result.ok, result.why
 
 
+@pytest.mark.parametrize(
+    "combo",
+    [
+        (HandOff.JOIN, "chain", "l1", "min_minus_one", "same", "recorded"),
+        (HandOff.LAYOUT, "fan_in", "l1", "min_minus_one", "same", "recorded"),
+    ],
+    ids=_combo_id,
+)
+@pytest.mark.supported_devices("npu2")
+def test_a_toy_the_table_holds_below_its_least_depth_is_bit_identical_at_it(
+    combo, device
+):
+    """A toy whose L1 join takes whole source lanes over packets, tabled only below its least depth, is bit-identical at that least depth.
+
+    Its held join's whole lanes ride out-of-order packet flows onto the
+    joining tile's one shared input channel (``Staging.whole_joined``).
+    """
+    _, recording, region, index = combination_toy(device, *combo)
+    call = Timed(
+        recording,
+        values={
+            v.name: limit.hi - 1 for v, limit in zip(recording.values, recording.limits)
+        },
+    )
+    ceiling = Ceiling.stored(device.name)
+    least = analyze(
+        region,
+        recording,
+        device,
+        call.values,
+        None if ceiling is None else ceiling.mixed,
+    ).min_depth[region.edges[index]]
+    profile = Profile()
+    profile.add_entry(Entry(with_resolved_depth(region, index, least)))
+    result = check(profile, Profile(), [call], device, Refinement.EXACT)
+    assert result.ok, result.why
+
+
 @pytest.mark.extensive
 @pytest.mark.parametrize("combo", COMBOS, ids=_combo_id)
 @pytest.mark.supported_devices("npu1", "npu2")
@@ -652,3 +721,25 @@ def test_an_xclbin_build_places_its_fusion_as_fit_chose(device):
     )
     assert "logical_tile" not in str(module)
     assert places(module, SEQUENTIAL) is None
+
+
+@pytest.mark.parametrize(
+    "device", [pytest.param("npu2", id="device_npu2")], indirect=True
+)
+def test_a_fused_module_s_text_is_the_same_under_any_hash_seed(device):
+    """RATIO fan_out later_phase min, one output restaged in L1 for two readers, composes one module text under two hash seeds.
+
+    The composer declares each restage in its fusion's edge order.
+    """
+    texts = [
+        subprocess.run(
+            [sys.executable, "-c", _RATIO_MODULE],
+            env={**os.environ, "PYTHONHASHSEED": seed},
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        for seed in ("1", "2")
+    ]
+    assert "objectfifo.allocate" in texts[0]
+    assert texts[0] == texts[1]

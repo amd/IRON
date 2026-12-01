@@ -223,6 +223,8 @@ class BuiltArray:
             memtile (``Operand.drain_join``).
         delivers: Output name -> the object type its first on-chip reader
             takes, either a whole number of the other (``Operand.delivers``).
+        out_of_order: Output name -> the lanes riding out-of-order packet
+            flows into a held restage's join (``Operand.out_of_order_lanes``).
         drain_depths: Output name -> the depth its lanes' fifos take where
             the host drains them at a dissolved edge's chosen depth
             (``Operand.drain_depth``).
@@ -259,6 +261,7 @@ class BuiltArray:
         restaged_by: Mapping[str, Operand] | None = None,
         joined_drains: Mapping[str, int] | None = None,
         delivers: Mapping[str, Any] | None = None,
+        out_of_order: Mapping[str, Collection[int]] | None = None,
         drain_depths: Mapping[str, int] | None = None,
         walked: Mapping[str, Any] | None = None,
         passes: Mapping[str, int] | None = None,
@@ -304,6 +307,9 @@ class BuiltArray:
             built.as_host = mine
             mine.drain_join = built.drain_join = (joined_drains or {}).get(mine.name, 1)
             mine.delivers = built.delivers = (delivers or {}).get(mine.name)
+            mine.out_of_order_lanes = built.out_of_order_lanes = frozenset(
+                (out_of_order or {}).get(mine.name, ())
+            )
             built.drain_depth = (drain_depths or {}).get(mine.name)
             mine.walked = built.walked = (walked or {}).get(mine.name)
             mine.pass_objects = built.pass_objects = (passes or {}).get(mine.name)
@@ -356,7 +362,7 @@ class BuiltArray:
             mine.lane_fifos = built.lane_fifos
             mine.splices, mine.join = built.splices, built.join
             mine.core_fifos = built.core_fifos
-            mine.formed = built.formed
+            mine.formed, mine.readers = built.formed, built.readers
         self.design = design
         self.op = op
         self.workers = [w for w in self.built.objects if isinstance(w, Worker)]
@@ -574,6 +580,8 @@ def configuration(
     transfer_bytes: int | None = None,
     device: Device | None = None,
     tenants: Mapping[str, Mapping[str, BuiltArray]] | None = None,
+    chunks: int = 1,
+    in_flight: int | None = None,
 ) -> DeviceConfiguration:
     """Build ``arrays`` as one device configuration ``name``.
 
@@ -591,8 +599,10 @@ def configuration(
     ``arrays`` outside ``steps`` takes its own sequence beside them, named for its key,
     identity-shared with another such key the same way as when no ``steps`` are given.
     ``burst`` is the shim DMA burst length, in bytes, the steps' host
-    transfers take, fused or merged, and ``transfer_bytes`` the bytes each of
-    their shim tasks moves; None leaves each operator's own. Each of
+    transfers take, fused or merged, ``transfer_bytes`` the bytes each of
+    their shim tasks moves, ``chunks`` the tasks each is cut into, and
+    ``in_flight`` the tasks kept in flight a channel; None (1 chunk) leaves
+    each operator's own. Each of
     ``tenants`` (by name, arrays by ``steps``' keys, each its namesake's array)
     runs its own steps' sequences over these arrays, as ``steps`` do, each
     named for it (``<name>_sequence``, ``<name>_sequence_<k>``).
@@ -655,6 +665,8 @@ def configuration(
             await_fills=bool(phases),
             burst_length=0 if burst is None else burst,
             transfer_bytes=0 if transfer_bytes is None else transfer_bytes,
+            transfer_chunks=chunks,
+            transfers_in_flight=in_flight or 0,
         )
         if fuse
         else MergedRuntime.merge
@@ -682,6 +694,10 @@ def configuration(
                         runtime.burst_length = burst
                     if transfer_bytes is not None:
                         runtime.transfer_bytes = transfer_bytes
+                    if chunks != 1:
+                        runtime.transfer_chunks = chunks
+                    if in_flight is not None:
+                        runtime.transfers_in_flight = in_flight
             if tenant is None:
                 runtimes.append(merge(members, phase_sequence(p)))
             else:

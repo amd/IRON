@@ -52,7 +52,10 @@ Each tunable takes its value from the first of these that gives one:
    `AXPY.step(x, y, scalar_factor=1.5, num_aie_columns=1)` always wins.
 2. **The profile.** The most specific matching entry wins, where naming more
    `param()` fields is more specific. Two equally specific entries that
-   disagree raise an error.
+   disagree raise an error. An entry may carry `"versions"` (each a graph
+   version's inputs by name, `Recording.version`;
+   `profile.add(cls, Scope(versions=...), ...)` by hand): it applies in
+   those versions alone, over an unscoped entry naming the same fields.
 3. **`Operator.resolve(dev)`**, the operator's own choice for the bound
    device.
 

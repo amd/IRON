@@ -19,11 +19,14 @@ from iron.common.declare.composition import (
     Entry,
     Refinement,
     Region,
+    Scope,
     Substitution,
     refinement,
 )
 from iron.common.declare.operand import DescriptorRefused
+from iron.common.declare.operator import coding_tunables
 from iron.common.design import OperatorDesign
+from iron.common.graph.compiled import image_recording
 from iron.common.graph.record import Recording
 from iron.common.image.step import BufferRef, EdgeKind, SequenceStep
 from iron.operators.elementwise_add import ElementwiseAdd
@@ -32,15 +35,26 @@ from iron.operators.gemv import GEMV
 from iron.operators.sample import Sample
 from iron.tests.support import sequences
 from iron.tests.support.declared import declared
+from iron.tests.support.fusable import gemv_silu_mul, gemv_silu_mul_recording
 from iron.tests.support.tools import DEVICES
 from iron.tests.support.toys_base_operators import alone
 from iron.tests.support.toys_composition import decode_attention_ops
 from iron.tests.support.toys_edges import member
 from iron.tests.support.tuning import unbuilt
-from iron.tune.autotune import Timed
+from iron.tune.autotune import Shape, Timed, shapes
 from iron.tune.fusions import Applied
 from iron.tune.packings import width_tunables
-from iron.tune.search import Substitute, candidates, check, fit, measure, search
+from iron.tune.search import (
+    AddEntry,
+    SetTunables,
+    Substitute,
+    _slower_alone,
+    candidates,
+    check,
+    fit,
+    measure,
+    search,
+)
 
 pytestmark = pytest.mark.usefixtures("device")
 
@@ -72,12 +86,13 @@ def _dims_only(cls, kwargs):
 
 @pytest.mark.parametrize("device,cls,case", _PARAMS, indirect=["device"])
 def test_declared_domains_are_resolvable_candidates(cls, case, tmp_path, device):
-    """Every distinct design an operator's declared domains resolve to is a candidate.
+    """Every distinct design an operator's declared domains resolve to is a candidate, its coding as resolved.
 
     The designs are found here by brute force over the domains' product:
     each combination that resolves and whose transfers fit their
     descriptors, kept once per design. A domain value no combination
-    resolves at this shape is no design, so it is not asked for.
+    resolves at this shape is no design, so it is not asked for. A coding
+    tunable is held: coding is a recording's, decided before the search.
     """
     try:
         op = cls(**_dims_only(cls, case.kwargs)).resolved(device)
@@ -86,7 +101,10 @@ def test_declared_domains_are_resolvable_candidates(cls, case, tmp_path, device)
     except Unresolvable as e:  # a kernel this device's ISA has not
         pytest.skip(str(e))
     recording = alone(op)
-    domains = op._domains(device)
+    # Coding is a recording's, decided before the search: held as resolved.
+    domains = {
+        n: v for n, v in op._domains(device).items() if n not in coding_tunables(cls)
+    }
     profile = Profile()
     if cls.declaration.tunables:
         given = {n: vars(op)[n] for n in cls.declaration.tunables}
@@ -107,10 +125,11 @@ def test_declared_domains_are_resolvable_candidates(cls, case, tmp_path, device)
             continue
         designs.add(OperatorDesign(moved).identity)
     remaining = set(designs)
+    # The recorded setting is the design the profile already builds.
+    remaining.discard(OperatorDesign(op).identity)
     for edit in candidates([Timed(recording)], profile, device):
-        root = edit.apply(profile).entries()[-1].root
-        if edit.touches == frozenset({0}) and len(root.parts) == 1:
-            tuned = op._with_tunables(**(root.parts[0].tunables or {}))
+        if isinstance(edit, SetTunables) and edit.touches == frozenset({0}):
+            tuned = op._with_tunables(**edit.tunables)
             remaining.discard(OperatorDesign(tuned.resolved(device)).identity)
         if not remaining:
             break
@@ -408,6 +427,244 @@ def test_search_keeps_the_fastest_setting_it_measured_on_the_one_operator_toy(de
     tuned = search(calls, start, device, budget_s=5.0)
     assert check(tuned, start, calls, device, refinement=Refinement.NO_WORSE).ok
     assert measure(tuned, start, calls, device).ratio < 1.05
+
+
+def test_a_held_class_s_tunables_are_left_as_the_profile_gives_them(device):
+    """``hold`` leaves GEMV's settings out of the edits, while SiLU's and the multiply's stay, and GEMV still composes into regions."""
+    recording = gemv_silu_mul_recording(
+        "held", *(op.resolved(device) for op in gemv_silu_mul(256, 1, 64))
+    )
+    calls = [Timed(recording)]
+    tuned: dict[frozenset[type], set[type]] = {}
+    composed: dict[frozenset[type], set[type]] = {}
+    for held in (frozenset(), frozenset({GEMV})):
+        edits = list(candidates(calls, Profile(), device, hold=held))
+        tuned[held] = {e.cls for e in edits if isinstance(e, SetTunables)}
+        composed[held] = {
+            m.cls
+            for e in edits
+            if isinstance(e, AddEntry) and len(e.entry.root.steps()) > 1
+            for m in e.entry.root.steps()
+        }
+    assert GEMV in tuned[frozenset()]
+    assert tuned[frozenset({GEMV})] and GEMV not in tuned[frozenset({GEMV})]
+    assert GEMV in composed[frozenset({GEMV})]
+
+
+def _gemv_tunable_and_fusion(device) -> tuple[list[Timed], SetTunables, AddEntry]:
+    """Return GEMV -> SiLU -> mul's call, a shape entry streaming GEMV's ``B`` (``feed_b``, recorded off), and the stream region of GEMV into SiLU, both as candidates yields them."""
+    recording = gemv_silu_mul_recording(
+        "composed", *(op.resolved(device) for op in gemv_silu_mul(256, 1, 64))
+    )
+    calls = [Timed(recording)]
+    edits = list(candidates(calls, Profile(), device))
+    tunable = next(
+        e
+        for e in edits
+        if isinstance(e, SetTunables)
+        and e.cls is GEMV
+        and e.tunables.get("feed_b") is True
+    )
+    fusion = next(
+        e
+        for e in edits
+        if isinstance(e, AddEntry)
+        and e.touches == frozenset({0, 1})
+        and e.entry.root.edges
+        and not e.entry.root.workers
+    )
+    return calls, tunable, fusion
+
+
+@pytest.mark.parametrize("tunable_first", [True, False], ids=["tunable", "fusion"])
+def test_a_shape_s_tunables_and_a_fusion_over_it_compose_whichever_is_taken_first(
+    tunable_first, device
+):
+    """A shape entry and a region over its step both build, whichever the search keeps first: the region builds the step at the entry's tunables."""
+    calls, tunable, fusion = _gemv_tunable_and_fusion(device)
+    first, second = (tunable, fusion) if tunable_first else (fusion, tunable)
+    both = second.apply(first.apply(Profile()))
+    assert fit(both, calls, device).ok
+    applied = Applied.of(calls[0], both, device)
+    assert [f.steps for f in applied.fused] == [(0, 1)]
+    assert applied.recording.steps[0].op.feed_b is True
+    alone = Applied.of(calls[0], first.apply(Profile()), device)
+    assert applied.fingerprint(device) != alone.fingerprint(device)
+
+
+def test_a_region_s_member_tunable_wins_over_its_shape_s_entry(device):
+    """A region naming a step's tunable builds it so, whatever its shape's entry gives (``Profile.as_built``)."""
+    calls, tunable, fusion = _gemv_tunable_and_fusion(device)
+    gemv, silu = fusion.entry.root.steps()
+    plain = dataclasses.replace(
+        fusion.entry,
+        root=dataclasses.replace(
+            fusion.entry.root,
+            parts=(dataclasses.replace(gemv, tunables={"feed_b": False}), silu),
+        ),
+    )
+    profile = tunable.apply(Profile())
+    profile.add_entry(plain)
+    applied = Applied.of(calls[0], profile, device)
+    assert [f.steps for f in applied.fused] == [(0, 1)]
+    assert applied.recording.steps[0].op.feed_b is False
+
+
+def test_no_candidate_moves_a_coding_tunable(device):
+    """Coding is a recording's, decided before the search: no shape entry candidates yields gives ``coded_a``, and no region member does."""
+    calls, _, _ = _gemv_tunable_and_fusion(device)
+    edits = list(candidates(calls, Profile(), device))
+    assert any(isinstance(e, SetTunables) and e.cls is GEMV for e in edits)
+    assert not any(
+        isinstance(e, SetTunables) and "coded_a" in e.tunables for e in edits
+    )
+    assert not any(
+        "coded_a" in (m.tunables or {})
+        for e in edits
+        if isinstance(e, AddEntry)
+        for m in e.entry.root.steps()
+    )
+
+
+def test_a_shape_s_entry_names_a_default_dimension_where_another_shape_differs_by_it(
+    device,
+):
+    """A GEMV beside one of two batches: each shape's settings name the dimensions that tell it from the other, its default batch count too, so each entry tunes its own step alone."""
+    plain = GEMV(M=256, K=256, tile_size_input=4, tile_size_output=64)
+    batched = GEMV(
+        M=256, K=256, tile_size_input=4, tile_size_output=64, num_batches=2, repeat=2
+    )
+    recording = Recording.of_steps(
+        "two_gemvs",
+        sequences.steps((plain, "A", "x", "y"), (batched, "B", "xs", "z")),
+        ["A", "x", "B", "xs"],
+        ["y", "z"],
+    )
+    tuned = {
+        e.touches: {
+            k
+            for k, step in enumerate(recording.steps)
+            if Profile.matches(e.dims, Profile.dims(type(step.op), vars(step.op)))
+        }
+        for e in candidates([Timed(recording)], Profile(), device)
+        if isinstance(e, SetTunables)
+    }
+    assert tuned == {frozenset({0}): {0}, frozenset({1}): {1}}
+
+
+@pytest.mark.parametrize("scoped", [True, False], ids=["one_version", "every"])
+@pytest.mark.parametrize("tunable_first", [True, False], ids=["tunable", "fusion"])
+def test_a_shape_s_setting_scoped_to_a_version_composes_with_a_fusion_there_alone(
+    scoped, tunable_first, device
+):
+    """A shape entry scoped to one version and a region over its step compose whichever is kept first: the region builds the step at the entry's tunables in that version alone, and in every version unscoped."""
+    calls, tunable, fusion = _gemv_tunable_and_fusion(device)
+    here = calls[0].recording
+    gemv, silu, mul = (step.op for step in here.steps)
+    beside = ElementwiseAdd(size=512, tile_size=64, num_aie_columns=1).resolved(device)
+    other = Recording.of_steps(
+        here.name,
+        sequences.steps(
+            (gemv, "A", "B", "mid1"),
+            (silu, "mid1", "mid2"),
+            (mul, "mid2", "up", "out"),
+            (beside, "e", "g", "f"),
+        ),
+        ["A", "B", "up", "e", "g"],
+        ["out", "f"],
+    )
+    calls = [*calls, Timed(other)]
+    if scoped:
+        tunable = dataclasses.replace(
+            tunable, scope=Scope(versions=frozenset({here.version}))
+        )
+    first, second = (tunable, fusion) if tunable_first else (fusion, tunable)
+    both = second.apply(first.apply(Profile()))
+    assert fit(both, calls, device).ok
+    for call, streamed in zip(calls, (True, not scoped), strict=True):
+        applied = Applied.of(call, both, device)
+        assert [f.steps for f in applied.fused] == [(0, 1)]
+        assert applied.recording.steps[0].op.feed_b is streamed
+
+
+def test_a_shape_s_setting_a_kept_fusion_covers_is_priced_in_place(device):
+    """A shape whose step a kept fusion takes may gain only fused: its setting is never passed over by its time alone, nor timed alone for it."""
+    calls, tunable, fusion = _gemv_tunable_and_fusion(device)
+    trials = {}
+    with aie_utils.set_current_device(device):
+        known = shapes(calls, device)
+    kept = fusion.apply(Profile())
+    assert not _slower_alone(tunable, kept, calls, known, device, trials, None, None)
+    assert not trials
+
+
+def test_a_shape_s_setting_a_composition_covers_as_fit_composes_it_is_priced_in_place(
+    device,
+):
+    """A kept fold, then a staged region over the GEMV it folds into and the multiply: the region matches only the folded recording fit composes, and there it covers the multiply, whose setting is priced in place."""
+    calls, _, _ = _gemv_tunable_and_fusion(device)
+    recording = calls[0].recording
+    fold = next(
+        e
+        for e in candidates(calls, Profile(), device)
+        if isinstance(e, AddEntry)
+        and isinstance(e.entry.root, Region)
+        and e.entry.root.workers
+        and e.touches == frozenset({0, 1})
+    )
+    kept = fold.apply(Profile())
+    with aie_utils.set_current_device(device):
+        gemv, mul = (s.op for s in image_recording(recording, kept).steps)
+    region = Entry(
+        Region(
+            (member(gemv), member(mul)),
+            (Edge(0, "C", 1, "a", kind=EdgeKind.STAGED),),
+        )
+    )
+    kept.add_entry(region)
+    assert not recording.runs(region)
+    assert fit(kept, calls, device).ok
+    setting = next(
+        e
+        for e in candidates(calls, kept, device)
+        if isinstance(e, SetTunables) and e.cls is type(mul)
+    )
+    trials = {}
+    with aie_utils.set_current_device(device):
+        known = shapes(calls, device)
+    assert not _slower_alone(setting, kept, calls, known, device, trials, None, None)
+    assert not trials
+
+
+def test_one_operator_s_call_alone_is_searched_over_its_settings_and_compositions(
+    device,
+):
+    """What ``python -m iron.tune.cli GEMV M=2048 K=8192`` searches: the operator's call alone (``Recording.of_step``), offered its settings and one-step compositions, a setting fitting."""
+    call = Timed(Recording.of_step(GEMV(M=2048, K=8192)))
+    edits = list(candidates([call], Profile(), device))
+    assert {SetTunables, AddEntry} <= {type(e) for e in edits}
+    setting = next(e for e in edits if isinstance(e, SetTunables))
+    assert fit(setting.apply(Profile()), [call], device).ok
+
+
+def test_shape_settings_come_first_by_share_where_shares_are_given(device):
+    """Given each shape's share of the calls' time, its settings come before any composition, the costliest shape's first; given none, after the regions, as recorded."""
+    recording = gemv_silu_mul_recording(
+        "shares", *(op.resolved(device) for op in gemv_silu_mul(256, 1, 64))
+    )
+    calls = [Timed(recording)]
+    keys = [Shape(step.op).key for step in recording.steps]
+    plain = list(candidates(calls, Profile(), device))
+    assert not isinstance(plain[0], SetTunables)
+    # SiLU's one setting is its own: GEMV's and the multiply's are tried.
+    for gemv, mul in ((0.1, 0.3), (0.6, 0.3)):
+        shares = dict(zip(keys, (gemv, 0.5, mul)))
+        ordered = list(candidates(calls, Profile(), device, shares=shares))
+        first = next(k for k, e in enumerate(ordered) if not isinstance(e, SetTunables))
+        classes = list(dict.fromkeys(e.cls for e in ordered[:first]))
+        expected = [type(recording.steps[k].op) for k in (0, 2)]
+        assert classes == (expected if gemv > mul else expected[::-1])
+        assert {repr(e) for e in plain} == {repr(e) for e in ordered}
 
 
 def test_a_setting_the_array_cannot_hold_is_refused_before_any_build(device):

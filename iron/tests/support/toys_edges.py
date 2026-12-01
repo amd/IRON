@@ -1112,10 +1112,10 @@ def rows_into_rope(cols=256, streamed=False):
     return recording, Region(tuple(member(op) for op in ops), edges)
 
 
-def join_of_sums_into_one(size=256):
-    """Return an add's two lanes joined into one SiLU lane: the add's own two host inputs take both of the joining core's input channels."""
-    add = ElementwiseAdd(size=2 * size, num_aie_columns=2, tile_size=size)
-    silu = SiLU(size=2 * size, num_aie_columns=1, tile_size=2 * size)
+def join_of_sums_into_one(size=256, lanes=2):
+    """Return an add's ``lanes`` lanes joined into one SiLU lane: the add's own two host inputs take both of the joining core's input channels."""
+    add = ElementwiseAdd(size=lanes * size, num_aie_columns=lanes, tile_size=size)
+    silu = SiLU(size=lanes * size, num_aie_columns=1, tile_size=lanes * size)
     steps = sequences.steps((add, "a", "b", "mid"), (silu, "mid", "out"))
     recording = Recording.of_steps("toy_join_of_sums", steps, ["a", "b"], ["out"])
     region = Region((member(add), member(silu)), (Edge(0, "y", 1, "x"),))

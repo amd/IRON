@@ -3,16 +3,23 @@
 
 """Transformation tests for scope and variants, which design applies where and when."""
 
+import argparse
 import dataclasses
 import itertools
+import json
+import os
+import subprocess
+import sys
 
 import numpy as np
 import pytest
 from aie.dialects.aie import get_target_model
 from ml_dtypes import bfloat16
+from safetensors.numpy import save_file
 
 import iron
 from iron import Carried, Precision, Scratchpad
+from iron.applications.llama.model import Llama
 from iron.common.declare import Profile
 from iron.common.declare.composition import (
     Binding,
@@ -23,7 +30,10 @@ from iron.common.declare.composition import (
     Region,
     Schedule,
     Scope,
+    StateLayout,
+    Substitution,
     Variants,
+    Version,
 )
 from iron.common.graph.fusion import composed
 from iron.common.graph.record import Recording
@@ -36,33 +46,53 @@ from iron.operators.gemv import GEMV
 from iron.operators.layer_norm import LayerNorm
 from iron.operators.relu import ReLU
 from iron.operators.rms_norm import RMSNorm
-from iron.tests.support import sequences, toys_schedule
+from iron.operators.softmax import Softmax
+from iron.tests.support import sequences, toys_composition, toys_schedule
 from iron.tests.support.fusable import gemv_silu_mul, gemv_silu_mul_recording
+from iron.tests.support.llama_model import SMALL, shapes
 from iron.tests.support.tools import DEVICES
 from iron.tests.support.toys_edges import member
 from iron.tests.support.toys_settings import (
     BoundRows,
     RangedPair,
     coded_consumer_recording_with_weight,
+    shared_kv_state,
     small_integer_weight,
 )
+from iron.lm.tune import scoped_to
 from iron.tune.autotune import Point, Timed
 from iron.tune.fusions import Applied
 from iron.tune.search import (
     AddEntry,
     AddVariants,
     BindValue,
+    CallTime,
+    DepthEdge,
+    Measured,
+    Substitute,
     Switches,
+    _range_tops,
     built_alike,
     candidates,
     check,
     fit,
+    fixed_cost,
     measure,
+    partition,
     pruned,
     search,
 )
 
 pytestmark = pytest.mark.usefixtures("device")
+
+# A first round's edits fitted on a decoder's calls: each a placer verdict, about two seconds.
+FIRST_EDITS = 6
+
+
+class _Small(Llama):
+    """Llama at ``SMALL``'s shape: a concrete ``Config``, so no config.json is read."""
+
+    config = SMALL
 
 
 def _split_at_256() -> Variants:
@@ -112,10 +142,280 @@ def test_scope_entries_round_trip_by_version_occurrence_and_device_part(
     assert any(
         isinstance(e, AddEntry)
         and e.entry == by_version
-        and e.replaces in loaded.entries()
+        and e.replaces
+        and all(r in loaded.entries() for r in e.replaces)
         and by_version in e.apply(loaded).entries()
         for e in found
     )
+
+
+def test_a_shape_entry_s_versions_round_trip(tmp_path):
+    """A shape entry scoped to graph versions keeps them through the profile's JSON, beside an unscoped one naming the same dims."""
+    version = (("x", (8, 256), "bfloat16"),)
+    profile = Profile()
+    profile.add(GEMV, Scope(versions=frozenset({version})), M=256, tile_size_output=16)
+    profile.add(GEMV, M=256, tile_size_output=32)
+    path = tmp_path / "profile.json"
+    profile.save(path)
+    assert list(Profile.load(path)) == list(profile)
+
+
+def test_what_no_call_runs_is_searched_over_by_none_and_kept_as_it_is(device):
+    """Another graph's entry or shape entry, another version's and a value no call takes are set apart and returned after what the search keeps.
+
+    A profile several graphs share (a model's 1B and 3B) holds them; ``fit``
+    holds every entry to a call, so the search fits only what the calls run.
+    """
+    calls = [Timed(_gemv_decode(device))]
+    other: Version = (("ids", (2048,), "int32"),)
+    own = Entry(root=Region((Member(cls=GEMV, dims={"M": 2048, "K": 2048}),)))
+    shape = Entry(root=Region((Member(cls=GEMV, dims={"M": 3072, "K": 3072}),)))
+    scoped = dataclasses.replace(own, scope=Scope(versions=frozenset({other})))
+    profile = Profile()
+    for entry in (shape, own, scoped):
+        profile.add_entry(entry)
+    with pytest.raises(ValueError, match="matches none of the calls' steps"):
+        fit(profile, calls, device)
+    profile.add_schedule(Schedule(other, calls_per_command=2))
+    profile.add_binding(Binding("rows", "runtime"))
+    here = Scope(versions=frozenset({calls[0].recording.version}))
+    profile.add(GEMV, M=2048, K=2048, tile_size_input=1)
+    profile.add(GEMV, here, M=2048, K=2048, feed_b=True)
+    profile.add(GEMV, M=3072, K=3072, tile_size_input=2)
+    profile.add(GEMV, Scope(versions=frozenset({other})), feed_b=True)
+    running, rest = partition(profile, calls, device)
+    assert running.entries() == [own]
+    assert not running.schedules() and not running.bindings()
+    assert list(running) == [
+        (GEMV, {"M": 2048, "K": 2048}, {"tile_size_input": 1}, Scope()),
+        (GEMV, {"M": 2048, "K": 2048}, {"feed_b": True}, here),
+    ]
+    assert rest.entries() == [shape, scoped]
+    assert rest.schedules() == profile.schedules()
+    assert rest.bindings() == profile.bindings()
+    assert list(rest) == [
+        (GEMV, {"M": 3072, "K": 3072}, {"tile_size_input": 2}, Scope()),
+        (GEMV, {}, {"feed_b": True}, Scope(versions=frozenset({other}))),
+    ]
+    assert fit(running, calls, device).ok
+    assert search(calls, profile, device, budget_s=0.0) is profile
+    joined = running.join(rest)
+    assert joined.entries() == [own, shape, scoped]
+    assert list(joined) == list(profile)
+
+
+def test_a_first_round_s_edits_fit_on_a_decoder_s_tune_calls(tmp_path, device):
+    """Each of the first edits ``candidates`` yields on a decoder's tune calls is fitted, refused or waits, and one fits.
+
+    The small Llama's decode step and prompt chunk as its tune records them
+    (``tune_calls``: drawn weights in a checkpoint of its shape, the draw rows
+    Sample reads, the dimensions its fitted context sizes), from no profile:
+    none raises, as an entry matching none of the calls would.
+    """
+    rng = np.random.default_rng(0)
+    save_file(
+        {
+            name: (rng.standard_normal(shape) * 0.05).astype(bfloat16)
+            for name, shape in shapes(SMALL).items()
+        },
+        tmp_path / "model.safetensors",
+    )
+    parser = argparse.ArgumentParser()
+    _Small.tune_arguments(parser)
+    args = parser.parse_args(
+        ["--checkpoint", str(tmp_path), "--context", str(SMALL.prefill_chunk)]
+    )
+    calls = _Small.tune_calls(parser, args, Profile())
+    assert [c.recording.version for c in calls] == [
+        (),
+        (("ids", (SMALL.prefill_chunk,), "int32"),),
+    ]
+    assert any(c.varying for c in calls)
+    fitted = []
+    for edit in itertools.islice(candidates(calls, Profile(), device), FIRST_EDITS):
+        try:
+            fitted.append(fit(edit.apply(Profile()), calls, device).ok)
+        except NotImplementedError:
+            fitted.append(None)
+    assert len(fitted) == FIRST_EDITS
+    assert any(fitted)
+
+
+@pytest.mark.parametrize("other_k", [None, 256], ids=["alone", "beside_another_k"])
+def test_a_member_names_no_dimension_a_host_sizes_where_the_rest_names_its_step_alone(
+    other_k, device
+):
+    """A dimension a host sizes (``Timed.varying``: a model's fitted context) is left out of each member naming its step, so the entry applies at any context.
+
+    It stays where the rest would name another step too: beside a GEMV of
+    another K, a K-less member would match both.
+    """
+    ops = [GEMV(M=128, K=128).resolved(device)]
+    if other_k is not None:
+        ops.append(GEMV(M=128, K=other_k).resolved(device))
+    steps = sequences.steps(
+        *((op, f"A{i}", f"B{i}", f"C{i}") for i, op in enumerate(ops))
+    )
+    recording = Recording.of_steps(
+        "sized",
+        steps,
+        [f"{x}{i}" for i in range(len(ops)) for x in "AB"],
+        [f"C{i}" for i in range(len(ops))],
+    )
+    varying = {
+        (type(op), tuple(Profile.dims(type(op), vars(op)).items())): frozenset({"K"})
+        for op in ops
+    }
+    named = [
+        m
+        for e in candidates([Timed(recording, varying=varying)], Profile(), device)
+        if isinstance(e, AddEntry)
+        for m in e.entry.root.steps()
+    ]
+    assert named
+    assert all(("K" in m.dims) == (other_k is not None) for m in named)
+
+
+_DECODE: Version = ()
+_PROMPT: Version = (("ids", (2048,), "int32"),)
+
+
+def test_a_version_gaining_beyond_its_noise_gains_however_little_its_time_weighs():
+    """A decode step 1% faster at four standard errors gains beside a prompt chunk fifty times longer, unchanged within its noise.
+
+    Pooled by time the two run 0.9998 as long: a fixed share of the whole
+    would keep nothing a decode step alone gains.
+    """
+    decode = CallTime(_DECODE, base_us=40_000.0, delta_us=-400.0, noise_us=100.0)
+    prompt = CallTime(_PROMPT, base_us=2_000_000.0, delta_us=300.0, noise_us=2_000.0)
+    measured = Measured(0.9998, 2.0397, 2.04, (decode, prompt))
+    assert measured.gains
+    assert measured.gaining == {_DECODE}
+    assert measured.change < 0
+
+
+def test_a_version_slower_beyond_its_noise_keeps_a_gain_elsewhere_from_counting():
+    """A decode gain beside a prompt chunk slower beyond its noise does not gain; the decode step's version is the one it gains in."""
+    decode = CallTime(_DECODE, base_us=40_000.0, delta_us=-4_000.0, noise_us=100.0)
+    prompt = CallTime(_PROMPT, base_us=2_000_000.0, delta_us=10_000.0, noise_us=2_000.0)
+    measured = Measured(1.003, 2.046, 2.04, (decode, prompt))
+    assert not measured.gains
+    assert measured.gaining == {_DECODE}
+
+
+def test_a_call_built_alike_both_ways_is_not_timed(device):
+    """``measure`` of a profile against itself: every call builds alike, so none is timed (no device runs) and none changes."""
+    calls = [Timed(_gemv_decode(device))]
+    measured = measure(Profile(), Profile(), calls, device)
+    (call,) = measured.calls
+    assert (call.delta_us, call.noise_us, call.base_us) == (0.0, 0.0, 0.0)
+    assert not call.gains and not call.loses and not measured.gains
+    assert measured.ratio == 1.0 and measured.seconds == 0.0
+
+
+class _TwoBound(iron.Graph):
+    """An add, then an add of that, over the first ``n`` rows: both steps' work follows ``n``."""
+
+    def body(self, x, b, c, *, n: Scratchpad[np.int32]):
+        y = ElementwiseAdd.step(x[:n], b[:n], tile_size=256)
+        return ElementwiseAdd.step(y, c[:n], tile_size=256)
+
+
+def test_a_fusion_of_steps_a_context_sizes_is_priced_at_every_point(device):
+    """Fusing two steps the context sizes saves a round trip that grows with it, as deepening an edge of the fusion changes what grows: no fixed cost, though neither step's design changes; the shortest point is the least by value, wherever it is listed."""
+    recording = _TwoBound().record(x=(64, 256), b=(64, 256), c=(64, 256))
+    call = Timed(recording, points=(Point(0.5, {"n": 64}), Point(0.5, {"n": 2})))
+    fusion = next(
+        e
+        for e in candidates([call], Profile(), device)
+        if isinstance(e, AddEntry)
+        and isinstance(e.entry.root, Region)
+        and e.entry.root.edges
+    )
+    before, after = (
+        Applied.of(call, p, device) for p in (Profile(), fusion.apply(Profile()))
+    )
+    assert [f.steps for f in after.fused] == [(0, 1)]
+    assert fixed_cost(call, before, before, device)
+    assert not fixed_cost(call, before, after, device)
+    assert call.shortest().points == [Point(1.0, {"n": 2})]
+    # A deeper edge in the kept fusion: the same steps fused, at another depth.
+    kept = fusion.apply(Profile())
+    deeper = next(
+        Applied.of(call, e.apply(kept), device)
+        for e in candidates([call], kept, device)
+        if isinstance(e, DepthEdge)
+    )
+    assert [f.steps for f in deeper.fused] == [(0, 1)]
+    assert not fixed_cost(call, after, deeper, device)
+
+
+def test_an_edit_scoped_to_versions_is_known_by_one_repr_in_every_run():
+    """An entry scoped to three versions, its edit's repr in runs hashing strings differently (``PYTHONHASHSEED``): one repr, so a hung edit kept by it is known on ``--resume``."""
+    code = (
+        "from iron.common.declare.composition import Entry, Member, Scope;"
+        "from iron.operators import GEMV;"
+        "from iron.tune.search import AddEntry;"
+        "versions = frozenset(((('ids', (n,), 'int32'),) for n in (1, 64, 128)));"
+        "print(repr(AddEntry(Entry(Member(GEMV, {'M': 256}), Scope(versions=versions)),"
+        " frozenset({0}))))"
+    )
+    printed = {
+        subprocess.run(
+            [sys.executable, "-c", code],
+            env=os.environ | {"PYTHONHASHSEED": seed},
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        for seed in ("1", "2", "3")
+    }
+    assert len(printed) == 1
+
+
+def test_an_edit_that_timed_the_device_out_is_never_priced_again(tmp_path, device):
+    """Every edit ``candidates`` offers, each kept as having timed the device out (``search``'s ``hung``): the search prices none, building nothing, and returns its start."""
+    recording = gemv_silu_mul_recording(
+        "hung", *(op.resolved(device) for op in gemv_silu_mul(256, 1, 64))
+    )
+    calls = [Timed(recording)]
+    start = Profile()
+    hung = tmp_path / "npu.found.hung.json"
+    hung.write_text(
+        "".join(json.dumps(repr(e)) + "\n" for e in candidates(calls, start, device))
+    )
+    assert search(calls, start, device, hung=hung) is start
+
+
+def test_a_call_timed_once_neither_gains_nor_hides_a_loss():
+    """With no noise to judge (one round), a faster call does not gain and a slower one loses."""
+    faster = CallTime(_DECODE, base_us=100.0, delta_us=-50.0, noise_us=None)
+    slower = CallTime(_DECODE, base_us=100.0, delta_us=1.0, noise_us=None)
+    assert not faster.gains and not faster.loses
+    assert slower.loses
+
+
+def test_a_shape_a_host_sizes_that_an_entry_names_is_proposed_no_substitute(device):
+    """Decode attention's K.q, Softmax and V.p held as a region, V.p's K a dimension the host sizes: its shape is named by the region, so no graph is proposed in its place, as with K unsized."""
+    qk, softmax, pv = toys_composition.decode_attention_ops(128, 64, 32)
+    recording = toys_composition.decode_attention_recording("sized", qk, softmax, pv)
+    (region,) = [
+        e
+        for e in candidates([Timed(recording)], Profile(), device)
+        if isinstance(e, AddEntry)
+        and isinstance(e.entry.root, Region)
+        and [m.cls for m in e.entry.root.steps()] == [GEMV, Softmax, GEMV]
+        and not any(m.tunables for m in e.entry.root.steps())
+    ]
+    resolved = recording.steps[2].op.resolved(device)
+    sized = {
+        (type(resolved), tuple(Profile.dims(type(resolved), vars(resolved)).items())): (
+            frozenset({"K"})
+        )
+    }
+    held = region.apply(Profile())
+    calls = [Timed(recording, varying=sized)]
+    assert not [e for e in candidates(calls, held, device) if isinstance(e, Substitute)]
 
 
 def test_two_revisions_of_one_entry_in_a_round_give_way_to_the_first(device):
@@ -138,7 +438,7 @@ def test_two_revisions_of_one_entry_in_a_round_give_way_to_the_first(device):
         (
             e
             for e in candidates([Timed(recording)], profile, device)
-            if isinstance(e, AddEntry) and e.replaces == held
+            if isinstance(e, AddEntry) and e.replaces == (held,)
         ),
         2,
     )
@@ -736,6 +1036,22 @@ def _packed(recording) -> Entry:
     return Entry(Region(parts=tuple(member(s.op) for s in recording.steps)))
 
 
+def test_a_value_compiled_in_another_version_is_read_at_run_time_by_a_pack(device):
+    """``rows`` bound at compile time for another version alone: ``RangedPair``'s pack on an xclbin per step still reads it at run time, a dispatch parameter a pack does not carry."""
+    ranged = RangedPair(K=256, N=256).record(x=(2048, 256), w=(256, 256), y=(2048,))
+    whole = _PairWhole().record(x=(256, 256), w=(256, 256), y=(2048,))
+    profile = Profile()
+    profile.add_entry(_packed(ranged))
+    profile.add_binding(
+        Binding(value="rows", how="compile", versions=frozenset({whole.version}))
+    )
+    profile.add_schedule(Schedule(version=ranged.version, packaging="xclbin"))
+    calls = [Timed(ranged, values={"rows": 256, "valid": 256}), Timed(whole)]
+    result = fit(profile, calls, device)
+    assert not result.ok
+    assert "reads per-call value 'rows' at run time" in (result.why or "")
+
+
 def test_a_design_per_range_keeps_what_the_profile_composes_at_its_capacity(device):
     """A pack naming the 2048-row GEMM is named again at 256 rows in the design below the boundary, so the range keeps it."""
     g = RangedPair(K=256, N=256)
@@ -982,6 +1298,28 @@ def test_switches_follow_the_calls_order_where_the_varied_value_is_carried(devic
     assert drawn.rates == {small: pytest.approx(0.09), large: pytest.approx(0.09)}
 
 
+def test_switches_follow_the_calls_order_beside_a_split_scoped_to_another_version(
+    device,
+):
+    """The carried ``rows`` split for every version, and split again at 512 for a wider version alone: the calls are still stepped in order, by the one split their version reads."""
+    split = _split_at_256()
+    growing = _Growing().record(x=(2048, 256), w=(256, 256))
+    wider = _Growing().record(x=(4096, 256), w=(256, 256)).version
+    small, large = split.ranges[0][1], split.ranges[1][1]
+    profile = Profile()
+    profile.add_variants(split)
+    profile.add_variants(
+        Variants(
+            values=("rows",),
+            ranges=((((0, 512),), small), (((513, 4096),), large)),
+            versions=frozenset({wider}),
+        )
+    )
+    ordered = Switches.of(Timed(growing, values={"rows": 200}), profile)
+    assert ordered.ordered
+    assert ordered.rates[(split.ranges[1][0],)] == pytest.approx(1 / 1849)
+
+
 def test_one_value_varied_by_two_sets_of_variants_is_refused(device):
     """Two sets of variants over ``rows`` would each select a design for one call: refused before any build."""
     g = RangedPair(K=256, N=256)
@@ -1176,6 +1514,26 @@ def test_more_runtime_parameters_than_a_calls_scratchpad_is_refused(device):
     assert "scratchpad holds" in (result.why or "")
 
 
+def test_each_version_s_runtime_parameters_are_counted_against_its_own_scratchpad(
+    device,
+):
+    """A full scratchpad of run-time parameters for each of two versions, each set scoped to its own: no call's scratchpad is short, so fit counts on to the next check (these values no call gives)."""
+    g = RangedPair(K=256, N=256)
+    calls = [Timed(g.record(x=(2048, 256), w=(256, 256), y=(n,))) for n in (2048, 1024)]
+    profile = Profile()
+    for call in calls:
+        for i in range(SCRATCHPAD_WORDS):
+            profile.add_binding(
+                Binding(
+                    value=f"v{i}",
+                    how="runtime",
+                    versions=frozenset({call.recording.version}),
+                )
+            )
+    with pytest.raises(ValueError, match="which no call gives"):
+        fit(profile, calls, device)
+
+
 def test_a_compile_time_value_that_varies_within_its_range_without_variants_is_refused(
     device,
 ):
@@ -1210,3 +1568,178 @@ def test_a_runtime_parameter_in_a_pack_on_an_xclbin_is_refused(device):
     assert not result.ok
     assert result.stage == "analysis"
     assert "xclbin" in (result.why or "")
+
+
+@pytest.mark.parametrize("kind", ["substitution", "variants", "binding", "layout"])
+def test_a_tune_of_one_graph_leaves_another_s_choices_as_the_seed_gave_them(
+    kind, device
+):
+    """Graph A's tune adds a substitution, a set of variants, a binding (with the designs per value it selects) or a state layout over a shape, value or buffer graph B has too: scoped to A's versions (``scoped_to``), B builds what the seed gave it, none of it applying there, and A builds what the tune found."""
+    found = Profile()
+    if kind == "substitution":
+        _, _, gemv = toys_composition.decode_attention_ops(128, 64, 32)
+        graph_a = Recording.of_step(gemv)
+        graph_b = Recording.of_steps(
+            "graph_b", sequences.steps((gemv, "W", "v", "o")), ["W", "v"], ["o"]
+        )
+        calls = [Timed(graph_a)], [Timed(graph_b)]
+        found.add_substitution(Substitution(member(gemv), "gemm"))
+    elif kind == "variants":
+        g = RangedPair(K=256, N=256)
+        values = {"rows": 256, "valid": 256}
+        calls = (
+            [Timed(g.record(x=(2048, 256), w=(256, 256), y=(2048,)), values=values)],
+            [Timed(g.record(x=(2048, 256), w=(256, 256), y=(1024,)), values=values)],
+        )
+        found.add_variants(_split_at_256())
+    elif kind == "binding":
+        recording = BoundRows().record(x=(2, 256), b=(2, 256))
+        calls = (
+            [Timed(recording, values={"n": 2})],
+            [Timed(BoundRows().record(x=(4, 256), b=(4, 256)), values={"n": 2})],
+        )
+        (edit,) = itertools.islice(
+            (
+                e
+                for e in candidates(calls[0], Profile(), device)
+                if isinstance(e, BindValue) and e.binding == Binding("n", "compile")
+            ),
+            1,
+        )
+        found = edit.apply(found)
+    else:
+        graph = shared_kv_state(tile=32, positions=4)
+        other = shared_kv_state(size=1024, tile=32, positions=4)
+        calls = (
+            [Timed(graph.record(x=(256,))), Timed(graph.record(x=(512,)))],
+            [Timed(other.record(x=(1024,))), Timed(other.record(x=(2048,)))],
+        )
+        found.add_state_layout(
+            StateLayout(buffer="kv", order=("position", "element"), tile=(32,))
+        )
+    seed = Profile()
+    every = frozenset(c.recording.version for c in calls[0])
+    out = scoped_to(found, seed, every, every)
+    for c in calls[1]:
+        version = c.recording.version
+        here, there = (
+            (
+                p.substitutions(),
+                p.variants(),
+                p.bindings(),
+                p.state_layouts(),
+            )
+            for p in (found.for_version(version), out.for_version(version))
+        )
+        assert any(here) and not any(there)
+        assert Applied.of(c, out, device).fingerprint(device) == Applied.of(
+            c, seed, device
+        ).fingerprint(device)
+    for c in calls[0]:
+        assert Applied.of(c, out, device).fingerprint(device) == Applied.of(
+            c, found, device
+        ).fingerprint(device)
+
+
+def test_a_layout_scoped_to_one_graph_is_held_to_that_graph_s_state_shape(device):
+    """``kv`` of four positions of 64 in one graph and of 256 in another, a layout scoped to the first graph's call: fit holds it to that call's shape alone, rather than refusing it for the other's."""
+    graph = shared_kv_state(tile=32, positions=4)
+    other = shared_kv_state(size=1024, tile=32, positions=4)
+    calls = [Timed(graph.record(x=(256,))), Timed(other.record(x=(1024,)))]
+    profile = Profile()
+    profile.add_state_layout(
+        StateLayout(
+            buffer="kv",
+            order=("position", "element"),
+            tile=(32,),
+            versions=frozenset({calls[0].recording.version}),
+        )
+    )
+    verdict = fit(profile, calls, device)
+    assert verdict.ok, verdict.why
+
+
+def test_a_substitution_variants_binding_and_layout_round_trip_their_versions(
+    tmp_path,
+):
+    """Each choice beside the entries scoped to graph versions keeps them through the profile's JSON, and applies in them alone (``Profile.for_version``), over one scoped to none for the same value or buffer."""
+    here, there = (("x", (256,), "bfloat16"),), (("x", (512,), "bfloat16"),)
+    only = frozenset({here})
+    profile = Profile()
+    profile.add_substitution(
+        Substitution(Member(GEMV, {"M": 64, "K": 128}), "gemm", versions=only)
+    )
+    profile.add_variants(dataclasses.replace(_split_at_256(), versions=only))
+    profile.add_binding(Binding("rows", "runtime"))
+    profile.add_binding(Binding("rows", "compile", versions=only))
+    layout = StateLayout(buffer="kv", order=("position", "element"), tile=(32,))
+    profile.add_state_layout(layout)
+    profile.add_state_layout(dataclasses.replace(layout, tile=(16,), versions=only))
+    path = tmp_path / "profile.json"
+    profile.save(path)
+    loaded = Profile.load(path)
+    assert loaded.dumps() == profile.dumps()
+    assert loaded.bindings() == profile.bindings()
+    assert loaded.for_version(here).bindings() == [
+        Binding("rows", "compile", versions=only)
+    ]
+    assert loaded.for_version(there).bindings() == [Binding("rows", "runtime")]
+    assert loaded.for_version(there).state_layouts() == [layout]
+    assert not loaded.for_version(there).substitutions()
+    assert not loaded.for_version(there).variants()
+
+
+def test_an_entry_excepted_from_versions_round_trips_and_applies_in_the_rest(
+    tmp_path, device
+):
+    """A composition entry and a shape entry each excepted from one version (``Scope.except_versions``): both round-trip through the profile's JSON, and neither applies in that version, each applying in any other."""
+    recording = _gemv_decode(device)
+    other: Version = (("ids", (2048,), "int32"),)
+    excepted = Scope(except_versions=frozenset({recording.version}))
+    entry = Entry(Member(cls=GEMV, dims={"M": 2048, "K": 2048}), excepted)
+    profile = Profile()
+    profile.add_entry(entry)
+    profile.add(GEMV, excepted, M=2048, K=2048, tile_size_input=8)
+    path = tmp_path / "profile.json"
+    profile.save(path)
+    loaded = Profile.load(path)
+    assert loaded.entries() == [entry] and list(loaded) == list(profile)
+    assert not recording.occurrences(entry)
+    dims = {"M": 2048, "K": 2048}
+    assert loaded.tunables_for(GEMV, dims, recording.version) == {}
+    assert loaded.tunables_for(GEMV, dims, other) == {"tile_size_input": 8}
+
+
+def test_a_set_of_variants_scoped_to_one_version_is_not_read_for_another(device):
+    """A split of ``rows`` scoped to the wider version: ``candidates`` reads it for that version alone, proposing ``rows`` splits for the narrower version as for one with none, and none for the wider; fit's range tops and the switches priced follow it there alone."""
+    g = RangedPair(K=256, N=256)
+    values = {"rows": 256, "valid": 256}
+    wide = Timed(g.record(x=(2048, 256), w=(256, 256), y=(2048,)), values=values)
+    narrow = Timed(g.record(x=(2048, 256), w=(256, 256), y=(1024,)), values=values)
+    profile = Profile()
+    profile.add_variants(
+        dataclasses.replace(
+            _split_at_256(), versions=frozenset({wide.recording.version})
+        )
+    )
+    splits = [
+        [
+            e
+            for e in candidates([call], profile, device)
+            if isinstance(e, AddVariants) and e.variants.values == ("rows",)
+        ]
+        for call in (wide, narrow)
+    ]
+    assert not splits[0] and splits[1]
+    points = (Point(0.5, {"rows": 64}), Point(0.5, {"rows": 1024}))
+    switching = [
+        any(
+            Switches.of(
+                dataclasses.replace(call, points=points), profile
+            ).rates.values()
+        )
+        for call in (wide, narrow)
+    ]
+    assert switching == [True, False]
+    tops = [_range_tops(call.recording, profile, {}) for call in (wide, narrow)]
+    assert len(tops[0]) == 2 and not tops[1]

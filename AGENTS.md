@@ -96,15 +96,20 @@ pydocstyle rules, `D205` and `D401` included.
   `trace=`.
 - `iron/tune/`: autotuning, at the edge: nothing in the core imports it.
   `python -m iron.tune.cli GEMV M=2048 K=8192` times one operator;
-  `python -m iron.lm.tune <application>` rewrites a model's
-  `profiles/<device>.json` and writes `<device>.report.txt` beside it:
-  what it added and dropped, each version's end-to-end gain, and per phase
-  (seed, survey, each autotune round, packing, fusions, verify, validate)
-  its seconds waiting on builds, timing and checking, and each version's
-  gain on the phase before. `--budget SECONDS` bounds it: past each search's
-  first round the search stops once the time left is under the share kept
-  to finish, and what it found is still checked, verified, validated and
-  saved (the report says what the budget stopped).
+  `python -m iron.lm.tune <application>` codes a model's weights where
+  that gains (`iron.tune.plan.seeded`), searches its calls from there
+  (`iron.tune.search.search`), writes what it finds to
+  `<device>.found.json`, and rewrites `<device>.json` once the model's
+  battery (`iron.lm.validate`) holds it bit-identical, with
+  `<device>.report.txt` beside it (what it added and dropped, each
+  version's time against the seed). It starts from `<device>.json`, from no
+  profile (`--blank`) or from what an earlier tune found (`--resume`);
+  entries the calls never run (another model's, another version's) are
+  kept as they are. `--budget SECONDS` bounds it: the search prices edits
+  until the share kept to check and validate is left. `--npu-lock PATH`
+  takes a flock around each run on the NPU, `--record-failures` keeps what
+  does not build or builds wrong in the ledger, and `--hold OPERATOR`
+  leaves a class's tunables as the profile gives them.
 - `iron/lm/`: what every language model shares (see "Language models").
 - `iron/applications/<name>/`: one model each; `tests/applications/<name>/`
   its tests.
@@ -262,16 +267,16 @@ values, weights, state and profiles are named. The rules:
   prompt chunk run the same arrays at other extents, so a grouping that
   pays in one can cost in the other. A switch between configurations costs
   about 40 us plus 7 us per column on npu2, and a dispatch per step about
-  120 us, the costs a packing removes (`iron.common.graph.packing`). `python -m iron.lm.tune <application>
-  --packings-only` groups a graph's arrays and narrows their widths
-  (`iron.tune.packings`), keeping a grouping only where its version is
+  120 us, the costs a packing removes (`iron.common.graph.packing`).
+  `iron.tune.packings.price_packings` groups a graph's arrays and narrows
+  their widths, keeping a grouping only where its version is
   bit-identical and faster end to end, and applying it in another version
   only where that version is faster with it too. Its estimate of what a grouping
   costs beyond its steps' own times is a per-device model
   every end-to-end check refits, seeded from `iron/tune/costs/<device>.json`
   and written back to `$NPU_CACHE_HOME/iron/costs/<device>.json`, so one
-  device's tunes start from the last. With
-  `--record-failures` a tune keeps each compiler crash, build failure,
+  device's tunes start from the last. With a ledger
+  (`iron.tune.failures.Ledger`) a search keeps each compiler crash, build failure,
   hang or mismatch it hits in this machine's ledger with a repro;
   `python -m iron.tune.failures --recheck` tries them again with the
   current toolchain.
@@ -281,8 +286,8 @@ values, weights, state and profiles are named. The rules:
   gain keeps no folds and takes the packings searched without them. A
   search leaves another graph's packings (an entry naming a shape these
   graphs never run) as they are, so one profile holds several models'.
-- `python -m iron.lm.tune <application> --fusions-only` prices a graph's
-  candidates against its profile and writes the ones that gain.
+- `iron.tune.fusions.price_fusions` prices a graph's fusion candidates
+  against its profile and writes the ones that gain.
 - Coded weights: a GEMV with `"coded_a": true` in its profile entry reads
   its weight as mlir-aie's lossless coded rows (`aie.utils.coded`, about
   0.76x the bytes, bit-identical output), so a decode step bound by weight
@@ -298,8 +303,9 @@ values, weights, state and profiles are named. The rules:
   2. Set `coded_a` on every GEMV shape whose steps share an array, or on
      none of them: `coded_a` is part of the array, so coding some steps of
      a shared array splits it, and a packing that fit runs out of cores.
-  3. Run one `--packings-only` tune from that profile, then one
-     `python -m iron.lm.validate` against the model's stock profile.
+  3. Run one `python -m iron.lm.tune <application>` from that profile,
+     then one `python -m iron.lm.validate` against the model's stock
+     profile.
   aie2p and aie2 both build the kernel; npu2 is the one measured.
 
 `iron/applications/llama/model.py` is the worked example;
