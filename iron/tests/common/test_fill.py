@@ -54,9 +54,22 @@ def test_a_large_matrix_draws_as_one_whole_draw_would():
     drawn = filled("random", {"w": (shape, bfloat16), "b": ((7,), bfloat16)}, seed=3)
     rng = np.random.default_rng(3)
     whole = rng.standard_normal(shape, dtype=np.float32) / np.sqrt(shape[1])
-    assert np.array_equal(drawn["w"], whole.astype(bfloat16))
+    assert np.array_equal(drawn["w"], whole.astype(np.float32).astype(bfloat16))
     after = rng.standard_normal(7, dtype=np.float32) / 10 + 1
     assert np.array_equal(drawn["b"], after.astype(bfloat16))
+
+
+def test_a_matrix_is_its_float32_draw_rounded_to_bfloat16_under_any_ml_dtypes():
+    """The bytes the goldens' fingerprints hold, also where ml_dtypes 0.7 rounds float64 to bfloat16 directly.
+
+    At this shape and seed three values round otherwise from float64.
+    """
+    shape = (256, 1000)
+    drawn = filled("random", {"w": (shape, bfloat16)}, seed=0)
+    x = np.random.default_rng(0).standard_normal(shape, dtype=np.float32)
+    bits = (x / np.sqrt(shape[1])).astype(np.float32).view(np.uint32)
+    nearest_even = (bits + 0x7FFF + ((bits >> 16) & 1)) >> 16
+    assert np.array_equal(drawn["w"].view(np.uint16), nearest_even.astype(np.uint16))
 
 
 def test_a_large_matrix_holds_no_full_precision_copy():

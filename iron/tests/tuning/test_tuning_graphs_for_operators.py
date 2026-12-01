@@ -456,20 +456,7 @@ def test_decode_graph_is_no_worse_than_its_own_untuned_build(rows, kv_len, devic
 
 
 @pytest.mark.supported_devices("npu1", "npu2")
-@pytest.mark.parametrize(
-    "position",
-    [
-        # npu1's waits on host 203.
-        pytest.param(
-            1023, id="position_1023", marks=pytest.mark.supported_devices("npu2")
-        ),
-        # A 32704-key float32 row, past a core, streams its blocks
-        # (softmax_{max,sum,scale}_f32). npu1's waits on host 203.
-        pytest.param(
-            32703, id="position_32703", marks=pytest.mark.supported_devices("npu2")
-        ),
-    ],
-)
+@pytest.mark.parametrize("position", [1023, 32703])
 def test_decode_graph_holds_deep_cache_accuracy(position, device):
     """The fused ``MHA`` reading the cache up to ``position``, run as its graph, is no worse than itself.
 
@@ -534,7 +521,6 @@ def test_prefill_graph_is_no_worse_than_its_own_untuned_build(device):
     assert result.ok, result.why
 
 
-@pytest.mark.parametrize("device", _GEMM_COMPOSED, indirect=True)
 @pytest.mark.supported_devices("npu1", "npu2")
 def test_decode_graph_is_no_worse_than_the_fused_mha_it_replaces(device):
     """Held to the fused ``MHA`` operator it replaces, over its own Q, K and V, the graph's float32 scores are no worse."""
