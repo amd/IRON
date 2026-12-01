@@ -6959,29 +6959,14 @@ def measure(
             # It builds this call as the base does: no change to time.
             timed.append(CallTime(call.recording.version, 0.0, 0.0, 0.0))
             continue
-        if curtail and len(pairs) == 1 and not switch_us:
-            # Where no step it changes follows the call's points (a context),
-            # its change is a fixed cost, which the shortest point shows.
-            varying = {
-                i
-                for i, step in enumerate(call.recording.steps)
-                if len(call.op_points(step.op)) > 1
-            }
-            with set_current_device(device):
-                was, now = (
-                    [
-                        OperatorDesign(s.op.resolved(device)).identity
-                        for s in a.recording.steps
-                    ]
-                    for a in pairs[0][1]
-                )
-            if (
-                len(was) == len(now) == len(call.recording.steps)
-                and not {i for i, (a, b) in enumerate(zip(was, now)) if a != b}
-                & varying
-            ):
-                call = call.shortest()
-                pairs = [(call, pairs[0][1])]
+        if (
+            curtail
+            and len(pairs) == 1
+            and not switch_us
+            and fixed_cost(call, *pairs[0][1], device)
+        ):
+            call = call.shortest()
+            pairs = [(call, pairs[0][1])]
         for part, applied in pairs:
             if any(a.recording.calls > 1 or a.commands_in_flight > 1 for a in applied):
                 _time_batched(
@@ -7768,6 +7753,35 @@ def _slower_alone(
         for g in given
         if g is not None
     )
+
+
+def fixed_cost(call: Timed, before: Applied, after: Applied, device: Device) -> bool:
+    """Return whether ``call``'s change from ``before`` to ``after``, two builds of it, is a fixed cost, which its shortest point shows.
+
+    That is where no step it changes, in its design (``OperatorDesign``) or
+    in the fusion it runs in, follows the call's points (``Timed.op_points``:
+    a step a context sizes); False where the builds' steps differ in number
+    from the call's.
+    """
+    varying = {
+        i
+        for i, step in enumerate(call.recording.steps)
+        if len(call.op_points(step.op)) > 1
+    }
+    with set_current_device(device):
+        was, now = (
+            [
+                (
+                    OperatorDesign(s.op.resolved(device)).identity,
+                    next(((f.kind, f.steps) for f in a.fused if i in f.steps), None),
+                )
+                for i, s in enumerate(a.recording.steps)
+            ]
+            for a in (before, after)
+        )
+    if not len(was) == len(now) == len(call.recording.steps):
+        return False
+    return not {i for i, (a, b) in enumerate(zip(was, now)) if a != b} & varying
 
 
 def built_alike(

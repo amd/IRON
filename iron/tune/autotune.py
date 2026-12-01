@@ -170,13 +170,17 @@ class Timed:
         return dataclasses.replace(self, recording=recording), fused, packing
 
     def shortest(self) -> Timed:
-        """Return this call at its first point alone, weighing all of it.
+        """Return this call at its shortest point alone, weighing all of it: the one whose values sum least, the first of equals.
 
         Where an end-to-end check decides: a packing's or a fold's gain is a fixed cost
         per call, which the shortest point shows as well as every point does.
         """
-        first = [Point(1.0, self.points[0].values)] if self.points else []
-        return dataclasses.replace(self, points=first)
+        if not self.points:
+            return dataclasses.replace(self, points=[])
+        least = min(
+            self.points, key=lambda p: sum({**self.values, **p.values}.values())
+        )
+        return dataclasses.replace(self, points=[Point(1.0, least.values)])
 
     def timed_points(self) -> list[tuple[float, dict[str, int]]]:
         """Return where the whole call is timed, as ``(weight, values)`` pairs.

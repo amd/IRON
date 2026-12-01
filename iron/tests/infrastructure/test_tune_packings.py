@@ -6,6 +6,7 @@
 A version's arrays grouped into shared device configurations (``iron.tune.packings``).
 """
 
+import dataclasses
 import time
 
 import aie.utils as aie_utils
@@ -740,6 +741,8 @@ def test_the_shortest_point_weighs_the_whole_call():
     recording = BoundedReLUs().record(x=(SIZE,))
     call = Timed(recording, points=[Point(0.25, dict(n=64)), Point(0.75, dict(n=SIZE))])
     assert call.shortest().points == [Point(1.0, dict(n=64))]
+    later = dataclasses.replace(call, points=call.points[::-1])
+    assert later.shortest().points == [Point(1.0, dict(n=64))]
     assert Timed(recording).shortest().points == []
 
 

@@ -66,6 +66,7 @@ from iron.tune.search import (
     candidates,
     check,
     fit,
+    fixed_cost,
     measure,
     partition,
     pruned,
@@ -299,6 +300,34 @@ def test_a_call_built_alike_both_ways_is_not_timed(device):
     assert (call.delta_us, call.noise_us, call.base_us) == (0.0, 0.0, 0.0)
     assert not call.gains and not call.loses and not measured.gains
     assert measured.ratio == 1.0 and measured.seconds == 0.0
+
+
+class _TwoBound(iron.Graph):
+    """An add, then an add of that, over the first ``n`` rows: both steps' work follows ``n``."""
+
+    def body(self, x, b, c, *, n: Scratchpad[np.int32]):
+        y = ElementwiseAdd.step(x[:n], b[:n], tile_size=256)
+        return ElementwiseAdd.step(y, c[:n], tile_size=256)
+
+
+def test_a_fusion_of_steps_a_context_sizes_is_priced_at_every_point(device):
+    """Fusing two steps the context sizes saves a round trip that grows with it: no fixed cost, though neither step's design changes; the shortest point is the least by value, wherever it is listed."""
+    recording = _TwoBound().record(x=(64, 256), b=(64, 256), c=(64, 256))
+    call = Timed(recording, points=(Point(0.5, {"n": 64}), Point(0.5, {"n": 2})))
+    fusion = next(
+        e
+        for e in candidates([call], Profile(), device)
+        if isinstance(e, AddEntry)
+        and isinstance(e.entry.root, Region)
+        and e.entry.root.edges
+    )
+    before, after = (
+        Applied.of(call, p, device) for p in (Profile(), fusion.apply(Profile()))
+    )
+    assert [f.steps for f in after.fused] == [(0, 1)]
+    assert fixed_cost(call, before, before, device)
+    assert not fixed_cost(call, before, after, device)
+    assert call.shortest().points == [Point(1.0, {"n": 2})]
 
 
 def test_a_call_timed_once_neither_gains_nor_hides_a_loss():
