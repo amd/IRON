@@ -7654,10 +7654,11 @@ def measure(
             cost, and a point whose first round finds ``profile`` clearly the
             slower is timed no further (``compare_graphs``).
         model: Given a sample by each call of one design timed whose
-            configurations ``profile`` changes (``switch_features``): the
-            change, with its time beyond what its steps' standalone times
-            move (``survey.step_times``, at the points it was timed at), as
-            the staged packer refitted it; None gives none.
+            configurations ``profile`` changes (``switch_features``), its
+            change no smaller than its noise: the change, with its time
+            beyond what its steps' standalone times move
+            (``survey.step_times``, at the points it was timed at), as the
+            staged packer refitted it; None gives none.
 
     Raises:
         ValueError: ``profile`` does not fit.
@@ -7750,7 +7751,13 @@ def measure(
         timed.append(
             CallTime(call.recording.version, base_us, delta_us + switch_us, noise_us)
         )
-        if model is not None and len(pairs) == 1:
+        # A change its noise hides is no sample.
+        if (
+            model is not None
+            and len(pairs) == 1
+            and noise_us is not None
+            and noise_us <= abs(delta_us)
+        ):
             was, now = (switch_features(a, device) for a in pairs[0][1])
             change = {f: now[f] - was[f] for f in was}
             if any(change.values()):
@@ -8334,7 +8341,7 @@ def search(
                     model=model,
                 )
                 if model is not None and len(model.samples) > sampled:
-                    model.save(device.name)
+                    model = CostModel.saved(device.name, model.samples[sampled:])
             except NotBitIdentical as e:
                 logger.warning("search: refused, built wrong: %s: %s", edit, e)
                 if ledger is not None:
