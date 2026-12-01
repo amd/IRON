@@ -642,6 +642,7 @@ def candidates(
     device: Device,
     substitutes: bool = True,
     designed: Designs | None = None,
+    hold: frozenset[type] = frozenset(),
 ) -> Iterator[Edit]:
     """Yield every edit of ``profile`` that ``calls`` admit on ``device``.
 
@@ -676,7 +677,8 @@ def candidates(
     each fold IRON admits (``fold_candidates``),
     its steps on one worker. Then each shape's tunables: a one-member region per setting
     ``autotune.settings`` resolves (the recorded one first), touching every
-    step of that shape. Each entry is yielded once, from the first call that
+    step of that shape, but for a shape of a class ``hold`` names, left at
+    the profile's settings. Each entry is yielded once, from the first call that
     admits it. First, for each region ``profile`` composes that a call's
     recording runs, each edge held at each other place (``HoldEdge``) and at
     each chosen depth, its analysis minimum times 2 to 2**DEPTH_DOUBLINGS
@@ -771,6 +773,8 @@ def candidates(
             never runs another's.
         designed: The member designs its analyses build alone, shared with
             the search's (``Designs``); None builds them for this call.
+        hold: The operator classes whose shapes' tunables are left as the
+            profile gives them, as while their designs are still changing.
     """
     if designed is None:
         designed = Designs()
@@ -1214,7 +1218,7 @@ def candidates(
             first = next(k for k in range(i + 1) if members[k] == m)
             shapes.setdefault(first, []).append(i)
         for first, at in shapes.items():
-            if set(at) <= folded:
+            if set(at) <= folded or isinstance(steps[first].op, tuple(hold)):
                 continue
             with set_current_device(device):
                 try:
@@ -7018,6 +7022,8 @@ def search(
     device: Device,
     budget_s: float | None = None,
     max_images: int | None = None,
+    timing: Timing = PRICING,
+    hold: frozenset[type] = frozenset(),
 ) -> Profile:
     """Return the fastest profile found from ``start`` that passes every check.
 
@@ -7059,6 +7065,9 @@ def search(
         device: The device.
         budget_s: The most the pricing takes, in seconds; None for no limit.
         max_images: The images the host may hold loaded at once; None for no limit.
+        timing: How each edit is timed against what it joins (``measure``).
+        hold: The operator classes whose shapes' tunables the search leaves
+            as ``start`` gives them (``candidates``).
 
     Raises:
         NotImplementedError: ``max_images`` is given (counting the images a
@@ -7084,7 +7093,7 @@ def search(
         priced: list[tuple[float, Edit]] = []
         # A round's edits share their call-a-command profiles (``fit``).
         unbatched: dict[str, Fit] = {}
-        edits = candidates(calls, base, device, designed=designed)
+        edits = candidates(calls, base, device, designed=designed, hold=hold)
         # A region refused or waited on is a stepping stone: its held forms
         # are fitted in the same round, before the next edit.
         stones: list[Edit] = []
@@ -7132,7 +7141,7 @@ def search(
                     base,
                     calls,
                     device,
-                    timing=PRICING,
+                    timing=timing,
                     refinement=edit.refinement,
                 )
             except NotBitIdentical as e:
@@ -7207,7 +7216,7 @@ def search(
                 incumbent,
                 calls,
                 device,
-                timing=PRICING,
+                timing=timing,
                 refinement=edit.refinement,
             )
             logger.info(

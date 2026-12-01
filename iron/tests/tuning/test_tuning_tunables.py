@@ -32,6 +32,7 @@ from iron.operators.gemv import GEMV
 from iron.operators.sample import Sample
 from iron.tests.support import sequences
 from iron.tests.support.declared import declared
+from iron.tests.support.fusable import gemv_silu_mul, gemv_silu_mul_recording
 from iron.tests.support.tools import DEVICES
 from iron.tests.support.toys_base_operators import alone
 from iron.tests.support.toys_composition import decode_attention_ops
@@ -40,7 +41,15 @@ from iron.tests.support.tuning import unbuilt
 from iron.tune.autotune import Timed
 from iron.tune.fusions import Applied
 from iron.tune.packings import width_tunables
-from iron.tune.search import Substitute, candidates, check, fit, measure, search
+from iron.tune.search import (
+    AddEntry,
+    Substitute,
+    candidates,
+    check,
+    fit,
+    measure,
+    search,
+)
 
 pytestmark = pytest.mark.usefixtures("device")
 
@@ -410,6 +419,31 @@ def test_search_keeps_the_fastest_setting_it_measured_on_the_one_operator_toy(de
     tuned = search(calls, start, device, budget_s=5.0)
     assert check(tuned, start, calls, device, refinement=Refinement.NO_WORSE).ok
     assert measure(tuned, start, calls, device).ratio < 1.05
+
+
+def test_a_held_class_s_tunables_are_left_as_the_profile_gives_them(device):
+    """``hold`` leaves GEMV's settings out of the edits, while SiLU's and the multiply's stay, and GEMV still composes into regions."""
+    recording = gemv_silu_mul_recording(
+        "held", *(op.resolved(device) for op in gemv_silu_mul(256, 1, 64))
+    )
+    calls = [Timed(recording)]
+    tuned: dict[frozenset[type], set[type]] = {}
+    composed: dict[frozenset[type], set[type]] = {}
+    for held in (frozenset(), frozenset({GEMV})):
+        roots = [
+            e.entry.root
+            for e in candidates(calls, Profile(), device, hold=held)
+            if isinstance(e, AddEntry)
+        ]
+        tuned[held] = {
+            r.steps()[0].cls
+            for r in roots
+            if len(r.steps()) == 1 and r.steps()[0].tunables
+        }
+        composed[held] = {m.cls for r in roots if len(r.steps()) > 1 for m in r.steps()}
+    assert GEMV in tuned[frozenset()]
+    assert tuned[frozenset({GEMV})] and GEMV not in tuned[frozenset({GEMV})]
+    assert GEMV in composed[frozenset({GEMV})]
 
 
 def test_a_setting_the_array_cannot_hold_is_refused_before_any_build(device):
