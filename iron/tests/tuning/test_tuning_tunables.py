@@ -40,13 +40,14 @@ from iron.tests.support.toys_base_operators import alone
 from iron.tests.support.toys_composition import decode_attention_ops
 from iron.tests.support.toys_edges import member
 from iron.tests.support.tuning import unbuilt
-from iron.tune.autotune import Shape, Timed
+from iron.tune.autotune import Shape, Timed, shapes
 from iron.tune.fusions import Applied
 from iron.tune.packings import width_tunables
 from iron.tune.search import (
     AddEntry,
     SetTunables,
     Substitute,
+    _slower_alone,
     candidates,
     check,
     fit,
@@ -585,6 +586,17 @@ def test_a_shape_s_setting_scoped_to_a_version_composes_with_a_fusion_there_alon
         applied = Applied.of(call, both, device)
         assert [f.steps for f in applied.fused] == [(0, 1)]
         assert applied.recording.steps[0].op.feed_b is streamed
+
+
+def test_a_shape_s_setting_a_kept_fusion_covers_is_priced_in_place(device):
+    """A shape whose step a kept fusion takes may gain only fused: its setting is never passed over by its time alone, nor timed alone for it."""
+    calls, tunable, fusion = _gemv_tunable_and_fusion(device)
+    trials = {}
+    with aie_utils.set_current_device(device):
+        known = shapes(calls, device)
+    kept = fusion.apply(Profile())
+    assert not _slower_alone(tunable, kept, calls, known, device, trials, None, None)
+    assert not trials
 
 
 def test_shape_settings_come_first_by_share_where_shares_are_given(device):

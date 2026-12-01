@@ -7697,9 +7697,10 @@ def _slower_alone(
     member names; each of its settings timed alone once
     (``autotune.time_shape``, cached under ``NPU_CACHE_HOME``), kept in
     ``trials`` by its shape;
-    False where its setting or one the profile gives was not timed (its
-    shape's operators share no such setting), or no call it applies in
-    records its shape.
+    False where a composition entry ``profile`` holds covers a step of its
+    shape in a call, since the setting may pay only there; where its setting
+    or one the profile gives was not timed (its shape's operators share no
+    such setting); or where no call it applies in records its shape.
     """
     with set_current_device(device):
         found = [
@@ -7710,6 +7711,17 @@ def _slower_alone(
         if not found:
             return False
         shape = found[0]
+        if any(
+            {i for i, s in enumerate(c.recording.steps) if Shape(s.op).key == shape.key}
+            & {
+                i
+                for entry in profile.entries()
+                for steps in c.recording.runs(entry)
+                for i in steps
+            }
+            for c in calls
+        ):
+            return False
         if shape.key not in trials:
             trials[shape.key] = {
                 tuple(sorted(t.tunables.items())): t
