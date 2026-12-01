@@ -296,7 +296,7 @@ def test_an_embedding_lookup_and_its_add_as_one_configuration_fit_and_build(
     calls = [Timed(recording)]
     result = fit(profile, calls, device)
     assert result.ok, result.why
-    Applied.of(calls[0], profile, device).built(device)
+    Applied.of(calls[0], profile, device, required=True).built(device)
 
 
 @pytest.mark.parametrize(

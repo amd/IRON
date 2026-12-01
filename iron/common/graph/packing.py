@@ -18,7 +18,7 @@ from typing import Any
 from ..declare import Profile
 from ..declare.composition import Configuration
 from ..design import OperatorDesign
-from ..image.compose import CoResidenceError, Packing, fits
+from ..image.compose import CoResidenceError, Packing, placer_and_transport
 from ..image.step import Fusion, FusionKind
 from .fusion_tunables import rebuild
 from .record import Recording
@@ -180,13 +180,12 @@ def merges(
             steps = (*firsts.values(), hi)
             key = tuple(designs[j].name for j in steps)
             if key not in placed:
-                # Placed as a full ELF builds it: the same arrays and shim ends,
+                # Placed as its xclbin's build places it (``FusedDesign.module``),
                 # without the dispatch scalars an xclbin binds only at its build.
                 placed[key] = (
-                    fits(
-                        {str(j): designs[j] for j in steps},
-                        fusion=Fusion(FusionKind.MERGE, steps),
-                    )
+                    placer_and_transport(
+                        Fusion(FusionKind.MERGE, steps), [designs[j] for j in steps]
+                    )[2]
                     is None
                 )
             if placed[key]:

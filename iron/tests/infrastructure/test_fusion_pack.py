@@ -445,7 +445,10 @@ def test_a_packing_runs_as_merges_on_an_xclbin(llama_recordings):
 def test_each_merge_of_llama_s_npu2_packing_places():
     """Llama's decode packing groups more shim ends than one sequence has channels for; a full ELF's separate sequences share them.
 
-    An xclbin's merge is one sequence, so its runs split where a design would not place, or its steps' host buffers would pass what one kernel takes.
+    An xclbin's merge is one sequence, so its runs split where a design would
+    not place under any transport its build may take
+    (``placer_and_transport``), or its steps' host buffers would pass what one
+    kernel takes.
     """
     dev = aie_utils.ensure_current_device()
     model = llama_1b(num_hidden_layers=1)
@@ -462,10 +465,9 @@ def test_each_merge_of_llama_s_npu2_packing_places():
                 OperatorDesign(recording.steps[j].op.resolved(dev)).name, j
             )
         steps = tuple(firsts.values())
-        designs = {
-            str(j): OperatorDesign(recording.steps[j].op.resolved(dev)) for j in steps
-        }
-        assert fits(designs, fusion=Fusion(FusionKind.MERGE, steps)) is None, f.steps
+        designs = [OperatorDesign(recording.steps[j].op.resolved(dev)) for j in steps]
+        _, _, refused = placer_and_transport(Fusion(FusionKind.MERGE, steps), designs)
+        assert refused is None, (f.steps, refused)
 
 
 class _Exported(Operator):

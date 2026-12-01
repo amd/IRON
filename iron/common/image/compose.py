@@ -135,7 +135,7 @@ DISSOLVED_PER_CALL_ON_XCLBIN = (
 _placed: dict[Hashable, tuple[str, str | None]] = {}
 
 # Whether a plain pack's host fills ride packet flows, by its designs'
-# identities, shared words and overlay: deciding it places the pack twice.
+# identities, shared words and overlay, as ``placement`` chooses for it.
 _packeted: dict[Hashable, bool] = {}
 
 
@@ -2187,10 +2187,16 @@ class Composition:
             else:
                 dev = next(iter(designs.values())).op.dev
                 assert dev is not None, "a packing is placed with a device bound"
+                # Placed as fit places a plain pack (``fusions.group_fit_verdict``):
+                # plain, then with its host fills over packet flows.
                 chosen = placement(
-                    [(False, 1)],
-                    lambda placer, *_: fits(
-                        designs, self.shared_words, placer=placer, streams=self.streams
+                    [(False, 1), (True, 1)],
+                    lambda placer, packets, _: fits(
+                        designs,
+                        self.shared_words,
+                        placer=placer,
+                        streams=self.streams,
+                        packets=packets,
                     ),
                     dev,
                 )
@@ -2375,13 +2381,20 @@ class Composition:
                 )
                 if len(members) > 1:
                     if key not in _packeted:
-                        refused = fits(pack, words, streams=self.streams)
-                        _packeted[key] = (
-                            refused is not None
-                            and SHIM_SHORT in refused
-                            and fits(pack, words, streams=self.streams, packets=True)
-                            is None
+                        dev = next(iter(pack.values())).op.dev
+                        assert dev is not None, "a pack is built with a device bound"
+                        chosen = placement(
+                            [(False, 1), (True, 1)],
+                            lambda placer, packets, _: fits(
+                                pack,
+                                words,
+                                placer=placer,
+                                streams=self.streams,
+                                packets=packets,
+                            ),
+                            dev,
                         )
+                        _packeted[key] = not isinstance(chosen, str) and chosen[1]
                     if _packeted[key]:
                         arrays.update(packed_arrays(pack, words, packets=True))
                 configured = configuration(
