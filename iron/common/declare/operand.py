@@ -2480,6 +2480,8 @@ class Slicing(Staging):
     ) -> None:
         edge = f"{type(source.op).__name__}.{source.name}'s slices"
         self.source, self.held = source, held
+        # It slices its source's lanes (``source_fifos``), never a join's cores.
+        self.cores = None
         self.pairs = [(0, 0)]
         self.links: list[tuple[Any, ...]] = []
         self.sinks = sorted(sinks, key=lambda s: s[1])
