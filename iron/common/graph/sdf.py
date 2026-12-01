@@ -2532,11 +2532,19 @@ class Derivation:
                 f"{len(moved) - len(np.unique(moved))} of them again; restaging "
                 f"an element written twice is not modelled yet"
             )
-        lane_of = np.empty(int(moved.max(initial=-1)) + 1, dtype=np.int64)
+        read = np.concatenate([*consumed, moved])
+        lane_of = np.full(int(read.max(initial=-1)) + 1, -1, dtype=np.int64)
         obj_of = np.empty_like(lane_of)
         for lane, stream in enumerate(produced):
             lane_of[stream] = lane
             obj_of[stream] = np.arange(len(stream)) // produce
+        unwritten = sum(int((lane_of[stream] < 0).sum()) for stream in consumed)
+        if unwritten:
+            raise NotImplementedError(
+                f"{edge}: its consumer's lanes read {unwritten} elements its "
+                f"producer's lanes do not move this call; restaging a read past "
+                f"what its producer writes is not modelled yet"
+            )
         # Per consumer lane, per producer lane, the producer objects it takes, in order.
         taken = [
             {

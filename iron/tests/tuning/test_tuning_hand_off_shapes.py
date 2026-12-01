@@ -986,6 +986,16 @@ def test_a_strided_part_of_a_state_restaged_into_wider_objects_is_slices(device)
     assert analyze(region, recording, device).hand_off[edge] is HandOff.SLICES
 
 
+def test_a_reader_of_more_of_a_state_than_its_writer_moves_waits(device):
+    """A state's first 32 elements a position written and its first 64 read: the analysis waits, naming the elements no lane moves.
+
+    It does not map them to no lane.
+    """
+    recording, region = strided_state_written_then_read(read=64)
+    with pytest.raises(NotImplementedError, match="do not move this call"):
+        analyze(region, recording, device)
+
+
 def test_a_strided_part_of_a_state_restaged_waits_where_staging_plans_none(device):
     """The same edge composed: ``Staging`` plans no restage of lanes writing part of a buffer, so fit waits, naming it, rather than raising."""
     recording, region = strided_state_written_then_read()
