@@ -585,7 +585,15 @@ class Operand:
                 f"{self.name} has {self.lanes} lanes; tiles has {len(lane_tiles)}"
             )
         # Packet flows share a shim's sending channel only where they pin it.
-        port = Port.dma(0) if self.packeted else None
+        # A channel sends one whole call after another, so each of an op's
+        # fills pins its own: two of one core's sharing one would deadlock.
+        port = None
+        if self.packeted:
+            fills = [b.name for b in self.op.buffers if b.packeted and b.fills]
+            sends = get_target_model(
+                self.op.dev.resolve()
+            ).get_num_source_shim_mux_connections(0, 0, WireBundle.DMA)
+            port = Port.dma(fills.index(self.name) % sends if self.name in fills else 0)
         if self.packeted:
             objectfifo_kwargs.setdefault("transport", Transport.dma(packet=Packet()))
         shared = self.shared_depths
