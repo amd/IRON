@@ -176,7 +176,8 @@ class GEMM(Operator):
         ),
     )
     # None: the widest of 64, 32, 16 splitting N over the most columns, then
-    # twice that where those columns still split N and a core holds it.
+    # twice that where those columns still split N and a core holds it at
+    # the same tile_m.
     tile_n: int = tunable(
         domain=lambda op, dev, t: divisors(t, of=op.N, step=op.mac_block(dev)[2]),
     )
@@ -340,7 +341,8 @@ class GEMM(Operator):
         if self.tile_n is None:
             # The columns 64 (or the widest narrower tile) splits N over, then a
             # B object twice as wide where those columns still split N and a
-            # core holds it: a column broadcasts half as many objects.
+            # core holds it at the same tile_m: a column broadcasts half as
+            # many objects.
             *wider, narrowest = [
                 n
                 for n in (BASE_TILE_N, BASE_TILE_N // 2, BASE_TILE_N // 4)
@@ -356,14 +358,16 @@ class GEMM(Operator):
                     base = None
             if base is None:
                 return self.replace(tile_n=narrowest).resolve(dev)
+            # Only where the rows a core takes stay: a narrower tile_m would
+            # trade the broadcast's objects for fewer MACs a loaded element.
             try:
                 doubled = self.replace(
                     tile_n=2 * base.tile_n, num_aie_columns=base.num_aie_columns
                 ).resolve(dev)
                 doubled.compatible()
-                return doubled
             except Unresolvable:
                 return base
+            return doubled if doubled.tile_m == base.tile_m else base
         rows = len(dev.core_rows)
         cols = self.resolve_columns(
             dev,
