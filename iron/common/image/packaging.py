@@ -48,13 +48,21 @@ class Plan:
     # PDI to the firmware, CONTROL_PACKETS streams it as control packets.
     switch: Switch | None = None
 
-    def idle(self, steps, values) -> frozenset[int]:
+    def idle(
+        self, steps, values, starts: Sequence[int] | None = None
+    ) -> frozenset[int]:
         """Return the commands a call with ``values`` leaves without work.
 
         Each of their ``steps`` bounded to nothing, so the call need not
         start them.
+
+        Args:
+            steps: The recording's steps.
+            values: The call's per-call values, by name.
+            starts: The step each command starts at, the first's included: an
+                xclbin per step's dispatches. This plan's commands where None.
         """
-        edges = (0, *self.commands, len(steps))
+        edges = (*((0, *self.commands) if starts is None else starts), len(steps))
         return frozenset(
             k
             for k in range(len(edges) - 1)

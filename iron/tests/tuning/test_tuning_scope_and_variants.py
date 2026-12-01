@@ -250,6 +250,20 @@ def test_a_value_bound_at_compile_time_is_bit_identical_to_run_time(device):
 
 
 @pytest.mark.supported_devices("npu1", "npu2")
+def test_a_step_bounded_to_nothing_is_not_dispatched_on_an_xclbin_per_step(device):
+    """``BoundRows`` at ``n`` = 0, an xclbin per step, dispatches none of its add, as a full ELF idles its command: bit-identical to the untuned build.
+
+    A dispatch at 0 rows would refuse its transfers' sizes.
+    """
+    recording = BoundRows().record(x=(2, 256), b=(2, 256))
+    profile = Profile()
+    profile.add_schedule(Schedule(version=recording.version, packaging="xclbin"))
+    calls = [Timed(recording, values={"n": n}) for n in (0, 2)]
+    result = check(profile, Profile(), calls, device, Refinement.EXACT)
+    assert result.ok, result.why
+
+
+@pytest.mark.supported_devices("npu1", "npu2")
 def test_a_compiled_graph_runs_each_call_on_its_ranges_design(device):
     """``Graph.compile`` builds a design per range of a profile's variants and per value it binds at compile time: bit-identical to the graph compiled plain.
 

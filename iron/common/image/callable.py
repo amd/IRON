@@ -668,14 +668,14 @@ class PerStepCallable(ImageCallable):
         # steps are one dispatch, over its host-visible buffers.
         self._steps = []
         # The step each dispatch starts at, and its link.
-        self._starts: list[int] = []
+        self.starts: list[int] = []
         self._links = []
         for i, fusion in Fusion.dispatches(seq.fusions, len(seq.steps)):
             step = seq.steps[i]
             link = seq.packaging.step_links[i]
             refs = step.buffers if fusion is None else fusion.host_refs(seq.steps)
             self._steps.append((step.op, link.kernel, refs, []))
-            self._starts.append(i)
+            self.starts.append(i)
             self._links.append(link)
         self._follow_arena()
         self._bind_steps()
@@ -743,15 +743,17 @@ class PerStepCallable(ImageCallable):
         self.dispatch_values = dict(values)
 
     def __call__(
-        self, between: Mapping[int, Callable[[], None]] | None = None
+        self,
+        idle: Collection[int] = (),
+        between: Mapping[int, Callable[[], None]] | None = None,
     ) -> tuple[None, XRTKernelResult]:
-        """Dispatch each step, ``between[i]()`` running on the host before step ``i``.
+        """Dispatch each step but its ``idle`` dispatches, ``between[i]()`` running on the host before step ``i``.
 
         Never inside a pack's or a fusion's run; the handle is None, no one dispatch
         timed.
         """
         between = dict(between or {})
-        inside = set(between) - {*self._starts, len(self.op.steps)}
+        inside = set(between) - {*self.starts, len(self.op.steps)}
         if inside:
             raise ValueError(
                 f"{self.op.name}: host steps at {sorted(inside)} fall inside a "
@@ -762,9 +764,11 @@ class PerStepCallable(ImageCallable):
             self._storage[root].to("npu")
         t0 = time.perf_counter()
         for index, (step_op, kernel, refs, args) in enumerate(self._steps):
-            if self._starts[index] in between:
+            if self.starts[index] in between:
                 self._device_resident()
-                between[self._starts[index]]()
+                between[self.starts[index]]()
+            if index in idle:
+                continue
             checked = self.check and not step_op.bound_extents
             if self.check and not checked:
                 logger.warning(

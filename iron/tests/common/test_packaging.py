@@ -207,6 +207,21 @@ def test_a_call_skips_the_commands_its_values_leave_without_work(npu2):
     assert p.idle(recording.steps, dict(n=1)) == set()
 
 
+class ShrinksOnChip(iron.Graph):
+    def body(self, x, *, n: Scratchpad[np.int32]):
+        return ReLU.step(ReLU.step(x)[:n])
+
+
+def test_an_xclbin_per_step_skips_the_dispatches_its_values_leave_without_work(npu2):
+    recording = ShrinksOnChip().record(x=(4096,))
+    p = plan(npu2, recording)
+    # One command runs the whole ReLU too; a dispatch a step leaves the second.
+    assert p.commands == ()
+    assert p.idle(recording.steps, dict(n=0)) == set()
+    assert p.idle(recording.steps, dict(n=0), (0, 1)) == {1}
+    assert p.idle(recording.steps, dict(n=1), (0, 1)) == set()
+
+
 def test_a_host_step_within_a_fusion_is_refused(npu2):
     recording = Shrinks().record(x=(4096,))
     with pytest.raises(ValueError, match=r"host step runs within a fusion"):
