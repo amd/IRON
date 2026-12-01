@@ -5697,7 +5697,17 @@ def _bds_past(
             ]
             waits.append(f"{where}: sharing a core's channel with {gaps[0]}")
             continue
-        for _, pool, pooled, counted, _, _ in shareable[:need]:
+        took = shareable[:need]
+        gaps = sorted({t[4] for t in apart if t[4] is not None})
+        # An end the build does not share yet may take the place of one past
+        # a memtile: a wait on that end, not a bound.
+        if gaps and any(
+            side == "cons" and (t[2] > memtile[0] or 2 * t[1] > memtile[1])
+            for t in took
+        ):
+            waits.append(f"{where}: sharing a core's channel with {gaps[0]}")
+            continue
+        for _, pool, pooled, counted, _, _ in took:
             moved[key] = moved.get(key, 0) + pool - counted
             shared_bytes[key] = shared_bytes.get(key, 0) + pooled
             if side == "cons" and (pooled > memtile[0] or 2 * pool > memtile[1]):
