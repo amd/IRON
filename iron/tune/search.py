@@ -5046,9 +5046,11 @@ def _restaged_on_cores(
     worked = {s: min(w) for w in region.workers for s in w}
     beside: dict[int, set[int]] = {}
     for e, q, r in derivation.wired:
+        # A step spliced into its producer's cores reads no lane beside them.
         if (
             e.kind is EdgeKind.STREAM
             and not e.across_calls
+            and e not in derivation.spliced
             and worked.get(q, q) == worked.get(r, r)
         ):
             matched = derivation.pairs(e, q, r)
@@ -5480,9 +5482,11 @@ def _bds_past(
     # core of its own is no reader beside its writer.
     beside: dict[int, set[int]] = {}
     for e, p, c in derivation.wired:
+        # A step spliced into its producer's cores reads no lane beside them.
         if (
             e.kind is EdgeKind.STREAM
             and not e.across_calls
+            and e not in derivation.spliced
             and group.get(p, p) == group.get(c, c)
         ):
             matched = derivation.pairs(e, p, c)
