@@ -6,7 +6,7 @@
 The most an edit can save (``Headroom``): what orders a round's edits and
 what passes over one no pricing could tell from its noise. What a search
 took over each kind of edit (``Pace``), and what a dry run sizes a round's
-time from (``cli.dry_run``).
+time from (``cli.dry_run``). A kind a round stops pricing (``Stalls``).
 """
 
 from collections import Counter
@@ -25,6 +25,7 @@ from iron.tune.search import (
     Headroom,
     ScheduleVersion,
     SetTunables,
+    Stalls,
     candidates,
     kind_of,
 )
@@ -191,3 +192,29 @@ def test_a_dry_run_sizes_the_first_round_from_its_edits_and_pace(device, tmp_pat
     assert f"round 1: about {total:.0f} s in all" in report
     assert "its first composition timed by about edit 1, at about 10 s" in report
     assert "--budget 100 s: about 60 s searching" in lines[-1]
+
+
+def test_a_kind_stalls_after_its_priced_edits_in_a_row_gain_nothing(device):
+    """Three regions priced in a row, none gaining, stall regions; a shape's settings and configurations go on, and a gain clears a kind."""
+    _, edits = _toy(device)
+    regions = [e for e in edits if kind_of(e) == "AddEntry/Region"]
+    gemv = [e for e in edits if isinstance(e, SetTunables) and e.cls is GEMV]
+    stalls = Stalls(3)
+    for edit in regions[:2]:
+        stalls.priced(edit, gains=False)
+    assert not stalls.passes_over(regions[2])
+    stalls.priced(regions[2], gains=False)
+    assert stalls.passes_over(regions[3]) and stalls.passes_over(regions[4])
+    assert not stalls.passes_over(gemv[0])
+    assert stalls.stalled == {"AddEntry/Region": 2}
+    stalls.priced(regions[0], gains=True)
+    assert not stalls.passes_over(regions[3])
+    # One shape's settings stall apart from another's.
+    for edit in gemv[:3]:
+        stalls.priced(edit, gains=False)
+    assert stalls.passes_over(gemv[3])
+    mul = next(
+        e for e in edits if isinstance(e, SetTunables) and e.cls is ElementwiseMul
+    )
+    assert not stalls.passes_over(mul)
+    assert not Stalls(None).passes_over(regions[0])

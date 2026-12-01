@@ -716,6 +716,12 @@ SETTINGS_A_ROUND = 2
 # cache is.
 SCREEN_SHARE = 0.2
 
+# A round stops pricing one kind of edit (one shape's settings, one kind of
+# composition) once this many of its edits in a row were priced and none
+# gained; its time goes to the other kinds, and the next round prices it
+# afresh on what that round kept.
+STALL_AFTER = 8
+
 logger = logging.getLogger(__name__)
 
 # How an edit is priced: IRON's verify timing, lighter than measure's own.
@@ -8276,6 +8282,7 @@ def search(
     settings_a_round: int | None = SETTINGS_A_ROUND,
     screen_share: float | None = SCREEN_SHARE,
     pace: Pace | None = None,
+    stall_after: int | None = STALL_AFTER,
 ) -> Profile:
     """Return the fastest profile found from ``start`` that passes every check.
 
@@ -8374,6 +8381,11 @@ def search(
         screen_share: Of the budget left at a round's start, the share it
             times shapes' settings alone (``by_share``); None, or no
             ``budget_s``, times each shape's at once.
+        stall_after: A round stops pricing one kind of edit once this
+            many of its edits in a row were priced and none gained
+            (``Stalls``), its time going to the other kinds; the next
+            round, on what this one kept, prices them afresh. None stalls
+            none.
         pace: Where each edit handled is recorded, with its kind and its
             seconds, of them those the tune counts on builds and timing
             (``measure.SPENT``), a take as ``take <kind>``; none kept
@@ -8452,6 +8464,7 @@ def search(
             shares=shares,
         )
         out_of_reach = 0
+        stalls = Stalls(stall_after)
         if headroom is not None:
             found: list[Edit] = []
             try:
@@ -8517,6 +8530,10 @@ def search(
                 tried.add(repr(edit))
             if headroom is not None and headroom.out_of_reach(edit, floors):
                 out_of_reach += 1
+                continue
+            if stalls.passes_over(edit):
+                # Not priced: the next round prices it afresh.
+                tried.discard(repr(edit))
                 continue
             handling = _Handling.of(kind_of(edit), len(edit.touches), spent)
             judged = Alone(None)
@@ -8640,6 +8657,7 @@ def search(
                     floors[c.version] = min(
                         floors.get(c.version, math.inf), CONFIDENCE * c.noise_us
                     )
+            stalls.priced(edit, measured.gains)
             if (
                 not stone
                 and not measured.gains
@@ -8835,6 +8853,15 @@ def search(
             or "not surveyed",
             ", ".join(f"{n} of {shape}" for shape, n in later.items()) or "none",
         )
+        if stalls.stalled:
+            logger.info(
+                "search: kinds stalled in round %d: %s",
+                rounds,
+                ", ".join(
+                    f"{n} of {key} after {stall_after} priced in a row gained nothing"
+                    for key, n in stalls.stalled.items()
+                ),
+            )
         if out_of_reach:
             logger.info(
                 "search: %d edits of round %d passed over, each saving less "
@@ -9115,6 +9142,44 @@ class Headroom:
             us == 0.0 or (version in floors and us < floors[version])
             for version, us in saved.items()
         )
+
+
+@dataclass
+class Stalls:
+    """One round's priced edits that did not gain, in a row, by kind (``Stalls.key``).
+
+    Attributes:
+        after: How many in a row stall a kind; None stalls none.
+        misses: Each kind's priced edits since its last gain that did not gain.
+        stalled: The edits a stalled kind passed over, by kind.
+    """
+
+    after: int | None
+    misses: Counter[Hashable] = field(default_factory=Counter)
+    stalled: Counter[Hashable] = field(default_factory=Counter)
+
+    @staticmethod
+    def key(edit: Edit) -> Hashable:
+        """Return ``edit``'s kind as a stall counts it: one shape's settings (a setting, or a retile of one member), else what it edits (``kind_of``)."""
+        if isinstance(edit, SetTunables):
+            return ("settings", edit.cls.__name__, repr(edit.dims))
+        if isinstance(edit, Retile):
+            m = edit.entry.root.steps()[edit.member]
+            return ("retile", m.cls.__name__, repr(m.dims))
+        return kind_of(edit)
+
+    def priced(self, edit: Edit, gains: bool) -> None:
+        """Count ``edit`` priced: a gain clears its kind's misses, else adds one."""
+        key = self.key(edit)
+        self.misses[key] = 0 if gains else self.misses[key] + 1
+
+    def passes_over(self, edit: Edit) -> bool:
+        """Return whether ``edit``'s kind is stalled, counting it passed over where so."""
+        key = self.key(edit)
+        if self.after is None or self.misses[key] < self.after:
+            return False
+        self.stalled[key] += 1
+        return True
 
 
 @dataclass
