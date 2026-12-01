@@ -28,21 +28,12 @@ from iron.operators.silu import SiLU
 from iron.tests.support import sequences
 from iron.tests.support import toys_dataflow as toys
 from iron.tests.support.fusable import gemv_add_recording
-from iron.tests.support.tools import DEVICES
 from iron.tests.support.toys_edges import member
-from iron.tests.support.tuning import unbuilt
 from iron.tune.autotune import Timed
 from iron.tune.fusions import MEMTILE_PAST, memtile_shortfall
 from iron.tune.search import check, fit
 
 pytestmark = pytest.mark.usefixtures("device")
-
-# Where GEMM composes beside another operator on the device: npu1's runs wait to
-# be checked on an npu1 host (they compile and fit here).
-_GEMM_BESIDE = [
-    pytest.param(name, id=f"device_{name}", marks=() if name == "npu2" else unbuilt)
-    for name in sorted(DEVICES)
-]
 
 
 def test_a_deep_buffer_within_the_memtile_budget_is_counted_and_fits(device):
@@ -139,7 +130,6 @@ def test_a_strided_token_pattern_counts_its_buffer_descriptors(device):
     assert f"a core tile has {target.get_num_bds(0, core_row)}" in result.why
 
 
-@pytest.mark.parametrize("device", _GEMM_BESIDE, indirect=True)
 @pytest.mark.supported_devices("npu1", "npu2")
 def test_a_core_using_every_buffer_descriptor_is_bit_identical(device):
     """The strided edge at the deepest its norm's core holds fits, and one object deeper is refused at the counts.

@@ -135,36 +135,7 @@ def test_the_analysis_derives_the_named_hand_off(shape, device):
     assert all(analysis.hand_off[edge] is _REALIZES[shape] for edge in region.edges)
 
 
-# Each device's shapes the composer builds bit-identical there; npu1's
-# restages wait on host 203.
-_BUILT = {
-    "npu1": {"broadcast", "join_in_pairs"},
-    "npu2": {
-        "broadcast",
-        "join_in_pairs",
-        "layout_transpose",
-        "ratio_three_into_two",
-        "ratio_two_into_three",
-        "slices_qkv",
-        "split_in_two",
-    },
-}
-
-
-@pytest.mark.parametrize(
-    ("device", "shape"),
-    [
-        pytest.param(
-            name,
-            s,
-            id=f"device_{name}-shape_{s}",
-            marks=() if s in _BUILT[name] else unbuilt,
-        )
-        for name in sorted(DEVICES)
-        for s in sorted(SHAPES)
-    ],
-    indirect=["device"],
-)
+@pytest.mark.parametrize("shape", sorted(SHAPES))
 @pytest.mark.supported_devices("npu1", "npu2")
 def test_a_hand_off_shape_is_bit_identical_to_the_steps_run_apart(shape, device):
     """Each hand-off shape is bit-identical to the same steps run apart."""
@@ -176,18 +147,6 @@ def test_a_hand_off_shape_is_bit_identical_to_the_steps_run_apart(shape, device)
     assert result.ok, result.why
 
 
-@pytest.mark.parametrize(
-    "device",
-    [
-        pytest.param(
-            name,
-            id=f"device_{name}",
-            marks=() if "split_in_two" in _BUILT[name] else unbuilt,
-        )
-        for name in sorted(DEVICES)
-    ],
-    indirect=True,
-)
 @pytest.mark.supported_devices("npu1", "npu2")
 def test_a_split_into_every_column_builds_correctly_or_is_refused_statically_never_hangs(
     device,
@@ -322,7 +281,7 @@ HELD_IN_L1 = {
 
 # Each device's L1-held shapes the composer builds bit-identical there.
 _BUILT_IN_L1: dict[str, set[str]] = {
-    "npu1": set(),
+    "npu1": {"join_rows_into_one", "ratio_two_into_three_rows", "split_into_rows"},
     "npu2": {
         "halves_in_one_object",
         "join_rows_into_one",

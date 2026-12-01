@@ -124,8 +124,8 @@ def test_window_entry_round_trips_through_the_profile(window, tmp_path, device):
 
 
 # SelectiveScan's lanes write ``y`` by head, the multiply reads it by row: a
-# round read off a memtile in the multiply's order, built on npu2; npu1's
-# waits on host 203.
+# round read off a memtile in the multiply's order. Its search on npu1 waits on
+# host 203.
 BUILT_WINDOWS = [
     pytest.param(
         name,
@@ -138,7 +138,7 @@ BUILT_WINDOWS = [
 ]
 
 
-@pytest.mark.parametrize(("device", "window"), BUILT_WINDOWS, indirect=["device"])
+@pytest.mark.parametrize("window", sorted(WINDOWS))
 @pytest.mark.supported_devices("npu1", "npu2")
 def test_window_is_bit_identical_to_its_steps_run_apart(window, device):
     """A window's output is bit-identical to the same steps run apart, at its recorded size."""
@@ -191,7 +191,6 @@ def test_window_is_bit_identical_at_a_smaller_per_call_size(device):
     assert result.ok, result.why
 
 
-@unbuilt
 # npu1's full ELF is the open packaging; npu2 runs both in test_fusion_staged.py.
 @pytest.mark.supported_devices("npu1")
 def test_window_is_bit_identical_on_npu1_full_elf_and_per_step(device):

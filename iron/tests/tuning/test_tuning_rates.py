@@ -385,15 +385,14 @@ def test_a_valid_kv_length_streamed_into_its_rows_is_refused_past_whole_tiles(de
         assert "objects written a call" in result.why
 
 
-# Where GEMM composes beside another operator on the device: npu1's runs wait to
-# be checked on an npu1 host (they compile and fit here).
+# Where the search over GEMM beside another operator is checked: npu1's waits on
+# an npu1 host.
 _GEMM_BESIDE = [
     pytest.param(name, id=f"device_{name}", marks=() if name == "npu2" else unbuilt)
     for name in sorted(DEVICES)
 ]
 
 
-@pytest.mark.parametrize("device", _GEMM_BESIDE, indirect=True)
 @pytest.mark.parametrize("row_tile", [16, 64])
 @pytest.mark.supported_devices("npu1", "npu2")
 def test_gemm_tiles_delivered_a_row_at_a_time_are_bit_identical(row_tile, device):

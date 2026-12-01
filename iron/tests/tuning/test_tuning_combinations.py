@@ -45,10 +45,28 @@ AXES = ("shape", "role", "held", "depth", "rate", "size")
 
 # Each device's combos the composer builds bit-identical, or that fit refuses
 # below the minimum, or where the analysis finds no depth that runs, there;
-# npu1's those fit refuses below the minimum, its builds waiting on host 203.
+# npu1's builds as host 203 ran them.
 _BUILT_COMBOS = {
     "npu1": {
         (HandOff.RATIO, "fan_out", "later_phase", "min_minus_one", "same", "recorded"),
+        (HandOff.RATIO, "fan_in", "l1", "more", "same", "recorded"),
+        *(
+            (shape, "through_memory", "l1", "min_minus_one", "same", "recorded")
+            for shape in (
+                HandOff.BROADCAST,
+                HandOff.JOIN,
+                HandOff.RATIO,
+                HandOff.SLICES,
+            )
+        ),
+        (
+            HandOff.LAYOUT,
+            "through_memory",
+            "later_phase",
+            "min_minus_one",
+            "same",
+            "recorded",
+        ),
         (
             HandOff.BROADCAST,
             "fan_in",

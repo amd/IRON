@@ -42,7 +42,6 @@ from iron.tests.support import sequences, toys_composition, toys_edges
 from iron.tests.support import toys_dataflow as toys
 from iron.tests.support.tools import DEVICES
 from iron.tests.support.toys_edges import member
-from iron.tests.support.tuning import unbuilt
 from iron.tune.autotune import Timed
 from iron.tune.fusions import Applied, _composed_module
 from iron.tune.search import (
@@ -97,89 +96,6 @@ def _held_where_it_can_be(device, role, shape, depth, rate):
     return recording, region, index, analysis.min_depth[region.edges[index]]
 
 
-# Each role, shape and rate whose toy the composer builds at its minimum.
-_BUILT_MINIMUMS = {
-    ("chain", HandOff.SPLIT, "same"),
-    ("chain", HandOff.BROADCAST, "same"),
-    ("chain", HandOff.SLICES, "same"),
-    ("chain", HandOff.LAYOUT, "same"),
-    ("chain", HandOff.LAYOUT, "different"),
-    *(
-        ("fan_out", shape, rate)
-        for shape in (
-            HandOff.EQUAL,
-            HandOff.JOIN,
-            HandOff.SPLIT,
-            HandOff.RATIO,
-            HandOff.BROADCAST,
-            HandOff.SLICES,
-            HandOff.LAYOUT,
-        )
-        for rate in toys_edges.RATES
-    ),
-    ("fan_in", HandOff.JOIN, "same"),
-    ("fan_in", HandOff.JOIN, "different"),
-    ("fan_in", HandOff.SPLIT, "same"),
-    ("fan_in", HandOff.BROADCAST, "same"),
-    ("fan_in", HandOff.SLICES, "same"),
-    ("fan_in", HandOff.LAYOUT, "same"),
-    ("fan_in", HandOff.LAYOUT, "different"),
-    ("skip", HandOff.BROADCAST, "same"),
-    ("skip", HandOff.SLICES, "same"),
-    ("skip", HandOff.LAYOUT, "same"),
-    ("skip", HandOff.LAYOUT, "different"),
-    ("diamond", HandOff.JOIN, "same"),
-    ("diamond", HandOff.JOIN, "different"),
-    ("diamond", HandOff.SPLIT, "same"),
-    ("diamond", HandOff.BROADCAST, "same"),
-    ("diamond", HandOff.SLICES, "same"),
-    ("diamond", HandOff.LAYOUT, "same"),
-    ("diamond", HandOff.LAYOUT, "different"),
-}
-
-
-# Each device's minimums the composer builds bit-identical there beyond those
-# (restages, and steps ordered through memory); npu1's wait on host 203.
-_RESTAGED_MINIMUMS = {
-    "npu1": set(),
-    "npu2": {
-        *(
-            (role, shape, rate)
-            for role in ("chain", "fan_in", "diamond")
-            for shape, rate in (
-                (HandOff.SPLIT, "different"),
-                (HandOff.RATIO, "same"),
-                (HandOff.RATIO, "different"),
-                (HandOff.BROADCAST, "different"),
-                (HandOff.SLICES, "different"),
-            )
-        ),
-        ("skip", HandOff.BROADCAST, "different"),
-        ("skip", HandOff.SLICES, "different"),
-        ("chain", HandOff.JOIN, "same"),
-        ("chain", HandOff.JOIN, "different"),
-        ("skip", HandOff.JOIN, "same"),
-        ("skip", HandOff.JOIN, "different"),
-        ("skip", HandOff.SPLIT, "same"),
-        ("skip", HandOff.SPLIT, "different"),
-        ("skip", HandOff.RATIO, "same"),
-        ("skip", HandOff.RATIO, "different"),
-        # Held in the memtile where the composer does not build the L1 hold.
-        *(
-            (role, HandOff.EQUAL, rate)
-            for role in ("chain", "fan_in", "skip", "diamond")
-            for rate in toys_edges.RATES
-        ),
-        *(
-            (role, shape, rate)
-            for role in ("through_memory", "feedback")
-            for shape in toys_edges.SHAPES
-            for rate in toys_edges.RATES
-        ),
-    },
-}
-
-
 @pytest.mark.parametrize(
     ("device", "role", "shape", "rate"),
     [
@@ -189,11 +105,6 @@ _RESTAGED_MINIMUMS = {
             shape,
             rate,
             id=f"device_{name}-role_{role}-shape_{shape}-rate_{rate}",
-            marks=(
-                ()
-                if (role, shape, rate) in _BUILT_MINIMUMS | _RESTAGED_MINIMUMS[name]
-                else unbuilt
-            ),
         )
         for name in sorted(DEVICES)
         for role in toys_edges.ROLES

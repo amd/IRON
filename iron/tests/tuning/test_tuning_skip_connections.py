@@ -79,11 +79,12 @@ def test_a_reconvergent_diamond_round_trips(device):
     )
 
 
-# Each device's holds the composer builds bit-identical: held in L1, the
-# first add and the last share a core, two of its three inputs sharing one
-# channel by packets; npu1's wait on host 203.
+# Each device's holds the composer builds bit-identical: one worker past
+# IRON's folds waits; held in L1, the first add and the last share a core, two
+# of its three inputs sharing one channel by packets, which npu1 has yet to
+# run on host 203.
 _BUILT_HOLDS = {
-    "npu1": {"memtile", "later_phase"},
+    "npu1": {"memtile", "later_phase", "ddr"},
     "npu2": {"memtile", "later_phase", "l1", "ddr"},
 }
 
