@@ -1303,14 +1303,37 @@ def test_residency_across_a_teardown_fits_where_the_reset_keeps_data(device):
 
 
 @_FULL_ELF
-def test_residency_in_an_image_torn_down_between_configurations_waits(device):
-    """A buffer kept on chip in an image torn down between its configurations: fit waits, naming it, as the build runs it wrong."""
+@pytest.mark.parametrize("torn_by", ["its_own", "another"])
+def test_residency_in_an_image_torn_down_between_configurations_waits(torn_by, device):
+    """A buffer kept on chip in an image torn down between its configurations, its own configuration or another asking: fit waits, naming it, as the build runs it wrong.
+
+    The image tears every configuration down where any asks (``packaged``).
+    """
     gemv, silu, mul = gemv_silu_mul(M=256, cols=4, tile=64)
     recording = gemv_silu_mul_recording("config_resident_teardown", gemv, silu, mul)
+    own = torn_by == "its_own"
+    profile = Profile()
+    profile.add_entry(
+        Entry(
+            root=Configuration(
+                parts=(Member(type(gemv), {"M": gemv.M, "K": gemv.K}),),
+                teardown=True if own else None,
+                resident=("A",),
+            )
+        )
+    )
+    profile.add_entry(
+        Entry(
+            root=Configuration(
+                parts=(Member(type(mul), {"size": mul.size}),),
+                teardown=None if own else True,
+            )
+        )
+    )
     with pytest.raises(
         NotImplementedError, match="torn down between its configurations"
     ):
-        fit(_kept_through_a_teardown(gemv, mul), [Timed(recording)], device)
+        fit(profile, [Timed(recording)], device)
 
 
 @_FULL_ELF

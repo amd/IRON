@@ -3214,7 +3214,7 @@ def fit(
         except (Unresolvable, Unschedulable) as e:
             return Fit(False, "counts", f"{single.name} as its schedule builds it: {e}")
         # Packaged as built: its configurations torn down and entered alike.
-        streams = False
+        streams = torn = False
         try:
             elf, torn, switch = packaged(single, profile)
         except NotImplementedError as e:
@@ -3464,6 +3464,7 @@ def fit(
                     pins,
                     kept_lanes,
                     streams,
+                    torn,
                     designed,
                 )
                 if isinstance(verdict, Fit):
@@ -5446,6 +5447,7 @@ def _configuration_fit(
     pins: Mapping[str, tuple[int, ...]],
     held: Sequence[KeptLane],
     streams: bool,
+    torn: bool,
     designed: Designs | None = None,
 ) -> Fit | list[str]:
     """Return ``configuration``'s refusal at ``match``, its steps in ``recording``, or what is not fitted of it yet.
@@ -5478,6 +5480,8 @@ def _configuration_fit(
             them.
         streams: Its image loads each configuration as control packets, the
             overlay placed and routed beside it.
+        torn: Its image tears its configurations down, any of them asking
+            (``packaged``).
         designed: The member designs its analysis builds alone (``Designs``).
 
     Returns:
@@ -5596,9 +5600,7 @@ def _configuration_fit(
                 # teardown skips draining cores whose loops have no end.
                 "buffers resident on chip in an image torn down between its "
                 "configurations,",
-                configuration.resident
-                and configuration.teardown
-                and len(recording.steps) > 1,
+                configuration.resident and torn and len(recording.steps) > 1,
             ),
         )
         if kept
