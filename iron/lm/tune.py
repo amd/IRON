@@ -406,12 +406,14 @@ def confirmed(
 ) -> tuple[Profile, tuple[CallTime, ...]]:
     """Return ``found`` with what makes a version slower end to end given up in that version, and each call's time against ``seed`` then.
 
-    Each call timed against ``seed`` at every point (``measure``); in a
-    version slower beyond the noise, ``found``'s ``additions``, the last
-    first, give that version up (``given_up``) one at a time, each that
-    changes how it builds timed there again, until it is no slower or none
-    is left. The other versions keep them, as the staged tuner confirmed
-    what it took version by version (``confirm_fusions``).
+    Each call timed against ``seed`` at every point (``measure``), its
+    outputs held by the search's checks and the battery, not here: a change
+    kept no worse is not bit-identical. In a version slower beyond the
+    noise, ``found``'s ``additions``, the last first, give that version up
+    (``given_up``) one at a time, each that changes how it builds timed
+    there again, until it is no slower or none is left. The other versions
+    keep them, as the staged tuner confirmed what it took version by
+    version (``confirm_fusions``).
     """
     every = frozenset().union(*({c.recording.version, *c.versions} for c in calls))
     timing = Timing(rounds=3, calls=10)
@@ -422,6 +424,7 @@ def confirmed(
             calls,
             dev,
             timing=timing,
+            refinement=Refinement.NO_WORSE,
             lock=lock,
         ).calls
     )
@@ -444,6 +447,7 @@ def confirmed(
                 mine,
                 dev,
                 timing=timing,
+                refinement=Refinement.NO_WORSE,
                 lock=lock,
             ).calls
             for k, c in zip(at, again, strict=True):

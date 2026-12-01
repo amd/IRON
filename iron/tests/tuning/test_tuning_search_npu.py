@@ -22,14 +22,22 @@ from ml_dtypes import bfloat16
 import iron
 from iron import Scratchpad
 from iron.common.declare import Profile
-from iron.common.declare.composition import Configuration, Entry, Region, Scope
+from iron.common.declare.composition import (
+    Configuration,
+    Entry,
+    Refinement,
+    Region,
+    Scope,
+)
 from iron.common.graph.record import Recording
 from iron.lm.tune import confirmed
 from iron.operators.elementwise_add import ElementwiseAdd
 from iron.operators.gemv import GEMV
+from iron.operators.mha import MHA
 from iron.operators.silu import SiLU
 from iron.tests.support import sequences
 from iron.tests.support.fusable import gemv_silu_mul, gemv_silu_mul_recording
+from iron.tests.support.toys_composition import prefill_attention_operator_recording
 from iron.tests.support.toys_edges import member
 from iron.tune.autotune import Point, Timed
 from iron.tune.costmodel import PRIOR, CostModel
@@ -248,6 +256,26 @@ def test_a_version_slower_with_what_a_tune_found_gives_it_up(device):
             call.recording.steps[0].op, call.recording.version
         )
     assert not any(c.loses for c in times)
+
+
+def test_a_version_confirmed_with_a_change_kept_no_worse_is_timed(device):
+    """An MHA's query block moved, a change held no worse and not bit-identical: confirmed times it against the seed rather than holding it bit-identical, and leaves no version slower."""
+    mha = MHA(num_heads=1, d=64, seq_len=128, kv_len=128)
+    recording = prefill_attention_operator_recording("no_worse", mha)
+    calls = [Timed(recording)]
+    held = recording.steps[0].op.resolved(device).B_q
+    edit = next(
+        e
+        for e in candidates(calls, Profile(), device)
+        if isinstance(e, SetTunables)
+        and e.cls is MHA
+        and e.refinement is Refinement.NO_WORSE
+        and e.tunables.get("B_q", held) != held
+    )
+    found = edit.apply(Profile())
+    _, times = confirmed(found, Profile(), calls, device, lock=None, log=print)
+    (time,) = times
+    assert math.isfinite(time.delta_us) and not time.loses
 
 
 def test_each_measurement_holds_the_npu_lock_and_leaves_it_free(tmp_path, device):
