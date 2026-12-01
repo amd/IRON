@@ -65,6 +65,8 @@ from ..declare.operand import (
     CoupledPacketFills,
     Operand,
     Slicing,
+    Staging,
+    Unstageable,
     in_place,
     lane_streams,
 )
@@ -826,6 +828,41 @@ def fused_configuration(
             and np.dtype(made.dtype) == np.dtype(taken.dtype)
         ):
             delivered[(e.producer, e.output)] = taken.obj_type
+    # A restage held in L1 of lanes each sending a round's slot of several of
+    # their objects: each lane's fifo delivers its slot (``Staging.delivers``).
+    # Offered before the producer builds, which may join its cores instead.
+    slotted: set[tuple[int, str]] = set()
+    for e in fusion.edges:
+        if (
+            e.kind is not EdgeKind.STREAM
+            or (e.producer, e.output) in kept
+            or (e.consumer, e.input) in {(c, name) for c, name, _ in fusion.slices}
+            or not any({e.producer, e.consumer} <= set(g) for g in fusion.workers)
+            or sum(
+                (d.producer, d.output) == (e.producer, e.output) for d in fusion.edges
+            )
+            != 1
+        ):
+            continue
+        (made,) = [
+            b
+            for b in designs[fusion.steps.index(e.producer)].op.buffers
+            if b.name == e.output
+        ]
+        (taken,) = [
+            b
+            for b in designs[fusion.steps.index(e.consumer)].op.buffers
+            if b.name == e.input
+        ]
+        if made.join is not None or taken.mismatch(made, taken.op.dev) is None:
+            continue
+        try:
+            slot = Staging(made, taken, held=True).delivers
+        except Unstageable:
+            continue
+        if slot is not None:
+            delivered[(e.producer, e.output)] = slot
+            slotted.add((e.producer, e.output))
     arrays: dict[int, BuiltArray] = {}
     scalars = [None] * len(designs) if dispatch is None else dispatch
     # A member's buffers on-chip edges carry stay circuits: fed inputs, and
@@ -1040,6 +1077,11 @@ def fused_configuration(
             },
             passes={o: n for (p, o), n in passes.items() if p == j},
         )
+        # Joined, an output's cores deliver their own slots (``Staging``'s
+        # cores), so a slot offered its lanes is not its reader's.
+        for b in arrays[j].op.buffers:
+            if (j, b.name) in slotted and b.join is not None:
+                b.delivers = None
         # A slice read in place pairs its core with its producer's, and links
         # once share() makes them one (``Slicing.wire``).
         for b in arrays[j].op.buffers:
