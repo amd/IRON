@@ -61,7 +61,14 @@ from aie.utils.compile.jit.compilabledesign import compile_context
 
 from ..declare import Operator
 from ..declare.composition import Switch, Unschedulable
-from ..declare.operand import Operand, Slicing, in_place, lane_streams
+from ..declare.operand import (
+    Operand,
+    Slicing,
+    Staging,
+    Unstageable,
+    in_place,
+    lane_streams,
+)
 from ..declare.rtp import Rtp
 from ..design import (
     BuiltArray,
@@ -730,6 +737,38 @@ def fused_configuration(
             and np.dtype(made.dtype) == np.dtype(taken.dtype)
         ):
             delivered[(e.producer, e.output)] = taken.obj_type
+    # A restage held in L1 of lanes each sending a round's slot of several of
+    # their objects: each lane's fifo delivers its slot (``Staging.delivers``).
+    for e in fusion.edges:
+        if (
+            e.kind is not EdgeKind.STREAM
+            or (e.producer, e.output) in kept
+            or (e.consumer, e.input) in {(c, name) for c, name, _ in fusion.slices}
+            or not any({e.producer, e.consumer} <= set(g) for g in fusion.workers)
+            or sum(
+                (d.producer, d.output) == (e.producer, e.output) for d in fusion.edges
+            )
+            != 1
+        ):
+            continue
+        (made,) = [
+            b
+            for b in designs[fusion.steps.index(e.producer)].op.buffers
+            if b.name == e.output
+        ]
+        (taken,) = [
+            b
+            for b in designs[fusion.steps.index(e.consumer)].op.buffers
+            if b.name == e.input
+        ]
+        if made.join is not None or taken.mismatch(made, taken.op.dev) is None:
+            continue
+        try:
+            slot = Staging(made, taken, held=True).delivers
+        except Unstageable:
+            continue
+        if slot is not None:
+            delivered[(e.producer, e.output)] = slot
     arrays: dict[int, BuiltArray] = {}
     scalars = [None] * len(designs) if dispatch is None else dispatch
     # A member's buffers on-chip edges carry stay circuits: fed inputs, and

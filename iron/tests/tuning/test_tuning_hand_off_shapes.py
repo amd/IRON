@@ -353,21 +353,23 @@ def test_slices_held_in_l1_sharing_a_core_s_output_channel_are_refused_by_its_de
     assert "a buffer descriptor each" in (result.why or "")
 
 
-def test_a_restage_held_in_l1_on_a_core_taking_three_inputs_waits_on_its_restage_not_its_input_channels(
+def test_a_restage_held_in_l1_on_a_core_taking_three_inputs_waits_on_its_placement(
     device,
 ):
-    """A ratio held in L1 whose joining core takes three inputs besides its pieces waits on the restage, before its input channels are counted.
+    """A ratio held in L1 whose joining core takes three inputs besides its pieces: each GEMV lane delivers its slot of a round, and fit waits on the placers.
 
-    The restage itself waits first: a round its sink reads in another order
-    (``_restaged_on_cores``), so the joining core's three inputs (GEMV's
-    ``A`` and ``B`` and the multiply's ``b``) never refuse it.
+    GEMV's lanes each send a slot of several of their two-element objects
+    (``Staging.delivers``), so the restage is planned and counted, its
+    joining core's own fifos within a core tile's channels as they share
+    them a call deep; the placers refuse the core's three inputs (GEMV's
+    ``A`` and ``B`` and the multiply's ``b``), which fit waits on, rather
+    than refusing by a count.
     """
     recording, region = held_in_l1(*ratio_two_into_three(device))
     profile = Profile()
     profile.add_entry(Entry(region))
-    with pytest.raises(NotImplementedError, match="a restage held in L1") as waited:
+    with pytest.raises(NotImplementedError, match="DMA channel"):
         fit(profile, [Timed(recording)], device)
-    assert "input channels" not in str(waited.value)
 
 
 def test_a_restage_held_in_l1_past_a_cores_memory_is_refused_before_any_build(

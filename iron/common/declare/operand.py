@@ -2278,9 +2278,10 @@ class Staging:
         read in another order lands each piece in its run of the sink lane's
         slot by a walk of its own (``placed``). A joined output's cores
         (``cores``) each deliver their slot of a round whole, their fifos
-        taking it as one object (``Operand.fifos``); a sink lane whose slot
-        is several of its objects reads them off its pool by DMA (the
-        dialect's asymmetric fifo). Every fifo is ``sink``'s
+        taking it as one object (``Operand.fifos``), as do plain lanes whose
+        slot is several of their rank-1 objects (``delivers``); a sink lane
+        whose slot is several of its objects reads them off its pool by DMA
+        (the dialect's asymmetric fifo). Every fifo is ``sink``'s
         ``chosen_depth`` rounds deep, and a call's at least: a core runs its
         producer's whole call before its consumer's.
         A ``packeted`` sink's distributed pieces into a join ride packet
@@ -2296,9 +2297,7 @@ class Staging:
             ``obj_type`` at its consumers.
 
         Raises:
-            NotImplementedError: A lane's slot of a round is several of its
-                objects, or a round read in another order lands a piece by
-                no walk of a core tile's, or lands a lane's whole slot.
+            NotImplementedError: What ``held_gap`` names.
         """
         gap = self.held_gap()
         if gap is not None:
@@ -2384,11 +2383,12 @@ class Staging:
         A joined output's cores walking their objects by no chain of a core
         tile's descriptors, a sink lane reading several of its objects a
         round off its pool (draining it in pieces in place), a source lane's
-        slot of a round of several of its objects (a joined output's cores
-        deliver theirs whole), a round read in another order where a piece
-        lands in its run of the sink lane's slot by no walk of a core tile's
-        descriptors, or a lane's whole slot lands by one, or a packet-shared
-        piece lands by a chain (which an out-of-order end does not take).
+        slot of a round of several of its objects but where ``delivers``
+        names it (a joined output's cores deliver theirs whole), a round
+        read in another order where a piece lands in its run of the sink
+        lane's slot by no walk of a core tile's descriptors, or a lane's
+        whole slot lands by one, or a packet-shared piece lands by a chain
+        (which an out-of-order end does not take).
         """
         if self.unwalked is not None:
             return (
@@ -2415,7 +2415,14 @@ class Staging:
         if (
             self.cores is None
             and (
-                any(t != self.produce for _, taken, _, _ in self.groups for t in taken)
+                (
+                    any(
+                        t != self.produce
+                        for _, taken, _, _ in self.groups
+                        for t in taken
+                    )
+                    and self.delivers is None
+                )
                 or any(cut[k] == 1 for k, _ in self.placed)
             )
         ) or any(walk is None for walk in self.placed.values()):
@@ -2426,6 +2433,25 @@ class Staging:
                 f"of its reader's slot by a core tile's walk, is not built yet"
             )
         return None
+
+    @property
+    def delivers(self) -> type[np.ndarray] | None:
+        """The object each source lane's fifo delivers: its slot of a round, where that is several of its rank-1 objects alike on every lane; else None.
+
+        The dialect's asymmetric fifo: a lane on its link's core fills each
+        slot in place a piece at a time, any other sends its objects by DMA
+        (``Operand.delivers``).
+        """
+        slots = {t for _, taken, _, _ in self.groups for t in taken}
+        if (
+            self.cores is not None
+            or len(self.source.obj_shape) != 1
+            or len(slots) != 1
+            or slots == {self.produce}
+            or next(iter(slots)) % self.produce
+        ):
+            return None
+        return np.ndarray[(next(iter(slots)),), np.dtype[self.source.dtype]]
 
     @property
     def source_fifos(self) -> list[ObjectFifo]:
