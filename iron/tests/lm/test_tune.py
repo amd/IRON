@@ -108,7 +108,7 @@ def test_what_a_tune_adds_applies_in_the_versions_it_searched_alone():
 
 
 def test_what_a_tune_replaced_still_builds_where_its_replacement_does_not():
-    """Two seed configurations merged into one: the merge applies in the searched version, ahead of the seed's two, which stay for every other version (another graph's included); a version giving the merge up builds the seed's; a seed configuration scoped to the graph that the merge replaced comes back only where the merge is given up."""
+    """Two seed configurations merged into one: the merge applies in the searched version, ahead of the seed's two, which apply in every other version (another graph's included); a version giving the merge up builds the seed's there again, a seed configuration scoped to the graph too."""
     decode, prompt = (("ids", (1,), "int32"),), (("ids", (64,), "int32"),)
     every = frozenset({decode, prompt})
     here = Scope(versions=frozenset({decode}))
@@ -123,7 +123,12 @@ def test_what_a_tune_replaced_still_builds_where_its_replacement_does_not():
     found.replace_entry(first, merged)
     found.remove_entry(second)
     out = scoped_to(found, seed, frozenset({decode}), every)
-    assert out.entries() == [dataclasses.replace(merged, scope=here), first, second]
+    away = Scope(except_versions=frozenset({decode}))
+    assert out.entries() == [
+        dataclasses.replace(merged, scope=here),
+        dataclasses.replace(first, scope=away),
+        dataclasses.replace(second, scope=away),
+    ]
     (addition,) = additions(out, seed)
     assert given_up(out, seed, addition, frozenset(), every).entries() == [
         first,
@@ -137,7 +142,13 @@ def test_what_a_tune_replaced_still_builds_where_its_replacement_does_not():
     found.replace_entry(first, merged)
     found.remove_entry(mine)
     out = scoped_to(found, owned, frozenset({decode}), every)
-    assert out.entries() == [dataclasses.replace(merged, scope=here), first]
+    assert out.entries() == [
+        dataclasses.replace(merged, scope=here),
+        dataclasses.replace(first, scope=away),
+        dataclasses.replace(
+            mine, scope=Scope(versions=every, except_versions=frozenset({decode}))
+        ),
+    ]
     (addition,) = additions(out, owned)
     gave = given_up(out, owned, addition, frozenset(), every)
     assert gave.entries() == [first, mine]
@@ -214,6 +225,61 @@ def test_a_choice_given_up_applies_in_the_other_versions_and_a_layout_in_none():
     ]
     assert gave.for_version(decode).bindings() == [Binding("position", "runtime")]
     assert not given_up(out, seed, layout, frozenset({prompt}), every).state_layouts()
+
+
+@pytest.mark.parametrize(
+    "narrowed",
+    [
+        "versions",
+        "occurrences",
+        "device_part",
+    ],
+)
+def test_a_seed_entry_a_tune_narrowed_builds_as_priced_and_as_it_was_elsewhere(
+    narrowed, npu2
+):
+    """A seed configuration of GEMV and SiLU the search narrowed (to decode, to a run, to a device part): the tuned graph builds as the search priced it, the narrowing where it applies and the configuration nowhere else; another graph sharing the profile builds the configuration; given up, the tuned graph builds the seed again."""
+    gemv, silu, mul = (op.resolved(npu2) for op in gemv_silu_mul(256, 1, 64))
+    decode = gemv_silu_mul_recording("decode", gemv, silu, mul)
+    prompt, graph_b = (
+        Recording.of_steps(
+            name,
+            sequences.steps(
+                (gemv, f"W{name}", "v", "m1"), (silu, "m1", "m2"), (mul, "m2", "u", "o")
+            ),
+            [f"W{name}", "v", "u"],
+            ["o"],
+        )
+        for name in ("prompt", "graph_b")
+    )
+    every = frozenset({decode.version, prompt.version})
+    held = Entry(Configuration((member(gemv), member(silu))))
+    seed = Profile()
+    seed.add_entry(held)
+    scope = {
+        "versions": Scope(versions=frozenset({decode.version})),
+        "occurrences": Scope(occurrences=(0,)),
+        "device_part": Scope(device_part="another part"),
+    }[narrowed]
+    found = seed.copy()
+    found.replace_entry(held, dataclasses.replace(held, scope=scope))
+    out = scoped_to(found, seed, every, every)
+    (addition,) = additions(out, seed)
+    gave = given_up(out, seed, addition, frozenset(), every)
+    built = {
+        (graph.name, label): Applied.of(Timed(graph), profile, npu2).fingerprint(npu2)
+        for graph in (decode, prompt, graph_b)
+        for label, profile in (
+            ("seed", seed),
+            ("found", found),
+            ("kept", out),
+            ("given up", gave),
+        )
+    }
+    for name in ("decode", "prompt"):
+        assert built[name, "kept"] == built[name, "found"]
+        assert built[name, "given up"] == built[name, "seed"]
+    assert built["graph_b", "kept"] == built["graph_b", "seed"]
 
 
 def test_what_a_version_gives_up_applies_in_the_others_alone():

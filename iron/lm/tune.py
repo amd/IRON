@@ -341,11 +341,19 @@ Addition = (
 
 
 def additions(found: Profile, seed: Profile) -> list[Addition]:
-    """Return what ``found`` adds to ``seed``: each shape entry it holds that ``seed`` does not, then each composition entry, then each substitution, set of variants, binding and state layout, each in ``found``'s order."""
+    """Return what ``found`` adds to ``seed``: each shape entry it holds that ``seed`` does not, then each composition entry (not one of ``seed``'s excepted from some versions, ``scoped_to``), then each substitution, set of variants, binding and state layout, each in ``found``'s order."""
     held = list(seed)
+    own = [
+        (e.root, dataclasses.replace(e.scope, except_versions=None))
+        for e in seed.entries()
+    ]
     return [
         *(e for e in found if e not in held),
-        *(e for e in found.entries() if e not in seed.entries()),
+        *(
+            e
+            for e in found.entries()
+            if (e.root, dataclasses.replace(e.scope, except_versions=None)) not in own
+        ),
         *(c for c in found.substitutions() if c not in seed.substitutions()),
         *(c for c in found.variants() if c not in seed.variants()),
         *(c for c in found.bindings() if c not in seed.bindings()),
@@ -420,15 +428,20 @@ def given_up(
             ):
                 continue
             back = (held.scope.versions or every) & away
-            # Already back for another addition, or the addition itself where
-            # it differs from it in its versions alone.
+            # The seed's own excepted where the tune priced it away, back for
+            # another addition, or the addition itself where it differs from
+            # it in its versions alone.
             restored = next(
                 (
                     e
                     for e in out.entries()
                     if e.root == held.root
-                    and dataclasses.replace(e.scope, versions=None)
-                    == dataclasses.replace(held.scope, versions=None)
+                    and dataclasses.replace(
+                        e.scope, versions=None, except_versions=None
+                    )
+                    == dataclasses.replace(
+                        held.scope, versions=None, except_versions=None
+                    )
                 ),
                 None,
             )
@@ -440,15 +453,18 @@ def given_up(
                         )
                     )
                 continue
-            widened = (restored.scope.versions or every) | back
+            scope = restored.scope
+            if scope.versions != held.scope.versions:
+                widened = (scope.versions or every) | back
+                scope = dataclasses.replace(
+                    scope, versions=None if widened >= every else widened
+                )
+            excepted = (scope.except_versions or frozenset()) - away
             out.replace_entry(
                 restored,
                 dataclasses.replace(
                     restored,
-                    scope=dataclasses.replace(
-                        restored.scope,
-                        versions=None if widened >= every else widened,
-                    ),
+                    scope=dataclasses.replace(scope, except_versions=excepted or None),
                 ),
             )
         return out
@@ -488,9 +504,10 @@ def scoped_to(
     ``found`` adds is scoped to ``versions`` and put first, so in those
     versions it builds the steps it names (the first entry naming a step
     builds it) and elsewhere it is inert. Each of ``seed``'s composition
-    entries is kept, but one scoped to the graph's versions that ``found``
-    replaced or displaced: an unscoped one may be another graph's, and
-    still builds what the additions leave, in any version. A shape setting
+    entries is kept, one ``found`` replaced or displaced (merged, narrowed
+    in its scope, or pruned by a take) applying in every version but
+    ``versions`` (``Scope.except_versions``): another graph still builds
+    it, and this one builds what the search priced. A shape setting
     ``found`` changes applies in ``versions``, outranking ``seed``'s at the
     same dims there, which keeps its own tunables (``given_up``). A
     substitution, set of variants or binding ``found`` adds applies in
@@ -510,13 +527,19 @@ def scoped_to(
         if e not in seed.entries()
         and (left := (e.scope.versions or versions) & versions)
     ]
-    kept = [
-        e
-        for e in seed.entries()
-        if e in found.entries()
-        or e.scope.versions is None
-        or not e.scope.versions <= every
-    ]
+    kept = []
+    for e in seed.entries():
+        if e in found.entries():
+            kept.append(e)
+            continue
+        # Replaced or displaced where the tune priced it: none of it there.
+        excepted = (e.scope.except_versions or frozenset()) | versions
+        if e.scope.versions is None or not e.scope.versions <= excepted:
+            kept.append(
+                dataclasses.replace(
+                    e, scope=dataclasses.replace(e.scope, except_versions=excepted)
+                )
+            )
     for entry in out.entries():
         out.remove_entry(entry)
     for entry in (*added, *kept):
@@ -758,15 +781,17 @@ def main(name: str, model: Any, argv: Sequence[str] | None = None) -> None:
         hung=found_path.with_suffix(".hung.json"),
     )
     final: tuple[CallTime, ...] = ()
+    # What it adds to where it began (a resumed tune's earlier progress too,
+    # though this run keeps nothing more) applies in the versions it priced
+    # alone, ahead of the start's entries, which other graphs keep.
+    searched = frozenset(c.recording.version for c in calls)
+    every = frozenset().union(searched, *(c.versions for c in calls))
+    scoped = scoped_to(found, origin, searched, every)
     if found is not seed:
-        # What it adds applies in the versions it priced alone, ahead of the
-        # seed's entries, which other graphs sharing the profile keep.
-        searched = frozenset(c.recording.version for c in calls)
-        every = frozenset().union(searched, *(c.versions for c in calls))
-        found = scoped_to(found, seed, searched, every)
-        found, final = confirmed(found, seed, calls, dev, lock=lock, log=log)
+        scoped, final = confirmed(scoped, seed, calls, dev, lock=lock, log=log)
         for c in final:
             log(f"against the seed: {c}")
+    found = scoped
     path.parent.mkdir(parents=True, exist_ok=True)
     found.save(found_path)
     log(f"wrote {found_path}")
