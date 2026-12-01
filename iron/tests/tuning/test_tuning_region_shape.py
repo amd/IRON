@@ -35,7 +35,7 @@ from iron.common.graph.compiled import apply_profile, image_recording
 from iron.common.graph.fusion import composed
 from iron.common.graph.record import HostStep, Recording, rows_apart
 from iron.common.graph.sdf import Derivation
-from iron.common.image.link import FullELF
+from iron.common.image.link import FullELF, PerStep
 from iron.common.image.packaging import attached_part
 from iron.common.image.sequence import Image
 from iron.common.image.step import BufferRef, EdgeKind, SequenceStep
@@ -439,6 +439,7 @@ def test_an_inflow_s_source_sent_as_packets_feeds_its_readers_too(device):
 
     ``x``'s packet flow into Q's cores is the stream K's and V's read too:
     one packet flow, three consumers (``Fusion.packets``, ``Fusion.inflows``).
+    Packaged as the device dispatches: npu1's an xclbin per step.
     """
     recording = toys.qkv_among_rope_recording("qkv_packets")
     region = dataclasses.replace(
@@ -450,7 +451,8 @@ def test_an_inflow_s_source_sent_as_packets_feeds_its_readers_too(device):
     inputs = drawn_inputs(built, 0)
     outputs = []
     for fusions in ((dataclasses.replace(fusion, packets=True),), ()):
-        image = Image(built, FullELF(), fusions=fusions)
+        packaging = FullELF() if device.can_dispatch_full_elf else PerStep()
+        image = Image(built, packaging, fusions=fusions)
         image.compile()
         run = image.get_callable()
         for h, x in zip(built.inputs, inputs, strict=True):
