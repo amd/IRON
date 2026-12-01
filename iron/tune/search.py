@@ -5163,11 +5163,19 @@ def _restaged_on_cores(
     # one only cores fill and drain may hold it on any tile they reach, so
     # it is not counted: the pieces a distribute kept in place sends, not
     # the one its own core reads, nor its other readers' segments.
+    # Another edge reading the source by DMA (through a memtile, its lanes not
+    # meeting core to core) walks a segment of a pool kept in place too.
+    dma_readers = sum(
+        e != edge
+        and (e.producer, e.output) == (edge.producer, edge.output)
+        and not _meets_on_chip(derivation, e, q, r)
+        for e, q, r in derivation.wired
+    )
     for k in cut:
         if cut[k] > 1:
             held[k] += deep * taken_of[k] * item
             read_here = pooled[k] and k in lead and (k, lead[k]) not in landed
-            locks[k] += 2 * (cut[k] - read_here)
+            locks[k] += 2 * (cut[k] - read_here + (dma_readers if pooled[k] else 0))
     for k in range(len(lanes[0])):
         if k in cut and (cut[k] > 1 or k in lead) and not pooled[k] and k not in walked:
             held[k] += own[k] * produce * item

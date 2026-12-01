@@ -193,6 +193,7 @@ _REFUSED_COMBOS = {
     "npu1": dict.fromkeys(_PAST_A_CORE, "input channels"),
     "npu2": {
         **dict.fromkeys(_PAST_A_CORE, "input channels"),
+        (HandOff.SPLIT, "skip", "l1", "min", "same", "recorded"): "takes 17 locks",
         (HandOff.SPLIT, "chain", "later_phase", "more", "same", "recorded"): (
             "takes 21 locks"
         ),
@@ -201,20 +202,15 @@ _REFUSED_COMBOS = {
 
 # Each device's combos within fit's counts, a lower bound, whose placement
 # every placer fit may try refuses, and what the placers name: fit waits on
-# the placers it does not try. The broadcast (npu1) or split (npu2) held in L1
-# across the skip: its restage's lock pairs, with the other pools' the placer
-# homes, past every core tile's.
+# the placers it does not try. The broadcast held in L1 across the skip on
+# npu1: its restage's locks, as AIE2 groups them, past every core tile's.
 _PLACED_PAST = {
     "npu1": {
         (HandOff.BROADCAST, "skip", "l1", "knee", "same", "recorded"): (
             "lock capacity unsatisfiable"
         ),
     },
-    "npu2": {
-        (HandOff.SPLIT, "skip", "l1", "min", "same", "recorded"): (
-            "lock capacity unsatisfiable"
-        ),
-    },
+    "npu2": {},
 }
 
 
