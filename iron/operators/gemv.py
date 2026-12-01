@@ -467,13 +467,7 @@ class GEMV(Finishing):
                 )
         for step in self.finish:
             # Its kernel runs on this GEMV's output tile; the factory refuses one it cannot.
-            try:
-                step.consumer_at(self.tile_size_output, self.dev).layout().kernel()
-            except ValueError as e:
-                raise Unresolvable(
-                    f"GEMV: its finish {step.consumer.__name__} on "
-                    f"{self.tile_size_output}-row tiles: {e}"
-                ) from e
+            step.consumer_at(self.tile_size_output, self.dev).layout().kernel()
 
     def merged(self, calls: int, kept: frozenset[str]) -> Self:
         batches = calls * (self.num_batches or 1)

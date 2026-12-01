@@ -1302,6 +1302,9 @@ class Operand:
                 that axis.
             DescriptorRefused: The split, or a drain join's run, fits no
                 one descriptor.
+            Undescribed: Its operator writes its own sequence, a bound sizes
+                it that no per-call word counts the tiles of, and
+                ``lane_transfers`` does not describe it.
         """
         name = f"{type(self.op).__name__}.{self.name}"
         along = self.along
@@ -1458,11 +1461,20 @@ class Operand:
                 derived here.
             DescriptorRefused: A bounded tile, a lane's round-robin walk, or
                 the dimensions bounding its axis needs, fits no one descriptor.
+            Undescribed: Its operator writes its own sequence, a bound sizes
+                it that no per-call word counts the tiles of, and
+                ``lane_transfers`` does not describe it.
         """
         name = f"{type(self.op).__name__}.{self.name}"
         described = self.op.lane_transfers(self, dev)
         if described is not None:
             return described
+        if self.unworded is not None and type(self.op).has_sequence_override():
+            raise Undescribed(
+                f"{name}: {self.unworded} bounds it, but no per-call word counts "
+                f"its tiles: its own sequence moves it; describe it with "
+                f"lane_transfers"
+            )
         view = self.view
         if view is not None:
             # Derived over the tensor the view is, each walk then its buffer's.
@@ -1571,6 +1583,10 @@ class Operand:
 
     def __repr__(self) -> str:
         return repr(self._decl)
+
+
+class Undescribed(NotImplementedError):
+    """An operand its operator's own sequence moves, bounded per call with no word counting its tiles, whose lanes ``lane_transfers`` does not describe."""
 
 
 class Unstageable(ValueError):
@@ -1693,10 +1709,12 @@ class Staging:
                     f"its own sequence, whose lanes Staging does not plan"
                 )
             # Lanes an operator writing its own sequence declares (its own, or
-            # an output's it moves along) may be any it moves, which Staging
-            # does not plan; derived ones hold to ``transfers``, so one that
-            # does not is a bug in the derivation.
-            moved = [s for s in (side, side.along) if s is not None]
+            # an output's it moves along, to the chain's end) may be any it
+            # moves, which Staging does not plan; derived ones hold to
+            # ``transfers``, so one that does not is a bug in the derivation.
+            moved = [side]
+            while moved[-1].along is not None:
+                moved.append(moved[-1].along)
             own = any(
                 type(s.op).has_sequence_override()
                 or s.op.lane_transfers(s, s.op.dev) is not None

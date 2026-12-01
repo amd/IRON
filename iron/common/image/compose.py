@@ -60,7 +60,7 @@ from aie.utils import bfp
 from aie.utils.compile.jit.compilabledesign import compile_context
 
 from ..declare import Operator
-from ..declare.composition import Switch
+from ..declare.composition import Switch, Unschedulable
 from ..declare.operand import Operand, Slicing, in_place, lane_streams
 from ..declare.rtp import Rtp
 from ..design import (
@@ -1876,8 +1876,8 @@ def phases(fusion: Fusion, ops: Mapping[int, Operator]) -> dict[int, int]:
     memtile pools, then holding the producer's call (``fused_configuration``).
 
     Raises:
-        ValueError: The edges' demands contradict (an edge that must start a phase
-            and a chain that must not, between the same members).
+        Unschedulable: The edges' demands contradict (an edge that must start a
+            phase and a chain that must not, between the same members).
         NotImplementedError: Chosen phases a demand does not meet: a reader
             before its producer, a reader of host memory in its writer's
             phase, or an inflow's reader outside its source's.
@@ -1967,7 +1967,7 @@ def phases(fusion: Fusion, ops: Mapping[int, Operator]) -> dict[int, int]:
             break
         # Consistent demands need no more phases than members; past that, they cycle.
         if max(phase.values()) > len(fusion.steps):
-            raise ValueError(
+            raise Unschedulable(
                 f"fusion {fusion.steps}: an edge that starts a phase and a chain "
                 f"that keeps one join the same members, so it runs in no phases"
             )

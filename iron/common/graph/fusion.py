@@ -25,7 +25,7 @@ from ..declare.composition import (
     Schedule,
     Unschedulable,
 )
-from ..declare.operand import Slicing
+from ..declare.operand import Slicing, Undescribed
 from ..declare.profile import Profile
 from ..design import BuiltArray, OperatorDesign
 from ..image.step import Edge, EdgeKind, Fusion, FusionKind, dissolved
@@ -46,8 +46,11 @@ def admits(
 
     ``STREAM`` where the pair's ``BuiltArray``s build fed directly (``Operand.feed``'s
     checks pass), else ``STAGED`` where they build staged through memtiles; None where
-    neither does. Whether it places is left to the widths its members run at fused,
-    which a tuner chooses.
+    neither does, or an operand's lanes are undescribed (``Undescribed``). Whether it
+    places is left to the widths its members run at fused, which a tuner chooses.
+
+    Raises:
+        NotImplementedError: A feed the build does not make yet, naming it.
     """
     try:
         producer_design = OperatorDesign(producer)
@@ -86,7 +89,7 @@ def admits(
                 fed={input_: source},
                 staged=kind is FusionKind.STAGED,
             )
-        except ValueError:
+        except (Undescribed, ValueError):
             continue
         found = kind
         break
@@ -715,10 +718,11 @@ def composed(
             chosen depth the analysis does not model (``least_depths``). An edge
             out of a buffer steps past the region, a DDR edge or the host
             also read keeps its drain to host (a tee, ``Fusion.kept``).
-        ValueError: An edge across calls names a buffer the recording does
-            not carry, or one other than its consumer reads, or an inflow is
-            held other than on chip; given ``device``, a per-call value it
-            reads is bounded nowhere (``least_depths``).
+        Unschedulable: An edge across calls names a buffer the recording
+            does not carry, or one other than its consumer reads, or an inflow
+            is held other than on chip.
+        ValueError: Given ``device``, a per-call value it reads is bounded
+            nowhere (``least_depths``).
     """
     for kind, kept in (
         (
@@ -838,7 +842,7 @@ def composed(
             i for i in flat.inflows if i.kind not in (EdgeKind.STREAM, EdgeKind.STAGED)
         ]
         if read:
-            raise ValueError(
+            raise Unschedulable(
                 f"{read[0]} is held in {read[0].kind.value}: an inflow is read on "
                 f"chip, as a stream or staged; a buffer read in host memory is "
                 f"each reader's own read, no inflow"
@@ -848,6 +852,19 @@ def composed(
         }
         for match in matches:
             if taken & set(match):
+                continue
+            # A match no order gathers (``Recording.ordered`` leaves it apart)
+            # runs apart, as one another region took does.
+            if (
+                spanned is None
+                and len(match) > 1
+                and not recording.gatherable(sorted(match))
+            ):
+                logger.info(
+                    "composed: %s at steps %s runs apart: no order gathers them",
+                    type(root).__name__,
+                    sorted(match),
+                )
                 continue
             region = root
             if nested:
@@ -894,7 +911,7 @@ def composed(
                     )
                 )
                 if made != read or not made <= carried:
-                    raise ValueError(
+                    raise Unschedulable(
                         f"{e} carries {sorted(made)} into the next call, which "
                         f"reads {sorted(read)}: a carry across calls is a buffer "
                         f"the recording carries, read where it was written"

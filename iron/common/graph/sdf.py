@@ -41,7 +41,7 @@ from aie.utils import bfp, set_current_device
 
 from ..declare import Operator, Value
 from ..declare.composition import EdgeWaits, Entry, Inflow, Region, Unschedulable
-from ..declare.operand import SizedTransfer, concrete, sized_transfers
+from ..declare.operand import SizedTransfer, Undescribed, concrete, sized_transfers
 from ..declare.profile import Profile
 from ..design import BuiltArray, OperatorDesign, configuration
 from ..elementwise import Elementwise
@@ -743,8 +743,9 @@ class Derivation:
         designs: The member designs built alone so far (``Designs``),
             which a search shares across its derivations; None builds each
             afresh.
-        match: The match analysed (``Recording.occurrences``); None for
-            its first.
+        match: The match analysed, as given (its caller's, e.g. ``fit``'s
+            on the recording its image is composed from); None for its
+            first (``Recording.occurrences``).
 
     Raises:
         NotImplementedError: What the analysis does not model yet: a
@@ -756,8 +757,8 @@ class Derivation:
         Unschedulable: An edge's two ends are not one buffer.
         Unbounded: A per-call value the call does not give is bounded by no
             limit of the recording.
-        ValueError: The region matches none of the recording's steps, or
-            not ``match``: an error in its caller.
+        ValueError: No ``match`` is given and the region matches none of
+            the recording's steps: an error in its caller.
     """
 
     def __init__(
@@ -772,14 +773,14 @@ class Derivation:
     ) -> None:
         if designs is None:
             designs = Designs()
-        matches = recording.occurrences(Entry(region))
-        if not matches:
-            raise ValueError("the region matches none of the recording's steps")
-        if match is not None and match not in matches:
-            raise ValueError(f"the region does not match steps {list(match)}")
+        if match is None:
+            matches = recording.occurrences(Entry(region))
+            if not matches:
+                raise ValueError("the region matches none of the recording's steps")
+            match = matches[0]
         self.region = region
         self.recording = recording
-        self.match = matches[0] if match is None else match
+        self.match = match
         self.device = device
         self.values = dict(values or {})
         # No rates measured are none given: the host streams wait on them.
@@ -1163,7 +1164,7 @@ class Derivation:
                     # order, is sized by the words it issues (below), or waits.
                     try:
                         described = b.transfers(device) if per_call else []
-                    except ValueError:
+                    except (Undescribed, ValueError):
                         described = []
                     for lane, tap, length, unit in described:
                         if length is None:
@@ -1240,10 +1241,11 @@ class Derivation:
 
         A region without chosen phases, a DDR edge or a step reading what
         another writes to host memory runs in one. None where the composer
-        does not group the steps.
+        does not build the fusion (a carry or an inflow it refuses, which the
+        analysis names itself, or a match not its own) or group its steps yet.
 
         Raises:
-            ValueError: Its edges' demands contradict, so it runs in no
+            Unschedulable: Its edges' demands contradict, so it runs in no
                 phases (``compose.phases``).
         """
         if (
@@ -1252,8 +1254,18 @@ class Derivation:
             and not self.recording.memory_waits(self.match, self.region.edges)
         ):
             return [0] * len(self.match)
+        # Composed at the match analysed alone, not at every match of its shape.
+        entry = Entry(self.region)
+        matches = self.recording.occurrences(entry)
+        if self.match not in matches:
+            return None
+        at = matches.index(self.match)
         alone = Profile()
-        alone.add_entry(Entry(self.region))
+        alone.add_entry(
+            dataclasses.replace(
+                entry, scope=dataclasses.replace(entry.scope, occurrences=(at,))
+            )
+        )
         ops = {s: array.op for s, (array, _) in zip(self.match, self.recorded)}
         try:
             with set_current_device(self.device):
@@ -1405,7 +1417,7 @@ class Derivation:
                     # the words above.
                     try:
                         described = b.transfers(self.device)
-                    except ValueError:
+                    except (Undescribed, ValueError):
                         described = []
                     for _, _, length, unit in described:
                         if length is not None and length.name in words:

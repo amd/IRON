@@ -119,9 +119,9 @@ def test_a_caller_s_sizes_take_the_ranges_one_image_buffer_does():
     "size, image, out, past",
     [
         ("width", (1, 19304), (16, 2032), ((1, 19305), (16, 2032))),
-        ("height", (640, 1), (1344, 16), ((641, 1), (1344, 16))),
+        ("height", (640, 1), (1024, 16), ((641, 1), (1024, 16))),
         ("out_width", (1, 1), (16, 2032), ((1, 1), (16, 2048))),
-        ("out_height", (1, 1), (1344, 16), ((1, 1), (1360, 16))),
+        ("out_height", (1, 1), (1024, 16), ((1, 1), (1040, 16))),
     ],
 )
 def test_each_range_tops_at_the_most_pack_accepts(size, image, out, past):

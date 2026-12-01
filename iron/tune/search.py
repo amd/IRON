@@ -70,6 +70,7 @@ from ..common.declare.operand import (
     DescriptorRefused,
     PastMemtile,
     Staging,
+    Undescribed,
     Unstageable,
     axis_of,
     in_place,
@@ -109,6 +110,7 @@ from ..common.graph.sdf import (
 from ..common.image.compose import (
     DISSOLVED_PER_CALL_ON_XCLBIN,
     PLACERS,
+    SHIM_ADDRESS_ALIGNMENT,
     KeptLane,
     call_ends,
     held_calls,
@@ -139,7 +141,11 @@ class Edit(Protocol):
 
     @property
     def touches(self) -> frozenset[int]:
-        """The steps the edit affects, by index in the recording."""
+        """The steps the edit affects, by index in the recording.
+
+        An edit of a built region's edges or plan names them by place in the
+        version its schedule builds (``Recording.places``).
+        """
         ...
 
     @property
@@ -193,8 +199,10 @@ class HoldEdge:
         entry: The entry, as the profile holds it.
         index: The edge, by its index in the entry's root region.
         place: Where its value waits.
-        touches: The steps the region composes, by index in the recording it
-            was found in.
+        touches: The steps the region composes, by place in the version
+            its schedule builds (``Recording.scheduled``,
+            ``Recording.places``): under fission or several calls a command,
+            not the recorded steps' indices.
         refinement: How the edited build relates to the untuned build.
     """
 
@@ -222,8 +230,10 @@ class DepthEdge:
         entry: The entry, as the profile holds it.
         index: The edge, by its index in the entry's root region.
         depth: The objects it holds.
-        touches: The steps the region composes, by index in the recording it
-            was found in.
+        touches: The steps the region composes, by place in the version
+            its schedule builds (``Recording.scheduled``,
+            ``Recording.places``): under fission or several calls a command,
+            not the recorded steps' indices.
         refinement: How the edited build relates to the untuned build.
     """
 
@@ -253,8 +263,10 @@ class DepthInflow:
         entry: The entry, as the profile holds it.
         index: The inflow, by its index in the entry's root region.
         depth: The objects its reader's end holds.
-        touches: The steps the region composes, by index in the recording it
-            was found in.
+        touches: The steps the region composes, by place in the version
+            its schedule builds (``Recording.scheduled``,
+            ``Recording.places``): under fission or several calls a command,
+            not the recorded steps' indices.
         refinement: How the edited build relates to the untuned build.
     """
 
@@ -284,8 +296,10 @@ class PlanRegion:
         entry: The entry, as the profile holds it.
         field: The ``RuntimePlan`` field set.
         value: Its value.
-        touches: The steps the region composes, by index in the recording it
-            was found in.
+        touches: The steps the region composes, by place in the version
+            its schedule builds (``Recording.scheduled``,
+            ``Recording.places``): under fission or several calls a command,
+            not the recorded steps' indices.
         refinement: How the edited build relates to the untuned build.
     """
 
@@ -536,6 +550,9 @@ class Fit:
             or the placer.
         why: The refusal, naming what does not fit.
         breakdown: The placer's penalty components, where it refused.
+        apart: Each region's match no order gathers, its steps run apart
+            (``Recording.gatherable``): the call's recording name and the
+            match's steps in its scheduled recording.
         held: Whether holding the refused region's edges elsewhere may change
             the refusal; False where its steps alone are refused (not
             convex, a scope naming runs, a per-call read on a pack).
@@ -547,6 +564,7 @@ class Fit:
     stage: Literal["counts", "analysis", "placer"] | None = None
     why: str | None = None
     breakdown: dict[str, int] = field(default_factory=dict)
+    apart: tuple[tuple[str, tuple[int, ...]], ...] = ()
     held: bool = True
     fused: tuple[Fusion, ...] = ()
 
@@ -756,14 +774,29 @@ def candidates(
         # it before a region's own tunables.
         as_run.append((profile.tuned(substituted), profile.tuned(rerun)))
     for timed, (substituted, recording) in zip(calls, as_run):
-        for entry in profile.entries():
+        # The entries as fit reads them: on the version the schedule builds
+        # (``Recording.scheduled``), at the matches the composer builds
+        # (``_built_matches``). A schedule no build runs proposes no edit of
+        # them; fit refuses it.
+        try:
+            with set_current_device(device):
+                built: Recording | None = substituted.scheduled(profile)
+        except (NotImplementedError, Unresolvable, Unschedulable):
+            built = None
+        gathered: set[int] = set()
+        for entry in profile.entries() if built is not None else ():
             root = entry.root
-            if not isinstance(root, Region):
+            if isinstance(root, Member):
                 continue
-            found = recording.occurrences(entry)
-            if not found:
+            try:
+                made, _, found, _ = _built_matches(built, entry, gathered)
+            except (NotImplementedError, Unschedulable):
                 continue
-            touches = frozenset(s for match in found for s in match)
+            # A carry across calls is built as another region, which its
+            # entry's edits do not name.
+            if not isinstance(root, Region) or made is not root or not found:
+                continue
+            touches = frozenset(s for match in found for s in built.places(match))
             # Every edge and inflow of the tree, nested regions' too, in
             # ``wiring``'s order, each as the one region of its steps names it.
             wired, fed = root.wiring()
@@ -772,9 +805,8 @@ def candidates(
                 # through host memory alone: it is held on chip nowhere.
                 pinned = False
                 if e.kind is EdgeKind.DDR and not e.across_calls:
-                    ops = [
-                        recording.steps[found[0][k]].op for k in (producer, consumer)
-                    ]
+                    ends = (found[0][producer], found[0][consumer])
+                    ops = [built.steps[s].op for s in ends]
                     try:
                         Derivation(
                             Region(
@@ -784,9 +816,10 @@ def candidates(
                                 ),
                                 (Edge(0, e.output, 1, e.input, kind=EdgeKind.STAGED),),
                             ),
-                            recording,
+                            built,
                             device,
                             timed.values,
+                            match=ends,
                             designs=designed,
                         )
                     except PinnedLane:
@@ -821,19 +854,23 @@ def candidates(
             if not looked:
                 ceiling, looked = Ceiling.stored(device.name), True
             # Analysed as built: one region of its steps, in recorded order at
-            # each match, each step at its rank there. Each order its matches
-            # take is analysed once, and a depth is the deepest any asks.
+            # each match, each step at its rank there. Each match analysed
+            # other than one before it (``_analysed_alike``) is analysed, and a
+            # depth is the deepest any asks.
             analyses: list[tuple[list[int], Analysis]] = []
+            alike: list[tuple[list[int], tuple]] = []
             analysed = True
             for each in found:
-                places = recording.places(each)
+                places = built.places(each)
                 rank = [sorted(places).index(place) for place in places]
-                if any(rank == other for other, _ in analyses):
+                signature = _analysed_alike(built, each)
+                if signature in alike:
                     continue
+                alike.append(signature)
                 try:
                     analysis = Derivation(
                         root.flattened(places),
-                        recording,
+                        built,
                         device,
                         timed.values,
                         None if ceiling is None else ceiling.mixed,
@@ -1595,11 +1632,11 @@ def candidates(
                     # One its own sequence moves, in no declared order, waits.
                     try:
                         taps = tuple(str(tap) for _, tap, _, _ in b.transfers(device))
-                    except ValueError:
+                    except (Undescribed, ValueError):
                         continue
                     through[s] = (
                         name,
-                        (b.elements, np.dtype(b.dtype).name),
+                        (b.elements, bfp.dtype_name(b.dtype)),
                         (b.lanes, b.obj_type, taps),
                     )
             together: list[int] = []
@@ -2828,6 +2865,12 @@ def fit(
         )
     matched: set[int] = set()
     scheduled: set[int] = set()
+    # Entries the composer builds in some call or may (a call waits on it),
+    # and each one's first match that runs apart: one built in no call is
+    # refused.
+    built_or_waiting: set[int] = set()
+    apart_from: list[tuple[str, tuple[int, ...]]] = []
+    first_apart: dict[int, tuple[str, tuple[int, ...]]] = {}
     for timed, variants in ranged:
         recording = timed.recording
         top = {
@@ -2859,10 +2902,12 @@ def fit(
                     variant, chosen = recording.selected(alone, at)
                 # As its build applies the profile: the entries its capacity
                 # matches, and bindings of the values it takes.
-                # An entry a range's design runs is matched, as in the build.
+                # An entry a range's design runs is matched, as in the build,
+                # and whether it is built there is that design's fit's to say.
                 for index, entry in enumerate(chosen.entries()):
                     if variant.occurrences(entry):
                         matched.add(index)
+                        built_or_waiting.add(index)
                 for entry in chosen.entries():
                     if not variant.occurrences(entry):
                         chosen.remove_entry(entry)
@@ -3311,10 +3356,9 @@ def fit(
         # The steps the composer builds regions over, entry by entry.
         gathered: set[int] = set()
         for index, entry in enumerate(profile.entries()):
-            region = entry.root
             turns: tuple[tuple[int, int], ...] = ()
             # A region its image folds is fitted as the fold.
-            if isinstance(region, Region) and region.workers:
+            if isinstance(entry.root, Region) and entry.root.workers:
                 alone = Profile()
                 alone.add_entry(entry)
                 try:
@@ -3325,6 +3369,7 @@ def fit(
                 # Not a fold: the composer joins its cores, counted below.
                 if folds:
                     matched.add(index)
+                    built_or_waiting.add(index)
                     with set_current_device(device):
                         folded = apply_folds(prefold, folds[:1]).steps[
                             folds[0].steps[0]
@@ -3338,20 +3383,20 @@ def fit(
                     elif refused is not None:
                         return Fit(False, "placer", refused)
                     continue
-            # A carry across a command's calls is fitted as the one region
-            # over them the composer builds (``Recording.spanned``).
+            # Fitted at the matches the composer builds it at, a carry across
+            # a command's calls as the one region over them.
             try:
-                spanned = recording.spanned(entry)
+                region, found, free, apart = _built_matches(recording, entry, gathered)
             except NotImplementedError as e:
                 matched.add(index)
+                built_or_waiting.add(index)
                 waiting.append(e)
                 continue
             except Unschedulable as e:
                 return Fit(False, "analysis", str(e))
-            if spanned is not None:
-                region, found = spanned[0], (spanned[1],)
-            else:
-                found = recording.occurrences(entry)
+            # Spanned over a command's calls, it is another region than the
+            # entry's (``Region.repeated``), at the one match.
+            across = region is not entry.root
             if not found:
                 # Matching the call's steps as its own splits make them, it
                 # gives way to what the profile's other choices made of them:
@@ -3363,7 +3408,8 @@ def fit(
                         own = single.ordered(solo, gather=False)
                 except NotImplementedError as e:
                     matched.add(index)
-                    waiting.append(str(e))
+                    built_or_waiting.add(index)
+                    waiting.append(e)
                     continue
                 except Unschedulable as e:
                     return Fit(False, "analysis", str(e))
@@ -3371,20 +3417,14 @@ def fit(
                     matched.add(index)
                 continue
             matched.add(index)
-            # A region is built at each match no entry before it took a step
-            # of: one each of whose matches another's region took gives way.
-            if isinstance(region, Region) or (
-                isinstance(region, Configuration)
-                and not all(isinstance(p, Member) for p in region.parts)
-            ):
-                free = []
-                for match in found:
-                    if not gathered & set(match):
-                        free.append(match)
-                        gathered.update(match if len(match) > 1 else ())
-                if not free:
-                    continue
-                found = tuple(free)
+            apart_from += [(recording.name, a) for a in apart]
+            if apart:
+                first_apart.setdefault(index, (recording.name, apart[0]))
+            # One each of whose matches another's region took gives way.
+            if not free:
+                continue
+            built_or_waiting.add(index)
+            found = free
             match = found[0]
             inside = set(match)
             applied.append(region)
@@ -3497,23 +3537,22 @@ def fit(
                         f"every run",
                         held=False,
                     )
-            # Nested regions run at once beside their siblings: placed as the
-            # one region of their steps at each match, in its recorded order,
-            # as built. Each order its matches take is fitted.
-            variants = [(region, match, match)]
-            if not all(isinstance(part, Member) for part in region.parts):
-                variants, orders = [], []
-                for each in found:
-                    places = recording.places(each)
-                    order = sorted(range(len(each)), key=places.__getitem__)
-                    if order in orders:
-                        continue
-                    orders.append(order)
-                    try:
-                        flat = region.flattened(places)
-                    except Unschedulable as e:
-                        return Fit(False, "analysis", str(e))
-                    variants.append((flat, tuple(each[i] for i in order), each))
+            # Built at each of its matches: nested regions run at once beside
+            # their siblings, placed as the one region of their steps in the
+            # match's recorded order, as a flat one's steps are. Each match
+            # analysed other than one before it (its order, its steps' designs,
+            # buffers or per-call bindings) is fitted.
+            variants, analysed = [], []
+            for each in found:
+                order, alike = _analysed_alike(recording, each)
+                if (order, alike) in analysed:
+                    continue
+                analysed.append((order, alike))
+                try:
+                    flat = region.flattened(recording.places(each))
+                except Unschedulable as e:
+                    return Fit(False, "analysis", str(e))
+                variants.append((flat, tuple(each[i] for i in order), each))
             for region, chosen, match in variants:
                 found = (chosen,)
                 ops = []
@@ -4120,7 +4159,7 @@ def fit(
                 least: dict[tuple[int, str, int, str], int] = {}
                 if not unplaceable:
                     alone = Profile()
-                    if spanned is None:
+                    if not across:
                         # Composed at the match fit chose, not at those another
                         # entry takes.
                         every = recording.occurrences(
@@ -4427,6 +4466,15 @@ def fit(
                 )
                 if kept
             ]
+    for index, (name, steps) in first_apart.items():
+        if index not in built_or_waiting:
+            return Fit(
+                False,
+                "analysis",
+                f"no match of it is gatherable: its steps at {list(steps)} of "
+                f"{name} run apart, a step outside them on a path between two",
+                held=False,
+            )
     # A width left to the placer was placed with its pack, above.
     for group, at_once in concurrent.items():
         taken = sum(c.columns for c in at_once if c.columns is not None)
@@ -4452,7 +4500,7 @@ def fit(
         if isinstance(first, NotImplementedError):
             raise first
         raise NotImplementedError(first)
-    return Fit(True, fused=tuple(placed))
+    return Fit(True, apart=tuple(apart_from), fused=tuple(placed))
 
 
 def _reached(steps: Sequence[int], after: Sequence[set[int]]) -> set[int]:
@@ -4513,6 +4561,105 @@ def _untiled(
     if held != whole:
         return f"they hold {held} of the {whole} values within {tuple(space)}"
     return None
+
+
+def _built_matches(recording: Recording, entry: Entry, gathered: set[int]) -> tuple[
+    Configuration | Region | Member,
+    tuple[tuple[int, ...], ...],
+    tuple[tuple[int, ...], ...],
+    tuple[tuple[int, ...], ...],
+]:
+    """Return what ``entry`` is built as in ``recording``, its matches, those the composer builds it at, and those no order gathers.
+
+    ``recording`` as its schedule runs it (``Recording.scheduled``). A carry across a command's calls is built as the one region over its
+    calls (``Recording.spanned``). Otherwise a region, or a configuration
+    holding regions (the composer builds it as the region of its parts in
+    turn), is built at each match no entry before it took a step of
+    (``gathered``, which this adds to) and an order gathers: the composer
+    runs the others apart. ``fit`` and ``candidates`` read the same
+    matches through this.
+
+    Raises:
+        NotImplementedError: ``spanned`` does not build the carry yet.
+        Unschedulable: ``spanned`` refuses it.
+    """
+    root = entry.root
+    spanned = recording.spanned(entry)
+    if spanned is not None:
+        root, every = spanned[0], (spanned[1],)
+    else:
+        every = recording.occurrences(entry)
+    if not isinstance(root, Region) and (
+        not isinstance(root, Configuration)
+        or all(isinstance(p, Member) for p in root.parts)
+    ):
+        return root, every, every, ()
+    free, apart = [], []
+    for match in every:
+        if gathered & set(match):
+            continue
+        if (
+            spanned is None
+            and len(match) > 1
+            and not recording.gatherable(sorted(match))
+        ):
+            apart.append(match)
+            continue
+        free.append(match)
+        gathered.update(match if len(match) > 1 else ())
+    return root, every, tuple(free), tuple(apart)
+
+
+def _analysed_alike(
+    recording: Recording, match: Sequence[int]
+) -> tuple[list[int], tuple]:
+    """Return the order ``match``'s places give its steps, and what a region's analysis and build read off them there.
+
+    Each step in that order: its design (``Operator.design_key``), its
+    per-call bindings, and each buffer it names: its size, its offset from
+    the match's first in that buffer (layers sliced from one stacked buffer
+    alike) and within the shim's address granule (``SHIM_ADDRESS_ALIGNMENT``:
+    a misaligned layer builds apart from an aligned one), the match's first
+    buffer that is it (which steps share one), and
+    whether the host holds it or a step outside the match reads it (a drain
+    kept beside the region's own). Two matches alike in all analyse and
+    build alike, so one stands for the other.
+    """
+    places = recording.places(match)
+    order = sorted(range(len(match)), key=places.__getitem__)
+    steps = [recording.steps[match[i]] for i in order]
+    readers, _ = recording.users()
+    refs = [ref for step in steps for ref in step.refs()]
+    roots = list(dict.fromkeys(ref.root for ref in refs))
+    first = {root: min(ref.start for ref in refs if ref.root == root) for root in roots}
+    visible = {
+        root: root in recording.held
+        or any(r not in match for r in readers.get(root, []))
+        for root in roots
+    }
+    return order, tuple(
+        (
+            step.op.design_key(),
+            tuple(
+                sorted(
+                    (b.member.name, repr(b.expression))
+                    for b in recording.bindings
+                    if b.op is step.op
+                )
+            ),
+            tuple(
+                (
+                    ref.nbytes,
+                    ref.start - first[ref.root],
+                    ref.start % SHIM_ADDRESS_ALIGNMENT,
+                    roots.index(ref.root),
+                    visible[ref.root],
+                )
+                for ref in step.refs()
+            ),
+        )
+        for step in steps
+    )
 
 
 def _held_past(

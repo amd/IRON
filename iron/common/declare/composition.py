@@ -648,7 +648,9 @@ class Region:
             Unschedulable: Its regions choose different runtime plans: one region
                 of steps runs one.
         """
-        if all(isinstance(p, Member) for p in self.parts):
+        steps = self.steps()
+        order = sorted(range(len(steps)), key=lambda i: (i if at is None else at[i], i))
+        if all(isinstance(p, Member) for p in self.parts) and order == sorted(order):
             return self
         tree = self.nested()
         plans = list(dict.fromkeys(r.runtime for r, _ in tree if r.runtime is not None))
@@ -657,8 +659,6 @@ class Region:
                 f"its regions choose runtime plans {plans[0]} and {plans[1]}: one "
                 f"region of steps runs one plan"
             )
-        steps = self.steps()
-        order = sorted(range(len(steps)), key=lambda i: (i if at is None else at[i], i))
         to = {old: new for new, old in enumerate(order)}
         wired, fed = self.wiring()
         # Wiring lists each region's edges in turn, in the tree's order.

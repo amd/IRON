@@ -182,12 +182,9 @@ class Sample(Operator):
     def compatible(self) -> None:
         # The factories' own checks: chunk divides the slice, k_max fits.
         config = self.layout()
-        try:
-            for run in config.runs:
-                config.select(*run)
-            config.combine()
-        except ValueError as e:
-            raise Unresolvable(f"Sample: {e}") from e
+        for run in config.runs:
+            config.select(*run)
+        config.combine()
 
     @property
     def runs(self) -> list[tuple[int, int, int]]:

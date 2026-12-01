@@ -19,7 +19,7 @@ from iron.common.declare import Profile
 from iron.common.declare.composition import Edge, Entry, Region
 from iron.common.graph.record import Recording
 from iron.common.image.step import EdgeKind
-from iron.operators import ElementwiseAdd, ElementwiseMul, RMSNorm, SiLU
+from iron.operators import ElementwiseAdd, ElementwiseMul, ReLU, RMSNorm, SiLU
 from iron.operators.copy import Copy, Gather
 from iron.operators.flm.gemm.design import Epilogue
 from iron.operators.flm.gemm.op import ProjectionGEMM
@@ -44,6 +44,17 @@ class Embedded(iron.Graph):
 
     def body(self, ids, x):
         return ElementwiseAdd.step(Copy.step(self.table[ids]), x)
+
+
+class EmbeddedAfterAnActivation(iron.Graph):
+    """A SiLU of ``w``, read only by a ReLU after the lookup's add: a schedule may run it again there."""
+
+    def __init__(self, table: np.ndarray):
+        self.table = iron.weight(table)
+
+    def body(self, ids, x, w):
+        activated = SiLU.step(w)
+        return ElementwiseAdd.step(Copy.step(self.table[ids]), x), ReLU.step(activated)
 
 
 class Beside(iron.Graph):
@@ -125,6 +136,18 @@ def embedded(rows: int = 64, table_rows: int = 1024, row: int = 256) -> Recordin
     held = np.random.default_rng(0).standard_normal((table_rows, row))
     return Embedded(held.astype(bfloat16)).record(
         ids=((rows,), np.int32), x=((rows, row), bfloat16)
+    )
+
+
+def embedded_after_an_activation(
+    rows: int = 64, table_rows: int = 1024, row: int = 256
+) -> Recording:
+    """Return ``EmbeddedAfterAnActivation`` recorded for ``rows`` ids of a ``(table_rows, row)`` table."""
+    held = np.random.default_rng(0).standard_normal((table_rows, row))
+    return EmbeddedAfterAnActivation(held.astype(bfloat16)).record(
+        ids=((rows,), np.int32),
+        x=((rows, row), bfloat16),
+        w=((rows, row), bfloat16),
     )
 
 

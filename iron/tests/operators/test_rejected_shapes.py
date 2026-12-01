@@ -22,6 +22,7 @@ import iron
 from iron import Scratchpad
 from iron.common import Precision, Unresolvable
 from iron.common.design import OperatorDesign
+from iron.common.elementwise import FinishStep
 from iron.operators.clamp import Clamp
 from iron.operators.copy import Copy, Gather
 from iron.operators.decode import Decode
@@ -48,6 +49,7 @@ from iron.operators.rms_norm import RMSNorm
 from iron.operators.rope import RoPE
 from iron.operators.sample import Sample
 from iron.operators.selective_scan import SelectiveScan
+from iron.operators.silu import SiLU
 from iron.operators.softmax import Softmax
 
 pytestmark = pytest.mark.usefixtures("npu2")
@@ -429,6 +431,23 @@ def test_mha_with_lanes_its_resolve_does_not_set_is_an_error_not_a_refusal(npu2)
     assert op.kv_lanes == 1
     with pytest.raises(RuntimeError, match="resolve\\(\\) sets it"):
         op.replace(kv_lanes=2)
+
+
+def test_a_kernel_factory_s_size_refusals_reach_compatible_as_unresolvable(npu2):
+    """A GEMV finishing a 16-row tile with SiLU, and a Sample of odd chunks: each refused by its kernel's factory, as Unresolvable.
+
+    npu2's vectors are 32 wide.
+    """
+    with pytest.raises(Unresolvable, match="vector step"):
+        GEMV(
+            M=64,
+            K=64,
+            tile_size_input=4,
+            tile_size_output=16,
+            finish=(FinishStep.of(SiLU(size=64, tile_size=32), 0),),
+        ).resolved(npu2)
+    with pytest.raises(Unresolvable, match="chunk must"):
+        Sample(vocab=4096, cores=2, chunk=255).resolved(npu2)
 
 
 def test_sample_with_more_cores_than_a_memtile_joins_is_refused(npu2):
