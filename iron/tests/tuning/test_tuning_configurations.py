@@ -1200,17 +1200,34 @@ def test_switch_kinds_are_bit_identical_and_priced_per_core(device):
 
 @pytest.mark.supported_devices("npu1", "npu2")
 def test_teardown_true_and_false_are_bit_identical(device):
-    """``Configuration.teardown`` (True or False) is bit-identical to the build's own default."""
+    """``Configuration.teardown`` (True or False) is bit-identical to the build's own default.
+
+    Where a full ELF is dispatched: npu1's xclbin per step runs only False
+    (``test_a_teardown_on_npu1_is_refused``).
+    """
     configuration, recording = _alternating_configuration(device)
     base = Profile()
     base.add_entry(Entry(root=configuration))
-    for teardown in (True, False):
+    for teardown in (True, False) if device.can_dispatch_full_elf else (False,):
         profile = Profile()
         profile.add_entry(
             Entry(root=Configuration(parts=configuration.parts, teardown=teardown))
         )
         result = check(profile, base, [Timed(recording)], device, Refinement.EXACT)
         assert result.ok, result.why
+
+
+def test_a_teardown_on_npu1_is_refused():
+    """npu1's xclbin per step leaves no configuration for a teardown to undo: fit refuses it before the build does."""
+    device = DEVICES["npu1"]()
+    configuration, recording = _alternating_configuration(device)
+    profile = Profile()
+    profile.add_entry(
+        Entry(root=Configuration(parts=configuration.parts, teardown=True))
+    )
+    verdict = fit(profile, [Timed(recording)], device)
+    assert not verdict.ok and verdict.stage == "analysis"
+    assert "no configuration to undo" in (verdict.why or "")
 
 
 @pytest.mark.parametrize(
@@ -1268,7 +1285,8 @@ def test_residency_keeps_a_buffer_on_chip_and_is_bit_identical(device, switch):
     assert result.ok, result.why
 
 
-@pytest.mark.supported_devices("npu1", "npu2")
+@pytest.mark.supported_devices("npu2")
+@_FULL_ELF
 def test_packaging_full_elf_and_xclbin_per_step_are_bit_identical(device):
     """A configuration built as a full ELF and as an xclbin per step are bit-identical."""
     configuration, recording = _alternating_configuration(device)
@@ -1280,6 +1298,18 @@ def test_packaging_full_elf_and_xclbin_per_step_are_bit_identical(device):
     xclbin.add_schedule(Schedule(version=recording.version, packaging="xclbin"))
     result = check(xclbin, full_elf, [Timed(recording)], device, Refinement.EXACT)
     assert result.ok, result.why
+
+
+def test_a_full_elf_schedule_is_refused_on_npu1():
+    """npu1 dispatches no full ELF: a schedule packaging one is refused at the counts."""
+    device = DEVICES["npu1"]()
+    configuration, recording = _alternating_configuration(device)
+    profile = Profile()
+    profile.add_entry(Entry(root=configuration))
+    profile.add_schedule(Schedule(version=recording.version, packaging="full_elf"))
+    verdict = fit(profile, [Timed(recording)], device)
+    assert not verdict.ok and verdict.stage == "counts"
+    assert "no full-ELF dispatch" in (verdict.why or "")
 
 
 # npu1 builds GEMM on an array narrower than the device, which a

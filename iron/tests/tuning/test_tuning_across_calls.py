@@ -243,22 +243,29 @@ def test_per_call_parameters_updated_inside_one_command_are_bit_identical(device
     assert result.ok, result.why
 
 
+@pytest.mark.parametrize("packaging", [None, "xclbin"])
 @pytest.mark.parametrize("calls_per_command", [2, 3])
 @pytest.mark.supported_devices("npu1", "npu2")
 def test_per_call_values_of_calls_in_one_command_are_each_their_own(
-    calls_per_command, device
+    calls_per_command, packaging, device
 ):
     """A cache write then a read bounded per call, several calls a command, bit-identical to a command each.
 
     Each call reads its own count (the call's and its bound halved, in
-    turn), from a cache state the calls before wrote on the device.
+    turn), from a cache state the calls before wrote on the device. An
+    xclbin per step binds the written row, which starts inside a coherence
+    line, as a region of the cache.
     """
     recording, _ = kv_write_then_read(3)
     call = Timed(recording, values={"n": 4})
     base = Profile()
     profile = Profile()
     profile.add_schedule(
-        Schedule(version=recording.version, calls_per_command=calls_per_command)
+        Schedule(
+            version=recording.version,
+            calls_per_command=calls_per_command,
+            packaging=packaging,
+        )
     )
     assert fit(profile, [call], device).ok
     result = check(profile, base, [call], device, Refinement.EXACT)
@@ -266,6 +273,15 @@ def test_per_call_values_of_calls_in_one_command_are_each_their_own(
 
 
 @pytest.mark.supported_devices("npu1", "npu2")
+@pytest.mark.parametrize(
+    "device",
+    [
+        # Commands in flight on npu1's xclbin per step are not built yet.
+        pytest.param(d, id=f"device_{d}", marks=unbuilt if d != "npu2" else ())
+        for d in sorted(DEVICES)
+    ],
+    indirect=True,
+)
 def test_commands_in_flight_are_bit_identical_to_one_at_a_time(device):
     """1, 2 and 3 commands in flight from the host are bit-identical to one command finishing before the next is submitted."""
     recording = _decode_recording()
@@ -414,19 +430,12 @@ def test_a_command_of_many_calls_is_fitted_in_seconds_with_no_step_time_to_hold_
 
 
 @pytest.mark.supported_devices("npu1", "npu2")
-@pytest.mark.parametrize(
-    "device",
-    [
-        # Passes on npu2; npu1's runs only on host 203.
-        pytest.param(d, id=f"device_{d}", marks=unbuilt if d != "npu2" else ())
-        for d in sorted(DEVICES)
-    ],
-    indirect=True,
-)
-def test_a_command_longer_than_the_watchdog_is_refused(device):
+@pytest.mark.parametrize("packaging", [None, "xclbin"])
+def test_a_command_longer_than_the_watchdog_is_refused(packaging, device):
     """A command of more calls than the driver's watchdog allows (IRON's preflight holds 2x the longest) is refused at the counts.
 
     Each step's standalone time is measured into the cost cache fit reads,
+    packaged as the schedule runs it (npu1's default is an xclbin per step),
     and the command takes one call more than the watchdog allows at them.
     """
     limit = watchdog_s()
@@ -440,7 +449,7 @@ def test_a_command_longer_than_the_watchdog_is_refused(device):
     total_us = sum(
         time_steps(
             [step.op.resolved(device)],
-            full_elf=True,
+            full_elf=device.can_dispatch_full_elf and packaging != "xclbin",
             timing=Timing(rounds=2, calls=8),
             values=dict(Timed(recording).values),
             cache=cache,
@@ -449,7 +458,11 @@ def test_a_command_longer_than_the_watchdog_is_refused(device):
     )
     calls = math.floor(limit / (WATCHDOG_HEADROOM * total_us / 1e6)) + 1
     profile = Profile()
-    profile.add_schedule(Schedule(version=recording.version, calls_per_command=calls))
+    profile.add_schedule(
+        Schedule(
+            version=recording.version, calls_per_command=calls, packaging=packaging
+        )
+    )
     result = fit(profile, [Timed(recording)], device)
     assert not result.ok
     assert result.stage == "counts"

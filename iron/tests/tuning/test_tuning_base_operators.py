@@ -124,7 +124,9 @@ def test_an_embedding_lookup_and_its_add_are_proposed_as_a_region_that_fits(devi
     assert fit(edit.apply(Profile()), calls, device).ok
 
 
-@pytest.mark.supported_devices("npu2")
+@pytest.mark.parametrize(
+    "device", [pytest.param("npu2", id="device_npu2")], indirect=True
+)
 @pytest.mark.parametrize(
     "place", [Hold.DDR, Hold.L1, Hold.MEMORY], ids=["ddr", "spliced", "memory"]
 )
