@@ -466,16 +466,7 @@ def test_decode_graph_is_no_worse_than_its_own_untuned_build(rows, kv_len, devic
         # A 32704-key float32 row, past a core, streams its blocks
         # (softmax_{max,sum,scale}_f32). npu1's waits on host 203.
         pytest.param(
-            32703,
-            id="position_32703",
-            marks=(
-                pytest.mark.supported_devices("npu2"),
-                pytest.mark.xfail(
-                    strict=True,
-                    reason="fits on npu2; its accuracy run waits on the NPU, "
-                    "unmarked once it passes",
-                ),
-            ),
+            32703, id="position_32703", marks=pytest.mark.supported_devices("npu2")
         ),
     ],
 )
