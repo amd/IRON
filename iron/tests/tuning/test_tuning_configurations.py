@@ -1274,40 +1274,48 @@ def test_residency_across_a_teardown_is_refused(device):
     assert "teardown" in (result.why or "")
 
 
+def _gemv_kept_through_a_teardown(name: str):
+    """Return a GEMV alone, its configuration torn down after use keeping ``A`` on chip, as a recording and a profile."""
+    gemv, _, _ = gemv_silu_mul(M=256, cols=4, tile=64)
+    recording = Recording.of_steps(
+        name, sequences.steps((gemv, "A", "B", "out")), ["A", "B"], ["out"]
+    )
+    profile = Profile()
+    profile.add_entry(
+        Entry(
+            root=Configuration(
+                parts=(Member(type(gemv), {"M": gemv.M, "K": gemv.K}),),
+                teardown=True,
+                resident=("A",),
+            )
+        )
+    )
+    return recording, profile
+
+
 @_FULL_ELF
 def test_residency_across_a_teardown_fits_where_the_reset_keeps_data(device):
-    """npu2's reset keeps data memory (its target model's ``reset_keeps_data_memory``): a buffer kept on chip through a teardown fits."""
+    """npu2's reset keeps data memory (its target model's ``reset_keeps_data_memory``): a buffer kept on chip through a teardown fits, its command ending there."""
+    recording, profile = _gemv_kept_through_a_teardown("config_resident_teardown")
+    result = fit(profile, [Timed(recording)], device)
+    assert result.ok, result.why
+
+
+@_FULL_ELF
+def test_residency_through_a_teardown_before_a_later_step_waits(device):
+    """A buffer kept on chip through a teardown, steps of its command after it: fit waits, naming it, as the build runs the later configuration wrong."""
     gemv, silu, mul = gemv_silu_mul(M=256, cols=4, tile=64)
     recording = gemv_silu_mul_recording("config_resident_teardown", gemv, silu, mul)
-    result = fit(_kept_through_a_teardown(gemv, mul), [Timed(recording)], device)
-    assert result.ok, result.why
+    with pytest.raises(NotImplementedError, match="torn down before a later step"):
+        fit(_kept_through_a_teardown(gemv, mul), [Timed(recording)], device)
 
 
 @_FULL_ELF
 @pytest.mark.supported_devices("npu2")
 def test_residency_through_a_teardown_is_bit_identical(device):
     """GEMV's ``A`` kept on chip through its configuration's teardown is bit-identical to reloading it."""
-    gemv, silu, mul = gemv_silu_mul(M=256, cols=4, tile=64)
-    base = Profile()
-    base.add_entry(
-        Entry(
-            root=Configuration(
-                parts=(Member(type(gemv), {"M": gemv.M, "K": gemv.K}),),
-                teardown=True,
-            )
-        )
-    )
-    base.add_entry(
-        Entry(root=Configuration(parts=(Member(type(mul), {"size": mul.size}),)))
-    )
-    recording = gemv_silu_mul_recording("config_resident_teardown", gemv, silu, mul)
-    result = check(
-        _kept_through_a_teardown(gemv, mul),
-        base,
-        [Timed(recording)],
-        device,
-        Refinement.EXACT,
-    )
+    recording, kept = _gemv_kept_through_a_teardown("config_resident_teardown")
+    result = check(kept, Profile(), [Timed(recording)], device, Refinement.EXACT)
     assert result.ok, result.why
 
 

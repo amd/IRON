@@ -5555,6 +5555,15 @@ def _configuration_fit(
                 f"no full ELF,",
                 configuration.resident and not device.can_dispatch_full_elf,
             ),
+            (
+                # A teardown in place of the reset after it, the build runs
+                # a later configuration wrong on npu2 (COMPILER-FAILURES).
+                "buffers resident on chip, torn down before a later step of "
+                "its command,",
+                configuration.resident
+                and configuration.teardown
+                and max(match) < len(recording.steps) - 1,
+            ),
         )
         if kept
     ]
