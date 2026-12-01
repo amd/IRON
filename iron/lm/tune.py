@@ -3,22 +3,35 @@
 
 """Tune a model's profile on this NPU.
 
-``python -m iron.lm.tune <application>`` times its calls' operators and
-rewrites ``profiles/<device>.json`` with the fastest settings found;
+``python -m iron.lm.tune <application>`` codes its calls' weights where
+that gains (``iron.tune.plan.seeded``), searches their compositions from
+there (``iron.tune.search.search``) and rewrites ``profiles/<device>.json``
+with the fastest profile found that its battery holds bit-identical;
 review and commit the change with ``git diff``.
 """
 
 import argparse
+import dataclasses
+import functools
+import json
+import logging
+import time
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 from iron.common.declare import Profile
 from iron.common.graph.record import version_key
+from iron.common.image.packaging import require_device
+from iron.operators import CATALOG
 from iron.operators.sample import Sample
-from iron.tune import cli as tune_cli
 from iron.tune.autotune import Point, Shape, Timed
+from iron.tune.cli import preflight
+from iron.tune.failures import Ledger
 from iron.tune.fusions import NotBitIdentical
+from iron.tune.measure import RESERVE_SHARE, Cache, NpuLock, Timing, pmode
+from iron.tune.plan import seeded
+from iron.tune.search import PRICING, measure, partition, search
 
 from .causal import CausalLM
 from .cli import application_model, config_argument, parse_args, sampling_arguments
@@ -189,19 +202,18 @@ def calls(
     return out
 
 
-def main(name: str, model: Any, argv: Sequence[str] | None = None) -> None:
-    """Run the command line that tunes ``name``'s profile.
+def tune_parser(name: str, model: Any) -> argparse.ArgumentParser:
+    """Return the command line that tunes ``name``'s profile.
 
-    The calls ``model`` plans (``tune_calls``, on the flags ``tune_arguments`` adds),
-    into its profiles directory or ``--profiles``, recorded under each profile a stage
-    hands on; what is saved passes the model's battery (``validate``) against the
-    starting profile, bit-identical.
+    The flags ``model``'s calls follow from (``tune_arguments``), where the
+    tune starts and writes, its budget, how each edit is timed, and what it
+    holds, locks and records.
     """
-    parser = tune_cli.parser(f"Tune {name}'s profile")
+    out = argparse.ArgumentParser(description=f"Tune {name}'s profile")
     if model.profile is None:
-        parser.error(f"{name} has no profiles directory to tune into")
-    model.tune_arguments(parser)
-    parser.add_argument(
+        out.error(f"{name} has no profiles directory to tune into")
+    model.tune_arguments(out)
+    out.add_argument(
         "--profiles",
         type=Path,
         default=Path(model.profile),
@@ -210,21 +222,232 @@ def main(name: str, model: Any, argv: Sequence[str] | None = None) -> None:
         "model's own tunes from it without touching it (default: the "
         "model's own)",
     )
-    args = parse_args(parser, argv)
+    start = out.add_mutually_exclusive_group()
+    start.add_argument(
+        "--blank",
+        action="store_true",
+        help="start from no profile, the calls recorded under none; what "
+        "<device>.json holds for other graphs and versions is kept",
+    )
+    start.add_argument(
+        "--resume",
+        action="store_true",
+        help="start from <device>.found.json, what an earlier tune found",
+    )
+    out.add_argument(
+        "--budget",
+        type=float,
+        metavar="SECONDS",
+        help="the tune's wall-clock time: the search prices edits until "
+        f"{100 * RESERVE_SHARE:.0f}%% of it is left, kept to check and validate "
+        "what it found (default: no limit)",
+    )
+    out.add_argument(
+        "--rounds",
+        type=int,
+        default=PRICING.rounds,
+        help="interleaved rounds each edit is timed in against what it joins "
+        "(default: %(default)s)",
+    )
+    out.add_argument(
+        "--calls",
+        type=int,
+        default=PRICING.calls,
+        help="runs a round (default: %(default)s)",
+    )
+    out.add_argument(
+        "--hold",
+        action="append",
+        default=[],
+        choices=sorted(CATALOG),
+        metavar="OPERATOR",
+        help="an operator class whose shapes' tunables the search leaves as the "
+        "profile gives them (repeatable), as while its design is still changing",
+    )
+    out.add_argument(
+        "--npu-lock",
+        type=Path,
+        metavar="PATH",
+        help="flock PATH around each run on the NPU, so another process taking "
+        "the same lock never dispatches while this one's images are loaded "
+        "(default: no lock); never one a wrapper of this process already holds",
+    )
+    out.add_argument(
+        "--record-failures",
+        action="store_true",
+        help="keep each edit that does not build, hangs or builds wrong in this "
+        "machine's ledger, with its profile (python -m iron.tune.failures lists "
+        "and rechecks them)",
+    )
+    return out
+
+
+def lines(profile: Profile) -> set[str]:
+    """Return ``profile``'s choices, one line each, for a report's diff.
+
+    Its shape entries, then each composition entry, schedule, set of
+    variants, binding, state layout and substitution.
+    """
+    out = {
+        f"tunables {cls.__name__} {json.dumps(dims, default=str, sort_keys=True)} "
+        f"{json.dumps(tunables, default=str, sort_keys=True)}"
+        for cls, dims, tunables in profile
+    }
+    return out | {
+        repr(choice)
+        for choice in (
+            *profile.entries(),
+            *profile.schedules(),
+            *profile.variants(),
+            *profile.bindings(),
+            *profile.state_layouts(),
+            *profile.substitutions(),
+        )
+    }
+
+
+def main(name: str, model: Any, argv: Sequence[str] | None = None) -> None:
+    """Run the command line that tunes ``name``'s profile.
+
+    From ``<device>.json`` in its profiles directory (``--profiles``), no
+    profile (``--blank``) or what an earlier tune found (``--resume``), once
+    the host passes the pre-flight (``preflight``): the calls ``model``
+    plans (``tune_calls``) are coded where that gains (``seeded``) and
+    searched from there (``search``) until ``--budget`` has
+    ``RESERVE_SHARE`` left; an entry it adds applies in the versions it
+    searched (``--versions``). What it keeps is timed against the seed at every
+    point of every call, and given up for the seed where a version is
+    slower. It is written to ``<device>.found.json``, then replaces
+    ``<device>.json`` once the model's battery (``validate``) holds it
+    bit-identical to the profile there; ``<device>.report.txt`` (and
+    ``.json``) says what it added and dropped and each version's time.
+
+    Raises:
+        NotBitIdentical: The battery does not hold what the search found
+            bit-identical; ``<device>.json`` stays as it was.
+    """
+    command = tune_parser(name, model)
+    args = parse_args(command, argv)
+    log = functools.partial(print, flush=True)
+    # The search logs each edit it prices: hours long, and usually redirected.
+    logging.basicConfig()
+    logging.getLogger("iron.tune.search").setLevel(logging.INFO)
+    dev = require_device()
+    path = args.profiles / f"{dev.name}.json"
+    found_path = path.with_suffix(".found.json")
+    shipped = Profile.load(path) if path.exists() else Profile()
+    if args.resume and not found_path.exists():
+        command.error(f"--resume: no {found_path} to resume from")
+    start = (
+        Profile()
+        if args.blank
+        else Profile.load(found_path) if args.resume else shipped
+    )
+    lock = None if args.npu_lock is None else NpuLock(args.npu_lock)
 
     def record(profile: Profile) -> list[Timed]:
-        return model.tune_calls(parser, args, profile)
+        return model.tune_calls(command, args, profile)
 
-    def battery(start: Profile, kept: Profile) -> dict:
-        report = validate(model, args.checkpoint, kept, start, config=dict(args.config))
-        if not report["bit_identical"]:
+    log(f"power mode: {pmode()}")
+    preflight(
+        record,
+        start,
+        dev,
+        timing=Timing(),
+        repeats=9,
+        cache=Cache.here(),
+        log=log,
+        lock=lock,
+    )
+    begun = time.perf_counter()
+    seed = seeded(record, dev, start, lock=lock, log=log)
+    calls = record(seed)
+    left = (
+        None
+        if args.budget is None
+        else (1 - RESERVE_SHARE) * args.budget - (time.perf_counter() - begun)
+    )
+    found = search(
+        calls,
+        seed,
+        dev,
+        budget_s=None if left is None else max(left, 0.0),
+        timing=Timing(rounds=args.rounds, calls=args.calls),
+        hold=frozenset(CATALOG[n] for n in args.hold),
+        lock=lock,
+        ledger=Ledger() if args.record_failures else None,
+    )
+    final = None
+    if found is not seed:
+        # A version left out (--versions) keeps what it ran: each entry the
+        # search added applies in the versions it was priced in.
+        searched = frozenset(c.recording.version for c in calls)
+        if searched != frozenset().union(searched, *(c.versions for c in calls)):
+            for entry in found.entries():
+                if entry not in seed.entries() and entry.scope.versions is None:
+                    found.replace_entry(
+                        entry,
+                        dataclasses.replace(
+                            entry,
+                            scope=dataclasses.replace(entry.scope, versions=searched),
+                        ),
+                    )
+        final = measure(
+            partition(found, calls, dev)[0],
+            partition(seed, calls, dev)[0],
+            calls,
+            dev,
+            timing=Timing(rounds=3, calls=10),
+            lock=lock,
+        )
+        for c in final.calls:
+            log(f"against the seed: {c}")
+        if any(c.loses for c in final.calls):
+            log("a version is slower end to end with what the search kept: the seed")
+            found = seed
+    saved = found.join(partition(shipped, calls, dev)[1]) if args.blank else found
+    path.parent.mkdir(parents=True, exist_ok=True)
+    saved.save(found_path)
+    log(f"wrote {found_path}")
+    report = {
+        "profile": str(path),
+        "start": "blank" if args.blank else "resumed" if args.resume else "shipped",
+        "added": sorted(lines(saved) - lines(shipped)),
+        "dropped": sorted(lines(shipped) - lines(saved)),
+        "against the seed": [] if final is None else [repr(c) for c in final.calls],
+        "seconds": time.perf_counter() - begun,
+        "budget": args.budget,
+    }
+    if saved.dumps() != shipped.dumps():
+        battery = validate(
+            model, args.checkpoint, saved, shipped, config=dict(args.config)
+        )
+        report["validate"] = battery
+        if not battery["bit_identical"]:
             raise NotBitIdentical(
-                f"{name}: the tuned profile is not bit-identical to the starting "
-                f"one; it stays in {args.profiles}/<device>.found.json"
+                f"{name}: the tuned profile is not bit-identical to {path}'s; it "
+                f"stays in {found_path}"
             )
-        return report
-
-    tune_cli.tune(args, record, args.profiles, battery)
+        saved.save(path)
+        log(f"wrote {path}")
+    else:
+        log(f"the tune kept nothing new; {path} stays as it was")
+    path.with_suffix(".report.json").write_text(
+        json.dumps(report, indent=2, default=str) + "\n"
+    )
+    path.with_suffix(".report.txt").write_text(
+        "\n".join(
+            [f"tune of {path}, from the {report['start']} profile", "", "added:"]
+            + [f"  {line}" for line in report["added"]]
+            + ["dropped:"]
+            + [f"  {line}" for line in report["dropped"]]
+            + ["against the seed, each version:"]
+            + [f"  {line}" for line in report["against the seed"]]
+            + [f"{report['seconds']:.0f} s, budget {report['budget']}"]
+        )
+        + "\n"
+    )
+    log(f"wrote {path.with_suffix('.report.txt')}")
 
 
 def cli() -> None:
