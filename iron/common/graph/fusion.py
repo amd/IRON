@@ -813,8 +813,9 @@ def composed(
                     plan.waits == "per_channel" and phased,
                 ),
                 (f"{plan.overlap} overlap", plan.overlap != "none"),
-                (f"{plan.chunks} chunks", plan.chunks != 1),
-                ("a chosen count of tasks in flight", plan.in_flight is not None),
+                # In one phase a chunk's transfers are its tasks; across
+                # phases each phase would run again a chunk at a time.
+                (f"{plan.chunks} chunks across phases", plan.chunks != 1 and phased),
                 ("chained buffer descriptors", plan.chained),
             )
             if kept
@@ -1125,6 +1126,8 @@ def composed(
                         burst=plan.burst,
                         least=leasts[key],
                         transfer_bytes=plan.transfer_bytes,
+                        chunks=plan.chunks,
+                        in_flight=plan.in_flight,
                     )
                 )
                 taken.update(match)

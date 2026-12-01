@@ -3018,6 +3018,13 @@ def fit(
                     f"{device.resolve()} bursts "
                     f"{', '.join(map(str, model.get_shim_burst_lengths()))}",
                 )
+            if plan is not None and plan.transfer_bytes and plan.chunks != 1:
+                return Fit(
+                    False,
+                    "counts",
+                    f"its runtime plan cuts each transfer both into tasks of "
+                    f"{plan.transfer_bytes} bytes and into {plan.chunks} chunks",
+                )
             if plan is not None and (plan.in_flight or 0) > queue:
                 return Fit(
                     False,
@@ -4236,6 +4243,8 @@ def fit(
                     for name, value in (
                         ("transfer_bytes", plan.transfer_bytes),
                         ("burst_length", plan.burst),
+                        ("transfer_chunks", None if plan.chunks == 1 else plan.chunks),
+                        ("transfers_in_flight", plan.in_flight),
                     )
                     if value
                 }

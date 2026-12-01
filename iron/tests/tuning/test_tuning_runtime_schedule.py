@@ -311,6 +311,115 @@ def test_a_burst_on_one_step_is_its_operators_own(device):
     assert built.steps[0].op.design_key() != plain.steps[0].op.design_key()
 
 
+def test_chunks_on_one_step_are_its_operators_own(device):
+    """A one-step region's chunks become its step's operator's (``Operator.transfer_chunks``), a design of its own; the other steps keep one task a transfer."""
+    gemv, silu, mul = gemv_silu_mul(M=256, cols=4, tile=64)
+    recording = gemv_silu_mul_recording("one_step_chunks_op", gemv, silu, mul)
+    profile = Profile()
+    profile.add_entry(
+        Entry(root=Region(parts=(member(gemv),), runtime=RuntimePlan(chunks=2)))
+    )
+    built, _, _ = apply_profile(recording, profile, device)
+    assert built.steps[0].op.transfer_chunks == 2
+    assert [s.op.transfer_chunks for s in built.steps[1:]] == [1, 1]
+    plain, _, _ = apply_profile(recording, Profile(), device)
+    assert built.steps[0].op.design_key() != plain.steps[0].op.design_key()
+
+
+@pytest.mark.supported_devices("npu1", "npu2")
+def test_chunks_are_bit_identical_with_no_hang(device):
+    """The window's host transfers in 2, 4 and 8 chunks (``RuntimePlan.chunks``): bit-identical to one task a transfer, no hang.
+
+    GEMV's A moves 64 rows on each of four lanes, cut into that many tasks;
+    the vector riding its first object and each lane's 64-element drain,
+    one object each, move whole. At 4 and 8 a lane's tasks pass its
+    channel's queue, the rest issued in turn once every other transfer is.
+    """
+    base_region, recording = _window_region()
+    base = Profile()
+    base.add_entry(Entry(root=base_region))
+    for chunks in (2, 4, 8):
+        profile = Profile()
+        profile.add_entry(
+            Entry(
+                root=dataclasses.replace(
+                    base_region, runtime=RuntimePlan(chunks=chunks)
+                )
+            )
+        )
+        result = check(profile, base, [Timed(recording)], device, Refinement.EXACT)
+        assert result.ok, f"{chunks} chunks: {result.why}"
+
+
+def test_tasks_in_flight_on_one_step_are_its_operators_own(device):
+    """A one-step region's tasks in flight become its step's operator's (``Operator.transfers_in_flight``), a design of its own; the other steps keep the queue's depth."""
+    gemv, silu, mul = gemv_silu_mul(M=256, cols=4, tile=64)
+    recording = gemv_silu_mul_recording("one_step_in_flight_op", gemv, silu, mul)
+    profile = Profile()
+    profile.add_entry(
+        Entry(root=Region(parts=(member(gemv),), runtime=RuntimePlan(in_flight=2)))
+    )
+    built, _, _ = apply_profile(recording, profile, device)
+    assert built.steps[0].op.transfers_in_flight == 2
+    assert [s.op.transfers_in_flight for s in built.steps[1:]] == [0, 0]
+    plain, _, _ = apply_profile(recording, Profile(), device)
+    assert built.steps[0].op.design_key() != plain.steps[0].op.design_key()
+
+
+@pytest.mark.supported_devices("npu1", "npu2")
+def test_tasks_in_flight_are_bit_identical_with_no_hang(device):
+    """The window at 1 to its queue's depth of tasks in flight a channel (``RuntimePlan.in_flight``): bit-identical to the queue's depth, no hang.
+
+    At one, each GEMV lane's rows wait on the vector ahead of them on its
+    channel, issued once every other transfer is; with 4 chunks, at 2 and 3
+    the rest of each lane's rows do too.
+    """
+    base_region, recording = _window_region()
+    base = Profile()
+    base.add_entry(Entry(root=base_region))
+    depth = get_target_model(device.resolve()).get_dma_task_queue_depth()
+    for in_flight in range(1, depth + 1):
+        for chunks in (1, 4):
+            profile = Profile()
+            profile.add_entry(
+                Entry(
+                    root=dataclasses.replace(
+                        base_region,
+                        runtime=RuntimePlan(in_flight=in_flight, chunks=chunks),
+                    )
+                )
+            )
+            result = check(profile, base, [Timed(recording)], device, Refinement.EXACT)
+            assert result.ok, f"{in_flight} in flight, {chunks} chunks: {result.why}"
+
+
+def test_chunks_across_phases_wait(device):
+    """Chunks of a phased region, each phase run again a chunk at a time, wait naming it."""
+    region, recording = _skip_region(phases=(0, 2, 1, 2))
+    profile = Profile()
+    profile.add_entry(
+        Entry(root=dataclasses.replace(region, runtime=RuntimePlan(chunks=2)))
+    )
+    with pytest.raises(NotImplementedError, match="2 chunks across phases"):
+        fit(profile, [Timed(recording)], device)
+
+
+def test_chunks_beside_a_transfer_size_are_refused(device):
+    """A runtime plan cutting each transfer both by size and into chunks is refused at the counts, naming both."""
+    region, recording = _window_region(chunks=2)
+    profile = Profile()
+    profile.add_entry(
+        Entry(
+            root=dataclasses.replace(
+                region, runtime=RuntimePlan(chunks=2, transfer_bytes=8192)
+            )
+        )
+    )
+    verdict = fit(profile, [Timed(recording)], device)
+    assert not verdict.ok and verdict.stage == "counts"
+    assert "both into tasks of 8192 bytes and into 2 chunks" in (verdict.why or "")
+
+
 def _one_column_window(transfer_bytes=None):
     """Return GEMV, SiLU and the multiply on one column each, GEMV's A one lane of 128 KiB, and its recording."""
     gemv = GEMV(
