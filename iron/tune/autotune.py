@@ -472,6 +472,7 @@ def time_shape(
     log: Callable[[str], None] = print,
     lock: NpuLock | None = None,
     ledger: Ledger | None = None,
+    raise_hang: bool = False,
 ) -> list[Trial]:
     """Each setting of ``shape`` timed, the recorded one first.
 
@@ -481,7 +482,9 @@ def time_shape(
     is no faster than the fastest taken so far is not timed. None where its operators
     share no setting (each held to its own pinned ones): it stays as recorded. Each
     dispatch is under ``lock`` where given; a batch that hangs the device is refused,
-    and recorded in ``ledger`` where given.
+    and recorded in ``ledger`` where given. With ``raise_hang``, as a search
+    times a shape, its timeout is raised once recorded: the device stays hung
+    until the process ends.
     """
     found = settings(shape.members[0][0], dev, shape.pinned)
     for op, _, _ in shape.members[1:]:
@@ -551,6 +554,7 @@ def time_shape(
             lock,
             dev,
             ledger,
+            raise_hang,
         )
         for s, t in zip(todo, trials):
             tried[_frozen(s)] = t
@@ -606,12 +610,14 @@ def _time(
     lock: NpuLock | None,
     dev: Device,
     ledger: Ledger | None,
+    raise_hang: bool,
 ) -> tuple[list[Trial], float]:
     """``found``'s settings timed and judged, and the recorded one's weighted step time.
 
     Timed and judged at each point of each of ``shape``'s operators, the
     recorded one first; one that does not build is refused, and every one where the
-    batch hangs the device, recorded in ``ledger`` where given.
+    batch hangs the device, recorded in ``ledger`` where given; with
+    ``raise_hang`` the timeout is raised once recorded.
     """
     try:
         return _time_batch(
@@ -620,7 +626,10 @@ def _time(
     except Exception as e:
         if not device_timeout(e):
             raise
-        return refused_hang(e, shape, found, dev, ledger, log), 0.0
+        refused = refused_hang(e, shape, found, dev, ledger, log)
+        if raise_hang:
+            raise
+        return refused, 0.0
 
 
 def refused_hang(

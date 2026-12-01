@@ -8179,8 +8179,10 @@ def search(
             repr, a JSON string a line: one it holds is never priced, and
             one that times out is added before the search stops on it (a
             hung run leaves the device hung until its process ends), so a
-            run resumed from ``progress`` passes it over; none kept where
-            None.
+            run resumed from ``progress`` passes it over; a shape whose
+            settings timed alone (``by_share``) hung it so, its later
+            settings priced in place rather than timed alone; none kept
+            where None.
 
     Raises:
         NotImplementedError: ``max_images`` is given (counting the images a
@@ -8242,13 +8244,27 @@ def search(
             if repr(edit) in tried:
                 continue
             tried.add(repr(edit))
-            if (
-                by_share
-                and isinstance(edit, SetTunables)
-                and _slower_alone(
-                    edit, base, calls, surveyed, device, trials, lock, ledger
+            # A shape whose settings hung the device timed alone is priced in
+            # place, a setting at a time, from then on.
+            alone = (
+                repr(("timed alone", edit.cls.__name__, edit.member.dims))
+                if isinstance(edit, SetTunables)
+                else None
+            )
+            try:
+                slower = (
+                    by_share
+                    and alone is not None
+                    and alone not in tried
+                    and _slower_alone(
+                        edit, base, calls, surveyed, device, trials, lock, ledger
+                    )
                 )
-            ):
+            except RuntimeError as e:
+                if device_timeout(e) and alone is not None:
+                    _hung(hung, alone)
+                raise
+            if slower:
                 logger.info("search: %s is no faster alone: passed over", edit)
                 continue
             edited = edit.apply(base)
@@ -8309,7 +8325,7 @@ def search(
                         edited,
                     )
                 if device_timeout(e):
-                    _hung(hung, edit)
+                    _hung(hung, repr(edit))
                     raise
                 continue
             logger.info(
@@ -8401,7 +8417,7 @@ def search(
                 continue
             except RuntimeError as e:
                 if device_timeout(e):
-                    _hung(hung, edit)
+                    _hung(hung, repr(edit))
                 raise
             if not checked.ok:
                 logger.info("search: %s fails its check: %s", edit, checked.why)
@@ -8426,7 +8442,7 @@ def search(
                 )
             except RuntimeError as e:
                 if device_timeout(e):
-                    _hung(hung, edit)
+                    _hung(hung, repr(edit))
                 raise
             logger.info(
                 "search: %.3f on what it joins for %s; %s",
@@ -8450,13 +8466,13 @@ def search(
     return rest.join(incumbent)
 
 
-def _hung(path: Path | None, edit: Edit) -> None:
-    """Add ``edit``, which timed the device out, to the edits ``search`` never prices again (its ``hung``), where ``path`` is given."""
+def _hung(path: Path | None, known: str) -> None:
+    """Add ``known``, what timed the device out (an edit's repr, or a shape timed alone), to what ``search`` never tries again (its ``hung``), where ``path`` is given."""
     if path is None:
         return
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "a") as f:
-        f.write(json.dumps(repr(edit)) + "\n")
+        f.write(json.dumps(known) + "\n")
 
 
 def joined(
@@ -8596,6 +8612,7 @@ def _slower_alone(
                     log=logger.info,
                     lock=lock,
                     ledger=ledger,
+                    raise_hang=True,
                 )
             }
         # Each version's own step of the shape, as the profile tunes it there.
