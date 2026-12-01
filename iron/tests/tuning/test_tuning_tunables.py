@@ -525,6 +525,32 @@ def test_no_candidate_moves_a_coding_tunable(device):
     )
 
 
+def test_a_shape_s_entry_names_a_default_dimension_where_another_shape_differs_by_it(
+    device,
+):
+    """A GEMV beside one of two batches: each shape's settings name the dimensions that tell it from the other, its default batch count too, so each entry tunes its own step alone."""
+    plain = GEMV(M=256, K=256, tile_size_input=4, tile_size_output=64)
+    batched = GEMV(
+        M=256, K=256, tile_size_input=4, tile_size_output=64, num_batches=2, repeat=2
+    )
+    recording = Recording.of_steps(
+        "two_gemvs",
+        sequences.steps((plain, "A", "x", "y"), (batched, "B", "xs", "z")),
+        ["A", "x", "B", "xs"],
+        ["y", "z"],
+    )
+    tuned = {
+        e.touches: {
+            k
+            for k, step in enumerate(recording.steps)
+            if Profile.matches(e.dims, Profile.dims(type(step.op), vars(step.op)))
+        }
+        for e in candidates([Timed(recording)], Profile(), device)
+        if isinstance(e, SetTunables)
+    }
+    assert tuned == {frozenset({0}): {0}, frozenset({1}): {1}}
+
+
 def test_a_setting_the_array_cannot_hold_is_refused_before_any_build(device):
     """A setting the array can't hold (more columns than the device) is refused by ``fit`` before any build."""
     op = GEMV(M=128, K=128).resolved(device)

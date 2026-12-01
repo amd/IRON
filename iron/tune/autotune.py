@@ -392,10 +392,22 @@ class Shape:
 
         ``named``'s less ``drop`` (those a host sizes); where that names another shape
         of ``resolved`` too, the derived ones its calls gave as well, and then ``drop``'s;
-        each JSON can hold (``_json_safe``).
+        and where those still do, each a call constructs it with at its default too
+        (a GEMV's ``num_batches`` of one beside one of two), less ``drop``, then with
+        it; each JSON can hold (``_json_safe``).
         """
         plain = self.named(covering)
         every = self.named(covering, derived=True)
+        params = self.cls.declaration.params
+        # Every dimension a call constructs it with, a default one too.
+        constructed = {
+            n: v
+            for n, v in self.dims.items()
+            if n in every
+            or n in self.given
+            or params[n].derive is None
+            and not isinstance(params[n].default, FunctionType)
+        }
         for kept in (
             {n: v for n, v in plain.items() if n not in drop},
             {
@@ -404,6 +416,8 @@ class Shape:
                 if (n in plain or n in self.given) and n not in drop
             },
             every,
+            {n: v for n, v in constructed.items() if n not in drop},
+            constructed,
         ):
             if not any(
                 isinstance(r, self.cls)
