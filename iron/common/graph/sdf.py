@@ -1447,6 +1447,33 @@ class Derivation:
             }
             if not any(e.value.name == name for e in bound.values()):
                 continue
+            # What no value changes, read once: each transfer its own sequence
+            # moves in no declared order follows the words; each its own
+            # sequence sizes per call, in objects of its fifo, a unit that is
+            # no whole number of them setting a longer period.
+            lengths: list[tuple[str, int, int]] = []
+            for b in array.op.buffers:
+                if not b.streamed or not b.lane_handles:
+                    continue
+                try:
+                    described = b.transfers(self.device)
+                except (Undescribed, ValueError):
+                    described = []
+                lengths += [
+                    (length.name, unit, math.prod(b.obj_shape))
+                    for _, _, length, unit in described
+                    if length is not None
+                ]
+            # A word's symbol names the device it is written on.
+            with set_current_device(self.device):
+                symbol = {v.name: v.symbol for v in op.values}
+            own = {
+                h.object_fifo
+                for b in array.op.buffers
+                for h in b.lane_handles or ()
+                if isinstance(h, ObjectFifoHandle)
+            }
+            issued = [t for t in self.issued if t.fifo in own]
             rows: list[list[int]] = []
             for n in range(lo, hi + 1):
                 values = {**others, name: n}
@@ -1464,37 +1491,13 @@ class Derivation:
                 except (ValueError, TypeError):
                     return hi + 1, 1  # no settling read: every value
                 row = [words[k] for k in sorted(words)]
-                for b in array.op.buffers:
-                    if not b.streamed or not b.lane_handles:
-                        continue
-                    # One its own sequence moves in no declared order follows
-                    # the words above.
-                    try:
-                        described = b.transfers(self.device)
-                    except (Undescribed, ValueError):
-                        described = []
-                    for _, _, length, unit in described:
-                        if length is not None and length.name in words:
-                            row.append(
-                                -(-words[length.name] * unit // math.prod(b.obj_shape))
-                            )
-                # Each transfer its own sequence sizes per call, in objects of
-                # its fifo: a unit that is no whole number of them sets a
-                # longer period.
-                # A word's symbol names the device it is written on.
-                with set_current_device(self.device):
-                    symbols = {
-                        v.symbol: words[v.name] for v in op.values if v.name in words
-                    }
-                own = {
-                    h.object_fifo
-                    for b in array.op.buffers
-                    for h in b.lane_handles or ()
-                    if isinstance(h, ObjectFifoHandle)
-                }
-                for transfer in self.issued:
-                    if transfer.fifo not in own:
-                        continue
+                row += [
+                    -(-words[length] * unit // per_object)
+                    for length, unit, per_object in lengths
+                    if length in words
+                ]
+                symbols = {symbol[k]: w for k, w in words.items()}
+                for transfer in issued:
                     with set_current_device(self.device):
                         elements = transfer.elements(symbols)
                     if elements is not None:
