@@ -153,14 +153,21 @@ def test_what_no_call_runs_is_searched_over_by_none_and_kept_as_it_is(device):
         fit(profile, calls, device)
     profile.add_schedule(Schedule(other, calls_per_command=2))
     profile.add_binding(Binding("rows", "runtime"))
+    profile.add(GEMV, M=2048, K=2048, tile_size_input=1)
+    profile.add(GEMV, M=3072, K=3072, tile_size_input=2)
     running, rest = partition(profile, calls, device)
     assert running.entries() == [own]
     assert not running.schedules() and not running.bindings()
+    assert list(running) == [(GEMV, {"M": 2048, "K": 2048}, {"tile_size_input": 1})]
     assert rest.entries() == [shape, scoped]
     assert rest.schedules() == profile.schedules()
     assert rest.bindings() == profile.bindings()
+    assert list(rest) == [(GEMV, {"M": 3072, "K": 3072}, {"tile_size_input": 2})]
     assert fit(running, calls, device).ok
     assert search(calls, profile, device, budget_s=0.0) is profile
+    joined = running.join(rest)
+    assert joined.entries() == [own, shape, scoped]
+    assert list(joined) == list(profile)
 
 
 def test_a_first_round_s_edits_fit_on_a_decoder_s_tune_calls(tmp_path, device):

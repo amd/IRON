@@ -7090,9 +7090,10 @@ def partition(
     record it (``Recording.substituted``); a substitution where no call
     records its shape; a schedule where it schedules none of their versions;
     a set of variants or a binding where it names a value no call takes; a
-    state layout where no call holds its buffer as state. Shape entries
-    (``Profile.add``), and fusion and packing entries, stay with what the
-    calls run: one no step matches gives nothing.
+    state layout where no call holds its buffer as state; a shape entry
+    (``Profile.add``) where it matches no step as a call constructs it
+    (``Profile.tunables_for``). Fusion and packing entries stay with what
+    the calls run: one no step matches gives nothing.
 
     Args:
         profile: The profile split.
@@ -7104,6 +7105,7 @@ def partition(
     states = {h.name for timed in calls for _, h in timed.recording.states.values()}
     recorded: list[tuple[type, dict[str, Any]]] = []
     every: list[tuple[type, dict[str, Any]]] = []
+    constructed: list[tuple[type, dict[str, Any]]] = []
     for timed in calls:
         steps = list(timed.recording.steps)
         recorded += [(type(s.op), Profile.dims(type(s.op), vars(s.op))) for s in steps]
@@ -7112,11 +7114,19 @@ def partition(
                 steps += timed.recording.substituted(profile).steps
         except (NotImplementedError, ValueError):
             pass  # fit refuses its substitutions or waits on them
-        every += [
-            (type(op), Profile.dims(type(op), vars(op)))
-            for op in (s.op if s.whole is None else s.whole for s in steps)
+        ops = [s.op if s.whole is None else s.whole for s in steps]
+        every += [(type(op), Profile.dims(type(op), vars(op))) for op in ops]
+        constructed += [
+            (type(op), Profile.dims(type(op), {n: vars(op)[n] for n in op.given}))
+            for op in ops
         ]
     running, rest = profile.copy(), Profile()
+    for cls, dims, tunables in profile:
+        if not any(
+            issubclass(c, cls) and Profile.matches(dims, d) for c, d in constructed
+        ):
+            running.remove(cls, dims)
+            rest.add(cls, **dims, **tunables)
     for entry in profile.entries():
         scope = entry.scope.versions
         if (scope is None or scope & versions) and all(
@@ -7404,20 +7414,7 @@ def search(
             break
     if incumbent is running:
         return start
-    found = incumbent.copy()
-    for entry in rest.entries():
-        found.add_entry(entry)
-    for substitution in rest.substitutions():
-        found.add_substitution(substitution)
-    for schedule in rest.schedules():
-        found.add_schedule(schedule)
-    for variants in rest.variants():
-        found.add_variants(variants)
-    for binding in rest.bindings():
-        found.add_binding(binding)
-    for layout in rest.state_layouts():
-        found.add_state_layout(layout)
-    return found
+    return incumbent.join(rest)
 
 
 def built_alike(

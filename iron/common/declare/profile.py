@@ -527,6 +527,29 @@ class Profile:
                 return
         self._entries.append((cls, dims, tunables))
 
+    def remove(self, cls: type, dims: Mapping[str, Any]) -> None:
+        """Remove the entry for ``cls`` naming exactly ``dims``.
+
+        Raises:
+            ValueError: It holds no such entry.
+        """
+        for k, (held, matched, _) in enumerate(self._entries):
+            if (
+                held is cls
+                and matched.keys() == dims.keys()
+                and self.matches(matched, dims)
+            ):
+                del self._entries[k]
+                return
+        raise ValueError(f"no entry for {cls.__name__} names exactly {dict(dims)}")
+
+    def join(self, other: Profile) -> Profile:
+        """Return a copy holding this profile's choices, then ``other``'s, each kind after its own."""
+        joined = self.copy()
+        for name, held in vars(other).items():
+            vars(joined)[name] = vars(joined)[name] + list(held)
+        return joined
+
     @staticmethod
     def _fields(
         cls: type, fields: Mapping[str, Any]
