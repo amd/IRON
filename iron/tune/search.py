@@ -3997,6 +3997,7 @@ def fit(
                         -(-n // written) for n in source.moved_per_lane(device).values()
                     )
                     item = bfp.itemsize(source.dtype)
+                    unplaced = None
                     if not staged or sink.mismatch(source, device) is None:
                         depth = max(edge.depth or 0, call)
                         where, tile = (
@@ -4021,6 +4022,7 @@ def fit(
                         pools = staging.pooled(edge.depth)
                         holds = staging.memory(pools)
                         descriptors = staging.descriptors(pools)
+                        unplaced = staging.unplaced(pools)
                         where = f"its memtile pools hold {max(pools)} rounds"
                         tile = "a memtile"
                         counts = [
@@ -4040,7 +4042,7 @@ def fit(
                         )
                         for what, n, most in counts
                         if n > most
-                    ]
+                    ] + ([unplaced] if unplaced is not None else [])
                     if over:
                         unbuilt.append(
                             f"{edge} is read a phase after it is written: {where}, "
@@ -4530,8 +4532,9 @@ def _held_past(
     (``Staging.pooled``): the rounds its chosen depth takes, else its
     default, which must hold the ``depth`` the analysis needs. Each pool's
     round takes a lock count, and a buffer descriptor for each end it joins
-    in and each it sends out. One whose lanes meet is held at its reader's
-    end in a core tile, as a stream is.
+    in and each it sends out, each end's from the ids its memtile channel
+    submits (``Staging.unplaced``). One whose lanes meet is held at its
+    reader's end in a core tile, as a stream is.
 
     A join nested in levels (``Staging.joined``: more ends than a memtile
     takes, or read out by a walk) holds a pool at each level, each level a
@@ -4562,6 +4565,7 @@ def _held_past(
     (source,) = [b for b in derivation.ops[producer].buffers if b.name == edge.output]
     held = depth * elements * np.dtype(source.dtype).itemsize
     pooled = descriptors = depth
+    unplaced = None
     if edge.kind is EdgeKind.STAGED and edge not in derivation.spliced:
         (made,) = [
             b
@@ -4594,6 +4598,7 @@ def _held_past(
             pooled = max(built)
             held = staging.memory(built)
             descriptors = staging.descriptors(built)
+            unplaced = staging.unplaced(built)
     held_as = f"{depth} objects" + (
         "" if pooled == depth else f" in {pooled} rounds of {tile}'s pool"
     )
@@ -4604,6 +4609,8 @@ def _held_past(
             f"{edge} holds {held_as}, {descriptors} buffer descriptors; {tile} has "
             f"{bds}"
         )
+    if unplaced is not None:
+        return f"{edge} holds {held_as}: {unplaced}"
     if pooled > locks:
         return f"{edge} holds {held_as}, more than a lock counts ({locks})"
     return None

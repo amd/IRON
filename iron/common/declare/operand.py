@@ -1811,6 +1811,17 @@ class Staging:
         row = next(r for r in range(tm.rows()) if tm.is_mem_tile(0, r))
         self.fan_in = tm.get_num_dest_switchbox_connections(0, row, WireBundle.DMA)
         self.fan_out = tm.get_num_source_switchbox_connections(0, row, WireBundle.DMA)
+        # Each memtile channel's descriptor ids, by direction (``unplaced``).
+        self.reach = {
+            "in": [
+                tuple(tm.get_bd_id_range_for_channel(0, row, c))
+                for c in range(self.fan_in)
+            ],
+            "out": [
+                tuple(tm.get_bd_id_range_for_channel(0, row, c))
+                for c in range(self.fan_out)
+            ],
+        }
         self.capacity = tm.get_mem_tile_size()
         self.holder = "a memtile"
         if held:
@@ -2069,7 +2080,9 @@ class Staging:
     def descriptors(self, pools: Sequence[int]) -> int:
         """Return the buffer descriptors the memtile pool taking most takes, each group's last ``pools`` rounds deep (``levels``)."""
         return max(
-            rounds * bds for group in self.levels(pools) for bds, _, rounds in group
+            rounds * (sum(ins) + sum(outs))
+            for group in self.levels(pools)
+            for ins, outs, _, rounds in group
         )
 
     def memory(self, pools: Sequence[int]) -> int:
@@ -2077,24 +2090,84 @@ class Staging:
         return self.item * max(
             rounds * elements
             for group in self.levels(pools)
-            for _, elements, rounds in group
+            for _, _, elements, rounds in group
         )
 
-    def levels(self, pools: Sequence[int]) -> list[list[tuple[int, int, int]]]:
-        """Return each group's memtile pools as ``build`` lays them out: each pool's descriptors a round, elements a round and rounds.
+    def unplaced(self, pools: Sequence[int]) -> str | None:
+        """Return why a memtile pool's ends take more descriptors than their channels submit, its last pools ``pools`` rounds deep; else None.
+
+        Each end of a pool is a DMA channel of the memtile, its direction's,
+        and takes its descriptors a round, ``rounds`` times, from the ids that
+        channel submits (``get_bd_id_range_for_channel``). Channels whose ids
+        are one range share them, in either direction: on a memtile, the even
+        channels the low half and the odd ones the high. Held to that, as the
+        dialect allocates them, the pool's ends must fit some choice of
+        channels.
+        """
+        reach = self.reach
+        ranges = sorted(set(reach["in"]) | set(reach["out"]))
+        for group in self.levels(pools):
+            for ins, outs, _, rounds in group:
+                ends = sorted(
+                    [("in", rounds * n) for n in ins]
+                    + [("out", rounds * n) for n in outs],
+                    key=lambda end: -end[1],
+                )
+                used = {r: 0 for r in ranges}
+                taken = {(r, d): 0 for r in ranges for d in reach}
+                if not self._channels(ends, reach, used, taken):
+                    return (
+                        f"a memtile pool's ends take "
+                        f"{[n for d, n in ends if d == 'in']} descriptors in and "
+                        f"{[n for d, n in ends if d == 'out']} out, more than "
+                        f"their channels' descriptor ids hold "
+                        f"({', '.join(f'{last - first} ids at {first}' for first, last in ranges)})"
+                    )
+        return None
+
+    def _channels(
+        self,
+        ends: list[tuple[str, int]],
+        reach: Mapping[str, list[tuple[int, int]]],
+        used: dict[tuple[int, int], int],
+        taken: dict[tuple[tuple[int, int], str], int],
+    ) -> bool:
+        """Return whether ``ends`` each take a channel of their direction in ``reach``, beside the ids ``used`` and channels ``taken``."""
+        if not ends:
+            return True
+        (direction, need), rest = ends[0], ends[1:]
+        for first, last in set(reach[direction]):
+            ids = (first, last)
+            if used[ids] + need > last - first or taken[(ids, direction)] >= reach[
+                direction
+            ].count(ids):
+                continue
+            used[ids] += need
+            taken[(ids, direction)] += 1
+            if self._channels(rest, reach, used, taken):
+                return True
+            used[ids] -= need
+            taken[(ids, direction)] -= 1
+        return False
+
+    def levels(
+        self, pools: Sequence[int]
+    ) -> list[list[tuple[tuple[int, ...], tuple[int, ...], int, int]]]:
+        """Return each group's memtile pools as ``build`` lays them out: each pool's ends in and out, by their descriptors a round, elements a round and rounds.
 
         Each pool is one link's, on a memtile of its own as placed, or more on
         one, which the placer counts. A join of several ends takes a
-        descriptor a round for each end in and each slot it sends on; a
-        forward, one in and its walk's chain out (``round_bds``); a split, one
-        for each slot in and each end out. A round read by a walk across
-        several ends is joined on one memtile and walked out of another. A
-        join of more ends than a memtile takes, or a split to more than it
-        sends, joins or splits in parts first (``parts``). The inner joins
-        hold their own least rounds (``least``); the last join, and the
-        splits after it, the group's ``pools`` rounds, a round's two at least.
-        A split of a source lane's own objects (``direct``) holds its
-        ``pools`` rounds as they are, the lane's end.
+        descriptor a round for each end in, and its end out one for each slot
+        it sends on; a forward, one in and its walk's chain out
+        (``round_bds``); a split, one for each slot in, on its end in, and one
+        for each end out. A round read by a walk across several ends is
+        joined on one memtile and walked out of another. A join of more ends
+        than a memtile takes, or a split to more than it sends, joins or
+        splits in parts first (``parts``). The inner joins hold their own
+        least rounds (``least``); the last join, and the splits after it, the
+        group's ``pools`` rounds, a round's two at least. A split of a source
+        lane's own objects (``direct``) holds its ``pools`` rounds as they
+        are, the lane's end.
         """
         found = []
         for group, (pool, (_, taken, outs, given), walk, bds) in enumerate(
@@ -2126,12 +2199,12 @@ class Staging:
 
     def _joins(
         self, slots: list[int], walk: TensorAccessPattern | None, bds: int, rounds: int
-    ) -> list[tuple[int, int, int]]:
+    ) -> list[tuple[tuple[int, ...], tuple[int, ...], int, int]]:
         """Return the pools ``joined`` makes joining ends of ``slots``, the last ``rounds`` deep, read out by ``walk`` in ``bds`` descriptors."""
         if walk is not None and len(slots) > 1:
             return [
                 *self._joins(slots, None, 1, self.least(sum(slots))),
-                (1 + bds, sum(slots), rounds),
+                ((1,), (bds,), sum(slots), rounds),
             ]
         if len(slots) > self.fan_in:
             parts = [
@@ -2146,15 +2219,19 @@ class Staging:
                 ),
                 *self._joins([sum(part) for part in parts], walk, bds, rounds),
             ]
-        return [(2 * len(slots) if len(slots) > 1 else 1 + bds, sum(slots), rounds)]
+        if len(slots) > 1:
+            return [((1,) * len(slots), (len(slots),), sum(slots), rounds)]
+        return [((1,), (bds,), sum(slots), rounds)]
 
-    def _splits(self, given: list[int], rounds: int) -> list[tuple[int, int, int]]:
+    def _splits(
+        self, given: list[int], rounds: int
+    ) -> list[tuple[tuple[int, ...], tuple[int, ...], int, int]]:
         """Return the pools ``split`` makes sending slots of ``given``, each ``rounds`` deep."""
         if len(given) <= self.fan_out:
-            return [(2 * len(given), sum(given), rounds)]
+            return [((len(given),), (1,) * len(given), sum(given), rounds)]
         runs = self.parts(len(given), self.fan_out)
         return [
-            (2 * len(runs), sum(given), rounds),
+            ((len(runs),), (1,) * len(runs), sum(given), rounds),
             *(
                 pool
                 for run in runs
