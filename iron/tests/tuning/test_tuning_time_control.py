@@ -9,6 +9,7 @@ took over each kind of edit (``Pace``), and what a dry run sizes a round's
 time from (``cli.dry_run``). A kind a round stops pricing (``Stalls``).
 """
 
+import dataclasses
 from collections import Counter
 
 from iron.common.declare import Profile
@@ -21,11 +22,13 @@ from iron.tune.cli import dry_run
 from iron.tune.measure import Cache, Measurement
 from iron.tune.pace import Expected, Pace, Paced
 from iron.tune.search import (
+    STALL_AFTER,
     AddEntry,
     Headroom,
     ScheduleVersion,
     SetTunables,
     Stalls,
+    _Held,
     candidates,
     kind_of,
 )
@@ -223,3 +226,37 @@ def test_a_kind_stalls_after_its_priced_edits_in_a_row_gain_nothing(device):
     )
     assert not stalls.passes_over(mul)
     assert not Stalls(None).passes_over(regions[0])
+
+
+def test_a_stone_is_never_stalled_since_no_later_round_proposes_it(device):
+    """Regions stalled, a region's version-scoped re-pricing and its held forms are still priced.
+
+    Candidates on the same base never propose them again.
+    """
+    recording, edits = _toy(device)
+    calls = [Timed(recording)]
+    regions = [
+        e for e in edits if isinstance(e, AddEntry) and isinstance(e.entry.root, Region)
+    ]
+    stalls = Stalls(STALL_AFTER)
+    for edit in regions[:STALL_AFTER]:
+        stalls.priced(edit, gains=False)
+    parent = regions[0]
+    scoped = dataclasses.replace(
+        parent,
+        entry=dataclasses.replace(
+            parent.entry,
+            scope=dataclasses.replace(
+                parent.entry.scope, versions=frozenset({recording.version})
+            ),
+        ),
+    )
+    stones = [scoped, *_Held(calls, device).forms(parent, Profile())]
+    again = {repr(e) for e in candidates(calls, Profile(), device)}
+    assert repr(scoped) not in again
+    for stone in stones:
+        assert not stalls.passes_over(stone, stone=True)
+    assert not stalls.stalled
+    # As proposed, the same region is passed over, which the next round
+    # prices: a round that stalled a kind is not the search's last.
+    assert stalls.passes_over(scoped) and stalls.stalled

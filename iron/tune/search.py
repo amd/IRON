@@ -8393,9 +8393,10 @@ def search(
             ``budget_s``, times each shape's at once.
         stall_after: A round stops pricing one kind of edit once this
             many of its edits in a row were priced and none gained
-            (``Stalls``), its time going to the other kinds; the next
-            round, on what this one kept, prices them afresh. None stalls
-            none.
+            (``Stalls``), its time going to the other kinds, but for a
+            stone; the next round, on what this one kept, prices them
+            afresh, so a round that stalled one is not the last. None
+            stalls none.
         pace: Where each edit handled is recorded, with its kind and its
             seconds, of them those the tune counts on builds and timing
             (``measure.SPENT``), a take as ``take <kind>``; none kept
@@ -8541,7 +8542,7 @@ def search(
             if headroom is not None and headroom.out_of_reach(edit, floors):
                 out_of_reach += 1
                 continue
-            if stalls.passes_over(edit):
+            if stalls.passes_over(edit, stone):
                 # Not priced: the next round prices it afresh.
                 tried.discard(repr(edit))
                 continue
@@ -8892,7 +8893,8 @@ def search(
                 rounds,
             )
         # Settings left to come are priced next round, even on this base.
-        if incumbent is base and not later:
+        # Edits a stall passed over are priced next round, even on this base.
+        if incumbent is base and not later and not stalls.stalled:
             break
     if incumbent is running:
         return start
@@ -9204,10 +9206,14 @@ class Stalls:
         key = self.key(edit)
         self.misses[key] = 0 if gains else self.misses[key] + 1
 
-    def passes_over(self, edit: Edit) -> bool:
-        """Return whether ``edit``'s kind is stalled, counting it passed over where so."""
+    def passes_over(self, edit: Edit, stone: bool = False) -> bool:
+        """Return whether ``edit``'s kind is stalled, counting it passed over where so.
+
+        A stone (a held form, a priced edit's version-scoped or joined
+        re-pricing) never is: no later round proposes it again.
+        """
         key = self.key(edit)
-        if self.after is None or self.misses[key] < self.after:
+        if stone or self.after is None or self.misses[key] < self.after:
             return False
         self.stalled[key] += 1
         return True
