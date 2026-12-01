@@ -96,9 +96,10 @@ pydocstyle rules, `D205` and `D401` included.
   `trace=`.
 - `iron/tune/`: autotuning, at the edge: nothing in the core imports it.
   `python -m iron.tune.cli GEMV M=2048 K=8192` times one operator;
-  `python -m iron.lm.tune <application>` codes a model's weights where
-  that gains (`iron.tune.plan.seeded`), searches its calls from there
-  (`iron.tune.search.search`), writes what it finds to
+  `python -m iron.lm.tune <application>` tunes a model's profile with
+  `iron.tune.cli.tune`, given the model's calls and its battery: it codes
+  the weights where that gains (`iron.tune.plan.seeded`), searches the
+  calls from there (`iron.tune.search.search`), writes what it finds to
   `<device>.found.json`, and rewrites `<device>.json` once the model's
   battery (`iron.lm.validate`) holds it bit-identical, with
   `<device>.report.txt` beside it (what it added and dropped, each
