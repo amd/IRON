@@ -1327,10 +1327,11 @@ class CompiledGraph:
             call(idle=idle, between=between)
         else:
             call(
+                idle=self.plan.idle(self.recording.steps, values, call.starts),
                 between={
                     at: functools.partial(self._host, held, values)
                     for at, held in hosted.items()
-                }
+                },
             )
         outputs = [self.callable.get_buffer(h.ref()) for h in self.recording.returned]
         if not self.recording.carry:
