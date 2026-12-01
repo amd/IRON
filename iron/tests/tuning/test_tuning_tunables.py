@@ -551,6 +551,20 @@ def test_a_shape_s_entry_names_a_default_dimension_where_another_shape_differs_b
     assert tuned == {frozenset({0}): {0}, frozenset({1}): {1}}
 
 
+def test_a_shape_s_setting_scoped_to_a_version_is_a_region_of_its_step(device):
+    """A shape entry applies in every version, so a setting kept in some is a one-step region scoped to them: it builds as the entry does there, and nowhere else."""
+    calls, tunable, _ = _gemv_tunable_and_fusion(device)
+    version = calls[0].recording.version
+    here = tunable.scoped(frozenset({version}))
+    assert calls[0].recording.occurrences(here.entry) == ((0,),)
+    assert fit(here.apply(Profile()), calls, device).ok
+    assert Applied.of(calls[0], here.apply(Profile()), device).fingerprint(
+        device
+    ) == Applied.of(calls[0], tunable.apply(Profile()), device).fingerprint(device)
+    elsewhere = tunable.scoped(frozenset({(("ids", (2048,), "int32"),)}))
+    assert not calls[0].recording.occurrences(elsewhere.entry)
+
+
 def test_a_setting_the_array_cannot_hold_is_refused_before_any_build(device):
     """A setting the array can't hold (more columns than the device) is refused by ``fit`` before any build."""
     op = GEMV(M=128, K=128).resolved(device)

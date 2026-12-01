@@ -210,6 +210,7 @@ class SetTunables:
         tunables: The setting it gives.
         touches: The steps of that shape, by index in the recording it was
             found in.
+        member: The step as a region names it, at the setting (``scoped``).
         refinement: How the edited build relates to the untuned build.
     """
 
@@ -217,6 +218,7 @@ class SetTunables:
     dims: dict[str, Any]
     tunables: dict[str, Any]
     touches: frozenset[int]
+    member: Member
     refinement: Refinement = Refinement.EXACT
 
     def apply(self, profile: Profile) -> Profile:
@@ -224,6 +226,14 @@ class SetTunables:
         edited = profile.copy()
         edited.put(self.cls, **self.dims, **self.tunables)
         return edited
+
+    def scoped(self, versions: frozenset[Version]) -> AddEntry:
+        """Return the setting applying in ``versions`` alone: a region of its step, scoped to them, since a shape entry applies in every version."""
+        return AddEntry(
+            Entry(Region((self.member,)), Scope(versions=versions)),
+            self.touches,
+            self.refinement,
+        )
 
 
 @dataclass(frozen=True)
@@ -1312,6 +1322,7 @@ def candidates(
                     dims,
                     setting,
                     frozenset(at),
+                    dataclasses.replace(members[first], tunables=setting),
                     (
                         Refinement.NO_WORSE
                         if any(
@@ -7263,7 +7274,8 @@ def search(
     (``measure``). One gains where some call runs faster beyond the paired
     timing's noise and none slower (``Measured.gains``), however the calls'
     times weigh; an added entry faster in some versions and slower in others
-    is priced again, next, scoped to the versions it gains in. One
+    is priced again, next, scoped to the versions it gains in, and a shape's
+    setting so as a region of its step (``SetTunables.scoped``). One
     that does not build, or builds wrong, is refused and logged. The gainers are
     then taken best first (``Measured.change``), each applied to the profile so far (a region and
     a shape's tunables, a shape entry, compose whichever is taken first; a
@@ -7409,6 +7421,10 @@ def search(
             )
             if measured.gains:
                 priced.append((measured.change, edit))
+            elif not stone and measured.gaining and isinstance(edit, SetTunables):
+                # A shape entry applies in every version: priced again as a
+                # region of its step in those it gains in alone.
+                stones.append(edit.scoped(measured.gaining))
             elif not stone and measured.gaining and isinstance(edit, AddEntry):
                 # Faster in some versions, slower in others: priced again
                 # applying in those it gains in alone.
