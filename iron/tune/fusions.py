@@ -49,6 +49,7 @@ from aie.utils.compile.jit.operator import Unresolvable
 from iron.common.declare import Operator, Profile
 from iron.common.declare.composition import Switch
 from iron.common.declare.operand import (
+    CoupledPacketFills,
     DescriptorRefused,
     PastMemtile,
     SharedChannelDeadlock,
@@ -65,16 +66,19 @@ from iron.common.graph.fusion import admits, candidates
 from iron.common.graph.record import Recording
 from iron.common.image.compose import (
     _FIT_PIPELINE,
+    CROSSED,
     PLACERS,
     SEQUENTIAL,
     CoResidenceError,
     KeptLane,
     Packing,
+    crossed_ports,
     fused_configuration,
     hold,
     packed_arrays,
     placement,
     run_placement,
+    stamp_chains,
     transports,
     unvalued,
 )
@@ -420,14 +424,19 @@ def _composed_module(
                 else ()
             ),
         )
-        configured, _ = fused_configuration("fused", fusion, list(designs.values()))
+        configured, fused = fused_configuration("fused", fusion, list(designs.values()))
     read = {symbol for d in designs.values() for _, symbol, _, _ in d.op.resident}
     hold(
         configured,
         [lane for lane in held if lane.buffer not in read],
         next(iter(designs.values())).op.dev,
     )
-    return Program.compose([configured], entry=configured.runtimes[0]).resolve_program()
+    module = Program.compose(
+        [configured], entry=configured.runtimes[0]
+    ).resolve_program()
+    if kind is not None:
+        stamp_chains(module, dict(enumerate(fused)))
+    return module
 
 
 # A composition's refusal where its memtile fifo ends outnumber the device's
@@ -669,11 +678,20 @@ def group_fit_verdict(
                 )
             elif outcome == "killed":
                 diagnostic = f"the compiler was killed: {diagnostic}"
-            verdict = "fits" if outcome == "fits" else f"refused: {diagnostic}"
+            crossed = crossed_ports(diagnostic) if outcome == "fits" else None
+            verdict = (
+                "fits"
+                if outcome == "fits" and crossed is None
+                else f"refused: {crossed or diagnostic}"
+            )
             # A hang or a kill may be the host's load rather than the module's:
             # not kept.
             if outcome not in ("hang", "killed"):
                 write(record, verdict)
+        if CROSSED in verdict:
+            # The build's ``compose.places`` refuses this route and tries the
+            # next placer; fit too, waiting on it only where none places.
+            unbuilt.append(CoupledPacketFills(verdict.removeprefix("refused: ")))
         return None if verdict == "fits" else verdict.removeprefix("refused: ")
 
     dev = ops[0].dev

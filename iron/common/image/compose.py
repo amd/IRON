@@ -345,7 +345,7 @@ def places(
         seconds,
     )
     if outcome == "fits":
-        return None
+        return crossed_ports(found)
     if outcome == "refused":
         return found
     ended = {"crash": "crashed", "hang": "hung", "killed": "was killed"}[outcome]
@@ -605,27 +605,21 @@ def coupled_fills(
     return "; ".join(why), found
 
 
-def coupled_chains(
+def coupled_components(
     arrays: Mapping[int, BuiltArray], fills: Sequence[tuple[int, str, int]]
-) -> list[list[tuple[int, str, int]]]:
-    """Return ``fills``' lanes in chains a shim channel may carry one after another, each chain its operand's lanes in lane order.
+) -> dict[tuple[int, str, int], int]:
+    """Return each of ``fills``' lanes' component, which advances only as a whole.
 
     A lane's component is what its core's fifos, and the links between
-    fifos, join it to across ``arrays``: one advances only as a whole. The
-    sequence issues an operand's fills in lane order, steps in their order,
-    so a channel carrying a chain sends each lane's call whole after the
-    one before. A chain holds no two lanes of one component, and every
-    chain takes the components in one order, so the first of them has each
-    of its lanes ahead on its channel: none waits behind a lane whose steps
-    wait on it. Where the chains take the components in no one order, each
-    lane is a chain of its own.
+    fifos, join it to across ``arrays``.
 
     Args:
         arrays: Each step's array, built.
-        fills: The coupled fills over packets: step, operand and lanes.
+        fills: Fills: step, operand and lanes.
 
     Returns:
-        The chains, each of ``(step, operand, lane)``.
+        Each lane's component, by ``(step, operand, lane)``, numbered in
+        ``fills``' order.
     """
     neighbours: dict[int, set[int]] = {}
     fifos = []
@@ -654,7 +648,6 @@ def coupled_chains(
         if b.name == operand
         for lane, fifo in enumerate(b.lane_fifos)
     }
-    lanes = list(starts)
     component: dict[int, int] = {}
     for start in starts.values():
         if start in component:
@@ -666,7 +659,33 @@ def coupled_chains(
                 if other not in component:
                     component[other] = label
                     reach.append(other)
-    of = {lane: component[start] for lane, start in starts.items()}
+    return {lane: component[start] for lane, start in starts.items()}
+
+
+def coupled_chains(
+    arrays: Mapping[int, BuiltArray], fills: Sequence[tuple[int, str, int]]
+) -> list[list[tuple[int, str, int]]]:
+    """Return ``fills``' lanes in chains a shim channel may carry one after another, each chain its operand's lanes in lane order.
+
+    A lane's component advances only as a whole (``coupled_components``).
+    The sequence issues an operand's fills in lane order, steps in their
+    order, so a channel carrying a chain sends each lane's call whole after
+    the one before. A chain holds no two lanes of one component, and every
+    chain takes the components in one order, so the first of them has each
+    of its lanes ahead on its channel: none waits behind a lane whose steps
+    wait on it. Where the chains take the components in no one order, each
+    lane is a chain of its own. Routed, no switch port may carry two
+    components' lanes off two channels (``crossed_ports``).
+
+    Args:
+        arrays: Each step's array, built.
+        fills: The coupled fills over packets: step, operand and lanes.
+
+    Returns:
+        The chains, each of ``(step, operand, lane)``.
+    """
+    of = coupled_components(arrays, fills)
+    lanes = list(of)
     chains: list[list[tuple[int, str, int]]] = []
     for j, operand, n in fills:
         chain: list[tuple[int, str, int]] = []
@@ -698,6 +717,130 @@ def coupled_chains(
     if len(placed) < len(after):
         return [[lane] for lane in lanes]
     return chains
+
+
+# A module attribute naming each coupled fill lane a shim channel carries in
+# a chain with others, by fifo, and its component (``stamp_chains``).
+CHAINED = "iron.chained_fills"
+
+# A routed module's coupled fills of two components off two shim channels on
+# one switch port (``crossed_ports``).
+CROSSED = "of two components off two shim channels"
+
+
+def stamp_chains(module: ir.Module, arrays: Mapping[int, BuiltArray]) -> None:
+    """Mark ``module`` with its chained fill lanes, by fifo, and their components (``CHAINED``).
+
+    Only where a shim channel carries several coupled lanes in a chain.
+    """
+    spread = [
+        (j, b)
+        for j, array in arrays.items()
+        for b in array.op.buffers
+        if b.spread is not None
+    ]
+    sharing = Counter(at for _, b in spread for at in b.spread)
+    if not sharing or max(sharing.values()) < 2:
+        return
+    of = coupled_components(arrays, [(j, b.name, len(b.lane_fifos)) for j, b in spread])
+    with module.context:
+        module.operation.attributes[CHAINED] = ir.DictAttr.get(
+            {
+                b.lane_fifos[lane].name: ir.IntegerAttr.get(
+                    ir.IntegerType.get_signless(32), of[(j, b.name, lane)]
+                )
+                for j, b in spread
+                for lane in range(len(b.lane_fifos))
+            }
+        )
+
+
+def crossed_ports(routed: str) -> str | None:
+    """Return why ``routed``, placed, routed and marked ``CHAINED``, may stall its chains; else None.
+
+    A packet holds each switch port on its route until its consumer takes
+    it whole. Where a port carries lanes of two components off two shim
+    channels, a later component's lane, stalled mid-call because its own
+    next lane waits behind an earlier component's on a channel, can hold
+    the port the earlier one needs: a cycle. Lanes off one channel run one
+    after another, so they never hold each other.
+    """
+    marked = re.search(rf"{CHAINED} = \{{([^}}]*)\}}", routed)
+    if marked is None:
+        return None
+    of = {name: int(c) for name, c in re.findall(r"(\w+) = (\d+) : i32", marked[1])}
+    device = next(d for d in routed.split("aie.device(") if "shim_dma_allocation" in d)
+    fills = {
+        int(pkt): (name, int(column), int(channel))
+        for name, column, channel, pkt in re.findall(
+            r"aie\.shim_dma_allocation @(\w+)__shim_alloc\(%\w+_(\d+)_0, MM2S, "
+            r"(\d+), <pkt_id = (\d+)>\)",
+            device,
+        )
+        if name in of
+    }
+    rules: dict[tuple[int, int], list[tuple[str, int, int, list[str]]]] = {}
+    for column, row, body in re.findall(
+        r"%switchbox_(\d+)_(\d+) = aie\.switchbox\(%\w+\) \{(.*?)\n    \}",
+        device,
+        re.S,
+    ):
+        masters: dict[str, list[str]] = {}
+        for port, amsels in re.findall(r"aie\.masterset\((\w+ : \d+), ([^)]*)\)", body):
+            for amsel in amsels.split(","):
+                masters.setdefault(amsel.strip(), []).append(port)
+        rules[(int(column), int(row))] = [
+            (slave, int(mask), int(pkt), masters.get(amsel, []))
+            for slave, block in re.findall(
+                r"aie\.packet_rules\((\w+ : \d+)\) \{(.*?)\}", body, re.S
+            )
+            for mask, pkt, amsel in re.findall(
+                r"aie\.rule\((\d+), (\d+), (%\d+)\)", block
+            )
+        ]
+    sent = {
+        (int(column), int(channel)): f"South : {port}"
+        for column, body in re.findall(
+            r"%shim_mux_(\d+)_0 = aie\.shim_mux\(%\w+\) \{(.*?)\n    \}", device, re.S
+        )
+        for channel, port in re.findall(
+            r"aie\.connect<DMA : (\d+), North : (\d+)>", body
+        )
+    }
+    onward = {
+        "North": (0, 1, "South"),
+        "South": (0, -1, "North"),
+        "East": (1, 0, "West"),
+        "West": (-1, 0, "East"),
+    }
+    held: dict[tuple[tuple[int, int], str], list[int]] = {}
+    for pkt, (_, column, channel) in fills.items():
+        reach, seen = [((column, 0), sent[(column, channel)])], set()
+        while reach:
+            at, slave = reach.pop()
+            if (at, slave) in seen:
+                continue
+            seen.add((at, slave))
+            for into, mask, rule, ports in rules.get(at, []):
+                if into != slave or pkt & mask != rule & mask:
+                    continue
+                for port in ports:
+                    held.setdefault((at, port), []).append(pkt)
+                    bundle, number = port.split(" : ")
+                    if bundle in onward:
+                        dx, dy, back = onward[bundle]
+                        reach.append(((at[0] + dx, at[1] + dy), f"{back} : {number}"))
+    for (at, port), pkts in sorted(held.items()):
+        for first, then in itertools.combinations(sorted(pkts), 2):
+            (one, *off_one), (other, *off_other) = fills[first], fills[then]
+            if of[one] != of[other] and off_one != off_other:
+                return (
+                    f"the router carries coupled fills {one} and {other}, {CROSSED}, "
+                    f"on tile {at}'s {port}: a later component's packet stalled "
+                    f"there holds an earlier one's way, so chains sharing shim "
+                    f"channels may wait on each other"
+                )
+    return None
 
 
 def held_calls(
@@ -1228,10 +1371,11 @@ def fused_configuration(
         ]
         queue = model.get_dma_task_queue_depth()
         pieces = coupled_chains(arrays, fills)
+        # Cut in place, so each operand's lanes keep their channels' order.
         while len(pieces) < len(channels) and any(len(p) > 1 for p in pieces):
             longest = max(range(len(pieces)), key=lambda k: len(pieces[k]))
-            cut = pieces.pop(longest)
-            pieces += [cut[: len(cut) // 2], cut[len(cut) // 2 :]]
+            cut = pieces[longest]
+            pieces[longest : longest + 1] = [cut[: len(cut) // 2], cut[len(cut) // 2 :]]
         if len(pieces) > len(channels) or any(len(p) > queue for p in pieces):
             raise CoupledPacketFills(
                 f"{why}: their {sum(n for _, _, n in fills)} lanes over packet "
@@ -2373,7 +2517,7 @@ def fits(
                 independent = {
                     n: BuiltArray(d, words) for n, d in designs.items() if n not in keys
                 }
-                configured, _ = fused_configuration(
+                configured, fused = fused_configuration(
                     "fused",
                     fusion,
                     [designs[str(j)] for j in fusion.steps],
@@ -2383,6 +2527,8 @@ def fits(
             module = Program.compose(
                 [configured], entry=configured.runtimes[0]
             ).resolve_program()
+            if fusion is not None:
+                stamp_chains(module, dict(zip(fusion.steps, fused, strict=True)))
     except (
         ValueError,
         RuntimeError,

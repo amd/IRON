@@ -19,11 +19,18 @@ from iron.common.design import OperatorDesign
 from iron.common.graph.fusion import composed
 from iron.common.graph.record import Recording
 from iron.common.image.compose import (
+    ANNEALED,
+    CHAINED,
+    CROSSED,
+    SEQUENTIAL,
+    crossed_ports,
     fits,
     fused_configuration,
     packed_arrays,
     placement,
     placer_and_transport,
+    places,
+    stamp_chains,
 )
 from iron.common.image.step import Edge, EdgeKind, HandOff
 from iron.operators.elementwise_add import ElementwiseAdd
@@ -198,9 +205,19 @@ def test_coupled_steps_whose_packet_fills_each_land_a_call_build_over_packets(de
     assert chosen.packets
 
 
-def _coupled_adds(device, adds=2):
-    """Return ``adds`` adds chained on chip at the array's width, every lane moving more objects a call than its reader holds, and their region."""
-    kw = dict(size=8192 * device.cols, num_aie_columns=device.cols, tile_size=1024)
+def _coupled_adds(device, adds=2, columns=None, channels=1):
+    """Return ``adds`` adds chained on chip, and their region.
+
+    At ``columns`` (the array's width) and ``channels`` streams a column,
+    every lane moving more objects a call than its reader holds.
+    """
+    columns = device.cols if columns is None else columns
+    kw = dict(
+        size=8192 * columns * channels,
+        num_aie_columns=columns,
+        num_channels=channels,
+        tile_size=1024,
+    )
     ops = [ElementwiseAdd(**kw) for _ in range(adds)]
     names = ["a", *(f"y{k}" for k in range(adds - 1))]
     recording = Recording.of_steps(
@@ -258,6 +275,69 @@ def test_coupled_packet_fills_share_shim_channels_in_chains(device):
     assert fit(profile, [Timed(recording)], device).ok
 
 
+@pytest.mark.parametrize(
+    "device", [pytest.param("npu2", id="device_npu2")], indirect=True
+)
+def test_chained_fills_of_several_components_a_column_cross_on_no_switch_port(
+    device,
+):
+    """Two adds at four columns, two streams a column, fills over packets: no routed port crosses two components' chains.
+
+    Two components' cores share a column, their lanes in chains on shared
+    shim channels, and no switch port either placer routes carries two
+    components' lanes off two channels.
+    """
+    recording, region = _coupled_adds(device, columns=4, channels=2)
+    profile = Profile()
+    profile.add_entry(Entry(root=region))
+    _, (fusion,) = composed(recording, profile)
+    designs = [OperatorDesign(recording.steps[j].op.resolved()) for j in fusion.steps]
+    configured, fused = fused_configuration(
+        "column_adds", dataclasses.replace(fusion, packets=True), designs
+    )
+    module = Program.compose(
+        [configured], entry=configured.runtimes[0]
+    ).resolve_program()
+    stamp_chains(module, dict(zip(fusion.steps, fused, strict=True)))
+    assert CHAINED in str(module)
+    for placer in (SEQUENTIAL, ANNEALED):
+        assert places(module, placer) is None, placer
+    assert fit(profile, [Timed(recording)], device).ok
+
+
+def test_a_switch_port_carrying_two_components_off_two_shim_channels_is_refused():
+    """One switch port carrying chained fills of two components off two shim channels is refused.
+
+    One component's, or one channel's, is not.
+    """
+    routed = """module attributes {{iron.chained_fills = {{made_0 = 0 : i32, made_1 = {other} : i32}}}} {{
+  aie.device(npu2) @routed {{
+    %shim_noc_tile_0_0 = aie.tile(0, 0)
+    %switchbox_0_0 = aie.switchbox(%shim_noc_tile_0_0) {{
+      %0 = aie.amsel<0> (0)
+      %1 = aie.masterset(North : 0, %0)
+      aie.packet_rules(South : 3) {{
+        aie.rule(31, 0, %0)
+      }}
+      aie.packet_rules(South : {second}) {{
+        aie.rule(31, 1, %0)
+      }}
+    }}
+    %shim_mux_0_0 = aie.shim_mux(%shim_noc_tile_0_0) {{
+      aie.connect<DMA : 0, North : 3>
+      aie.connect<DMA : 1, North : 7>
+    }}
+    aie.shim_dma_allocation @made_0__shim_alloc(%shim_noc_tile_0_0, MM2S, 0, <pkt_id = 0>)
+    aie.shim_dma_allocation @made_1__shim_alloc(%shim_noc_tile_0_0, MM2S, {channel}, <pkt_id = 1>)
+  }}
+}}
+"""
+    crossed = crossed_ports(routed.format(other=1, second=7, channel=1))
+    assert crossed is not None and CROSSED in crossed, crossed
+    assert crossed_ports(routed.format(other=0, second=7, channel=1)) is None
+    assert crossed_ports(routed.format(other=1, second=3, channel=0)) is None
+
+
 def test_coupled_packet_fills_past_a_chain_s_queue_wait_naming_the_channels(device):
     """Eight adds chained on chip at the array's width: their coupled lanes over packets, nine operands of them, need chains longer than a channel's task queue, so the composer waits naming the channels.
 
@@ -274,6 +354,20 @@ def test_coupled_packet_fills_past_a_chain_s_queue_wait_naming_the_channels(devi
         fused_configuration(
             "coupled_adds", dataclasses.replace(fusion, packets=True), designs
         )
+
+
+@pytest.mark.supported_devices("npu2")
+def test_chained_fills_of_several_components_a_column_are_bit_identical(device):
+    """Two adds at four columns, two streams a column, lanes in chains: bit-identical.
+
+    Their coupled lanes over packets share shim channels in chains, two
+    components' cores a column, against the steps apart.
+    """
+    recording, region = _coupled_adds(device, columns=4, channels=2)
+    profile = Profile()
+    profile.add_entry(Entry(root=region))
+    result = check(profile, Profile(), [Timed(recording)], device, Refinement.EXACT)
+    assert result.ok, result.why
 
 
 @pytest.mark.supported_devices("npu2")
