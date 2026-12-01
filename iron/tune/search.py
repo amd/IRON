@@ -4407,28 +4407,7 @@ def fit(
                         )
                     else:
                         return Fit(False, "placer", why)
-        # A returned output each step reads only where this call already wrote
-        # it is the host's after each call, though pinned as written in parts.
-        handed = recording.reads_only_written(
-            {
-                root
-                for root in {h.ref().root for h in recording.returned}
-                if -1 not in writers.get(root, [-1]) + readers.get(root, [])
-            }
-        )
-        persist = (
-            set(recording.feedback)
-            | {h.ref().root for _, h in recording.states.values()}
-            | {h.ref().root for h in recording.inputs}
-            | set(recording.pinned) - handed
-            | set(recording.residents)
-        )
-        carried = [
-            (root, w)
-            for root, ws in writers.items()
-            if root in persist
-            for w in sorted(set(ws) - {-1})[:1]
-        ]
+        carried = recording.carried()
         for number, schedule in enumerate(profile.schedules()):
             if schedule.version != recording.version:
                 continue
@@ -4462,23 +4441,28 @@ def fit(
                 f"building a schedule's {what} is not built yet"
                 for what, kept in (
                     ("calls overlapped", schedule.calls_overlapped),
-                    # Each dispatch runs every command's in turn: a state a
-                    # later step writes would reach the next call's earlier
-                    # step late.
-                    (
-                        "commands in flight on an xclbin per step holding state "
-                        "from one call to the next",
-                        schedule.commands_in_flight != 1
-                        and bool(recording.states)
-                        and (
-                            schedule.packaging == "xclbin"
-                            or not device.can_dispatch_full_elf
-                        ),
-                    ),
                     ("versions interleaved", schedule.interleave_with),
                 )
                 if kept
             ]
+            if schedule.commands_in_flight != 1 and (
+                schedule.packaging == "xclbin" or not device.can_dispatch_full_elf
+            ):
+                # Each dispatch runs every command's in turn: what a later step
+                # writes for the next call would reach its earlier steps late.
+                if carried:
+                    root, w = carried[0]
+                    waiting.append(
+                        f"building a schedule's commands in flight on an xclbin "
+                        f"per step holding {root}, which step {w} "
+                        f"({type(recording.steps[w].op).__name__}) writes, from "
+                        f"one call to the next is not built yet"
+                    )
+                if recording.host:
+                    waiting.append(
+                        "building a schedule's commands in flight on an xclbin "
+                        "per step around a host step is not built yet"
+                    )
     for index, (name, steps) in first_apart.items():
         if index not in built_or_waiting:
             return Fit(

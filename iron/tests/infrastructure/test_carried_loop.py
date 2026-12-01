@@ -94,3 +94,24 @@ def test_a_batch_of_calls_in_flight_each_reads_and_returns_its_own(depth):
         (out,) = got.values()
         want = np.maximum(x, bfloat16(0))
         assert np.array_equal(out.view(np.uint16), want.view(np.uint16)), k
+
+
+class _SliceOfRectified(iron.Graph):
+    """ReLU of the first half of a ReLU: the inner one's output is pinned, which ``Recording.carried`` holds from one call to the next."""
+
+    def body(self, x):
+        return ReLU.step(ReLU.step(x, num_aie_columns=1)[:1024], num_aie_columns=1)
+
+
+@pytest.mark.supported_devices("npu2")
+def test_an_xclbin_per_step_in_flight_refuses_a_buffer_it_carries_by_name():
+    """An xclbin per step's loop of 2 in flight is refused where a step writes a buffer that outlasts the call, naming it; one at a time it runs."""
+    version = _SliceOfRectified().compile(x=((2048,), bfloat16), full_elf=False)
+    assert not version.plan.full_elf
+    with pytest.raises(NotImplementedError, match="holding relu0, which step 0"):
+        iron.CarriedLoop(version, version, depth=2)
+    x = np.random.default_rng(0).standard_normal(2048).astype(bfloat16)
+    (got,) = iron.CarriedLoop(version, version, depth=1).calls([((x,), {})])
+    (out,) = got.values()
+    want = np.maximum(x[:1024], bfloat16(0))
+    assert np.array_equal(out.view(np.uint16), want.view(np.uint16))

@@ -636,10 +636,9 @@ class FullELFCallable(ImageCallable):
 class PerStepSlot:
     """One command's own buffers and runs on an xclbin per step, for commands in flight.
 
-    A copy of every buffer of the image but its residents and pinned states,
-    which every slot shares (``PerStepCallable.new_slot``), and a run of
-    each kernel of each dispatch bound to them; ``values`` are the
-    command's per-call values.
+    A copy of every buffer of the image but those every slot shares
+    (``PerStepCallable.shared_by_slots``), and a run of each kernel of each
+    dispatch bound to them; ``values`` are the command's per-call values.
     """
 
     def __init__(
@@ -666,21 +665,41 @@ class PerStepSlot:
         self.values = dict(values)
 
     def bind(self, arguments: list[list[XRTTensor | TensorRegion]]) -> None:
-        """Make each dispatch's runs, each kernel's, its buffer arguments ``arguments``'s, once each is loaded."""
+        """Bind each dispatch's runs, each kernel's, to its buffer arguments ``arguments``'s, made again where the runtime loaded a kernel anew.
+
+        Bound on every command, as a resident's storage moves where the
+        arena re-views it.
+        """
         loaded = [
             [aie_utils.DefaultNPURuntime.load(k) for k in dispatch]
             for dispatch in self._kernels
         ]
         made = [[h.kernel for h in dispatch] for dispatch in loaded]
-        if made == self._made:
-            return
-        self._made = made
-        self.runs = []
-        for d, (dispatch, args) in enumerate(zip(loaded, arguments, strict=True)):
-            runs = []
-            for k, handle in enumerate(dispatch):
-                run = pyxrt.run(handle.kernel)
-                run.set_arg(0, 3)
+        if made != self._made:
+            self._made = made
+            self.runs = []
+            for d, dispatch in enumerate(loaded):
+                runs = []
+                for k, handle in enumerate(dispatch):
+                    run = pyxrt.run(handle.kernel)
+                    run.set_arg(0, 3)
+                    # An ELF module carries its own instructions; per-call
+                    # ones are bound as the run starts.
+                    if isinstance(handle.insts, pyxrt.module):
+                        run.set_arg(2, 0)
+                    elif handle.insts is not None:
+                        instructions = XRTTensor(
+                            handle.insts,
+                            flags=pyxrt.bo.cacheable,
+                            group_id=handle.kernel.group_id(1),
+                        )
+                        self._instructions[(d, k)] = instructions
+                        run.set_arg(1, instructions.buffer_object())
+                        run.set_arg(2, handle.insts.nbytes)
+                    runs.append(run)
+                self.runs.append(runs)
+        for runs, args in zip(self.runs, arguments, strict=True):
+            for run in runs:
                 for i, arg in enumerate(args):
                     run.set_arg(
                         3 + i,
@@ -692,21 +711,6 @@ class PerStepSlot:
                             else arg.buffer_object()
                         ),
                     )
-                # An ELF module carries its own instructions; per-call ones
-                # are bound as the run starts.
-                if isinstance(handle.insts, pyxrt.module):
-                    run.set_arg(2, 0)
-                elif handle.insts is not None:
-                    instructions = XRTTensor(
-                        handle.insts,
-                        flags=pyxrt.bo.cacheable,
-                        group_id=handle.kernel.group_id(1),
-                    )
-                    self._instructions[(d, k)] = instructions
-                    run.set_arg(1, instructions.buffer_object())
-                    run.set_arg(2, handle.insts.nbytes)
-                runs.append(run)
-            self.runs.append(runs)
 
     def start(
         self, dispatch: int, kernel: int, values: Mapping[str, np.generic]
@@ -883,11 +887,23 @@ class PerStepCallable(ImageCallable):
     def write_values(self, values: Mapping[str, np.generic]) -> None:
         self.dispatch_values = dict(values)
 
+    @property
+    def shared_by_slots(self) -> set[str]:
+        """The buffers every command in flight shares: the residents, and pinned buffers no step writes and no call stages (weights).
+
+        A pinned buffer a step writes (a slice's parent) or the host stages
+        (an input read in parts) is each command's own.
+        """
+        written = {root for step in self.op.steps for root in step.roots()[1]}
+        return {
+            *self.op.residents,
+            *(set(self.op.pinned) - written - set(self.op.inputs)),
+        }
+
     def new_slot(self) -> PerStepSlot:
-        """Return a command's own buffers and runs, for commands in flight: a copy of each buffer but the residents and pinned states, which slots share."""
+        """Return a command's own buffers and runs, for commands in flight: a copy of each buffer but those slots share (``shared_by_slots``)."""
         self._follow_arena()
-        shared = {*self.op.residents, *self.op.pinned}
-        storage, banks = self._lay_out(shared)
+        storage, banks = self._lay_out(self.shared_by_slots)
         return PerStepSlot(
             storage,
             banks,
@@ -904,8 +920,8 @@ class PerStepCallable(ImageCallable):
         order they were started in: each slot's run follows the slot
         before's. A command's next dispatch, another context, starts once
         every slot's run of the one before is done. Each slot holds its own
-        buffers, so its commands share none but the residents and states,
-        which they only read.
+        buffers, so its commands share only ``shared_by_slots``, which none
+        writes.
         """
         self._follow_arena()
         for slot in slots:

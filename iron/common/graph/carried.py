@@ -220,13 +220,15 @@ class CarriedLoop:
                     f"{version.recording.name}: an xclbin per step dispatches each "
                     f"step; a loop's carried values are a full ELF's"
                 )
-            if not version.plan.full_elf and depth > 1 and version.recording.states:
+            carried = version.recording.carried()
+            if not version.plan.full_elf and depth > 1 and carried:
+                root, w = carried[0]
                 raise NotImplementedError(
                     f"{version.recording.name}: commands in flight on an xclbin per "
-                    f"step holding state from one call to the next are not built "
-                    f"yet: each dispatch runs every command's in turn, so a later "
-                    f"call's step would read the state before an earlier call's "
-                    f"later step writes it"
+                    f"step holding {root}, which step {w} writes, from one call to "
+                    f"the next are not built yet: each dispatch runs every "
+                    f"command's in turn, so a later call's step would read it "
+                    f"before an earlier call's step writes it"
                 )
         if first.arena is not body.arena:
             raise ValueError("first and body are versions of one graph")
@@ -269,16 +271,16 @@ class CarriedLoop:
                 flight would write over, or runs a host step between its
                 commands.
         """
-        seq = self.body.callable.op
+        call = self.body.callable
         # A full ELF's runs own their input and output buffers; an xclbin per
-        # step's slots every buffer but the residents and pinned states.
+        # step's slots every buffer but those they share.
         shared = [
             h.name
             for h in self.body.recording.returned
             if (
-                h.ref().root in {*seq.residents, *seq.pinned}
-                if isinstance(self.body.callable, PerStepCallable)
-                else seq.layout[h.ref().root][0] not in ("input", "output")
+                h.ref().root in call.shared_by_slots
+                if isinstance(call, PerStepCallable)
+                else call.op.layout[h.ref().root][0] not in ("input", "output")
             )
         ]
         if self.depth > 1 and shared:
@@ -330,7 +332,6 @@ class CarriedLoop:
             )
             for k in range(0, len(batch), per)
         ]
-        call = self.body.callable
         results: list[dict[str, np.ndarray]] = []
         if isinstance(call, PerStepCallable):
             if self.depth == 1:
