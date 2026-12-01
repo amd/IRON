@@ -740,7 +740,7 @@ def tune(
                         else shipped
                     )
                 )
-                lines = dry_run(
+                for line in dry_run(
                     record(start),
                     start,
                     dev,
@@ -748,9 +748,8 @@ def tune(
                     Pace.load(dev.name),
                     args.budget,
                     frozenset(operators.CATALOG[n] for n in args.hold),
-                )
-            for line in lines:
-                log(line)
+                ):
+                    log(line)
             return None
         lock = None if args.npu_lock is None else NpuLock(args.npu_lock)
         try:
