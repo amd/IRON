@@ -260,7 +260,8 @@ class Ledger:
         """Return the entry for ``context`` failing under ``profile`` (``record``), the profile saved beside the ledger as its repro.
 
         Saved under ``profiles/`` by its contents' hash, which the entry's
-        context names.
+        context names; where it does not save (an operator ``CATALOG`` does
+        not name), the entry says why.
 
         Args:
             kind: What failed.
@@ -269,7 +270,12 @@ class Ledger:
             context: What was being built.
             profile: The profile it was built under.
         """
-        text = profile.dumps()
+        try:
+            text = profile.dumps()
+        except ValueError as e:  # an operator the catalog does not name
+            return self.record(
+                kind, device, diagnostic, f"{context}, profile not saved: {e}"
+            )
         name = f"profiles/{hashlib.sha256(text.encode()).hexdigest()[:16]}.json"
         write(self.directory / name, text)
         return self.record(kind, device, diagnostic, f"{context}, profile {name}")

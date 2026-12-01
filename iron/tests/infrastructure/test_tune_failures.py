@@ -129,6 +129,22 @@ def test_a_refused_profile_is_kept_beside_its_entry(tmp_path):
     assert ledger.entries() == [entry]
 
 
+class _Unlisted(ReLU):
+    """A ReLU no catalog names, as a test or a script declares one: no profile naming it saves."""
+
+
+def test_a_refusal_whose_profile_does_not_save_is_still_recorded(tmp_path):
+    """A profile naming an operator the catalog does not is not saved; its refusal is recorded all the same, saying why."""
+    ledger = Ledger(tmp_path)
+    profile = Profile()
+    profile.add(_Unlisted, size=2048, num_aie_columns=1)
+    entry = ledger.refused(
+        Kind.BUILD, "npu2", "error: no tile", "search: an edit", profile
+    )
+    assert "profile not saved" in entry.context
+    assert ledger.entries() == [entry]
+
+
 def test_recheck_marks_a_crash_the_current_toolchain_no_longer_hits_fixed(
     npu2, tmp_path
 ):
