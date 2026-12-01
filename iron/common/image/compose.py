@@ -863,6 +863,41 @@ def fused_configuration(
         if slot is not None:
             delivered[(e.producer, e.output)] = slot
             slotted.add((e.producer, e.output))
+    # Over packets, the whole lanes a held restage's join takes by DMA ride
+    # out-of-order flows onto its tile's one shared input channel
+    # (``Staging.whole_joined``), as its distributed pieces do.
+    out_of_order: dict[tuple[int, str], set[int]] = {}
+    for e in fusion.edges if fusion.packets else ():
+        if (
+            e.kind is not EdgeKind.STREAM
+            or (e.producer, e.output) in kept
+            or (e.consumer, e.input) in {(c, name) for c, name, _ in fusion.slices}
+            or not any({e.producer, e.consumer} <= set(g) for g in fusion.workers)
+        ):
+            continue
+        (made,) = [
+            b
+            for b in designs[fusion.steps.index(e.producer)].op.buffers
+            if b.name == e.output
+        ]
+        (taken,) = [
+            b
+            for b in designs[fusion.steps.index(e.consumer)].op.buffers
+            if b.name == e.input
+        ]
+        if made.join is not None or taken.mismatch(made, taken.op.dev) is None:
+            continue
+        try:
+            lanes = Staging(
+                made,
+                taken,
+                held=True,
+                delivered=(e.producer, e.output) in slotted,
+            ).whole_joined
+        except Unstageable:
+            continue
+        if lanes:
+            out_of_order.setdefault((e.producer, e.output), set()).update(lanes)
     arrays: dict[int, BuiltArray] = {}
     scalars = [None] * len(designs) if dispatch is None else dispatch
     # A member's buffers on-chip edges carry stay circuits: fed inputs, and
@@ -1070,6 +1105,7 @@ def fused_configuration(
                 else None
             ),
             delivers={o: t for (p, o), t in delivered.items() if p == j},
+            out_of_order={o: k for (p, o), k in out_of_order.items() if p == j},
             drain_depths={
                 e.output: e.depth
                 for e in through

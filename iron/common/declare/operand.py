@@ -240,7 +240,9 @@ class Operand:
     its readers' pools a call deep too.
     An input restaged in L1 with ``shared_pieces`` sends the pieces leaving
     each source lane's core on that core's one output channel
-    (``Staging.sent``).
+    (``Staging.sent``). An output's ``out_of_order_lanes`` each ride an
+    out-of-order packet flow, read on one input channel of the tile a held
+    restage joins them on (``Staging.whole_joined``).
     An operand of a step that passes through, held in L1
     beside a neighbour that computes, is ``dissolved``: the neighbour's DMA
     moves its buffer, and it moves nothing itself (``Fusion.dissolved``); the
@@ -296,6 +298,7 @@ class Operand:
         self.read_lanes: set[int] = set()
         self.drain_join = 1
         self.delivers: type[np.ndarray] | None = None
+        self.out_of_order_lanes: frozenset[int] = frozenset()
         self.walked: Any = None
         self.pass_objects: int | None = None
         self.resident: tuple[str, tuple[int, ...], tuple[int, ...]] | None = None
@@ -673,9 +676,14 @@ class Operand:
                     if delivered and self.chosen_depth is not None
                     else depth
                 ),
-                **objectfifo_kwargs,
+                **(
+                    objectfifo_kwargs
+                    | {"transport": Transport.dma(packet=Packet(), out_of_order=True)}
+                    if lane in self.out_of_order_lanes
+                    else objectfifo_kwargs
+                ),
             )
-            for lane_type in types
+            for lane, lane_type in enumerate(types)
         ]
         self.lane_fifos = made
         if self.drains:
@@ -684,7 +692,17 @@ class Operand:
             reading = None if spliced else depth if delivered else self.chosen_depth
             if reading is None and not spliced and self.least_depth is not None:
                 reading = max(self.least_depth, depth)
-            self.bind([f.cons(reading, tile=t) for f, t in zip(made, lane_tiles)])
+            # A lane its reader joins out of order lands on its channel 0.
+            self.bind(
+                [
+                    f.cons(
+                        reading,
+                        tile=t,
+                        port=Port.dma(0) if lane in self.out_of_order_lanes else None,
+                    )
+                    for lane, (f, t) in enumerate(zip(made, lane_tiles))
+                ]
+            )
             if join is not None:
                 join = dataclasses.replace(
                     join, walk=objectfifo_kwargs.get("to_stream")
@@ -2352,14 +2370,17 @@ class Staging:
             for j, g in slot.items()
         }
         parts: dict[tuple[int, int], ObjectFifo] = {}
-        # A whole source lane's fifo is its producer's, so a join taking one
-        # by DMA stays on circuits.
+        # A whole source lane's fifo is its producer's: a join taking one by
+        # DMA shares its channel only where the lane rides out of order.
         self.shared = {
             j
             for j, pieces in taking.items()
             if sink.packeted
             and len(pieces) > 1
-            and all(len(cut[k]) > 1 or to == 0 for k, _, _, to, _ in pieces)
+            and all(
+                len(cut[k]) > 1 or to == 0 or k in self.source.out_of_order_lanes
+                for k, _, _, to, _ in pieces
+            )
         }
         # A piece leaves its source lane's core unless its sink lane runs
         # there (``pairs``).
@@ -2484,8 +2505,24 @@ class Staging:
             return set()
         cut = Counter(k for k, *_ in self.pieces)
         taking = Counter(j for _, j, *_ in self.pieces)
-        kept = {
+        return {
             j
+            for k, j, *_ in self.pieces
+            if (taking[j] > 1 or cut[k] == 1)
+            and j in {i for _, i in self.pairs}
+            and j not in self.led_in_place
+        }
+
+    @property
+    def led_in_place(self) -> dict[int, int]:
+        """Each sink lane whose join a whole source lane leads kept in place in its pool, and that lane.
+
+        Rank 1, landing by no walk, delivering its own objects: its core
+        writes the pool its sink lane's core reads.
+        """
+        cut = Counter(k for k, *_ in self.pieces)
+        return {
+            j: k
             for k, j, _, to, _ in self.pieces
             if cut[k] == 1
             and to == 0
@@ -2494,12 +2531,21 @@ class Staging:
             and self.delivers is None
             and len(self.source.obj_shape) == 1
         }
+
+    @property
+    def whole_joined(self) -> set[int]:
+        """The source lanes a join takes whole by DMA, with other pieces: each rides an out-of-order packet flow where the join shares its tile's channel (``Operand.out_of_order_lanes``).
+
+        But a lane leading its join in place (``led_in_place``), which moves
+        nothing.
+        """
+        cut = Counter(k for k, *_ in self.pieces)
+        taking = Counter(j for _, j, *_ in self.pieces)
+        led = self.led_in_place
         return {
-            j
+            k
             for k, j, *_ in self.pieces
-            if (taking[j] > 1 or cut[k] == 1)
-            and j in {i for _, i in self.pairs}
-            and j not in kept
+            if cut[k] == 1 and taking[j] > 1 and (led.get(j) != k or j in self.beside)
         }
 
     @property

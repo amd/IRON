@@ -5228,8 +5228,9 @@ def _restaged_on_cores(
     # them (a whole lane, or a piece of one kept in its pool) share one
     # with its outputs a call deep, pushed: each pool holds a call, so no
     # packet waits on a full pool and stalls the others.
-    # A join shares its channel only into a pool its core reads in place, of
-    # pieces a distribute sends: a whole source lane's fifo is its producer's.
+    # A join shares its channel only into a pool its core reads in place: of
+    # pieces a distribute sends, or whole lanes riding out-of-order flows
+    # (``Staging.whole_joined``).
     shares = [True] * len(on_core)
     sends: set[int] = set()
     for k, j, at, to, size in pieces:
@@ -5251,7 +5252,7 @@ def _restaged_on_cores(
             taken[core[j]] += 1
         else:
             alone[core[j]] += 1
-        if taking[j] > 1 and (whole or len(sink.obj_shape) != 1):
+        if taking[j] > 1 and len(sink.obj_shape) != 1:
             shares[core[j]] = False
         bds[core[j]] += deep * walk_bds.get((k, j), 1)
         if k in walked:
