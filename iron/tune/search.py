@@ -1402,7 +1402,10 @@ def candidates(
         # graph its operator declares equivalent (``Operator.equivalents``),
         # where the profile neither runs that shape as one yet nor names it in
         # an entry (which the graph's steps would leave matching none).
-        replaced = [s.member for s in profile.substitutions()]
+        replaced = [
+            s.member
+            for s in profile.for_version(timed.recording.version).substitutions()
+        ]
         entered = [m for e in profile.entries() for m in e.root.steps()]
         named = [
             _member(step.op, device, sized, named_shapes)
@@ -1958,11 +1961,15 @@ def candidates(
                 if repr(entry) not in proposed:
                     proposed.add(repr(entry))
                     yield AddEntry(entry, frozenset(at))
-    varied = {n for v in profile.variants() for n in v.values}
     split: set[tuple[Version, tuple[str, ...], tuple[int, ...]]] = set()
     proposed_splits = 0
     for timed in calls:
         recording = timed.recording
+        varied = {
+            n
+            for v in profile.for_version(recording.version).variants()
+            for n in v.values
+        }
         # Each value's span, and the powers of two a split changed a design at.
         spans: dict[str, tuple[int, int]] = {}
         points: dict[str, list[int]] = {}
@@ -2424,7 +2431,6 @@ def _chosen(
     # Read once a region is priced: it asks the NPU for its power mode.
     ceiling: Ceiling | None = None
     looked = False
-    held_bindings = {b.value: b for b in profile.bindings()}
     entries = profile.entries()
     offered: list[tuple] = []
     # Its entries are matched on the steps fit matches them on (``candidates``'
@@ -2875,12 +2881,15 @@ def _chosen(
         recording = profile.tuned(timed.recording)
         steps = recording.steps
         readers, writers = recording.users()
+        # The choices beside the entries this call's version takes.
+        in_version = profile.for_version(recording.version)
+        held_bindings = {b.value: b for b in in_version.bindings()}
         for value in recording.values:
             name = value.name
             held = held_bindings.get(name)
             current = "runtime" if held is None else held.how
             hows: list[Literal["runtime", "per_range"]] = ["runtime"]
-            if any(name in v.values for v in profile.variants()):
+            if any(name in v.values for v in in_version.variants()):
                 hows.append("per_range")
             for how in hows:
                 if how == current or ("binding", name, how) in offered:
@@ -2935,7 +2944,7 @@ def _chosen(
                     ),
                 ),
             )
-        held_layouts = {layout.buffer: layout for layout in profile.state_layouts()}
+        held_layouts = {layout.buffer: layout for layout in in_version.state_layouts()}
         for _, h in recording.states.values():
             touching = sorted(
                 {*readers.get(h.name, []), *writers.get(h.name, [])} - {-1}
@@ -3305,6 +3314,8 @@ def fit(
         if recording.version in versions:
             continue
         versions.add(recording.version)
+        # The choices beside the entries this call's version takes.
+        in_version = profile.for_version(recording.version)
         names = {v.name for v in recording.values}
         admitted = {n: recording.value_range(n) for n in names}
         designs = 1
@@ -3312,7 +3323,7 @@ def fit(
         twice = [
             n
             for n, k in Counter(
-                n for variants in profile.variants() for n in variants.values
+                n for variants in in_version.variants() for n in variants.values
             ).items()
             if k > 1 and n in names
         ]
@@ -3323,7 +3334,7 @@ def fit(
                 f"{recording.name}: {twice[0]} is varied by two sets of variants; "
                 f"one set holds every range of a value",
             )
-        for variants in profile.variants():
+        for variants in in_version.variants():
             if not set(variants.values) <= names:
                 continue
             spaces = [admitted[name] for name in variants.values]
@@ -3350,7 +3361,7 @@ def fit(
         if spans:
             ranged.append(timed)
         images += designs
-        for binding in profile.bindings():
+        for binding in in_version.bindings():
             if binding.how == "per_range" and binding.value in names:
                 if binding.value not in spans:
                     return Fit(
@@ -3474,11 +3485,21 @@ def fit(
     shim_row = next(r for r in rows if model.is_shim_noc_tile(0, r))
     queue = model.get_dma_task_queue_depth()
     entries = profile.entries()
-    # An entry naming a shape a substitution replaces names steps its graph
-    # leaves no call holding: its graph's steps are the ones to name.
+    substitutions_in = {
+        t.recording.version: profile.for_version(t.recording.version).substitutions()
+        for t in calls
+    }
+    # An entry naming a shape a substitution replaces, in a version both
+    # apply in, names steps its graph leaves no call holding: its graph's
+    # steps are the ones to name.
     for entry in entries:
         for n in entry.root.steps():
             for substitution in profile.substitutions():
+                if not any(
+                    entry.scope.applies(v) and substitution in held
+                    for v, held in substitutions_in.items()
+                ):
+                    continue
                 m = substitution.member
                 common = n.dims.keys() & m.dims.keys()
                 if issubclass(n.cls, m.cls) and Profile.matches(
@@ -3604,8 +3625,9 @@ def fit(
         # operators each resolve and place alone, and the rest is fitted on
         # the steps they record.
         recorded = {id(step.op) for step in timed.recording.steps}
+        applying = profile.for_version(timed.recording.version).substitutions()
         for n, substitution in enumerate(profile.substitutions()):
-            if any(
+            if substitution in applying and any(
                 isinstance(step.op, substitution.member.cls)
                 and Profile.matches(
                     substitution.member.dims,

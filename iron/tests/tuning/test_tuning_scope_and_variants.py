@@ -1631,3 +1631,26 @@ def test_an_entry_excepted_from_versions_round_trips_and_applies_in_the_rest(
     dims = {"M": 2048, "K": 2048}
     assert loaded.tunables_for(GEMV, dims, recording.version) == {}
     assert loaded.tunables_for(GEMV, dims, other) == {"tile_size_input": 8}
+
+
+def test_a_set_of_variants_scoped_to_one_version_is_not_read_for_another(device):
+    """A split of ``rows`` scoped to the wider version: ``candidates`` reads it for that version alone, proposing ``rows`` splits for the narrower version as for one with none, and none for the wider."""
+    g = RangedPair(K=256, N=256)
+    values = {"rows": 256, "valid": 256}
+    wide = Timed(g.record(x=(2048, 256), w=(256, 256), y=(2048,)), values=values)
+    narrow = Timed(g.record(x=(2048, 256), w=(256, 256), y=(1024,)), values=values)
+    profile = Profile()
+    profile.add_variants(
+        dataclasses.replace(
+            _split_at_256(), versions=frozenset({wide.recording.version})
+        )
+    )
+    splits = [
+        [
+            e
+            for e in candidates([call], profile, device)
+            if isinstance(e, AddVariants) and e.variants.values == ("rows",)
+        ]
+        for call in (wide, narrow)
+    ]
+    assert not splits[0] and splits[1]
