@@ -1721,6 +1721,20 @@ def fused_configuration(
         ]
         if fifo.delegate_tile is not None and len(owning) > 1:
             fifo.delegate_tile = None
+        if fifo.delegate_tile is None or owning:
+            continue
+        # A link's output allocated to a tile of its own shares that pool with
+        # one reader: the dialect's allocate is 1-to-1 off its producer's tile.
+        producer, *readers = next(
+            h for w in cores for h in w.fifos if h.object_fifo is fifo
+        ).all_of_endpoints()
+        if isinstance(producer, ObjectFifoLink) and len(readers) > 1:
+            raise NotImplementedError(
+                f"a link's pool {len(readers)} readers take, allocated to a tile "
+                f"of its own, is not built yet: the dialect "
+                f"allocates a pool to one reader only, off its producer's tile "
+                f"(objectfifo.allocate, 1-to-1)"
+            )
     if fusion.packets and shared is None:
         short = short_channels(
             {j: arrays[j] for j in fusion.steps},
