@@ -47,7 +47,7 @@ from iron.common.declare.value import Value
 from iron.common.design import OperatorDesign
 from iron.common.graph.clock import kernel_cycles
 from iron.common.graph.record import Recording
-from iron.common.image.callable import ImageCallable
+from iron.common.image.callable import FullELFCallable, ImageCallable
 from iron.common.image.compose import Packing
 from iron.common.image.link import FullELF, PerStep
 from iron.common.image.packaging import require_device
@@ -1129,7 +1129,11 @@ def measure(
             short.append(one)
             long.append(many)
         building = time.perf_counter() - begun
-        with lock or contextlib.nullcontext():
+        with lock or contextlib.nullcontext(), contextlib.ExitStack() as releasing:
+            # A refusal its caller keeps would keep each probe's context too.
+            for probe in short + long:
+                if isinstance(probe.callable, FullELFCallable):
+                    releasing.callback(probe.callable.release, force=True)
             outputs = [run.digest() for run in short]
             batch_timing = sized(timing, [r.callable for r in short + long])
             # The default is timed in full; the others stop once far behind.

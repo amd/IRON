@@ -6,6 +6,7 @@
 import functools
 import json
 import math
+import os
 import subprocess
 import sys
 import time
@@ -24,8 +25,10 @@ from iron.tune.measure import (
     Budget,
     Cache,
     CheckTooLong,
+    CpuWaitRefused,
     Measurement,
     NpuLock,
+    Standalone,
     Timing,
     measure,
     sized,
@@ -155,3 +158,50 @@ def test_measure_stops_a_setting_far_behind_after_one_round(floor_us, stopped):
     assert len(m[0].round_us) == 4
     assert (len(m[1].round_us) == 1) == stopped, m[1].round_us
     assert m[0].output != "" and m[1].output == m[0].output
+
+
+@pytest.mark.supported_devices("npu2")
+def test_a_batch_refused_on_a_busy_host_leaves_the_next_batch_its_contexts():
+    """Two settings timed pinned beside a busy loop, refused, the refusal kept: sixteen probes of the default and seven more settings still load and run, as the device holds sixteen contexts."""
+    default, narrow, *others = (
+        ReLU(size=2**22, num_aie_columns=c, num_channels=ch, tile_size=t).resolved()
+        for c, ch, t in (
+            (8, 1, None),
+            (1, 1, None),
+            (2, 1, None),
+            (4, 1, None),
+            (1, 2, None),
+            (2, 2, None),
+            (4, 2, None),
+            (8, 2, None),
+            (8, 1, 512),
+        )
+    )
+    mask = os.sched_getaffinity(0)
+    policy = os.sched_getscheduler(0)
+    cpu = min(mask)
+    os.sched_setaffinity(0, {cpu})
+    busy = subprocess.Popen([sys.executable, "-c", "while True: pass"])
+    try:
+        os.sched_setaffinity(busy.pid, {cpu})
+        os.sched_setscheduler(0, os.SCHED_BATCH, os.sched_param(0))
+        # Kept to the end, as a log handler keeps a record's arguments.
+        with pytest.raises(CpuWaitRefused) as refused:
+            measure([default, narrow], full_elf=True, log=lambda _: None)
+    finally:
+        os.sched_setscheduler(0, policy, os.sched_param(0))
+        busy.kill()
+        busy.wait()
+        os.sched_setaffinity(0, mask)
+    loaded = [
+        Standalone(f"loaded{n}_{k}", [op] * n)
+        for k, op in enumerate([default, *others])
+        for n in (1, 2)
+    ]
+    for probe in loaded:
+        probe.digest()
+        for k in range(len(probe.steps)):
+            (x,) = probe.inputs(k).values()
+            (y,) = probe.written(k).values()
+            assert np.array_equal(y, np.maximum(x, 0))
+    assert refused.value.__traceback__ is not None
