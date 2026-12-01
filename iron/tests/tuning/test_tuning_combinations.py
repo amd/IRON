@@ -9,7 +9,7 @@ import aie.utils as aie_utils
 import pytest
 
 from iron.common.declare import Profile
-from iron.common.declare.composition import Entry, Refinement
+from iron.common.declare.composition import Entry, Refinement, Schedule
 from iron.common.graph.sdf import analyze
 from iron.common.image.step import HandOff
 from iron.tests.support.tools import DEVICES
@@ -34,6 +34,7 @@ _BUILT_COMBOS = {
     "npu1": {
         (HandOff.RATIO, "fan_out", "later_phase", "min_minus_one", "same", "recorded"),
         (HandOff.RATIO, "fan_in", "l1", "more", "same", "recorded"),
+        (HandOff.SLICES, "fan_out", "l1", "more", "same", "recorded"),
         *(
             (shape, "through_memory", "l1", "min_minus_one", "same", "recorded")
             for shape in (
@@ -417,6 +418,27 @@ def test_each_toy_is_bit_identical_or_refused_below_the_minimum_depth(
     assert verdict.ok, verdict.why
     base = Profile()
     result = check(profile, base, [call], device, Refinement.EXACT)
+    assert result.ok, result.why
+
+
+@pytest.mark.supported_devices("npu2")
+def test_a_fusion_only_the_annealing_placer_places_builds_as_an_xclbin_per_step(
+    device,
+):
+    """The fan-out of slices held in L1 at its least depth, an xclbin per step: bit-identical to the steps apart.
+
+    The sequential placer finds no core beside the owner of the slices' shared
+    L1 buffer for every reader; the annealing one places them all, as a full
+    ELF's build does.
+    """
+    combo = (HandOff.SLICES, "fan_out", "l1", "more", "same", "recorded")
+    _, recording, region, index = combination_toy(device, *combo)
+    least = analyze(region, recording, device).min_depth[region.edges[index]]
+    profile, base = Profile(), Profile()
+    profile.add_entry(Entry(with_resolved_depth(region, index, least)))
+    for p in (profile, base):
+        p.add_schedule(Schedule(version=recording.version, packaging="xclbin"))
+    result = check(profile, base, [Timed(recording)], device, Refinement.EXACT)
     assert result.ok, result.why
 
 

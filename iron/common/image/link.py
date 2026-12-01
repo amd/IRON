@@ -18,6 +18,7 @@ from pathlib import Path
 import aie.utils as aie_utils
 from aie import ir
 from aie.iron import CompileTime, DispatchTime, Program
+from aie.passmanager import PassManager
 from aie.utils.compile.jit.compilabledesign import CompilableDesign
 from aie.utils.npukernel import NPUKernel
 
@@ -27,11 +28,13 @@ from ..design import OperatorDesign
 from .artifacts import Design
 from .callable import FullELFCallable, PerStepCallable
 from .compose import (
+    ANNEALED,
     DISSOLVED_PER_CALL_ON_XCLBIN,
     Composition,
     Packing,
     fused_configuration,
     phases,
+    places,
     transported,
 )
 from .packaging import require_device
@@ -246,9 +249,18 @@ class FusedDesign:
             ],
         )
         # A phase each, which the host dispatches in turn.
-        return Program.compose(
+        module = Program.compose(
             [configured], entry=list(configured.runtimes)
         ).resolve_program()
+        # aiecc places with its default placer; a fusion only the annealing one
+        # places is placed here, as a full ELF's is (``Packing.annealed``).
+        if places(ir.Module.parse(str(module), module.context)) is not None and (
+            places(ir.Module.parse(str(module), module.context), ANNEALED) is None
+        ):
+            PassManager.parse(
+                f"builtin.module(aie-place-tiles{{placer={ANNEALED}}})", module.context
+            ).run(module.operation)
+        return module
 
     @functools.cached_property
     def identity(self) -> str:
