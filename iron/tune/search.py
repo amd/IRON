@@ -5993,12 +5993,11 @@ def _batched(
     states:
     batched through ``CarriedLoop.calls`` (where the version carries values,
     the first call's, the Emit giving the rest), ``calls`` a command and
-    ``commands_in_flight`` commands in flight; apart each an ordinary call.
+    ``commands_in_flight`` commands in flight; apart each an ordinary call,
+    or, where ``base`` batches the version's calls too, batched as its own
+    schedule batches them, as many calls as fill whole commands of both.
     Every returned output of each call within its bound, and every state
     after the last, must be bit-identical.
-
-    Raises:
-        NotImplementedError: ``base`` batches the version's calls too.
     """
     recording = call.recording
     with set_current_device(device):
@@ -6006,13 +6005,24 @@ def _batched(
             Applied.of(old, base, device).built(device),
             Applied.of(call, profile, device).built(device),
         )
-    if graphs[0].recording.calls > 1:
-        raise NotImplementedError(
-            "checking a batched schedule against a base that batches too is not "
-            "built yet"
-        )
     per, depth = graphs[1].recording.calls, schedule.commands_in_flight
-    draws = [drawn_inputs(recording, seed) for seed in range(per * (2 * depth + 1))]
+    held = graphs[0].recording.calls
+    held_depth = (
+        max(
+            (
+                s.commands_in_flight
+                for s in base.schedules()
+                if s.version == old.recording.version
+            ),
+            default=1,
+        )
+        if held > 1
+        else depth
+    )
+    draws = [
+        drawn_inputs(recording, seed)
+        for seed in range(math.lcm(per, held) * (2 * max(depth, held_depth) + 1))
+    ]
     paired = [at[k % len(at)] for k in range(len(draws))]
     rng = np.random.default_rng(len(draws))
     states = {h.name: _random_tensor(h, rng) for _, h in recording.states.values()}
@@ -6021,16 +6031,32 @@ def _batched(
         for graph, own in zip(graphs, owns, strict=True):
             for name, content in states.items():
                 graph.write(own[name], content)
-        apart = []
-        for tensors, (values, _) in zip(draws, paired, strict=True):
-            graphs[0](*tensors, **values)
-            returned = graphs[0].returned()
-            apart.append(
-                {
-                    h.name: returned[h.name][h.valid_index(values)]
-                    for h in old.recording.returned
-                }
-            )
+        if held > 1:
+            with set_current_device(device):
+                returns = CarriedLoop(graphs[0], graphs[0], held_depth).calls(
+                    [
+                        (
+                            (tensors, values)
+                            if k == 0 or graphs[0].emit is None
+                            else ((), {})
+                        )
+                        for k, (tensors, (values, _)) in enumerate(
+                            zip(draws, paired, strict=True)
+                        )
+                    ]
+                )
+        else:
+            returns = []
+            for tensors, (values, _) in zip(draws, paired, strict=True):
+                graphs[0](*tensors, **values)
+                returns.append(graphs[0].returned())
+        apart = [
+            {
+                h.name: returned[h.name][h.valid_index(values)]
+                for h in old.recording.returned
+            }
+            for returned, (values, _) in zip(returns, paired, strict=True)
+        ]
         with set_current_device(device):
             loop = CarriedLoop(graphs[1], graphs[1], depth)
             batched = loop.calls(
