@@ -15,6 +15,7 @@ against the incumbent, and keeps the set that gains most.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import itertools
 import logging
@@ -130,7 +131,7 @@ from .fusions import (
     drawn_inputs,
     group_fit_verdict,
 )
-from .measure import Cache, Spent, Timing, standard_error, switch_cost
+from .measure import Cache, NpuLock, Spent, Timing, standard_error, switch_cost
 
 
 class Edit(Protocol):
@@ -5788,6 +5789,7 @@ def check(
     device: Device,
     refinement: Refinement,
     base_calls: Sequence[Timed] | None = None,
+    lock: NpuLock | None = None,
 ) -> Check:
     """Hold ``calls`` built under ``profile`` to ``base_calls`` built under ``base``, run on the NPU on the same inputs.
 
@@ -5827,6 +5829,8 @@ def check(
             their order. Each returns its call's outputs; held ``EXACT`` it
             takes its call's inputs as they are, held ``NO_WORSE`` it reads
             some of them, by name.
+        lock: Held from each side's first run until its builds are
+            released (``NpuLock``); none taken where None.
 
     Raises:
         ValueError: ``profile`` does not fit, an entry matches none of the
@@ -6019,7 +6023,7 @@ def check(
         for call, old, at, batching, _ in checked:
             one, _ = _one_at_a_time(profile, call.recording.version)
             held, _ = _one_at_a_time(base, old.recording.version)
-            why = _no_worse(one, held, call, old, device, at)
+            why = _no_worse(one, held, call, old, device, at, lock)
             if why is None and batching:
                 why = _batched(
                     profile,
@@ -6029,6 +6033,7 @@ def check(
                     device,
                     batching[0],
                     [(v, v) for _, v in at],
+                    lock,
                 )
             if why is not None:
                 return Check(False, refinement, why)
@@ -6037,20 +6042,29 @@ def check(
     for call, old, at, batching, mirrored in checked:
         if mirrored:
             why = _batched(
-                base, profile, old, call, device, mirrored[0], [(c, o) for o, c in at]
+                base,
+                profile,
+                old,
+                call,
+                device,
+                mirrored[0],
+                [(c, o) for o, c in at],
+                lock,
             )
         elif batching:
-            why = _batched(profile, base, call, old, device, batching[0], at)
+            why = _batched(profile, base, call, old, device, batching[0], at, lock)
         else:
             apart.append((call, old, at))
             continue
         if why is not None:
             return Check(False, refinement, why)
     if len(apart) > 1 and any(call.recording.states for call, _, _ in apart):
-        why = _in_order(profile, base, [(call, old) for call, old, _ in apart], device)
+        why = _in_order(
+            profile, base, [(call, old) for call, old, _ in apart], device, lock
+        )
         return Check(why is None, refinement, why)
     for call, old, at in apart:
-        why = _bit_identical(profile, base, call, old, device, at)
+        why = _bit_identical(profile, base, call, old, device, at, lock)
         if why is not None:
             return Check(False, refinement, why)
     return Check(True, refinement)
@@ -6131,6 +6145,7 @@ def _batched(
     device: Device,
     schedule: Schedule,
     at: Sequence[tuple[Mapping[str, int], Mapping[str, int]]],
+    lock: NpuLock | None = None,
 ) -> str | None:
     """Return how ``call``'s draws, run as ``schedule`` batches them under ``profile``, first differ from ``old``'s apart under ``base``, or None.
 
@@ -6165,58 +6180,65 @@ def _batched(
     rng = np.random.default_rng(len(draws))
     states = {h.name: _random_tensor(h, rng) for _, h in recording.states.values()}
     owns = [{h.name: s for s, h in g.recording.states.values()} for g in graphs]
-    try:
-        for graph, own in zip(graphs, owns, strict=True):
-            for name, content in states.items():
-                graph.write(own[name], content)
-        apart = []
-        for tensors, (values, _) in zip(draws, paired, strict=True):
-            graphs[0](*tensors, **values)
-            returned = graphs[0].returned()
-            apart.append(
-                {
-                    h.name: returned[h.name][h.valid_index(values)]
-                    for h in old.recording.returned
-                }
-            )
-        with set_current_device(device):
-            loop = CarriedLoop(graphs[1], graphs[1], depth)
-            batched = loop.calls(
-                [
-                    (tensors, values) if k == 0 or graphs[1].emit is None else ((), {})
-                    for k, (tensors, (_, values)) in enumerate(
-                        zip(draws, paired, strict=True)
+    with lock or contextlib.nullcontext():
+        try:
+            for graph, own in zip(graphs, owns, strict=True):
+                for name, content in states.items():
+                    graph.write(own[name], content)
+            apart = []
+            for tensors, (values, _) in zip(draws, paired, strict=True):
+                graphs[0](*tensors, **values)
+                returned = graphs[0].returned()
+                apart.append(
+                    {
+                        h.name: returned[h.name][h.valid_index(values)]
+                        for h in old.recording.returned
+                    }
+                )
+            with set_current_device(device):
+                loop = CarriedLoop(graphs[1], graphs[1], depth)
+                batched = loop.calls(
+                    [
+                        (
+                            (tensors, values)
+                            if k == 0 or graphs[1].emit is None
+                            else ((), {})
+                        )
+                        for k, (tensors, (_, values)) in enumerate(
+                            zip(draws, paired, strict=True)
+                        )
+                    ]
+                )
+            for k, (want, got, (_, values)) in enumerate(
+                zip(apart, batched, paired, strict=True)
+            ):
+                differ = [
+                    h.name
+                    for h in recording.returned
+                    if not np.array_equal(
+                        want[h.name], got[h.name][h.valid_index(values)]
                     )
                 ]
-            )
-        for k, (want, got, (_, values)) in enumerate(
-            zip(apart, batched, paired, strict=True)
-        ):
+                if differ:
+                    return (
+                        f"{recording.name}: call {k} of {len(draws)}, {per} a command "
+                        f"and {depth} in flight: {', '.join(differ)} not bit-identical"
+                    )
             differ = [
-                h.name
-                for h in recording.returned
-                if not np.array_equal(want[h.name], got[h.name][h.valid_index(values)])
+                name
+                for name in states
+                if not np.array_equal(
+                    graphs[0].read(owns[0][name]), graphs[1].read(owns[1][name])
+                )
             ]
             if differ:
                 return (
-                    f"{recording.name}: call {k} of {len(draws)}, {per} a command "
-                    f"and {depth} in flight: {', '.join(differ)} not bit-identical"
+                    f"{recording.name}: after {len(draws)} calls, {per} a command and "
+                    f"{depth} in flight: {', '.join(differ)} not bit-identical"
                 )
-        differ = [
-            name
-            for name in states
-            if not np.array_equal(
-                graphs[0].read(owns[0][name]), graphs[1].read(owns[1][name])
-            )
-        ]
-        if differ:
-            return (
-                f"{recording.name}: after {len(draws)} calls, {per} a command and "
-                f"{depth} in flight: {', '.join(differ)} not bit-identical"
-            )
-    finally:
-        for graph in graphs:
-            graph.release()
+        finally:
+            for graph in graphs:
+                graph.release()
     return None
 
 
@@ -6227,6 +6249,7 @@ def _bit_identical(
     old: Timed,
     device: Device,
     at: Sequence[tuple[Mapping[str, int], Mapping[str, int]]],
+    lock: NpuLock | None = None,
 ) -> str | None:
     """Return how ``call`` under ``profile`` first differs from ``old`` under ``base``, or None.
 
@@ -6245,23 +6268,28 @@ def _bit_identical(
         )
         begun = time.perf_counter()
         owns = [{h.name: s for s, h in g.recording.states.values()} for g in graphs]
-        try:
-            for values in at:
-                for graph, own, given in zip(graphs, owns, values, strict=True):
-                    for name, content in states.items():
-                        graph.write(own[name], content)
-                    graph(*inputs, **given)
-                differ = _differ(*graphs, old.recording, call.recording, values)
-                if differ:
-                    return (
-                        f"{call.recording.name}: {', '.join(differ)} not "
-                        f"bit-identical to it as before at {values[1]}"
-                        + ("" if values[0] == values[1] else f" (before {values[0]})")
-                    )
-        finally:
-            for graph in graphs:
-                graph.release()
-            Spent.charge(timing_s=time.perf_counter() - begun)
+        with lock or contextlib.nullcontext():
+            try:
+                for values in at:
+                    for graph, own, given in zip(graphs, owns, values, strict=True):
+                        for name, content in states.items():
+                            graph.write(own[name], content)
+                        graph(*inputs, **given)
+                    differ = _differ(*graphs, old.recording, call.recording, values)
+                    if differ:
+                        return (
+                            f"{call.recording.name}: {', '.join(differ)} not "
+                            f"bit-identical to it as before at {values[1]}"
+                            + (
+                                ""
+                                if values[0] == values[1]
+                                else f" (before {values[0]})"
+                            )
+                        )
+            finally:
+                for graph in graphs:
+                    graph.release()
+                Spent.charge(timing_s=time.perf_counter() - begun)
     return None
 
 
@@ -6305,6 +6333,7 @@ def _no_worse(
     old: Timed,
     device: Device,
     at: Sequence[tuple[Mapping[str, int], Mapping[str, int]]],
+    lock: NpuLock | None = None,
 ) -> str | None:
     """Return why ``call`` under ``profile`` is worse than ``old`` under ``base`` against the recording's reference, or None where it is no worse.
 
@@ -6383,87 +6412,95 @@ def _no_worse(
     }
     with set_current_device(device):
         graphs = before.built(device), after.built(device)
-    try:
-        for draw in range(NO_WORSE_DRAWS):
-            rng = np.random.default_rng(draw)
-            tensors = {
-                h.name: t
-                for h, t in zip(
-                    recording.inputs, drawn_inputs(recording, draw), strict=True
-                )
-            }
-            tensors.update(given)
-            if draw % 2:
-                for h in recording.inputs:
-                    if h.name in given:
-                        continue
-                    if np.dtype(h.dtype).kind == "f" or np.dtype(h.dtype).name == (
-                        "bfloat16"
-                    ):
-                        scale = 10.0 ** rng.uniform(-2, 2, h.shape)
-                        tensors[h.name] = (
-                            tensors[h.name].astype(np.float64) * scale
-                        ).astype(h.dtype)
-            for point in at:
-                where = f" at {dict(point[1])}" if point[1] else ""
-                got = []
-                for graph, side, built, values in zip(
-                    graphs, (old, call), (before, after), point, strict=True
-                ):
-                    graph(*(tensors[h.name] for h in side.recording.inputs), **values)
-                    read = {
-                        h.name: np.array(graph.read(h)[h.valid_index(values)])
-                        for h in side.recording.returned
-                    }
-                    for step in built.recording.steps:
-                        for slot in step.slots:
-                            if slot.ref().root in watched and slot.ref().nbytes is None:
-                                read.setdefault(
-                                    f"{slot.ref().root} (selected from)",
-                                    np.array(graph.read(slot)),
-                                )
-                    got.append(read)
-                if watched:
-                    differ = sorted(
-                        name
-                        for name in got[0].keys() | got[1].keys()
-                        if name not in got[0]
-                        or name not in got[1]
-                        or got[0][name].view(np.uint8).tobytes()
-                        != got[1][name].view(np.uint8).tobytes()
+    with lock or contextlib.nullcontext():
+        try:
+            for draw in range(NO_WORSE_DRAWS):
+                rng = np.random.default_rng(draw)
+                tensors = {
+                    h.name: t
+                    for h, t in zip(
+                        recording.inputs, drawn_inputs(recording, draw), strict=True
                     )
-                    if differ:
-                        return (
-                            f"{recording.name}: the change reaches step "
-                            f"{selecting[0]} "
-                            f"({type(applied.steps[selecting[0]].op).__name__}), "
-                            f"which selects, so only an exact change is taken "
-                            f"there; on draw {draw}{where} {', '.join(differ)} differ"
-                        )
-                    continue
-                want, _ = old.recording.reference(tensors, point[0])
-                for h, ref in zip(old.recording.returned, want, strict=True):
-                    u, t = got[0][h.name], got[1][h.name]
-                    if np.array_equal(u.view(np.uint8), t.view(np.uint8)):
-                        continue
-                    exact = np.asarray(ref, dtype=np.float64)
-                    errors = [np.abs(x.astype(np.float64) - exact) for x in (u, t)]
-                    ms = [float(np.mean(e**2)) for e in errors]
-                    tail = [float(np.quantile(e, NO_WORSE_QUANTILE)) for e in errors]
-                    if (
-                        not np.isfinite([*ms, *tail]).all()
-                        or ms[1] > ms[0]
-                        or tail[1] > tail[0]
+                }
+                tensors.update(given)
+                if draw % 2:
+                    for h in recording.inputs:
+                        if h.name in given:
+                            continue
+                        if np.dtype(h.dtype).kind == "f" or np.dtype(h.dtype).name == (
+                            "bfloat16"
+                        ):
+                            scale = 10.0 ** rng.uniform(-2, 2, h.shape)
+                            tensors[h.name] = (
+                                tensors[h.name].astype(np.float64) * scale
+                            ).astype(h.dtype)
+                for point in at:
+                    where = f" at {dict(point[1])}" if point[1] else ""
+                    got = []
+                    for graph, side, built, values in zip(
+                        graphs, (old, call), (before, after), point, strict=True
                     ):
-                        return (
-                            f"{recording.name}: {h.name} is worse than before on "
-                            f"draw {draw}{where}: mean square {ms[1]:.3g} against "
-                            f"{ms[0]:.3g}, {NO_WORSE_QUANTILE} |e| {tail[1]:.3g} "
-                            f"against {tail[0]:.3g}"
+                        graph(
+                            *(tensors[h.name] for h in side.recording.inputs), **values
                         )
-    finally:
-        for graph in graphs:
-            graph.release()
+                        read = {
+                            h.name: np.array(graph.read(h)[h.valid_index(values)])
+                            for h in side.recording.returned
+                        }
+                        for step in built.recording.steps:
+                            for slot in step.slots:
+                                if (
+                                    slot.ref().root in watched
+                                    and slot.ref().nbytes is None
+                                ):
+                                    read.setdefault(
+                                        f"{slot.ref().root} (selected from)",
+                                        np.array(graph.read(slot)),
+                                    )
+                        got.append(read)
+                    if watched:
+                        differ = sorted(
+                            name
+                            for name in got[0].keys() | got[1].keys()
+                            if name not in got[0]
+                            or name not in got[1]
+                            or got[0][name].view(np.uint8).tobytes()
+                            != got[1][name].view(np.uint8).tobytes()
+                        )
+                        if differ:
+                            return (
+                                f"{recording.name}: the change reaches step "
+                                f"{selecting[0]} "
+                                f"({type(applied.steps[selecting[0]].op).__name__}), "
+                                f"which selects, so only an exact change is taken "
+                                f"there; on draw {draw}{where} {', '.join(differ)} differ"
+                            )
+                        continue
+                    want, _ = old.recording.reference(tensors, point[0])
+                    for h, ref in zip(old.recording.returned, want, strict=True):
+                        u, t = got[0][h.name], got[1][h.name]
+                        if np.array_equal(u.view(np.uint8), t.view(np.uint8)):
+                            continue
+                        exact = np.asarray(ref, dtype=np.float64)
+                        errors = [np.abs(x.astype(np.float64) - exact) for x in (u, t)]
+                        ms = [float(np.mean(e**2)) for e in errors]
+                        tail = [
+                            float(np.quantile(e, NO_WORSE_QUANTILE)) for e in errors
+                        ]
+                        if (
+                            not np.isfinite([*ms, *tail]).all()
+                            or ms[1] > ms[0]
+                            or tail[1] > tail[0]
+                        ):
+                            return (
+                                f"{recording.name}: {h.name} is worse than before on "
+                                f"draw {draw}{where}: mean square {ms[1]:.3g} against "
+                                f"{ms[0]:.3g}, {NO_WORSE_QUANTILE} |e| {tail[1]:.3g} "
+                                f"against {tail[0]:.3g}"
+                            )
+        finally:
+            for graph in graphs:
+                graph.release()
     return None
 
 
@@ -6472,6 +6509,7 @@ def _in_order(
     base: Profile,
     pairs: Sequence[tuple[Timed, Timed]],
     device: Device,
+    lock: NpuLock | None = None,
 ) -> str | None:
     """Run each pair's call under ``profile`` and its base call under ``base``, in order, states carried; return the first difference, or None.
 
@@ -6489,36 +6527,41 @@ def _in_order(
             seeded.setdefault(h.name, _random_tensor(h, rng))
     sides = [dict(seeded), dict(seeded)]
     built: dict = {}
-    try:
-        for k, (call, old) in enumerate(pairs):
-            recording = call.recording
-            version = recording.version
-            if version not in built:
-                with set_current_device(device):
-                    built[version] = (
-                        Applied.of(old, base, device).built(device),
-                        Applied.of(call, profile, device).built(device),
+    with lock or contextlib.nullcontext():
+        try:
+            for k, (call, old) in enumerate(pairs):
+                recording = call.recording
+                version = recording.version
+                if version not in built:
+                    with set_current_device(device):
+                        built[version] = (
+                            Applied.of(old, base, device).built(device),
+                            Applied.of(call, profile, device).built(device),
+                        )
+                graphs = built[version]
+                inputs = drawn_inputs(recording, k)
+                owns = [
+                    {h.name: s for s, h in g.recording.states.values()} for g in graphs
+                ]
+                at = (old.values, call.values)
+                for graph, own, states, values in zip(
+                    graphs, owns, sides, at, strict=True
+                ):
+                    for name, state in own.items():
+                        graph.write(state, states[name])
+                    graph(*inputs, **values)
+                differ = _differ(graphs[0], graphs[1], old.recording, recording, at)
+                for graph, own, states in zip(graphs, owns, sides):
+                    states.update((n, graph.read(s).copy()) for n, s in own.items())
+                if differ:
+                    return (
+                        f"{recording.name}, call {k} of {len(pairs)}: "
+                        f"{', '.join(differ)} not bit-identical"
                     )
-            graphs = built[version]
-            inputs = drawn_inputs(recording, k)
-            owns = [{h.name: s for s, h in g.recording.states.values()} for g in graphs]
-            at = (old.values, call.values)
-            for graph, own, states, values in zip(graphs, owns, sides, at, strict=True):
-                for name, state in own.items():
-                    graph.write(state, states[name])
-                graph(*inputs, **values)
-            differ = _differ(graphs[0], graphs[1], old.recording, recording, at)
-            for graph, own, states in zip(graphs, owns, sides):
-                states.update((n, graph.read(s).copy()) for n, s in own.items())
-            if differ:
-                return (
-                    f"{recording.name}, call {k} of {len(pairs)}: "
-                    f"{', '.join(differ)} not bit-identical"
-                )
-    finally:
-        for graphs in built.values():
-            for graph in graphs:
-                graph.release()
+        finally:
+            for graphs in built.values():
+                for graph in graphs:
+                    graph.release()
     return None
 
 
@@ -6608,6 +6651,7 @@ def measure(
     device: Device,
     timing: Timing = Timing(),
     refinement: Refinement = Refinement.EXACT,
+    lock: NpuLock | None = None,
 ) -> Measured:
     """Time ``calls`` built under ``profile`` against them built under ``base``, in pairs.
 
@@ -6636,6 +6680,8 @@ def measure(
         timing: How long each call is timed.
         refinement: How ``profile`` relates to ``base``: a no-worse one is
             timed without holding it bit-identical (``check`` holds it).
+        lock: Held from each pair's first run until its builds are released
+            (``NpuLock``); none taken where None.
 
     Raises:
         ValueError: ``profile`` does not fit.
@@ -6655,7 +6701,7 @@ def measure(
         if any(switches.rates.values()):
             with set_current_device(device):
                 fixed_us, per_core_us = switch_cost(
-                    device, cache=Cache.here(), log=logger.info
+                    device, cache=Cache.here(), log=logger.info, lock=lock
                 )
             for key, rate in switches.rates.items():
                 if not rate:
@@ -6673,7 +6719,13 @@ def measure(
                 )
             if any(a.recording.calls > 1 or a.commands_in_flight > 1 for a in applied):
                 _time_batched(
-                    part, applied, device, timing, known, refinement is Refinement.EXACT
+                    part,
+                    applied,
+                    device,
+                    timing,
+                    known,
+                    refinement is Refinement.EXACT,
+                    lock,
                 )
             else:
                 with set_current_device(device):
@@ -6684,6 +6736,7 @@ def measure(
                         timing=timing,
                         known=known,
                         log=logger.info,
+                        lock=lock,
                         exact=refinement is Refinement.EXACT,
                     )
         base_us = 0.0
@@ -6749,6 +6802,7 @@ def _time_batched(
     timing: Timing,
     known: Compared,
     exact: bool,
+    lock: NpuLock | None = None,
 ) -> None:
     """Time ``call`` as each of ``applied`` (before, after) dispatches it, a call's time its batch's over its calls, into ``known``.
 
@@ -6770,73 +6824,81 @@ def _time_batched(
     recording = call.recording
     with set_current_device(device):
         graphs = [a.built(device) for a in applied]
-    try:
-        if any(g.emit is not None for g in graphs):
-            raise NotImplementedError(
-                f"{recording.name}: pricing batched calls of a version that carries "
-                f"values is not built yet"
-            )
-        per = math.lcm(*(g.recording.calls for g in graphs))
-        count = per * max(1, math.ceil(timing.calls / per))
-        draws = [drawn_inputs(recording, seed) for seed in range(count)]
-        rng = np.random.default_rng(count)
-        states = {h.name: _random_tensor(h, rng) for _, h in recording.states.values()}
-        owns = [{h.name: s for s, h in g.recording.states.values()} for g in graphs]
-        with set_current_device(device):
-            loops = [
-                CarriedLoop(g, g, a.commands_in_flight)
-                for g, a in zip(graphs, applied, strict=True)
-            ]
-            for _, values in call.timed_points():
-                batch = [(tensors, values) for tensors in draws]
-                seconds: tuple[list[float], list[float]] = ([], [])
-                for r in range(timing.rounds + 1):
-                    got = {}
-                    for side in (1, 0) if r % 2 else (0, 1):
-                        for name, content in states.items():
-                            graphs[side].write(owns[side][name], content)
-                        begun = time.perf_counter()
-                        got[side] = loops[side].calls(batch)
-                        seconds[side].append((time.perf_counter() - begun) / count)
-                    if r or not exact:
-                        continue
-                    for k, (want, have) in enumerate(zip(got[0], got[1], strict=True)):
-                        differ = [
-                            h.name
-                            for h in recording.returned
-                            if not np.array_equal(
-                                want[h.name][h.valid_index(values)],
-                                have[h.name][h.valid_index(values)],
-                            )
-                        ]
-                        if differ:
-                            raise NotBitIdentical(
-                                f"{recording.name}: call {k} of {count} batched at "
-                                f"{values}: {', '.join(differ)} not bit-identical"
-                            )
-                was, now = (np.array(s[1:]) * 1e6 for s in seconds)
-                point = tuple(sorted(values.items()))
-                known.medians[point] = (float(np.median(was)), float(np.median(now)))
-                known.ratios[point] = float(np.median(now / was))
-                paired = list(now - was)
-                known.points[point] = (
-                    float(np.median(paired)),
-                    standard_error(paired),
+    with lock or contextlib.nullcontext():
+        try:
+            if any(g.emit is not None for g in graphs):
+                raise NotImplementedError(
+                    f"{recording.name}: pricing batched calls of a version that carries "
+                    f"values is not built yet"
                 )
-                logger.info(
-                    "measure: %s batched at %s: %.1f us a call before, %.1f after "
-                    "(%d calls a command and %d in flight against %d and %d)",
-                    recording.name,
-                    values,
-                    *known.medians[point],
-                    graphs[1].recording.calls,
-                    applied[1].commands_in_flight,
-                    graphs[0].recording.calls,
-                    applied[0].commands_in_flight,
-                )
-    finally:
-        for graph in graphs:
-            graph.release()
+            per = math.lcm(*(g.recording.calls for g in graphs))
+            count = per * max(1, math.ceil(timing.calls / per))
+            draws = [drawn_inputs(recording, seed) for seed in range(count)]
+            rng = np.random.default_rng(count)
+            states = {
+                h.name: _random_tensor(h, rng) for _, h in recording.states.values()
+            }
+            owns = [{h.name: s for s, h in g.recording.states.values()} for g in graphs]
+            with set_current_device(device):
+                loops = [
+                    CarriedLoop(g, g, a.commands_in_flight)
+                    for g, a in zip(graphs, applied, strict=True)
+                ]
+                for _, values in call.timed_points():
+                    batch = [(tensors, values) for tensors in draws]
+                    seconds: tuple[list[float], list[float]] = ([], [])
+                    for r in range(timing.rounds + 1):
+                        got = {}
+                        for side in (1, 0) if r % 2 else (0, 1):
+                            for name, content in states.items():
+                                graphs[side].write(owns[side][name], content)
+                            begun = time.perf_counter()
+                            got[side] = loops[side].calls(batch)
+                            seconds[side].append((time.perf_counter() - begun) / count)
+                        if r or not exact:
+                            continue
+                        for k, (want, have) in enumerate(
+                            zip(got[0], got[1], strict=True)
+                        ):
+                            differ = [
+                                h.name
+                                for h in recording.returned
+                                if not np.array_equal(
+                                    want[h.name][h.valid_index(values)],
+                                    have[h.name][h.valid_index(values)],
+                                )
+                            ]
+                            if differ:
+                                raise NotBitIdentical(
+                                    f"{recording.name}: call {k} of {count} batched at "
+                                    f"{values}: {', '.join(differ)} not bit-identical"
+                                )
+                    was, now = (np.array(s[1:]) * 1e6 for s in seconds)
+                    point = tuple(sorted(values.items()))
+                    known.medians[point] = (
+                        float(np.median(was)),
+                        float(np.median(now)),
+                    )
+                    known.ratios[point] = float(np.median(now / was))
+                    paired = list(now - was)
+                    known.points[point] = (
+                        float(np.median(paired)),
+                        standard_error(paired),
+                    )
+                    logger.info(
+                        "measure: %s batched at %s: %.1f us a call before, %.1f after "
+                        "(%d calls a command and %d in flight against %d and %d)",
+                        recording.name,
+                        values,
+                        *known.medians[point],
+                        graphs[1].recording.calls,
+                        applied[1].commands_in_flight,
+                        graphs[0].recording.calls,
+                        applied[0].commands_in_flight,
+                    )
+        finally:
+            for graph in graphs:
+                graph.release()
 
 
 @dataclass
@@ -7024,6 +7086,7 @@ def search(
     max_images: int | None = None,
     timing: Timing = PRICING,
     hold: frozenset[type] = frozenset(),
+    lock: NpuLock | None = None,
 ) -> Profile:
     """Return the fastest profile found from ``start`` that passes every check.
 
@@ -7068,6 +7131,9 @@ def search(
         timing: How each edit is timed against what it joins (``measure``).
         hold: The operator classes whose shapes' tunables the search leaves
             as ``start`` gives them (``candidates``).
+        lock: Held around each check's and pricing's runs on the NPU, from
+            the first until its builds are released, so another process
+            taking it never dispatches meanwhile; none taken where None.
 
     Raises:
         NotImplementedError: ``max_images`` is given (counting the images a
@@ -7143,6 +7209,7 @@ def search(
                     device,
                     timing=timing,
                     refinement=edit.refinement,
+                    lock=lock,
                 )
             except NotBitIdentical as e:
                 logger.warning("search: refused, built wrong: %s: %s", edit, e)
@@ -7204,7 +7271,9 @@ def search(
                 continue  # an earlier take decides what it names
             against = moved if edit.refinement is Refinement.EXACT else running
             try:
-                checked = check(edited, against, calls, device, edit.refinement)
+                checked = check(
+                    edited, against, calls, device, edit.refinement, lock=lock
+                )
             except NotImplementedError as e:
                 logger.info("search: %s waits on its check: %s", edit, e)
                 continue
@@ -7218,6 +7287,7 @@ def search(
                 device,
                 timing=timing,
                 refinement=edit.refinement,
+                lock=lock,
             )
             logger.info(
                 "search: %.3f on what it joins for %s; %s",
