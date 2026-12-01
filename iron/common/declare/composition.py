@@ -35,6 +35,17 @@ from .operator import coding_tunables
 Version = tuple[tuple[str, tuple[int, ...], str], ...]
 
 
+class Versions(frozenset):
+    """Graph versions (``Recording.version``), shown sorted.
+
+    A set of strings iterates in ``PYTHONHASHSEED`` order, and an edit is
+    known by its repr from one run to the next (``search``'s ``hung``).
+    """
+
+    def __repr__(self) -> str:
+        return f"frozenset({sorted(self)!r})"
+
+
 class EdgeWaits(NotImplementedError):
     """What is not built or modelled yet of one edge of a region: holding that edge elsewhere may build it.
 
@@ -775,15 +786,9 @@ class Scope:
     occurrences: tuple[int, ...] | None = None
     device_part: str | None = None
 
-    def __repr__(self) -> str:
-        # Sorted: a set of strings iterates in PYTHONHASHSEED order.
-        versions = (
-            None if self.versions is None else f"frozenset({sorted(self.versions)!r})"
-        )
-        return (
-            f"Scope(versions={versions}, occurrences={self.occurrences!r}, "
-            f"device_part={self.device_part!r})"
-        )
+    def __post_init__(self) -> None:
+        if self.versions is not None:
+            object.__setattr__(self, "versions", Versions(self.versions))
 
 
 @dataclass(frozen=True)
@@ -846,19 +851,36 @@ class Variants:
         values: The per-call values the ranges are over.
         ranges: Each range, one ``(lo, hi)`` per value, with its entry.
         selected: Chosen by the host per command, or inside the runtime sequence.
+        versions: The graph versions it applies in; None for every one.
     """
 
     values: tuple[str, ...]
     ranges: tuple[tuple[tuple[tuple[int, int], ...], Entry], ...]
     selected: Literal["host", "sequence"] = "host"
+    versions: frozenset[Version] | None = None
+
+    def __post_init__(self) -> None:
+        if self.versions is not None:
+            object.__setattr__(self, "versions", Versions(self.versions))
 
 
 @dataclass(frozen=True)
 class Binding:
-    """How a per-call value reaches a design: baked in, read per call, or specialized per range."""
+    """How a per-call value reaches a design: baked in, read per call, or specialized per range.
+
+    Attributes:
+        value: The per-call value.
+        how: How it reaches the design.
+        versions: The graph versions it applies in; None for every one.
+    """
 
     value: str
     how: Literal["compile", "runtime", "per_range"]
+    versions: frozenset[Version] | None = None
+
+    def __post_init__(self) -> None:
+        if self.versions is not None:
+            object.__setattr__(self, "versions", Versions(self.versions))
 
 
 @dataclass(frozen=True)
@@ -869,11 +891,18 @@ class StateLayout:
         buffer: The persistent buffer.
         order: Its dimensions' order in memory.
         tile: The tile its elements are grouped in, if any.
+        versions: The graph versions it applies in, every one of a graph
+            that writes or reads the buffer; None for every one.
     """
 
     buffer: str
     order: tuple[str, ...]
     tile: tuple[int, ...] | None = None
+    versions: frozenset[Version] | None = None
+
+    def __post_init__(self) -> None:
+        if self.versions is not None:
+            object.__setattr__(self, "versions", Versions(self.versions))
 
     def walk(self, shape: tuple[int, ...]) -> tuple[tuple[int, ...], tuple[int, ...]]:
         """Return how memory walks a buffer of ``shape``: each dimension's size, outermost first, and its stride as recorded.
@@ -960,10 +989,16 @@ class Substitution:
         member: The steps replaced: each of its class whose dims it names, by
             shape alone (no tunables).
         by: The graph, by the name its operator declares it under.
+        versions: The graph versions it applies in; None for every one.
     """
 
     member: Member
     by: str
+    versions: frozenset[Version] | None = None
+
+    def __post_init__(self) -> None:
+        if self.versions is not None:
+            object.__setattr__(self, "versions", Versions(self.versions))
 
 
 def streamed_flags(cls: type) -> dict[str, tuple[str, bool]]:

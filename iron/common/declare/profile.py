@@ -288,19 +288,26 @@ def _composition_from_json(data: Any, hint: Any, catalog: Mapping[str, type]) ->
 
 
 def _one_layout_a_buffer(layouts: Sequence[StateLayout]) -> None:
-    """Refuse two layouts naming one persistent buffer.
+    """Refuse two layouts naming one persistent buffer in one version.
+
+    One scoped to some versions takes them from one scoped to none
+    (``Profile.for_version``).
 
     Raises:
-        ValueError: Two layouts name one buffer.
+        ValueError: Two layouts name one buffer, both scoped to no versions
+            or both to a version in common.
     """
-    seen = set()
-    for layout in layouts:
-        if layout.buffer in seen:
-            raise ValueError(
-                f"two layouts name the persistent buffer {layout.buffer!r}: "
-                f"every version that touches it shares one"
-            )
-        seen.add(layout.buffer)
+    for k, layout in enumerate(layouts):
+        for other in layouts[:k]:
+            if other.buffer != layout.buffer or (layout.versions is None) != (
+                other.versions is None
+            ):
+                continue
+            if layout.versions is None or layout.versions & (other.versions or ()):
+                raise ValueError(
+                    f"two layouts name the persistent buffer {layout.buffer!r}: "
+                    f"every version that touches it shares one"
+                )
 
 
 class Profile:
@@ -344,6 +351,32 @@ class Profile:
     def entries(self) -> list[Entry]:
         """Return the composition entries, in the order they were added."""
         return list(self._compositions)
+
+    def for_version(self, version: Version) -> Profile:
+        """Return a copy holding only the substitutions, variants, bindings and state layouts that apply in graph version ``version``.
+
+        Those scoped to no versions or to it; one scoped to it in place of
+        those scoped to none for the same shape, values, value or buffer.
+        """
+        kept = self.copy()
+        for name, key in (
+            ("_substitutions", "member"),
+            ("_variants", "values"),
+            ("_bindings", "value"),
+            ("_state_layouts", "buffer"),
+        ):
+            held = [
+                c
+                for c in vars(self)[name]
+                if c.versions is None or version in c.versions
+            ]
+            scoped = {repr(vars(c)[key]) for c in held if c.versions is not None}
+            vars(kept)[name] = [
+                c
+                for c in held
+                if c.versions is not None or repr(vars(c)[key]) not in scoped
+            ]
+        return kept
 
     def for_part(self, part: str | None, *, unscoped: bool = False) -> Profile:
         """Return a copy holding only the composition entries that apply on device part ``part``.

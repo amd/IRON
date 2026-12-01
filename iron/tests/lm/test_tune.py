@@ -21,12 +21,14 @@ from safetensors.numpy import save_file
 from iron import Profile
 from iron.applications.llama.model import Llama
 from iron.common.declare.composition import (
+    Binding,
     Configuration,
     Entry,
     Member,
     Region,
     Schedule,
     Scope,
+    StateLayout,
 )
 from iron.common.graph.record import Recording
 from iron.lm.tune import additions, given_up, lines, scoped_to, starts, tune_parser
@@ -187,6 +189,31 @@ def test_a_tune_of_one_graph_leaves_another_sharing_the_profile_as_it_was(npu2):
             assert built["graph_b", label] == built["graph_b", "seed"]
         assert built["graph_a", "kept"] == built["graph_a", "found"]
         assert built["graph_a", "given up"] == built["graph_a", "seed"]
+
+
+def test_a_choice_given_up_applies_in_the_other_versions_and_a_layout_in_none():
+    """A binding and a state layout a tune adds, scoped to its graph beside the seed's binding: a version giving the binding up keeps it in the others and falls back to the seed's; one giving the layout up gives it up in every version, since its versions share the buffer."""
+    decode, prompt = (("ids", (1,), "int32"),), (("ids", (64,), "int32"),)
+    every = frozenset({decode, prompt})
+    seed = Profile()
+    seed.add_binding(Binding("position", "runtime"))
+    found = Profile()
+    found.add_binding(Binding("position", "compile"))
+    found.add_state_layout(
+        StateLayout(buffer="kv", order=("position", "element"), tile=(32,))
+    )
+    out = scoped_to(found, seed, every, every)
+    assert out.bindings() == [
+        Binding("position", "compile", versions=every),
+        Binding("position", "runtime"),
+    ]
+    binding, layout = additions(out, seed)
+    gave = given_up(out, seed, binding, frozenset({prompt}), every)
+    assert gave.for_version(prompt).bindings() == [
+        Binding("position", "compile", versions=frozenset({prompt}))
+    ]
+    assert gave.for_version(decode).bindings() == [Binding("position", "runtime")]
+    assert not given_up(out, seed, layout, frozenset({prompt}), every).state_layouts()
 
 
 def test_what_a_version_gives_up_applies_in_the_others_alone():

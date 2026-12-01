@@ -30,6 +30,8 @@ from iron.common.declare.composition import (
     Region,
     Schedule,
     Scope,
+    StateLayout,
+    Substitution,
     Variants,
     Version,
 )
@@ -54,8 +56,10 @@ from iron.tests.support.toys_settings import (
     BoundRows,
     RangedPair,
     coded_consumer_recording_with_weight,
+    shared_kv_state,
     small_integer_weight,
 )
+from iron.lm.tune import scoped_to
 from iron.tune.autotune import Point, Timed
 from iron.tune.fusions import Applied
 from iron.tune.search import (
@@ -1491,3 +1495,104 @@ def test_a_runtime_parameter_in_a_pack_on_an_xclbin_is_refused(device):
     assert not result.ok
     assert result.stage == "analysis"
     assert "xclbin" in (result.why or "")
+
+
+@pytest.mark.parametrize("kind", ["substitution", "variants", "binding", "layout"])
+def test_a_tune_of_one_graph_leaves_another_s_choices_as_the_seed_gave_them(
+    kind, device
+):
+    """Graph A's tune adds a substitution, a set of variants, a binding (with the designs per value it selects) or a state layout over a shape, value or buffer graph B has too: scoped to A's versions (``scoped_to``), B builds what the seed gave it, none of it applying there, and A builds what the tune found."""
+    found = Profile()
+    if kind == "substitution":
+        _, _, gemv = toys_composition.decode_attention_ops(128, 64, 32)
+        graph_a = Recording.of_step(gemv)
+        graph_b = Recording.of_steps(
+            "graph_b", sequences.steps((gemv, "W", "v", "o")), ["W", "v"], ["o"]
+        )
+        calls = [Timed(graph_a)], [Timed(graph_b)]
+        found.add_substitution(Substitution(member(gemv), "gemm"))
+    elif kind == "variants":
+        g = RangedPair(K=256, N=256)
+        values = {"rows": 256, "valid": 256}
+        calls = (
+            [Timed(g.record(x=(2048, 256), w=(256, 256), y=(2048,)), values=values)],
+            [Timed(g.record(x=(2048, 256), w=(256, 256), y=(1024,)), values=values)],
+        )
+        found.add_variants(_split_at_256())
+    elif kind == "binding":
+        recording = BoundRows().record(x=(2, 256), b=(2, 256))
+        calls = (
+            [Timed(recording, values={"n": 2})],
+            [Timed(BoundRows().record(x=(4, 256), b=(4, 256)), values={"n": 2})],
+        )
+        (edit,) = itertools.islice(
+            (
+                e
+                for e in candidates(calls[0], Profile(), device)
+                if isinstance(e, BindValue) and e.binding == Binding("n", "compile")
+            ),
+            1,
+        )
+        found = edit.apply(found)
+    else:
+        graph = shared_kv_state(tile=32, positions=4)
+        other = shared_kv_state(size=1024, tile=32, positions=4)
+        calls = (
+            [Timed(graph.record(x=(256,))), Timed(graph.record(x=(512,)))],
+            [Timed(other.record(x=(1024,))), Timed(other.record(x=(2048,)))],
+        )
+        found.add_state_layout(
+            StateLayout(buffer="kv", order=("position", "element"), tile=(32,))
+        )
+    seed = Profile()
+    every = frozenset(c.recording.version for c in calls[0])
+    out = scoped_to(found, seed, every, every)
+    for c in calls[1]:
+        version = c.recording.version
+        here, there = (
+            (
+                p.substitutions(),
+                p.variants(),
+                p.bindings(),
+                p.state_layouts(),
+            )
+            for p in (found.for_version(version), out.for_version(version))
+        )
+        assert any(here) and not any(there)
+        assert Applied.of(c, out, device).fingerprint(device) == Applied.of(
+            c, seed, device
+        ).fingerprint(device)
+    for c in calls[0]:
+        assert Applied.of(c, out, device).fingerprint(device) == Applied.of(
+            c, found, device
+        ).fingerprint(device)
+
+
+def test_a_substitution_variants_binding_and_layout_round_trip_their_versions(
+    tmp_path,
+):
+    """Each choice beside the entries scoped to graph versions keeps them through the profile's JSON, and applies in them alone (``Profile.for_version``), over one scoped to none for the same value or buffer."""
+    here, there = (("x", (256,), "bfloat16"),), (("x", (512,), "bfloat16"),)
+    only = frozenset({here})
+    profile = Profile()
+    profile.add_substitution(
+        Substitution(Member(GEMV, {"M": 64, "K": 128}), "gemm", versions=only)
+    )
+    profile.add_variants(dataclasses.replace(_split_at_256(), versions=only))
+    profile.add_binding(Binding("rows", "runtime"))
+    profile.add_binding(Binding("rows", "compile", versions=only))
+    layout = StateLayout(buffer="kv", order=("position", "element"), tile=(32,))
+    profile.add_state_layout(layout)
+    profile.add_state_layout(dataclasses.replace(layout, tile=(16,), versions=only))
+    path = tmp_path / "profile.json"
+    profile.save(path)
+    loaded = Profile.load(path)
+    assert loaded.dumps() == profile.dumps()
+    assert loaded.bindings() == profile.bindings()
+    assert loaded.for_version(here).bindings() == [
+        Binding("rows", "compile", versions=only)
+    ]
+    assert loaded.for_version(there).bindings() == [Binding("rows", "runtime")]
+    assert loaded.for_version(there).state_layouts() == [layout]
+    assert not loaded.for_version(there).substitutions()
+    assert not loaded.for_version(there).variants()

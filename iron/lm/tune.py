@@ -23,7 +23,16 @@ from typing import Any
 from aie.iron.device import Device
 
 from iron.common.declare import Profile
-from iron.common.declare.composition import Entry, Refinement, Scope, Version
+from iron.common.declare.composition import (
+    Binding,
+    Entry,
+    Refinement,
+    Scope,
+    StateLayout,
+    Substitution,
+    Variants,
+    Version,
+)
 from iron.common.graph.record import version_key
 from iron.common.image.packaging import require_device
 from iron.operators import CATALOG
@@ -319,34 +328,75 @@ def lines(profile: Profile) -> set[str]:
     }
 
 
-def additions(
-    found: Profile, seed: Profile
-) -> list[Entry | tuple[type, dict[str, Any], dict[str, Any], Scope]]:
-    """Return what ``found`` adds to ``seed``: each shape entry it holds that ``seed`` does not, then each composition entry, each in ``found``'s order."""
+# What a tune adds to its seed: a composition entry, a shape entry, or a
+# choice beside them that a graph's versions scope.
+Addition = (
+    Entry
+    | tuple[type, dict[str, Any], dict[str, Any], Scope]
+    | Substitution
+    | Variants
+    | Binding
+    | StateLayout
+)
+
+
+def additions(found: Profile, seed: Profile) -> list[Addition]:
+    """Return what ``found`` adds to ``seed``: each shape entry it holds that ``seed`` does not, then each composition entry, then each substitution, set of variants, binding and state layout, each in ``found``'s order."""
     held = list(seed)
-    return [e for e in found if e not in held] + [
-        e for e in found.entries() if e not in seed.entries()
+    return [
+        *(e for e in found if e not in held),
+        *(e for e in found.entries() if e not in seed.entries()),
+        *(c for c in found.substitutions() if c not in seed.substitutions()),
+        *(c for c in found.variants() if c not in seed.variants()),
+        *(c for c in found.bindings() if c not in seed.bindings()),
+        *(c for c in found.state_layouts() if c not in seed.state_layouts()),
     ]
 
 
 def given_up(
     found: Profile,
     seed: Profile,
-    addition: Entry | tuple[type, dict[str, Any], dict[str, Any], Scope],
+    addition: Addition,
     kept: frozenset[Version],
     every: frozenset[Version],
 ) -> Profile:
     """Return ``found`` with ``addition`` (one of ``additions``) applying in ``kept`` alone of where it applied.
 
     Where it applied is its scope's versions, ``every`` where it names
-    none; none left removes it. Each entry of ``seed``'s that ``found``
-    lacks (one the addition replaced or displaced) naming a step the
-    addition names applies again where the addition does not, as ``seed``
-    gave it. A shape entry ``seed`` holds at the same dims and scope keeps
-    its own tunables as they were, and those the addition changes apply in
-    what is left.
+    none; none left removes it. A state layout is one in every version
+    touching its buffer: given up in one, it is given up in all. Each
+    entry of ``seed``'s that ``found`` lacks (one the addition replaced or
+    displaced) naming a step the addition names applies again where the
+    addition does not, as ``seed`` gave it; a choice of ``seed``'s scoped
+    to no versions for the same shape, values, value or buffer, which
+    ``scoped_to`` keeps, gives way to the addition where the addition
+    applies (``Profile.for_version``) and applies elsewhere. A
+    shape entry ``seed`` holds at the same dims and scope keeps its own
+    tunables as they were, and those the addition changes apply in what is
+    left.
     """
     out = found.copy()
+    if isinstance(addition, (Substitution, Variants, Binding, StateLayout)):
+        span = addition.versions or every
+        left = span & kept
+        if isinstance(addition, StateLayout) and left != span:
+            left = frozenset()
+        if left == addition.versions:
+            return out
+        remove, add = next(
+            (r, a)
+            for kind, r, a in (
+                (Substitution, out.remove_substitution, out.add_substitution),
+                (Variants, out.remove_variants, out.add_variants),
+                (Binding, out.remove_binding, out.add_binding),
+                (StateLayout, out.remove_state_layout, out.add_state_layout),
+            )
+            if isinstance(addition, kind)
+        )
+        remove(addition)
+        if left:
+            add(dataclasses.replace(addition, versions=left))
+        return out
     if isinstance(addition, Entry):
         scope = addition.scope
         left = (scope.versions or every) & kept
@@ -442,13 +492,17 @@ def scoped_to(
     replaced or displaced: an unscoped one may be another graph's, and
     still builds what the additions leave, in any version. A shape setting
     ``found`` changes applies in ``versions``, outranking ``seed``'s at the
-    same dims there, which keeps its own tunables (``given_up``). Another
-    graph then builds what ``seed`` gave it, and a version giving an
-    addition up builds what ``seed`` gives it.
+    same dims there, which keeps its own tunables (``given_up``). A
+    substitution, set of variants or binding ``found`` adds applies in
+    ``versions``, a state layout in ``every`` (one in every version that
+    touches its buffer), each in place of ``seed``'s for the same shape,
+    values, value or buffer there (``Profile.for_version``); ``seed``'s are
+    kept as its entries are. Another graph then builds what ``seed`` gave
+    it, and a version giving an addition up builds what ``seed`` gives it.
     """
     out = found.copy()
     for addition in additions(found, seed):
-        if not isinstance(addition, Entry):
+        if isinstance(addition, tuple):
             out = given_up(out, seed, addition, versions, every)
     added = [
         dataclasses.replace(e, scope=dataclasses.replace(e.scope, versions=left))
@@ -467,6 +521,52 @@ def scoped_to(
         out.remove_entry(entry)
     for entry in (*added, *kept):
         out.add_entry(entry)
+    # A state layout is one in every version touching its buffer: the graph's.
+    for held, own, remove, add, span in (
+        (
+            found.substitutions(),
+            seed.substitutions(),
+            out.remove_substitution,
+            out.add_substitution,
+            versions,
+        ),
+        (
+            found.variants(),
+            seed.variants(),
+            out.remove_variants,
+            out.add_variants,
+            versions,
+        ),
+        (
+            found.bindings(),
+            seed.bindings(),
+            out.remove_binding,
+            out.add_binding,
+            versions,
+        ),
+        (
+            found.state_layouts(),
+            seed.state_layouts(),
+            out.remove_state_layout,
+            out.add_state_layout,
+            every,
+        ),
+    ):
+        for choice in held:
+            remove(choice)
+        for choice in (
+            *(
+                dataclasses.replace(c, versions=left)
+                for c in held
+                if c not in own and (left := (c.versions or span) & span)
+            ),
+            *(
+                c
+                for c in own
+                if c in held or c.versions is None or not c.versions <= every
+            ),
+        ):
+            add(choice)
     return out
 
 

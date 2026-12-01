@@ -669,7 +669,9 @@ class Graph:
         designs: list[tuple[tuple[tuple[str, tuple[int, int]], ...], Recording, Any]]
         designs = [((), recording, profile)]
         if not check and profile is not None:
-            profile = profile.for_part(attached_part())
+            profile = profile.for_part(attached_part()).for_version(
+                recording.version
+            )
             names = {v.name for v in recording.values}
             sets = [v for v in profile.variants() if set(v.values) <= names]
             if sets or any(
@@ -926,7 +928,7 @@ def image_recording(
         ValueError: A substitution, its schedule, its order or a fold
             refuses it.
     """
-    profile = profile.for_part(attached_part())
+    profile = profile.for_part(attached_part()).for_version(recording.version)
     recording = recording.substituted(profile)
     recording = recording.scheduled(profile) if batched else recording.ordered(profile)
     folds = profile_folds(recording, profile)
@@ -965,7 +967,7 @@ def apply_profile(
                 len(scoped),
                 sorted({str(e.scope.device_part) for e in scoped}),
             )
-    profile = profile.for_part(part)
+    profile = profile.for_part(part).for_version(recording.version)
     recording = image_recording(recording, profile, batched)
     tunables, regions = composed(recording, profile, dev)
     built = {

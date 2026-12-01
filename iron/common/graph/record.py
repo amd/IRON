@@ -1677,7 +1677,7 @@ class Recording:
         """
         names = {v.name for v in self.values}
         held = []
-        for variants in profile.variants():
+        for variants in profile.for_version(self.version).variants():
             if not set(variants.values) <= names:
                 continue
             missing = [n for n in variants.values if n not in values]
@@ -1735,6 +1735,7 @@ class Recording:
                 the host or is split by fission, or ``at_capacity`` does not
                 build its capacity.
         """
+        profile = profile.for_version(self.version)
         chosen = profile.copy()
         for variants in profile.variants():
             chosen.remove_variants(variants)
@@ -1840,7 +1841,8 @@ class Recording:
         """
         shapes = {h.name: h.shape for _, h in self.states.values()}
         laid = {
-            layout.buffer: layout
+            # Where it applies is the profile's to decide, not the design's.
+            layout.buffer: dataclasses.replace(layout, versions=None)
             for layout in layouts
             if layout.buffer in shapes and not layout.kept(shapes[layout.buffer])
         }
@@ -2970,7 +2972,7 @@ class Recording:
                 its graph does not take, or the graph records it other than
                 through its operators' bounds.
         """
-        chosen = profile.substitutions()
+        chosen = profile.for_version(self.version).substitutions()
         if not chosen:
             return self
         taken = {h.ref().root for step in self.steps for h in step.slots}

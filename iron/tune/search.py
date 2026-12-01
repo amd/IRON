@@ -8046,7 +8046,9 @@ def partition(
     record it (``Recording.substituted``); a substitution where no call
     records its shape; a schedule where it schedules none of their versions;
     a set of variants or a binding where it names a value no call takes; a
-    state layout where no call holds its buffer as state; a shape entry
+    state layout where no call holds its buffer as state; a substitution,
+    set of variants, binding or state layout scoped to none of the calls'
+    versions too; a shape entry
     (``Profile.add``) where it matches no step as a call of a version it
     applies in constructs it (``Profile.tunables_for``). Fusion and packing
     entries stay with what the calls run: one no step matches gives nothing.
@@ -8101,7 +8103,9 @@ def partition(
         rest.add_entry(entry)
     for substitution in profile.substitutions():
         m = substitution.member
-        if not any(
+        if (
+            substitution.versions is not None and not substitution.versions & versions
+        ) or not any(
             issubclass(c, m.cls) and Profile.matches(m.dims, d) for c, d in recorded
         ):
             running.remove_substitution(substitution)
@@ -8111,15 +8115,21 @@ def partition(
             running.remove_schedule(schedule)
             rest.add_schedule(schedule)
     for variants in profile.variants():
-        if not set(variants.values) <= given:
+        if (
+            variants.versions is not None and not variants.versions & versions
+        ) or not set(variants.values) <= given:
             running.remove_variants(variants)
             rest.add_variants(variants)
     for binding in profile.bindings():
-        if binding.value not in given:
+        if (
+            binding.versions is not None and not binding.versions & versions
+        ) or binding.value not in given:
             running.remove_binding(binding)
             rest.add_binding(binding)
     for layout in profile.state_layouts():
-        if layout.buffer not in states:
+        if (
+            layout.versions is not None and not layout.versions & versions
+        ) or layout.buffer not in states:
             running.remove_state_layout(layout)
             rest.add_state_layout(layout)
     return running, rest
