@@ -46,7 +46,6 @@ from iron.tests.support.toys_settings import (
     coded_consumer_recording_with_weight,
     small_integer_weight,
 )
-from iron.tests.support.tuning import unbuilt
 from iron.tune.autotune import Point, Timed
 from iron.tune.fusions import Applied
 from iron.tune.search import (
@@ -390,16 +389,13 @@ def test_a_variant_is_bit_identical_to_the_untuned_build_on_both_sides_of_its_bo
 
 
 @pytest.mark.supported_devices("npu1", "npu2")
-def test_a_derived_chunk_size_is_checked_against_its_base(device, request):
+def test_a_derived_chunk_size_is_checked_against_its_base(device):
     """``Schedule.size`` naming a smaller derived chunk is bit-identical against the chunk's own base, run at the full length.
 
     Running fewer rows of a prompt chunk is a shorter call, not a reordered reduction, so
     this is held to bit identity. The half chunk is the graph re-recorded at four of the
     chunk's eight rows, run twice over them.
     """
-    if not device.can_dispatch_full_elf:
-        # fit waits on a derived version on an xclbin per step.
-        request.applymarker(unbuilt)
     chunk = _Projection(2048, 2048).record(x=(8, 2048))
     base = Profile()
     derived = Profile()
