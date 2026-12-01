@@ -1899,7 +1899,8 @@ class Recording:
             if isinstance(root, Configuration) and root.resident:
                 for match in self.occurrences(entry):
                     together.append(set(root.resident))
-                    for s in match:
+                    every = self.runs(entry) if root.by_shape else [match]
+                    for s in (s for steps in every for s in steps):
                         kept.setdefault(s, set()).update(root.resident)
         if not kept:
             return self
@@ -2445,13 +2446,24 @@ class Recording:
 
         Each entry in turn, at each match no entry before it took a step of,
         as the composer builds them: an entry of one step one part, each
-        other one each of its root's parts, depth-first.
+        other one each of its root's parts, depth-first; a configuration
+        naming designs (``Configuration.by_shape``) each step part's every
+        run (``runs``).
         """
         found: list[tuple[tuple[int, ...], tuple[int, ...]]] = []
         taken: set[int] = set()
         for entry in profile.entries():
             root = entry.root
             for match in self.occurrences(entry):
+                if isinstance(root, Configuration) and root.by_shape:
+                    # Each step part is every run of its shape.
+                    runs = self.runs(entry)
+                    match = tuple(s for run in runs for s in run)
+                    if taken & set(match):
+                        continue
+                    taken.update(match)
+                    found += [(match, run) for run in runs]
+                    continue
                 if taken & set(match):
                     continue
                 taken.update(match)
@@ -3012,6 +3024,10 @@ class Recording:
         its shape it names; its device part is the build's to apply
         (``Profile.for_part``).
 
+        A configuration that names designs (``Configuration.by_shape``) has
+        one match, each step's first run of its shape, where every step runs;
+        ``runs`` gives the rest.
+
         Raises:
             ValueError: A step's dims name one of its class's tunables, or
                 an edge or an inflow names an operand its step's class does
@@ -3030,27 +3046,16 @@ class Recording:
             and self.version not in entry.scope.versions
         ):
             return ()
+        if isinstance(entry.root, Configuration) and entry.root.by_shape:
+            runs = self.runs(entry)
+            return (tuple(r[0] for r in runs),) if runs else ()
+        fits = self._fitting(members)
         wired, fed = entry.root.wiring()
         edges = [(p, e.output, c, e.input) for e, p, c in wired]
         inflows = [(i.buffer, c, i.input) for i, c in fed]
         names = [
             {b.name: ref.root for ref, b in zip(step.refs(), step.op.buffers)}
             for step in self.steps
-        ]
-        # A part of a step split by fission is matched by the step it is a
-        # part of, and only by a member naming that part.
-        whole = [step.op if step.whole is None else step.whole for step in self.steps]
-        fits = [
-            [
-                s
-                for s, step in enumerate(self.steps)
-                if step.part == m.part
-                and isinstance(whole[s], m.cls)
-                and Profile.matches(
-                    m.dims, Profile.dims(type(whole[s]), vars(whole[s]))
-                )
-            ]
-            for m in members
         ]
         for producer, output, consumer, input in edges:
             for i, name in ((producer, output), (consumer, input)):
@@ -3069,6 +3074,57 @@ class Recording:
         if entry.scope.occurrences is None:
             return tuple(found)
         return tuple(found[k] for k in entry.scope.occurrences if k < len(found))
+
+    def _fitting(self, members: Sequence[Member]) -> list[list[int]]:
+        """Return the steps each of ``members`` may be: of its class, its dims named, ascending.
+
+        A part of a step split by fission is matched by the step it is a
+        part of, and only by a member naming that part.
+        """
+        whole = [step.op if step.whole is None else step.whole for step in self.steps]
+        return [
+            [
+                s
+                for s, step in enumerate(self.steps)
+                if step.part == m.part
+                and isinstance(whole[s], m.cls)
+                and Profile.matches(
+                    m.dims, Profile.dims(type(whole[s]), vars(whole[s]))
+                )
+            ]
+            for m in members
+        ]
+
+    def runs(self, entry: Entry) -> tuple[tuple[int, ...], ...]:
+        """Return the steps each of ``entry``'s steps runs as here, depth-first, at every match (``occurrences``); empty where it matches none.
+
+        A configuration that names designs (``Configuration.by_shape``)
+        loads every run of each step's shape, in any order: every step of
+        its class whose dims it names; ``entry.scope``'s runs keep those of
+        each, by index. It matches none where one of its steps runs nowhere.
+        """
+        root = entry.root
+        if not (isinstance(root, Configuration) and root.by_shape):
+            found = self.occurrences(entry)
+            return (
+                tuple(
+                    tuple(dict.fromkeys(match[k] for match in found))
+                    for k in range(len(root.steps()))
+                )
+                if found
+                else ()
+            )
+        if (
+            entry.scope.versions is not None
+            and self.version not in entry.scope.versions
+        ):
+            return ()
+        kept = entry.scope.occurrences
+        runs = tuple(
+            tuple(f if kept is None else (f[k] for k in kept if k < len(f)))
+            for f in self._fitting(root.steps())
+        )
+        return runs if all(runs) else ()
 
     @property
     def reads(self) -> set[str]:

@@ -2096,7 +2096,16 @@ def _chosen(
             if not found:
                 continue
             root = entry.root
-            touches = frozenset(s for match in found for s in match)
+            # A configuration naming designs touches every run of its steps.
+            touches = frozenset(
+                s
+                for steps in (
+                    recording.runs(entry)
+                    if isinstance(root, Configuration) and root.by_shape
+                    else found
+                )
+                for s in steps
+            )
             runs = recording.occurrences(dataclasses.replace(entry, scope=Scope()))
             scopes = [Scope(), Scope(versions=frozenset({recording.version}))]
             if len(runs) > 1 and len(root.steps()) > 1:
@@ -2169,7 +2178,17 @@ def _chosen(
                             ref.root == name for s in match for ref in steps[s].refs()
                         )
                     ]
-                    reads = len(reading) * (per_command if name in weights else 1)
+                    # Its steps' every run reads it, where it names designs.
+                    counted = (
+                        [
+                            s
+                            for s in touches
+                            if any(ref.root == name for ref in steps[s].refs())
+                        ]
+                        if root.by_shape
+                        else reading
+                    )
+                    reads = len(counted) * (per_command if name in weights else 1)
                     if reads < 2 or (entry, "resident", name) in offered:
                         continue
                     offered.append((entry, "resident", name))
@@ -4384,8 +4403,8 @@ def fit(
             entered = {
                 s
                 for entry in profile.entries()
-                for match in recording.occurrences(entry)
-                for s in match
+                for steps in recording.runs(entry)
+                for s in steps
             }
             alone: dict[Hashable, Operator] = {}
             with set_current_device(device):

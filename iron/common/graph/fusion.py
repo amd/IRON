@@ -761,9 +761,13 @@ def composed(
         root = entry.root
         if isinstance(root, Configuration):
             for match in recording.occurrences(entry):
-                for s, m in zip(match, narrowed(root, match, at_entries).steps()):
-                    for name, value in m.uncoded_tunables().items():
-                        tunables.setdefault(s, {}).setdefault(name, value)
+                # One naming designs gives each of its steps' tunables at every run.
+                runs = recording.runs(entry) if root.by_shape else [(s,) for s in match]
+                members = narrowed(root, match, at_entries).steps()
+                for steps, m in zip(runs, members, strict=True):
+                    for s in steps:
+                        for name, value in m.uncoded_tunables().items():
+                            tunables.setdefault(s, {}).setdefault(name, value)
                 if root.concurrent is not None:
                     at_once.setdefault(root.concurrent, set()).update(match)
             if all(isinstance(p, Member) for p in root.parts):

@@ -10,6 +10,7 @@ import logging
 import random
 import re
 import struct
+import time
 from collections import Counter
 from pathlib import Path
 
@@ -31,6 +32,7 @@ from iron.common.declare.composition import (
     Region,
     RuntimePlan,
     Schedule,
+    Scope,
     Switch,
     Variants,
 )
@@ -38,6 +40,7 @@ from iron.common.declare.composition import (
     Edge as CompositionEdge,
 )
 from iron.common.declare.profile import Profile
+from iron.common.design import OperatorDesign
 from iron.common.graph.compiled import apply_profile, packaged, unbuilt_image
 from iron.common.graph.fusion import composed, in_turn
 from iron.common.graph.record import (
@@ -61,6 +64,7 @@ from iron.operators.sigmoid import Sigmoid
 from iron.operators.tanh import Tanh
 from iron.tests.support import sequences, toys_edges, toys_schedule
 from iron.tests.support.fusable import gemv_silu_mul, gemv_silu_mul_recording
+from iron.tests.support.llama_model import small
 from iron.tests.support.tools import DEVICES
 from iron.tests.support.toys_composition import independent_regions_recording
 from iron.tests.support.toys_edges import combination_toy, member
@@ -116,6 +120,70 @@ def _wide_configuration(device) -> tuple[Configuration, object]:
     configuration = Configuration(parts=members)
     recording = toys_schedule.Wide(device.cols).record(x=(size,))
     return configuration, recording
+
+
+def _decode_shapes(layers: int) -> tuple[Recording, list[Member]]:
+    """Return the small Llama's decode step at ``layers`` layers, recorded under no profile, and a member for each shape it runs, in recorded order, the residual add's at one column."""
+    model = small(num_hidden_layers=layers)
+    model.profile = Profile()
+    recording = model.record(**model.shapes()[0])
+    named: list[tuple[type, dict]] = []
+    for step in recording.steps:
+        shape = (type(step.op), Profile.dims(type(step.op), vars(step.op)))
+        if shape not in named:
+            named.append(shape)
+    narrow = {"num_aie_columns": 1, "num_channels": 1}
+    return recording, [
+        Member(cls, dims, narrow if cls is ElementwiseAdd else None)
+        for cls, dims in named
+    ]
+
+
+@pytest.mark.parametrize("layers", [1, 2, 3])
+def test_a_configuration_of_steps_gives_each_its_tunables_at_every_run_of_its_shape(
+    layers, device
+):
+    """A configuration of steps names designs: each step's member at every run of its shape, unordered, all its designs loaded together, as a packing gives them.
+
+    The small Llama's decode step, each shape it runs a member: every residual
+    add of every layer is narrowed, the last layer's too, which no member
+    after it in recorded order could reach; and it builds as the packing of
+    the same members does.
+    """
+    recording, members = _decode_shapes(layers)
+    entry = Entry(root=Configuration(parts=tuple(members)))
+    profile = Profile()
+    profile.add_entry(entry)
+    assert len(recording.occurrences(entry)) == 1
+    call = Timed(recording)
+    applied = Applied.of(call, profile, device)
+    adds = [s.op for s in applied.recording.steps if isinstance(s.op, ElementwiseAdd)]
+    assert len(adds) == 2 * layers
+    assert all(vars(op)["num_aie_columns"] == 1 for op in adds)
+    with aie_utils.set_current_device(device):
+        designs = {
+            OperatorDesign(s.op.resolved(device)).name for s in applied.recording.steps
+        }
+    assert [set(g) for g in applied.packing.groups] == [designs]
+    packed = Profile()
+    packed.add_packing([(m.cls, m.dims, m.tunables) for m in members])
+    assert applied.fingerprint(device) == Applied.of(call, packed, device).fingerprint(
+        device
+    )
+
+
+def test_a_configuration_of_steps_matches_once_however_many_layers_run_its_shapes(
+    device,
+):
+    """One match covers every run of its steps' shapes, found without enumerating their orders: a sixteen-layer decode step's in well under a second."""
+    recording, members = _decode_shapes(16)
+    entry = Entry(root=Configuration(parts=tuple(members)))
+    began = time.perf_counter()
+    found = recording.occurrences(entry)
+    runs = recording.runs(entry)
+    assert time.perf_counter() - began < 1.0
+    assert len(found) == 1
+    assert sorted(s for run in runs for s in run) == list(range(len(recording.steps)))
 
 
 def test_membership_as_one_design_round_trips_and_is_proposed(tmp_path, device):
@@ -558,7 +626,11 @@ def test_changed_cores_are_bit_identical_to_a_reload(device):
 def _alternating(
     first: Operator, second: Operator, switch: Switch | None, teardown: bool | None
 ) -> tuple[Recording, Profile]:
-    """Return ``first`` and ``second`` alternating twice, and a profile entering each one's configuration by ``switch``."""
+    """Return ``first`` and ``second`` alternating twice, and a profile entering each one's configuration by ``switch``.
+
+    A configuration of steps names their shape's every run, so where the two
+    share a shape (one GELU at two widths) each entry keeps its own runs.
+    """
     recording = Recording.of_steps(
         "config_alternating",
         sequences.steps(
@@ -571,12 +643,20 @@ def _alternating(
         ["x4"],
     )
     profile = Profile()
-    for op in (first, second):
+    for own, op in (((0, 2), first), ((1, 3), second)):
+        part = member(op)
+        runs = [
+            s
+            for s, step in enumerate(recording.steps)
+            if isinstance(step.op, part.cls)
+            and Profile.matches(part.dims, Profile.dims(type(step.op), vars(step.op)))
+        ]
         profile.add_entry(
             Entry(
-                root=Configuration(
-                    parts=(member(op),), switch=switch, teardown=teardown
-                )
+                root=Configuration(parts=(part,), switch=switch, teardown=teardown),
+                scope=Scope(
+                    occurrences=tuple(k for k, s in enumerate(runs) if s in own)
+                ),
             )
         )
     return recording, profile
