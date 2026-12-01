@@ -2234,10 +2234,16 @@ def _chosen(
                 )
                 for s in steps
             )
-            runs = recording.occurrences(dataclasses.replace(entry, scope=Scope()))
+            unscoped = dataclasses.replace(entry, scope=Scope())
+            # A configuration naming designs matches once: its runs are its steps'.
+            count = (
+                max(len(r) for r in recording.runs(unscoped))
+                if isinstance(root, Configuration) and root.by_shape
+                else len(recording.occurrences(unscoped))
+            )
             scopes = [Scope(), Scope(versions=frozenset({recording.version}))]
-            if len(runs) > 1 and len(root.steps()) > 1:
-                scopes += [Scope(occurrences=(0,)), Scope(occurrences=(len(runs) - 1,))]
+            if count > 1 and len(root.steps()) > 1:
+                scopes += [Scope(occurrences=(0,)), Scope(occurrences=(count - 1,))]
             if part is not None:
                 scopes.append(Scope(device_part=part))
             for scope in scopes:

@@ -286,6 +286,22 @@ def test_a_buffer_only_a_later_run_reads_is_kept_on_chip_at_that_run(device):
     assert all(op.feed_b for op in gemvs)
 
 
+def test_a_configuration_of_steps_is_offered_at_its_first_run_and_its_last(device):
+    """A configuration of a GEMV and an add two layers run matches once, and is offered at each step's first run alone and its last, as one matched at each run was."""
+    recording = _TwoLayers(256).record(x=(256,))
+    parts = (member(recording.steps[0].op), member(recording.steps[1].op))
+    profile = Profile()
+    profile.add_entry(Entry(root=Configuration(parts=parts)))
+    scopes = [
+        edit.entry.scope.occurrences
+        for edit in candidates([Timed(recording)], profile, device)
+        if isinstance(edit, AddEntry) and isinstance(edit.entry.root, Configuration)
+    ]
+    assert (0,) in scopes and (1,) in scopes
+    first = Entry(root=Configuration(parts=parts), scope=Scope(occurrences=(1,)))
+    assert recording.runs(first) == ((2,), (3,))
+
+
 def test_a_configuration_of_steps_matches_once_however_many_layers_run_its_shapes(
     device,
 ):
