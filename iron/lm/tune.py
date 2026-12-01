@@ -366,11 +366,13 @@ def main(name: str, model: Any, argv: Sequence[str] | None = None) -> None:
     timed against the seed at every point of every call, and given up for
     the seed where a version is slower. It is written to
     ``<device>.found.json``, then replaces ``<device>.json`` once the
-    model's battery (``validate``) holds it bit-identical to the profile
-    there, or, where it kept a change held no worse
-    (``Refinement.NO_WORSE``), no worse: a decoder's accuracy against its
-    golden at most the profile's (``no_worse``); ``<device>.report.txt``
-    (and ``.json``) says what it added and dropped and each version's time.
+    model's battery (``validate``) holds it bit-identical to the profile the
+    search started from, or, where it kept a change held no worse
+    (``Refinement.NO_WORSE``), no worse than that profile (``no_worse``): a
+    decoder's accuracy against its golden, another model's outputs against
+    each version's reference; ``<device>.report.txt`` (and ``.json``) says
+    what it added to and dropped from ``<device>.json`` and each version's
+    time.
 
     Raises:
         NotBitIdentical: The battery holds what the search found neither
@@ -462,31 +464,34 @@ def main(name: str, model: Any, argv: Sequence[str] | None = None) -> None:
         "seconds": time.perf_counter() - begun,
         "budget": args.budget,
     }
-    if found.dumps() != shipped.dumps():
+    if found.dumps() == shipped.dumps():
+        log(f"the tune kept nothing new; {path} stays as it was")
+    elif found.dumps() == start.dumps():
+        log(f"the tune kept nothing beyond its start; {path} stays as it was")
+    else:
         battery = validate(
-            model, args.checkpoint, found, shipped, config=dict(args.config)
+            model, args.checkpoint, found, start, config=dict(args.config), exact=False
         )
         report["validate"] = battery
         if not battery["bit_identical"]:
             # A change kept as bit-identical stays so; one kept no worse is
-            # held no worse: a decoder's accuracy against the golden.
+            # held no worse than the start on real weights.
             ran = partition(found, calls, dev)[0], partition(seed, calls, dev)[0]
             exact = check(*ran, calls, dev, Refinement.EXACT, lock=lock).ok
             if (
                 exact
                 or not check(*ran, calls, dev, Refinement.NO_WORSE, lock=lock).ok
-                or ("prompt_tokens" in battery and not no_worse(battery))
+                or not no_worse(battery)
             ):
                 raise NotBitIdentical(
-                    f"{name}: the tuned profile is not bit-identical to {path}'s"
-                    + ("" if exact else ", nor no worse against its golden")
+                    f"{name}: the tuned profile is not bit-identical to its "
+                    f"start's"
+                    + ("" if exact else ", nor no worse than it")
                     + f"; it stays in {found_path}"
                 )
             report["held"] = "no worse"
         found.save(path)
         log(f"wrote {path}")
-    else:
-        log(f"the tune kept nothing new; {path} stays as it was")
     path.with_suffix(".report.json").write_text(
         json.dumps(report, indent=2, default=str) + "\n"
     )

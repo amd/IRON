@@ -31,6 +31,7 @@ import aie.utils as aie_utils
 from aie.iron.device import from_name
 
 from iron import Profile
+from iron.common.declare.composition import Refinement
 from iron.common.declare.profile import Version
 from iron.common.graph.coded import CodedWeight
 from iron.common.graph.compiled import CompiledGraph
@@ -40,6 +41,7 @@ from iron.common.image.packaging import require_device
 from iron.tune.autotune import Timed
 from iron.tune.fusions import Applied, NotBitIdentical, compare_graphs
 from iron.tune.measure import Timing
+from iron.tune.search import check, partition
 from iron.tune.verify import touches
 
 from .causal import CausalLM
@@ -477,12 +479,17 @@ def compare_versions(
     *,
     config: Mapping[str, Any] | None = None,
     timing: Timing = Timing(rounds=3, calls=10),
+    exact: bool = True,
     log=print,
 ) -> dict[str, dict[str, Any]]:
     """Return each of ``labels`` (``changed_versions``'s), built under both profiles (``version_builds``), compared bit for bit and timed (``compare_graphs``).
 
-    Only a bit-identity mismatch (``NotBitIdentical``) is reported; a build or dispatch
-    failure or a device timeout is raised.
+    A version is ``no_worse`` where bit-identical, or, with ``exact``
+    False, where the candidate's outputs are no worse than the stock's
+    against its reference (``check``, ``Refinement.NO_WORSE``) on its call
+    recorded on real weights; one that differs is then timed all the same.
+    Only a bit-identity mismatch (``NotBitIdentical``) is reported; a build
+    or dispatch failure or a device timeout is raised.
 
     Raises:
         ValueError: A label's version has no tune point (``version_builds``).
@@ -496,16 +503,42 @@ def compare_versions(
         {label: label_to_version[label] for label in labels},
         config=config,
     )
+    dev = require_device()
     out: dict[str, dict[str, Any]] = {}
     for label, (call, graphs) in builds.items():
         try:
             delta, noise = compare_graphs(call, *graphs, timing=timing, log=log)
         except NotBitIdentical as e:
-            out[label] = {"bit_identical": False, "error": str(e)}
             log(f"[{label}] not bit-identical: {e}")
+            out[label] = {"bit_identical": False, "no_worse": False, "error": str(e)}
+            if exact:
+                continue
+            held = check(
+                partition(candidate_profile, [call], dev)[0],
+                partition(stock_profile, [call], dev)[0],
+                [call],
+                dev,
+                Refinement.NO_WORSE,
+            )
+            delta, noise = compare_graphs(
+                call, *graphs, timing=timing, log=log, exact=False
+            )
+            out[label].update(
+                no_worse=held.ok, why=held.why, delta_us=delta, noise_us=noise
+            )
+            log(
+                f"[{label}] "
+                + ("no worse" if held.ok else f"worse: {held.why}")
+                + f" against its reference; candidate {delta:+.1f} us vs stock"
+            )
             continue
         noise_s = "?" if noise is None else f"{noise:.1f}"
-        out[label] = {"bit_identical": True, "delta_us": delta, "noise_us": noise}
+        out[label] = {
+            "bit_identical": True,
+            "no_worse": True,
+            "delta_us": delta,
+            "noise_us": noise,
+        }
         log(
             f"[{label}] bit-identical; candidate {delta:+.1f} ± {noise_s} us vs "
             f"stock end to end"
@@ -514,12 +547,17 @@ def compare_versions(
 
 
 def no_worse(report: Mapping[str, Any]) -> bool:
-    """Return whether ``report``'s candidate is as accurate against the golden as its stock, on the one battery (``validate``).
+    """Return whether ``report``'s candidate is as accurate as its stock, on the one battery (``validate``).
 
-    Each KL statistic and the top-1 mismatches at most the stock's, with no
-    slack: both run the same tokens, deterministically. False where accuracy
-    was not judged (a shallow model, or a graph with no golden).
+    A decoder's against the golden: each KL statistic and the top-1
+    mismatches at most the stock's, with no slack, both run on the same
+    tokens deterministically. Another model's version by version: each
+    changed version bit-identical, or no worse against its reference
+    (``compare_versions``, ``exact`` False). False where accuracy was not
+    judged (a shallow decoder, or a graph with no golden).
     """
+    if "versions" in report:
+        return all(v["no_worse"] for v in report["versions"].values())
     if "accuracy" not in report or "stock_accuracy" not in report:
         return False
     return all(
@@ -542,6 +580,7 @@ def validate(
     speed_rounds: int = 5,
     bisect_into: Path | None = None,
     config: Mapping[str, Any] | None = None,
+    exact: bool = True,
 ) -> dict[str, Any]:
     """Return the battery, ``candidate`` against ``stock`` (a profile, or a directory holding one per device; the model's own where None), as a report.
 
@@ -562,6 +601,9 @@ def validate(
             the candidate's entries at fault (``bisect``); not narrowed where None.
         config: Fields of the model's config given other values (a shallow
             model): its golden is the full model's, so accuracy is not judged.
+        exact: Hold a version another model's candidate changes to bit
+            identity alone; where False, a differing one is judged no worse
+            against its reference (``compare_versions``).
 
     Raises:
         ValueError: The candidate changes no version, or a decoder's prompt
@@ -680,15 +722,21 @@ def validate(
             report["changed_versions"],
             label_to_version,
             config=config,
+            exact=exact,
         )
         report["bit_identical"] = all(
             v["bit_identical"] for v in report["versions"].values()
         )
-        verdict = "OK" if report["bit_identical"] else "MISMATCH"
+        verdict = (
+            "OK"
+            if report["bit_identical"]
+            else "NO WORSE" if no_worse(report) else "MISMATCH"
+        )
         summary = ", ".join(
             (
                 f"{label}: {v['delta_us']:+.1f} us"
-                if v["bit_identical"]
+                + ("" if v["bit_identical"] else ", no worse")
+                if v["no_worse"]
                 else f"{label}: MISMATCH"
             )
             for label, v in report["versions"].items()

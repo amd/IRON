@@ -280,3 +280,12 @@ def test_accuracy_not_judged_is_never_no_worse():
     """A shallow model's battery judges no accuracy (its golden is the full model's): nothing is no worse."""
     assert not validate.no_worse({"accuracy": STOCK})
     assert not validate.no_worse({})
+
+
+def test_another_model_is_no_worse_where_each_changed_version_is():
+    """An encoder's battery judges version by version: each bit-identical or no worse against its reference (``compare_versions``, ``exact`` False)."""
+    same = {"bit_identical": True, "no_worse": True}
+    held = {"bit_identical": False, "no_worse": True}
+    worse = {"bit_identical": False, "no_worse": False}
+    assert validate.no_worse({"versions": {"one": same, "two": held}})
+    assert not validate.no_worse({"versions": {"one": same, "two": worse}})
