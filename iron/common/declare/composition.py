@@ -775,6 +775,16 @@ class Scope:
     occurrences: tuple[int, ...] | None = None
     device_part: str | None = None
 
+    def __repr__(self) -> str:
+        # Sorted: a set of strings iterates in PYTHONHASHSEED order.
+        versions = (
+            None if self.versions is None else f"frozenset({sorted(self.versions)!r})"
+        )
+        return (
+            f"Scope(versions={versions}, occurrences={self.occurrences!r}, "
+            f"device_part={self.device_part!r})"
+        )
+
 
 @dataclass(frozen=True)
 class Entry:

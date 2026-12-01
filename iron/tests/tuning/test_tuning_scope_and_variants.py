@@ -7,6 +7,9 @@ import argparse
 import dataclasses
 import itertools
 import json
+import os
+import subprocess
+import sys
 
 import numpy as np
 import pytest
@@ -340,6 +343,29 @@ def test_a_fusion_of_steps_a_context_sizes_is_priced_at_every_point(device):
     )
     assert [f.steps for f in deeper.fused] == [(0, 1)]
     assert not fixed_cost(call, after, deeper, device)
+
+
+def test_an_edit_scoped_to_versions_is_known_by_one_repr_in_every_run():
+    """An entry scoped to three versions, its edit's repr in runs hashing strings differently (``PYTHONHASHSEED``): one repr, so a hung edit kept by it is known on ``--resume``."""
+    code = (
+        "from iron.common.declare.composition import Entry, Member, Scope;"
+        "from iron.operators import GEMV;"
+        "from iron.tune.search import AddEntry;"
+        "versions = frozenset(((('ids', (n,), 'int32'),) for n in (1, 64, 128)));"
+        "print(repr(AddEntry(Entry(Member(GEMV, {'M': 256}), Scope(versions=versions)),"
+        " frozenset({0}))))"
+    )
+    printed = {
+        subprocess.run(
+            [sys.executable, "-c", code],
+            env=os.environ | {"PYTHONHASHSEED": seed},
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        for seed in ("1", "2", "3")
+    }
+    assert len(printed) == 1
 
 
 def test_an_edit_that_timed_the_device_out_is_never_priced_again(tmp_path, device):
