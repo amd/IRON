@@ -383,16 +383,17 @@ def test_a_restage_held_in_l1_on_a_core_taking_three_inputs_waits_on_its_placeme
     """A ratio held in L1 whose joining core takes three inputs besides its pieces: each GEMV lane delivers its slot of a round, and fit waits on the placers.
 
     GEMV's lanes each send a slot of several of their two-element objects
-    (``Staging.delivers``), so the restage is planned and counted, its
-    joining core's own fifos within a core tile's channels as they share
-    them a call deep; the placers refuse the core's three inputs (GEMV's
-    ``A`` and ``B`` and the multiply's ``b``), which fit waits on, rather
-    than refusing by a count.
+    (``Staging.delivers``), each filled in place in its distribute's pool,
+    so the restage is planned and counted: its cores' own fills within a
+    core tile's channels as they share them a call deep, over packets. The
+    placers refuse a joining core's descriptors, its pieces pinned to one
+    channel out of order beside its fills, which fit waits on rather than
+    refusing by a count.
     """
     recording, region = held_in_l1(*ratio_two_into_three(device))
     profile = Profile()
     profile.add_entry(Entry(region))
-    with pytest.raises(NotImplementedError, match="DMA channel"):
+    with pytest.raises(NotImplementedError, match="buffer descriptors"):
         fit(profile, [Timed(recording)], device)
 
 

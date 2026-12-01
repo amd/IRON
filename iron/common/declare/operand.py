@@ -2941,13 +2941,23 @@ class Slicing(Staging):
 
 
 def in_place(fifo: ObjectFifo) -> bool:
-    """Return whether nothing forces ``fifo`` through a DMA: no walk to or from the stream, no repeat, no DMA transport, one object type."""
+    """Return whether nothing forces ``fifo`` through a DMA: no walk to or from the stream, no repeat, no DMA transport, one object type.
+
+    Or rank-1 objects its consumer takes a whole number of at once, which its
+    producer fills in place a piece at a time (the dialect's asymmetric fifo).
+    """
+    taken, made = (
+        np_ndarray_type_get_shape(t) for t in (fifo.consumer_obj_type, fifo.obj_type)
+    )
     return (
         fifo.to_stream is None
         and fifo.from_stream_per_cons is None
         and fifo.repeat_count is None
         and (fifo.transport is None or fifo.transport.mode != "dma")
-        and fifo.consumer_obj_type == fifo.obj_type
+        and (
+            fifo.consumer_obj_type == fifo.obj_type
+            or (len(taken) == len(made) == 1 and taken[0] % made[0] == 0)
+        )
     )
 
 
