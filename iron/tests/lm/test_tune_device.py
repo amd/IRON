@@ -26,7 +26,8 @@ from iron.tests.support.llama_model import PROFILE, SMALL, shapes
 # The models extra's: the checkpoint's tokenizer is written with it.
 tokenizers = pytest.importorskip("tokenizers")
 
-pytestmark = pytest.mark.supported_devices("npu2")
+# About 7 to 12 minutes on the NPU: its 600 s budget and the battery.
+pytestmark = [pytest.mark.supported_devices("npu2"), pytest.mark.extensive]
 
 
 class Small(Llama):
