@@ -195,6 +195,11 @@ _REFUSED_COMBOS = {
         (HandOff.SPLIT, "chain", "later_phase", "more", "same", "recorded"): (
             "takes 21 locks"
         ),
+        # Five inputs on the diamond's one core: a fill sharing a channel holds
+        # its call of a GEMV's weights on a memtile, past its memory.
+        (HandOff.EQUAL, "diamond", "later_phase", "knee", "same", "recorded"): (
+            "input channels"
+        ),
     },
 }
 

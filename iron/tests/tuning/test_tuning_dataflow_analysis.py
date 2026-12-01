@@ -393,9 +393,14 @@ def test_each_channel_runs_in_the_phase_its_reader_runs_in(device):
         ),
     )
     flow = analyze(region, recording, device).flow
-    assert flow.phases is not None and any(flow.phases)
-    assert [c.phase for c in flow.channels] == [
-        flow.phases[c.consumer] for c in flow.channels
+    assert flow.phases is not None and any(any(q) for q in flow.phases)
+    assert [{c.phase} for c in flow.channels] == [
+        {
+            q
+            for ev, q in zip(flow.programs[c.consumer], flow.phases[c.consumer])
+            if ev.channel == e
+        }
+        for e, c in enumerate(flow.channels)
     ]
 
 
