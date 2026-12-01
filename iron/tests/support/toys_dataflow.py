@@ -105,7 +105,11 @@ def broadcast_skip_recording(name: str, first, norm, second) -> Recording:
 
 
 def rate_skip(
-    tile: int = 64, row: int = 256, size: int = 2048, depth: int | None = None
+    tile: int = 64,
+    row: int = 256,
+    size: int = 2048,
+    depth: int | None = None,
+    skip: EdgeKind = EdgeKind.STREAM,
 ) -> tuple[Region, Recording]:
     """Return an add whose ``tile``-element output a norm reads as ``row``-element rows, the add's output also skipped to a second add.
 
@@ -113,7 +117,8 @@ def rate_skip(
     norm takes ``row // tile`` of them before it writes a row, and the second
     add, which reads the skip and the norm's rows tile by tile, waits on the
     norm meanwhile: the skip must hold those tiles, its minimum ``row //
-    tile``, and below it the window deadlocks. ``depth`` is the skip's.
+    tile``, and below it the window deadlocks. ``depth`` is the skip's,
+    ``skip`` its kind.
     """
     first = ElementwiseAdd(size=size, num_aie_columns=1, tile_size=tile)
     norm = RMSNorm(rows=size // row, tile_size=row, num_aie_columns=1)
@@ -124,7 +129,7 @@ def rate_skip(
     recording = Recording.of_steps("rate_skip", steps, ["a", "r"], ["out"])
     edges = (
         Edge(0, "y", 1, "x", kind=EdgeKind.STAGED),
-        Edge(0, "y", 2, "b", depth=depth),
+        Edge(0, "y", 2, "b", kind=skip, depth=depth),
         Edge(1, "y", 2, "a", kind=EdgeKind.STAGED),
     )
     return Region(tuple(member(s.op) for s in recording.steps), edges), recording

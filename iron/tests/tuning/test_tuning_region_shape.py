@@ -26,15 +26,17 @@ from iron.common.declare.composition import (
     RuntimePlan,
     Schedule,
     Scope,
+    Substitution,
 )
 from iron.common.declare.operand import Staging, Unstageable
 from iron.common.declare.profile import Profile
 from iron.common.elementwise import BinaryElementwise, FinishStep
-from iron.common.graph.compiled import apply_profile
+from iron.common.graph.compiled import apply_profile, image_recording
 from iron.common.graph.fusion import composed
 from iron.common.graph.record import HostStep, Recording, rows_apart
 from iron.common.graph.sdf import Derivation
 from iron.common.image.link import FullELF
+from iron.common.image.packaging import attached_part
 from iron.common.image.sequence import Image
 from iron.common.image.step import BufferRef, EdgeKind, SequenceStep
 from iron.operators import (
@@ -65,10 +67,12 @@ from iron.tune.search import (
     HoldEdge,
     PlanRegion,
     ScheduleVersion,
+    built_alike,
     candidates,
     check,
     fit,
     measure,
+    pruned,
     search,
 )
 
@@ -101,7 +105,9 @@ def test_recomputation_round_trips_in_a_schedule(tmp_path, device):
     """A schedule running a step again inside a later part round-trips and is proposed."""
     recording = toys.qkv_among_rope_recording("qkv_recompute")
     entry = Entry(root=_qkv_region())
-    schedule = Schedule(version=recording.version, recompute=(0,))
+    schedule = Schedule(
+        version=recording.version, recompute=(recording.steps[0].outputs[0].ref().root,)
+    )
     profile = Profile()
     profile.add_entry(entry)
     profile.add_schedule(schedule)
@@ -716,7 +722,12 @@ def test_a_recomputed_step_is_bit_identical(device):
     """A SiLU two steps read, run again right before each: bit-identical to the recorded order."""
     recording = toys.shared_read_recording("recompute")
     profile, base = Profile(), Profile()
-    profile.add_schedule(Schedule(version=recording.version, recompute=(0,)))
+    profile.add_schedule(
+        Schedule(
+            version=recording.version,
+            recompute=(recording.steps[0].outputs[0].ref().root,),
+        )
+    )
     assert len(recording.ordered(profile).steps) == 4
     result = check(profile, base, [Timed(recording)], device, Refinement.EXACT)
     assert result.ok, result.why
@@ -949,7 +960,12 @@ def test_a_step_run_again_before_a_host_step_is_bit_identical(device):
     """The SiLU run again for each reader, the host then copying the ReLU's output into a state: bit-identical, that state too."""
     recording = toys.SharedReadThenHost().record(x=(M,))
     profile = Profile()
-    profile.add_schedule(Schedule(version=recording.version, recompute=(0,)))
+    profile.add_schedule(
+        Schedule(
+            version=recording.version,
+            recompute=(recording.steps[0].outputs[0].ref().root,),
+        )
+    )
     result = check(profile, Profile(), [Timed(recording)], device, Refinement.EXACT)
     assert result.ok, result.why
 
@@ -966,6 +982,374 @@ def test_a_step_reading_what_a_later_host_step_writes_is_not_run_again(device):
     assert not any(
         isinstance(e, ScheduleVersion) and e.field == "recompute" for e in edits
     )
+
+
+def _silu_then_a_tanh_apart() -> Recording:
+    """Return a SiLU of ``x``, a Tanh of ``y`` and a ReLU of the SiLU's output: run again before the ReLU, the SiLU runs after the Tanh."""
+    silu, tanh, relu = (op(size=M, tile_size=32) for op in (SiLU, Tanh, ReLU))
+    steps = sequences.steps((silu, "x", "s"), (tanh, "y", "t"), (relu, "s", "r"))
+    return Recording.of_steps("moved_by_a_recompute", steps, ["x", "y"], ["t", "r"])
+
+
+def test_a_step_run_again_stays_run_again_once_an_earlier_step_runs_as_its_graph(
+    device,
+):
+    """A SiLU run again where read, after a fused decode MHA, then the MHA run as its graph: the schedule still runs the SiLU again, and fit admits both.
+
+    The graph's four steps come before the SiLU, so a schedule naming it by
+    its place would name the graph's GEMV, whose input another step writes.
+    """
+    mha = toys.decode_attention_operator(128, 64, 32)
+    silu, tanh, relu = (op(size=M, tile_size=32) for op in (SiLU, Tanh, ReLU))
+    steps = sequences.steps(
+        (mha, "Q", "K", "V", "out"),
+        (silu, "x", "s"),
+        (tanh, "s", "t"),
+        (relu, "s", "r"),
+    )
+    recording = Recording.of_steps(
+        "graph_before_a_recompute", steps, ["Q", "K", "V", "x"], ["out", "t", "r"]
+    )
+    calls = [Timed(recording)]
+    (recompute,) = [
+        edit
+        for edit in candidates(calls, Profile(), device)
+        if isinstance(edit, ScheduleVersion) and edit.field == "recompute"
+    ]
+    profile = recompute.apply(Profile())
+    profile.add_substitution(Substitution(member(mha), "graph"))
+    verdict = fit(profile, calls, device)
+    assert verdict.ok, verdict.why
+    with set_current_device(device):
+        run = recording.substituted(profile).ordered(profile)
+    assert [type(step.op) for step in run.steps].count(SiLU) == 2
+
+
+def test_regions_proposed_after_a_recompute_match_the_steps_run_again(device):
+    """The SiLU run again before the ReLU, after the Tanh: each region ``candidates`` then proposes matches the steps as they run.
+
+    So ``fit`` decides each. Proposed over the steps as recorded, a region
+    of the SiLU and the Tanh would match nowhere ``fit`` looks: the SiLU now
+    runs after the Tanh.
+    """
+    recording = _silu_then_a_tanh_apart()
+    profile = Profile()
+    profile.add_schedule(
+        Schedule(
+            version=recording.version,
+            recompute=(recording.steps[0].outputs[0].ref().root,),
+        )
+    )
+    calls = [Timed(recording)]
+    regions = [
+        edit.entry
+        for edit in candidates(calls, profile, device)
+        if isinstance(edit, AddEntry) and isinstance(edit.entry.root, Region)
+    ]
+    assert Entry(Region(tuple(member(s.op) for s in recording.steps[1::-1]))) in regions
+    for entry in regions:
+        edited = profile.copy()
+        edited.add_entry(entry)
+        assert recording.ordered(edited).occurrences(entry), entry
+        try:
+            fit(edited, calls, device)
+        except NotImplementedError:
+            continue
+
+
+def test_regions_proposed_beside_a_fission_name_its_parts(device):
+    """Each GEMV split in halves of its rows: each region ``candidates`` then proposes matches the parts, each named by its step and share.
+
+    None is split again.
+    """
+    recording = toys.independent_regions_recording("beside_a_fission")
+    profile = _halves(recording.steps[0].op, "M", M)
+    calls = [Timed(recording)]
+    regions = [
+        edit.entry
+        for edit in candidates(calls, profile, device)
+        if isinstance(edit, AddEntry) and isinstance(edit.entry.root, Region)
+    ]
+    split = {m.part for entry in regions for m in entry.root.steps() if m.cls is GEMV}
+    assert split == {("M", 0, M // 2), ("M", M // 2, M)}
+    for entry in regions:
+        edited = profile.copy()
+        edited.add_entry(entry)
+        assert recording.ordered(edited).occurrences(entry), entry
+
+
+def test_a_region_over_a_split_s_part_takes_its_scope_revisions(device):
+    """A region over a GEMV's second half and its SiLU, kept beside the split: ``candidates`` offers it each other scope, as it does the region unsplit.
+
+    Its matches are of the steps the split runs, which the call as recorded
+    does not hold.
+    """
+    recording = toys.independent_regions_recording("chosen_parts")
+    profile = _halves(recording.steps[0].op, "M", M)
+    calls = [Timed(recording)]
+    over = next(
+        edit.entry
+        for edit in candidates(calls, profile, device)
+        if isinstance(edit, AddEntry)
+        and isinstance(edit.entry.root, Region)
+        and [m.part is None for m in edit.entry.root.steps()] == [False, True]
+    )
+    profile.add_entry(over)
+    scopes = {
+        edit.entry.scope
+        for edit in candidates(calls, profile, device)
+        if isinstance(edit, AddEntry) and edit.replaces == over
+    }
+    assert Scope(occurrences=(0,)) in scopes
+    assert Scope(versions=frozenset({recording.version})) in scopes
+
+
+def test_no_region_is_proposed_over_a_kept_fold_s_steps(device):
+    """A GEMV and the add folded into its cores, kept: every region ``candidates`` then proposes matches the steps fit matches on, none naming the folded steps.
+
+    The fold runs them as one step, which no other entry names.
+    """
+    recording = toys.gemv_add_recording("kept_fold_proposals")
+    calls = [Timed(recording)]
+    profile = Profile()
+    profile.add_entry(
+        next(
+            edit.entry
+            for edit in candidates(calls, profile, device)
+            if isinstance(edit, AddEntry)
+            and isinstance(edit.entry.root, Region)
+            and edit.entry.root.workers
+        )
+    )
+    regions = [
+        edit.entry
+        for edit in candidates(calls, profile, device)
+        if isinstance(edit, AddEntry)
+        and isinstance(edit.entry.root, Region)
+        and edit.replaces is None
+    ]
+    for entry in regions:
+        edited = profile.copy()
+        edited.add_entry(entry)
+        with set_current_device(device):
+            image = image_recording(recording, edited)
+        assert image.occurrences(entry), entry
+
+
+def test_a_region_of_steps_a_recompute_moves_apart_gives_way(device):
+    """The SiLU and the Tanh as recorded, the SiLU run again after the Tanh: the region gives way to the schedule, built nowhere.
+
+    It names the call's steps as recorded, so it is no other graph's entry.
+    """
+    recording = _silu_then_a_tanh_apart()
+    profile = Profile()
+    profile.add_schedule(
+        Schedule(
+            version=recording.version,
+            recompute=(recording.steps[0].outputs[0].ref().root,),
+        )
+    )
+    profile.add_entry(Entry(Region(tuple(member(s.op) for s in recording.steps[:2]))))
+    assert fit(profile, [Timed(recording)], device).ok
+    _, fused = composed(recording.ordered(profile), profile)
+    assert not fused
+
+
+def test_a_split_of_steps_another_split_takes_gives_way(device):
+    """Each GEMV split in halves of its rows, then in halves of its sum: the second split gives way to the first, as which the steps run.
+
+    The first entry naming a step splits it, so the second's parts are
+    nowhere; with its own split alone it matches the steps, so it is no
+    other graph's entry.
+    """
+    recording = toys.independent_regions_recording("split_twice")
+    gemv = recording.steps[0].op
+    profile = _halves(gemv, "M", M)
+    profile.add_entry(_halves(gemv, "K", M).entries()[0])
+    assert fit(profile, [Timed(recording)], device).ok
+    parts = {step.part for step in recording.ordered(profile).steps}
+    assert parts == {None, ("M", 0, M // 2), ("M", M // 2, M)}
+
+
+def test_a_region_of_a_step_a_fold_takes_gives_way(device):
+    """A GEMV and the add folded into its cores, then a region of the GEMV alone: the region gives way to the fold, whose step the GEMV runs in."""
+    recording = toys.gemv_add_recording("fold_then_region")
+    calls = [Timed(recording)]
+    profile = Profile()
+    profile.add_entry(
+        next(
+            edit.entry
+            for edit in candidates(calls, profile, device)
+            if isinstance(edit, AddEntry)
+            and isinstance(edit.entry.root, Region)
+            and edit.entry.root.workers
+        )
+    )
+    profile.add_entry(Entry(Region((member(recording.steps[0].op),))))
+    assert fit(profile, calls, device).ok
+
+
+def test_a_region_a_later_split_displaces_is_pruned_and_the_build_is_unchanged(device):
+    """Each GEMV and its SiLU as a region, then each GEMV split in halves of its rows: pruning drops the region and builds the same.
+
+    The split runs, so the region composes nowhere: fit gives it way, and
+    search keeps such a take.
+    """
+    recording = toys.independent_regions_recording("split_after")
+    gemv, silu = (member(step.op) for step in recording.steps[:2])
+    region = Entry(Region((gemv, silu), (Edge(0, "C", 1, "x"),)))
+    split = _halves(recording.steps[0].op, "M", M).entries()[0]
+    profile = Profile()
+    profile.add_entry(region)
+    profile.add_entry(split)
+    calls = [Timed(recording)]
+    assert fit(profile, calls, device).ok
+    kept = pruned(profile, calls, device)
+    assert kept.entries() == [split]
+    assert built_alike(kept, profile, calls, device)
+
+
+def test_a_region_a_recompute_moves_apart_is_pruned_and_the_build_is_unchanged(device):
+    """The SiLU and the Tanh as recorded, then the SiLU run again after the Tanh: the region composes nowhere; pruning drops it and keeps the schedule."""
+    recording = _silu_then_a_tanh_apart()
+    profile = Profile()
+    profile.add_entry(Entry(Region(tuple(member(s.op) for s in recording.steps[:2]))))
+    schedule = Schedule(
+        version=recording.version, recompute=(recording.steps[0].outputs[0].ref().root,)
+    )
+    profile.add_schedule(schedule)
+    calls = [Timed(recording)]
+    kept = pruned(profile, calls, device)
+    assert kept.entries() == [] and kept.schedules() == [schedule]
+    assert built_alike(kept, profile, calls, device)
+
+
+def test_a_width_a_fold_displaces_is_pruned_and_the_fold_kept(device):
+    """A GEMV and the add folded into its cores, then the GEMV at another width alone: pruning drops the width, keeps the fold, and builds the same.
+
+    The fold runs the GEMV, so the width composes nowhere.
+    """
+    recording = toys.gemv_add_recording("fold_then_width")
+    calls = [Timed(recording)]
+    fold = next(
+        edit.entry
+        for edit in candidates(calls, Profile(), device)
+        if isinstance(edit, AddEntry)
+        and isinstance(edit.entry.root, Region)
+        and edit.entry.root.workers
+    )
+    gemv = recording.steps[0].op
+    width = next(
+        w
+        for w in gemv.resolved(device)._domains(device)["num_aie_columns"]
+        if w != gemv.resolved(device).num_aie_columns
+    )
+    profile = Profile()
+    profile.add_entry(fold)
+    profile.add_entry(
+        Entry(
+            Region(
+                (
+                    dataclasses.replace(
+                        member(gemv), tunables={"num_aie_columns": width}
+                    ),
+                )
+            )
+        )
+    )
+    kept = pruned(profile, calls, device)
+    assert kept.entries() == [fold]
+    assert built_alike(kept, profile, calls, device)
+
+
+def test_pruning_keeps_every_entry_that_composes(device):
+    """The SiLU and the Tanh as one region, and the ReLU at another width: both compose, so pruning keeps both."""
+    recording = _silu_then_a_tanh_apart()
+    relu = recording.steps[2].op
+    resolved = relu.resolved(device)
+    width = next(
+        w
+        for w in resolved._domains(device)["num_aie_columns"]
+        if w != resolved.num_aie_columns
+    )
+    profile = Profile()
+    profile.add_entry(Entry(Region(tuple(member(s.op) for s in recording.steps[:2]))))
+    profile.add_entry(
+        Entry(
+            Region(
+                (
+                    dataclasses.replace(
+                        member(relu), tunables={"num_aie_columns": width}
+                    ),
+                )
+            )
+        )
+    )
+    calls = [Timed(recording)]
+    assert pruned(profile, calls, device).entries() == profile.entries()
+
+
+def test_pruning_keeps_what_another_part_builds(device):
+    """A chain of four steps: a region over the first two scoped to another part, regions over the middle two and the last two, and the first two again unscoped: pruning drops only the repeat.
+
+    This host builds the middle region alone, so the last region composes
+    nowhere here; but the other part builds its own region over the first
+    two, the middle region gives way, and the last composes there. Both the
+    other part's region and the last stay; the build here is unchanged.
+    """
+    ops = [op(size=M, tile_size=32) for op in (SiLU, Tanh, ReLU, Sigmoid)]
+    recording = Recording.of_steps(
+        "pruned_by_part",
+        sequences.steps(*((op, f"v{k}", f"v{k + 1}") for k, op in enumerate(ops))),
+        ["v0"],
+        ["v4"],
+    )
+    first, middle, last = (
+        Region(
+            (member(ops[k]), member(ops[k + 1])),
+            (Edge(0, "y", 1, "x", kind=EdgeKind.STREAM),),
+        )
+        for k in range(3)
+    )
+    other = next(p for p in ("krackan", "phoenix") if p != attached_part())
+    theirs = Entry(first, Scope(device_part=other))
+    profile = Profile()
+    for entry in (theirs, Entry(middle), Entry(last), Entry(first)):
+        profile.add_entry(entry)
+    calls = [Timed(recording)]
+    kept = pruned(profile, calls, device)
+    assert kept.entries() == profile.entries()[:3]
+    assert built_alike(kept, profile, calls, device)
+
+
+def test_pruning_drops_a_repeat_scoped_to_another_part(device):
+    """One region scoped to another part twice: pruning drops the repeat, which that part builds nowhere."""
+    ops = [op(size=M, tile_size=32) for op in (SiLU, Tanh)]
+    recording = Recording.of_steps(
+        "pruned_repeat",
+        sequences.steps(*((op, f"v{k}", f"v{k + 1}") for k, op in enumerate(ops))),
+        ["v0"],
+        ["v2"],
+    )
+    region = Region(
+        (member(ops[0]), member(ops[1])), (Edge(0, "y", 1, "x", kind=EdgeKind.STREAM),)
+    )
+    other = next(p for p in ("krackan", "phoenix") if p != attached_part())
+    profile = Profile()
+    for _ in range(2):
+        profile.add_entry(Entry(region, Scope(device_part=other)))
+    calls = [Timed(recording)]
+    kept = pruned(profile, calls, device)
+    assert kept.entries() == profile.entries()[:1]
+
+
+@pytest.mark.supported_devices("npu1", "npu2")
+def test_a_search_s_profile_holds_no_entry_composing_nowhere(device):
+    """The two windows searched: what search keeps prunes to itself, no entry built alike without."""
+    recording = toys.independent_regions_recording("search_pruned")
+    calls = [Timed(recording)]
+    found = search(calls, Profile(), device, budget_s=60.0)
+    assert pruned(found, calls, device).entries() == found.entries()
 
 
 def test_a_schedule_running_a_part_past_a_host_step_is_refused(device):

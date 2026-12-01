@@ -10,6 +10,7 @@ import re
 import numpy as np
 import pytest
 from aie.dialects.aie import get_target_model
+from aie.iron.dataflow.objectfifo import ObjectFifoHandle
 from aie.utils import set_current_device
 
 import iron
@@ -37,14 +38,24 @@ from iron.common.graph.sdf import (
 from iron.common.image.compose import fused_configuration
 from iron.common.image.step import EdgeKind, FusionKind, HandOff
 from iron.operators import ElementwiseAdd, ElementwiseMul, RMSNorm
-from iron.tests.support import sequences, toys_edges
+from iron.tests.support import sequences, toys_composition, toys_edges
 from iron.tests.support import toys_dataflow as toys
 from iron.tests.support.tools import DEVICES
 from iron.tests.support.toys_edges import member
 from iron.tests.support.tuning import unbuilt
 from iron.tune.autotune import Timed
 from iron.tune.fusions import Applied, _composed_module
-from iron.tune.search import GAINS, Fit, check, fit, measure, search
+from iron.tune.search import (
+    GAINS,
+    AddEntry,
+    DepthEdge,
+    Fit,
+    candidates,
+    check,
+    fit,
+    measure,
+    search,
+)
 
 pytestmark = pytest.mark.usefixtures("device")
 
@@ -447,6 +458,48 @@ def test_a_rate_skip_with_no_chosen_depth_is_built_at_its_least(device):
     assert dict(zip(fusion.edges, fusion.least))[fusion.edges[1]] == least == 4
 
 
+def test_a_rate_skip_held_staged_whose_lanes_meet_is_built_at_its_least(device):
+    """The skip held staged, its lanes meeting, no depth chosen: no memtile restages it, so it fits, its reader's end built at the least, four.
+
+    Both adds take one tile size, so the skip's lanes meet as they are.
+    """
+    region, recording = toys.rate_skip(skip=EdgeKind.STAGED)
+    assert analyze(region, recording, device).min_depth[region.edges[1]] == 4
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    fitted = fit(profile, [Timed(recording)], device)
+    assert fitted.ok, fitted.why
+    with set_current_device(device):
+        _, (fusion,) = composed(recording, profile, device)
+        designs = [
+            OperatorDesign(recording.steps[s].op.resolved(device)) for s in fusion.steps
+        ]
+        _, arrays = fused_configuration("staged_skip", fusion, designs, device=device)
+    (y,) = [b for b in arrays[0].op.buffers if b.name == "y"]
+    (skipped,) = [b for b in arrays[2].op.buffers if b.name == "b"]
+    assert skipped.restage is None
+    reads = [
+        h.depth
+        for w in arrays[2].workers
+        for h in w.fifos
+        if isinstance(h, ObjectFifoHandle)
+        and h.handle_type == "cons"
+        and h.object_fifo in y.lane_fifos
+    ]
+    assert reads == [4]
+
+
+@pytest.mark.parametrize("depth", [1, 2, 3])
+def test_a_rate_skip_held_staged_below_its_least_is_refused(depth, device):
+    """The same staged skip chosen one to three objects deep, below its least, four: refused as a deadlock."""
+    region, recording = toys.rate_skip(depth=depth, skip=EdgeKind.STAGED)
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    fitted = fit(profile, [Timed(recording)], device)
+    assert not fitted.ok and fitted.stage == "analysis"
+    assert "below its least depth, 4" in (fitted.why or "")
+
+
 def _entry_tiled_skip() -> tuple[Region, Recording]:
     """Return the rate skip with its adds' tiles left to a tunable entry."""
     first = ElementwiseAdd(size=2048, num_aie_columns=1)
@@ -733,6 +786,27 @@ def test_tuner_keeps_a_depth_at_or_past_the_minimum(device):
     analysis = analyze(tuned_entry.root, recording, device)
     assert tuned_edge.depth is not None
     assert tuned_edge.depth >= analysis.min_depth[tuned_edge]
+
+
+def test_a_kept_fold_s_depths_are_proposed_on_the_device_given(device):
+    """A kept fold, no device bound: ``candidates`` prices its knee and widths on the device it is given, so its depths are proposed.
+
+    The fold is a GEMV and the add finished in its cores.
+    """
+    recording = toys_composition.gemv_add_recording("kept_fold")
+    calls = [Timed(recording)]
+    fold = next(
+        edit.entry
+        for edit in candidates(calls, Profile(), device)
+        if isinstance(edit, AddEntry)
+        and isinstance(edit.entry.root, Region)
+        and edit.entry.root.workers
+    )
+    profile = Profile()
+    profile.add_entry(fold)
+    with set_current_device(None):
+        edits = list(candidates(calls, profile, device))
+    assert any(isinstance(edit, DepthEdge) for edit in edits)
 
 
 # npu1's waits on host 203.

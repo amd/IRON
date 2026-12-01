@@ -54,7 +54,7 @@ class Coding:
         self.arrays: dict[Hashable, set[Hashable]] = {}
         for call in calls:
             for step in call.recording.steps:
-                names = coding_tunables(step.op)
+                names = coding_tunables(type(step.op))
                 if not names:
                     continue
                 shape = Shape(step.op)

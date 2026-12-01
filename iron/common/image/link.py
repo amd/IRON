@@ -18,7 +18,6 @@ from pathlib import Path
 import aie.utils as aie_utils
 from aie import ir
 from aie.iron import CompileTime, DispatchTime, Program
-from aie.iron.device import Device
 from aie.utils.compile.jit.compilabledesign import CompilableDesign
 from aie.utils.npukernel import NPUKernel
 
@@ -32,6 +31,7 @@ from .compose import (
     Composition,
     Packing,
     fused_configuration,
+    phases,
     transported,
 )
 from .packaging import require_device
@@ -174,14 +174,13 @@ class FusedDesign:
     scalars, each member's its own (``symbols``) where two members of one design share a
     symbol. A phased fusion's sequences, a phase each, are the xclbin's entries, each
     its own instruction stream (or, with per-call values, its own dispatch library),
-    dispatched in turn (``Link.phases``). ``device`` is the one its members are
-    built for.
+    dispatched in turn (``Link.phases``).
 
     Raises:
         ValueError: A member ships its xclbin or is exported by another tool.
     """
 
-    def __init__(self, fusion: Fusion, ops: Sequence[Operator], device: Device):
+    def __init__(self, fusion: Fusion, ops: Sequence[Operator]):
         # A member that runs another configuration's xclbin alone builds its
         # own array here, as a full ELF builds it.
         foreign = [
@@ -205,7 +204,6 @@ class FusedDesign:
             if through is not None and through[1] is not None:
                 raise NotImplementedError(f"{e}: {DISSOLVED_PER_CALL_ON_XCLBIN}")
         self.fusion = fusion
-        self.device = device
         self.designs = [OperatorDesign(op, full_elf=False) for op in ops]
         # A dispatch parameter is bound by one runtime, so each member takes its
         # own, named by its place in the fusion, written from the shared symbol.
@@ -360,7 +358,7 @@ class PerStep:
         def compilable(item: Operator | Fusion) -> CompilableDesign:
             if isinstance(item, Fusion):
                 design = fused_designs[id(item)] = FusedDesign(
-                    item, [seq.steps[j].op for j in item.steps], device
+                    item, [seq.steps[j].op for j in item.steps]
                 )
                 return design.compilable()
             return OperatorDesign(item, full_elf=False).compilable()
@@ -424,6 +422,17 @@ class PerStep:
             design = fused_designs[id(fusion)]
             compiled, image, label = chained[id(fusion)]
             dispatched = bool(compiled.dispatch_params)
+            if fusion.phased:
+                # The later phases come from the build's manifest, which reads
+                # as no entries where it is missing or unreadable, as for one.
+                ops = {j: d.op for j, d in zip(fusion.steps, design.designs)}
+                count = len(set(phases(fusion, ops).values()))
+                if len(compiled.entries) != (count if count > 1 else 0):
+                    raise RuntimeError(
+                        f"{design.name}: a phased fusion of {count} phases, but its "
+                        f"build records {len(compiled.entries)} entries "
+                        f"{list(compiled.entries)}; its later phases would not run"
+                    )
             base = replace(
                 linked(compiled, image, label, design.name),
                 symbols=design.symbols,
