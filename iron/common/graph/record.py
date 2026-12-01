@@ -3107,10 +3107,7 @@ class Recording:
                     f"{m.cls.__name__}'s dims name its tunables {named}; an "
                     f"entry sets those in tunables"
                 )
-        if (
-            entry.scope.versions is not None
-            and self.version not in entry.scope.versions
-        ):
+        if not entry.scope.applies(self.version):
             return ()
         if isinstance(entry.root, Configuration) and entry.root.by_shape:
             # Each step on a run of its own, as an ordered match puts two
@@ -3257,10 +3254,7 @@ class Recording:
                 if found
                 else ()
             )
-        if (
-            entry.scope.versions is not None
-            and self.version not in entry.scope.versions
-        ):
+        if not entry.scope.applies(self.version):
             return ()
         kept = entry.scope.occurrences
         runs = tuple(

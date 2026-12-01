@@ -780,15 +780,25 @@ class Scope:
         versions: The versions' input shapes it is limited to; None for all.
         occurrences: The runs of its shape it is limited to; None for all.
         device_part: The device part it is limited to; None for every part.
+        except_versions: The versions it does not apply in, of those
+            ``versions`` gives; None for none.
     """
 
     versions: frozenset[Version] | None = None
     occurrences: tuple[int, ...] | None = None
     device_part: str | None = None
+    except_versions: frozenset[Version] | None = None
 
     def __post_init__(self) -> None:
-        if self.versions is not None:
-            object.__setattr__(self, "versions", Versions(self.versions))
+        for name in ("versions", "except_versions"):
+            if vars(self)[name] is not None:
+                object.__setattr__(self, name, Versions(vars(self)[name]))
+
+    def applies(self, version: Version | None) -> bool:
+        """Return whether it applies in graph version ``version``; None is outside any, where one limited to versions does not."""
+        if self.versions is not None and version not in self.versions:
+            return False
+        return self.except_versions is None or version not in self.except_versions
 
 
 @dataclass(frozen=True)

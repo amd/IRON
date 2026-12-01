@@ -649,9 +649,7 @@ class Profile:
             raise ValueError(
                 f"a shape entry scopes to graph versions alone, not {scope}"
             )
-        if scope.versions is None:
-            return scope
-        return Scope(versions=frozenset(scope.versions))
+        return Scope(versions=scope.versions, except_versions=scope.except_versions)
 
     def add_fusion(
         self,
@@ -866,7 +864,7 @@ class Profile:
         for base, matched, tunables, scope in self._entries:
             if not issubclass(cls, base) or not self.matches(matched, dims):
                 continue
-            if scope.versions is not None and version not in scope.versions:
+            if not scope.applies(version):
                 continue
             rank = (len(matched), scope.versions is not None)
             for name, value in tunables.items():
@@ -972,12 +970,16 @@ class Profile:
             fields = dict(entry)
             name = fields.pop("operator")
             versions = _load_versions(fields.pop("versions", None))
+            excepted = _load_versions(fields.pop("except_versions", None))
             if name not in CATALOG:
                 raise ValueError(f"{path}: no operator {name!r} in iron.operators")
             op_cls = CATALOG[name]
             profile.add(
                 op_cls,
-                Scope(versions=None if versions is None else frozenset(versions)),
+                Scope(
+                    versions=None if versions is None else frozenset(versions),
+                    except_versions=None if excepted is None else frozenset(excepted),
+                ),
                 **_with_enum_fields(op_cls, fields),
             )
 
@@ -1112,6 +1114,10 @@ class Profile:
                         **dims,
                         **tunables,
                         **_dump_versions(scope.versions),
+                        **{
+                            f"except_{k}": v
+                            for k, v in _dump_versions(scope.except_versions).items()
+                        },
                     }
                 )
             )

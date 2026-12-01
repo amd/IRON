@@ -8074,16 +8074,13 @@ def partition(
     running, rest = profile.copy(), Profile()
     for cls, dims, tunables, scope in profile:
         if not any(
-            (scope.versions is None or v in scope.versions)
-            and issubclass(c, cls)
-            and Profile.matches(dims, d)
+            scope.applies(v) and issubclass(c, cls) and Profile.matches(dims, d)
             for v, c, d in constructed
         ):
             running.remove(cls, dims, scope)
             rest.add(cls, scope, **dims, **tunables)
     for entry in profile.entries():
-        scope = entry.scope.versions
-        if (scope is None or scope & versions) and all(
+        if any(entry.scope.applies(v) for v in versions) and all(
             any(issubclass(c, m.cls) and Profile.matches(m.dims, d) for c, d in every)
             for m in entry.root.steps()
         ):
@@ -8661,8 +8658,7 @@ def _slower_alone(
                     None,
                 )
                 for c in calls
-                if edit.scope.versions is None
-                or c.recording.version in edit.scope.versions
+                if edit.scope.applies(c.recording.version)
             }.items()
             if op is not None
         ]

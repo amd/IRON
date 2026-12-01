@@ -61,7 +61,7 @@ def touches(kind: str, entry: Any, recording: Recording) -> bool:
     version = recording.version
     if kind == "tunable":
         cls, dims, _, scope = entry
-        if scope.versions is not None and version not in scope.versions:
+        if not scope.applies(version):
             return False
         return any(
             isinstance(s.op, cls)

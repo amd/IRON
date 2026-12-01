@@ -1610,3 +1610,24 @@ def test_a_substitution_variants_binding_and_layout_round_trip_their_versions(
     assert loaded.for_version(there).state_layouts() == [layout]
     assert not loaded.for_version(there).substitutions()
     assert not loaded.for_version(there).variants()
+
+
+def test_an_entry_excepted_from_versions_round_trips_and_applies_in_the_rest(
+    tmp_path, device
+):
+    """A composition entry and a shape entry each excepted from one version (``Scope.except_versions``): both round-trip through the profile's JSON, and neither applies in that version, each applying in any other."""
+    recording = _gemv_decode(device)
+    other: Version = (("ids", (2048,), "int32"),)
+    excepted = Scope(except_versions=frozenset({recording.version}))
+    entry = Entry(Member(cls=GEMV, dims={"M": 2048, "K": 2048}), excepted)
+    profile = Profile()
+    profile.add_entry(entry)
+    profile.add(GEMV, excepted, M=2048, K=2048, tile_size_input=8)
+    path = tmp_path / "profile.json"
+    profile.save(path)
+    loaded = Profile.load(path)
+    assert loaded.entries() == [entry] and list(loaded) == list(profile)
+    assert not recording.occurrences(entry)
+    dims = {"M": 2048, "K": 2048}
+    assert loaded.tunables_for(GEMV, dims, recording.version) == {}
+    assert loaded.tunables_for(GEMV, dims, other) == {"tile_size_input": 8}
