@@ -277,6 +277,7 @@ HELD_IN_L1 = {
     "split_into_four_rows": lambda: split_into_rows(size=64, rows=4),
     "ratio_two_into_three_rows": ratio_two_into_three_rows,
     "layout_transpose": layout_transpose,
+    "gemm_tiles_into_norm_rows": gemm_tiles_into_norm_rows,
 }
 
 # Each device's L1-held shapes the composer builds bit-identical there.
@@ -294,7 +295,22 @@ _BUILT_IN_L1: dict[str, set[str]] = {
         "split_into_rows",
         # Its three pieces leaving the SiLU's core share one output channel.
         "split_into_four_rows",
+        # GEMM's cores' tiles join on a free core tile beside RMSNorm's core,
+        # which drains their rows there in place.
+        "layout_transpose",
+        "gemm_tiles_into_norm_rows",
     },
+}
+
+# Each device's L1-held shapes fit refuses by a core tile's budget, and the
+# budget: npu1's chained de-block of each GEMM tile takes more descriptors
+# than a core has.
+_REFUSED_IN_L1: dict[str, dict[str, str]] = {
+    "npu1": {
+        "layout_transpose": "takes 22 buffer descriptors on core 0",
+        "gemm_tiles_into_norm_rows": "takes 22 buffer descriptors on core 0",
+    },
+    "npu2": {},
 }
 
 
@@ -305,7 +321,9 @@ _BUILT_IN_L1: dict[str, set[str]] = {
             name,
             s,
             id=f"device_{name}-shape_{s}",
-            marks=() if s in _BUILT_IN_L1[name] else unbuilt,
+            marks=(
+                () if s in _BUILT_IN_L1[name] | _REFUSED_IN_L1[name].keys() else unbuilt
+            ),
         )
         for name in sorted(DEVICES)
         for s in sorted(HELD_IN_L1)
@@ -316,10 +334,16 @@ _BUILT_IN_L1: dict[str, set[str]] = {
 def test_a_hand_off_shape_held_in_l1_is_bit_identical_to_the_steps_run_apart(
     shape, device
 ):
-    """Each hand-off shape held in L1, on the cores its steps share, is bit-identical to the steps run apart."""
+    """Each hand-off shape held in L1, on the cores its steps share, is bit-identical to the steps run apart, or refused by the budget it is past."""
     recording, region = held_in_l1(*HELD_IN_L1[shape]())
     profile = Profile()
     profile.add_entry(Entry(region))
+    refused = _REFUSED_IN_L1[device.name].get(shape)
+    if refused is not None:
+        verdict = fit(profile, [Timed(recording)], device)
+        assert not verdict.ok and verdict.stage == "counts", verdict
+        assert refused in (verdict.why or ""), verdict.why
+        return
     base = Profile()
     result = check(profile, base, [Timed(recording)], device, Refinement.EXACT)
     assert result.ok, result.why
@@ -353,21 +377,24 @@ def test_slices_held_in_l1_sharing_a_core_s_output_channel_are_refused_by_its_de
     assert "a buffer descriptor each" in (result.why or "")
 
 
-def test_a_restage_held_in_l1_on_a_core_taking_three_inputs_waits_on_its_restage_not_its_input_channels(
+def test_a_restage_held_in_l1_on_a_core_taking_three_inputs_waits_on_its_placement(
     device,
 ):
-    """A ratio held in L1 whose joining core takes three inputs besides its pieces waits on the restage, before its input channels are counted.
+    """A ratio held in L1 whose joining core takes three inputs besides its pieces: each GEMV lane delivers its slot of a round, and fit waits on the placers.
 
-    The restage itself waits first: a round its sink reads in another order
-    (``_restaged_on_cores``), so the joining core's three inputs (GEMV's
-    ``A`` and ``B`` and the multiply's ``b``) never refuse it.
+    GEMV's lanes each send a slot of several of their two-element objects
+    (``Staging.delivers``), each filled in place in its distribute's pool,
+    so the restage is planned and counted: its cores' own fills within a
+    core tile's channels as they share them a call deep, over packets. The
+    placers refuse a joining core's descriptors, its pieces pinned to one
+    channel out of order beside its fills, which fit waits on rather than
+    refusing by a count.
     """
     recording, region = held_in_l1(*ratio_two_into_three(device))
     profile = Profile()
     profile.add_entry(Entry(region))
-    with pytest.raises(NotImplementedError, match="a restage held in L1") as waited:
+    with pytest.raises(NotImplementedError, match="buffer descriptors"):
         fit(profile, [Timed(recording)], device)
-    assert "input channels" not in str(waited.value)
 
 
 def test_a_restage_held_in_l1_past_a_cores_memory_is_refused_before_any_build(
@@ -611,17 +638,27 @@ def test_a_restage_held_in_l1_of_an_output_kept_too_waits(device):
         fit(profile, [Timed(recording)], device)
 
 
-def test_gemm_cores_restaged_on_their_reader_s_core_wait_on_draining_its_pool_in_pieces(
-    device,
-):
-    """GEMM's tiles held in L1 as RMSNorm's rows: GEMM's cores restaged on RMSNorm's core, whose rows are read off the round's pool in pieces.
+def test_gemm_cores_restaged_on_their_reader_s_core_join_beside_it(device):
+    """GEMM's tiles held in L1 as RMSNorm's rows: GEMM's cores' tiles join on a free core tile beside RMSNorm's core, whose rows it drains there in place.
 
     RMSNorm is no splice, so GEMM's cores are restaged on its core, each
     de-blocking its tiles as their join would (a chain of four descriptors
-    a tile); RMSNorm's rows wait on draining the pool in pieces in place.
+    a tile). Every tile lands by DMA, so the join's pool sits beside the
+    core RMSNorm shares with GEMM's first, which reads each row of it in
+    place, a piece of the round's object at a time.
     """
-    with pytest.raises(NotImplementedError, match="draining it in pieces"):
-        _composed_in_l1(*held_in_l1(*layout_transpose()))
+    arrays = _composed_in_l1(*held_in_l1(*layout_transpose()))
+    (sink,) = [b for b in arrays[1].op.buffers if b.name == "x"]
+    (fifo,) = sink.staged
+    (core,) = [
+        w
+        for a in arrays
+        for w in a.workers
+        if any(h.object_fifo is fifo for h in w.fifos)
+    ]
+    assert fifo.delegate_tile is not None and fifo.delegate_tile is not core.tile
+    assert all(fifo.delegate_tile is not w.tile for a in arrays for w in a.workers)
+    assert fifo.consumer_obj_type != fifo.obj_type
 
 
 def test_gemm_cores_held_on_their_reader_s_core_are_the_restage_s_lanes(device):
@@ -631,65 +668,36 @@ def test_gemm_cores_held_on_their_reader_s_core_are_the_restage_s_lanes(device):
     assert analyze(region, recording, device).hand_off[edge] is HandOff.JOIN
 
 
-def test_fit_waits_on_gemm_cores_restaged_on_a_pool_drained_in_pieces(device):
-    """Fit waits, by name, on what the composer does not build: RMSNorm's rows drained in pieces off the pool GEMM's cores fill."""
-    recording, region = held_in_l1(*layout_transpose())
-    profile = Profile()
-    profile.add_entry(Entry(region))
-    with pytest.raises(NotImplementedError, match="draining it in pieces"):
-        fit(profile, [Timed(recording)], device)
-
-
-def test_gemm_cores_handing_off_equal_to_a_reader_s_lanes_held_in_l1_are_counted(
-    device,
-):
-    """GEMM's two cores' tiles, each one of RMSNorm's two rows, held in L1: equal core for core, yet restaged, and fit counts it.
-
-    Each core sends its tile de-blocked, by a chain of descriptors, to its
-    reader's pool. On npu2 each GEMM core's A and B take its input channels,
-    so each core's read waits on sharing one; npu1's de-block chains into
-    more descriptors than a core has.
-    """
-    recording, region = held_in_l1(*gemm_tiles_into_norm_rows())
-    profile = Profile()
-    profile.add_entry(Entry(region))
-    try:
-        result = fit(profile, [Timed(recording)], device)
-    except NotImplementedError as e:
-        assert "over packets or by turns" in str(e) and "core 1" in str(e), e
-    else:
-        assert not result.ok and result.stage == "counts", result
-        assert "restaged in L1" in result.why and "buffer descriptors" in result.why
-
-
 @pytest.mark.parametrize(
     "device", [pytest.param("npu1", id="device_npu1")], indirect=True
 )
 def test_a_joined_core_s_own_fifo_is_counted_as_deep_as_its_join_keeps_it(device):
     """GEMM's cores into two norm rows held in L1 one deep: each core's own fifo is two deep all the same, as GEMM's join keeps it.
 
-    So on npu1 its chained de-block takes 2 x 8 descriptors, and core 0's 23
-    are past its 16.
+    So on npu1 its chained de-block takes 2 x 8 descriptors, and core 0's 22
+    are past its 16 (its row's landing is the free core tile's beside it).
     """
     recording, region = held_in_l1(*gemm_tiles_into_norm_rows(), depth=1)
     profile = Profile()
     profile.add_entry(Entry(region))
     result = fit(profile, [Timed(recording)], device)
     assert not result.ok and result.stage == "counts", result
-    assert "takes 23 buffer descriptors on core 0" in (result.why or "")
+    assert "takes 22 buffer descriptors on core 0" in (result.why or "")
 
 
+@pytest.mark.parametrize("lanes", [2, 3])
 def test_a_join_held_in_l1_shares_an_input_channel_with_its_core_s_own_inputs(
-    device,
+    lanes, device
 ):
-    """An add's two lanes joined into one held in L1: the other lane's piece shares an input channel with the add's own two.
+    """An add's lanes joined into one held in L1: the other lanes, whole, share an input channel with the add's own two.
 
     The add's own two inputs, filled from the host a call deep, share one of
-    the joining core's input channels (``compose.call_ends``), and the piece
-    joins over packets with them, so fit counts them within a core tile's
-    two and places it.
+    the joining core's input channels (``compose.call_ends``), and each
+    other lane joins over an out-of-order packet flow with them
+    (``Staging.whole_joined``), so fit counts them within a core tile's two
+    and places it.
     """
-    recording, region = held_in_l1(*join_of_sums_into_one())
+    recording, region = held_in_l1(*join_of_sums_into_one(lanes=lanes))
     profile = Profile()
     profile.add_entry(Entry(region))
     result = fit(profile, [Timed(recording)], device)
@@ -697,9 +705,13 @@ def test_a_join_held_in_l1_shares_an_input_channel_with_its_core_s_own_inputs(
 
 
 @pytest.mark.supported_devices("npu2")
-def test_a_join_held_in_l1_sharing_its_core_s_inputs_is_bit_identical(device):
-    """The add's two lanes joined into one held in L1, sharing the joining core's input channel, are bit-identical to the steps run apart."""
-    recording, region = held_in_l1(*join_of_sums_into_one())
+@pytest.mark.parametrize("lanes", [2, 3])
+def test_a_join_held_in_l1_sharing_its_core_s_inputs_is_bit_identical(lanes, device):
+    """The add's lanes joined into one held in L1, sharing the joining core's input channel, are bit-identical to the steps run apart.
+
+    The other lanes ride out-of-order flows onto that channel, whole.
+    """
+    recording, region = held_in_l1(*join_of_sums_into_one(lanes=lanes))
     profile = Profile()
     profile.add_entry(Entry(region))
     result = check(profile, Profile(), [Timed(recording)], device, Refinement.EXACT)

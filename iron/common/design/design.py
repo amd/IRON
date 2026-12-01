@@ -223,6 +223,8 @@ class BuiltArray:
             memtile (``Operand.drain_join``).
         delivers: Output name -> the object type its first on-chip reader
             takes, either a whole number of the other (``Operand.delivers``).
+        out_of_order: Output name -> the lanes riding out-of-order packet
+            flows into a held restage's join (``Operand.out_of_order_lanes``).
         drain_depths: Output name -> the depth its lanes' fifos take where
             the host drains them at a dissolved edge's chosen depth
             (``Operand.drain_depth``).
@@ -259,6 +261,7 @@ class BuiltArray:
         restaged_by: Mapping[str, Operand] | None = None,
         joined_drains: Mapping[str, int] | None = None,
         delivers: Mapping[str, Any] | None = None,
+        out_of_order: Mapping[str, Collection[int]] | None = None,
         drain_depths: Mapping[str, int] | None = None,
         walked: Mapping[str, Any] | None = None,
         passes: Mapping[str, int] | None = None,
@@ -304,6 +307,9 @@ class BuiltArray:
             built.as_host = mine
             mine.drain_join = built.drain_join = (joined_drains or {}).get(mine.name, 1)
             mine.delivers = built.delivers = (delivers or {}).get(mine.name)
+            mine.out_of_order_lanes = built.out_of_order_lanes = frozenset(
+                (out_of_order or {}).get(mine.name, ())
+            )
             built.drain_depth = (drain_depths or {}).get(mine.name)
             mine.walked = built.walked = (walked or {}).get(mine.name)
             mine.pass_objects = built.pass_objects = (passes or {}).get(mine.name)
