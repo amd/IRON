@@ -26,6 +26,7 @@ from iron.common.image.step import EdgeKind, FusionKind, HandOff
 from iron.operators import MHA, RoPE
 from iron.tests.support import sequences, toys_composition, toys_edges
 from iron.tests.support import toys_dataflow as toys
+from iron.tests.support.graphs import ProjectAsStored
 from iron.tests.support.llama_model import small
 from iron.tests.support.toys_edges import member
 from iron.tune.autotune import Timed, settings
@@ -598,3 +599,20 @@ def test_a_searchs_shared_designs_fit_each_proposal_as_fresh_ones_do(stride, dev
             assert analyses[0] == analyses[1], repr(edit)
         compared += 1
     assert compared
+
+
+@pytest.mark.parametrize("device", ["npu2"], indirect=True)
+@pytest.mark.parametrize(
+    "M,K,N", [(2048, 8192, 2048), (512, 3072, 512)], ids=["llama_1b_down", "streamed_b"]
+)
+def test_a_projection_streaming_b_over_its_own_flows_is_analysed_alone(M, K, N, device):
+    """ProjectionGEMM over ``x[:n]``, its B streamed on flows of its own, its repeat sized per call: analysed alone, as candidates analyses a step.
+
+    Llama 3.2 1B's down projection at a prompt chunk, the shape the 1B dry
+    run's round one analysed. B's flows are no object fifos: only an object
+    fifo's transfer sizes a fifo's objects.
+    """
+    recording = ProjectAsStored().record(x=(M, K), w=(N, K))
+    (op,) = (s.op for s in recording.steps)
+    analysis = Derivation(Region((member(op),)), recording, device).analysis()
+    assert analysis.consistent and analysis.why is None
