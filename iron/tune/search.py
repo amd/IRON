@@ -8303,7 +8303,8 @@ def search(
     (``start`` before one), and measured against the profile so far, and
     kept where it still gains, without each entry it leaves composing
     nowhere (``pruned``: a region whose steps it splits, folds or runs
-    again); one whose check is not built yet is passed over. The next
+    again); one whose check is not built yet is passed over, and one that
+    does not build on what it joins, or builds wrong, is refused and logged. The next
     round's ``candidates`` reach what composes on a take (a hold of an edge
     of a region it adds); an edit an earlier round priced is not priced
     again. The search ends at a round that keeps nothing, or at
@@ -8708,10 +8709,24 @@ def search(
             except (CpuWaitRefused, CheckTooLong) as e:
                 logger.warning("search: %s not taken, its check refused: %s", edit, e)
                 continue
-            except RuntimeError as e:
+            except (ValueError, RuntimeError, ir.MLIRError) as e:
+                logger.warning(
+                    "search: %s not taken, does not build on what it joins: %s",
+                    edit,
+                    e,
+                )
+                if ledger is not None:
+                    ledger.refused(
+                        Kind.HANG if device_timeout(e) else Kind.BUILD,
+                        device.name,
+                        str(e),
+                        f"search, its check on what it joins: {edit}",
+                        edited,
+                    )
                 if device_timeout(e):
                     _hung(hung, repr(edit))
-                raise
+                    raise
+                continue
             if not checked.ok:
                 logger.info("search: %s fails its check: %s", edit, checked.why)
                 if ledger is not None:
@@ -8733,13 +8748,40 @@ def search(
                     refinement=edit.refinement,
                     lock=lock,
                 )
+            except NotBitIdentical as e:
+                logger.warning(
+                    "search: %s not taken, built wrong on what it joins: %s", edit, e
+                )
+                if ledger is not None:
+                    ledger.refused(
+                        Kind.MISMATCH,
+                        device.name,
+                        str(e),
+                        f"search, on what it joins: {edit}",
+                        edited,
+                    )
+                continue
             except (CpuWaitRefused, CheckTooLong) as e:
                 logger.warning("search: %s not taken, its timing refused: %s", edit, e)
                 continue
-            except RuntimeError as e:
+            except (ValueError, RuntimeError, ir.MLIRError) as e:
+                logger.warning(
+                    "search: %s not taken, does not build on what it joins: %s",
+                    edit,
+                    e,
+                )
+                if ledger is not None:
+                    ledger.refused(
+                        Kind.HANG if device_timeout(e) else Kind.BUILD,
+                        device.name,
+                        str(e),
+                        f"search, on what it joins: {edit}",
+                        edited,
+                    )
                 if device_timeout(e):
                     _hung(hung, repr(edit))
-                raise
+                    raise
+                continue
             logger.info(
                 "search: %.3f on what it joins for %s; %s",
                 measured.ratio,
