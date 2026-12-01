@@ -789,7 +789,14 @@ def crossed_ports(routed: str) -> str | None:
         for port, amsels in re.findall(r"aie\.masterset\((\w+ : \d+), ([^)]*)\)", body):
             for amsel in amsels.split(","):
                 masters.setdefault(amsel.strip(), []).append(port)
+        # A packet flow may cross a switchbox on a circuit too: a connect
+        # takes every packet id its slave port carries.
         rules[(int(column), int(row))] = [
+            (slave, 0, 0, [master])
+            for slave, master in re.findall(
+                r"aie\.connect<(\w+ : \d+), (\w+ : \d+)>", body
+            )
+        ] + [
             (slave, int(mask), int(pkt), masters.get(amsel, []))
             for slave, block in re.findall(
                 r"aie\.packet_rules\((\w+ : \d+)\) \{(.*?)\}", body, re.S

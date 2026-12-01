@@ -338,6 +338,50 @@ def test_a_switch_port_carrying_two_components_off_two_shim_channels_is_refused(
     assert crossed_ports(routed.format(other=1, second=3, channel=0)) is None
 
 
+def test_a_crossing_reached_over_a_switchbox_s_circuit_is_refused():
+    """Two components' chained fills off two shim channels, crossing one switchbox on circuits, meeting on a port past it: refused."""
+    routed = """module attributes {iron.chained_fills = {made_0 = 0 : i32, made_1 = 1 : i32}} {
+  aie.device(npu2) @routed {
+    %shim_noc_tile_0_0 = aie.tile(0, 0)
+    %switchbox_0_0 = aie.switchbox(%shim_noc_tile_0_0) {
+      %0 = aie.amsel<0> (0)
+      %1 = aie.amsel<1> (0)
+      %2 = aie.masterset(North : 0, %0)
+      %3 = aie.masterset(North : 1, %1)
+      aie.packet_rules(South : 3) {
+        aie.rule(31, 0, %0)
+      }
+      aie.packet_rules(South : 7) {
+        aie.rule(31, 1, %1)
+      }
+    }
+    %switchbox_0_1 = aie.switchbox(%mem_tile_0_1) {
+      aie.connect<South : 0, North : 0>
+      aie.connect<South : 1, North : 1>
+    }
+    %switchbox_0_2 = aie.switchbox(%tile_0_2) {
+      %0 = aie.amsel<0> (0)
+      %1 = aie.masterset(DMA : 0, %0)
+      aie.packet_rules(South : 0) {
+        aie.rule(31, 0, %0)
+      }
+      aie.packet_rules(South : 1) {
+        aie.rule(31, 1, %0)
+      }
+    }
+    %shim_mux_0_0 = aie.shim_mux(%shim_noc_tile_0_0) {
+      aie.connect<DMA : 0, North : 3>
+      aie.connect<DMA : 1, North : 7>
+    }
+    aie.shim_dma_allocation @made_0__shim_alloc(%shim_noc_tile_0_0, MM2S, 0, <pkt_id = 0>)
+    aie.shim_dma_allocation @made_1__shim_alloc(%shim_noc_tile_0_0, MM2S, 1, <pkt_id = 1>)
+  }
+}
+"""
+    crossed = crossed_ports(routed)
+    assert crossed is not None and "(0, 2)'s DMA : 0" in crossed, crossed
+
+
 def test_coupled_packet_fills_past_a_chain_s_queue_wait_naming_the_channels(device):
     """Eight adds chained on chip at the array's width: their coupled lanes over packets, nine operands of them, need chains longer than a channel's task queue, so the composer waits naming the channels.
 
