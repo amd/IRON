@@ -28,6 +28,7 @@ from iron.common.image.step import EdgeKind
 from iron.operators import SiLU
 from iron.operators.flm.gemm.design import compute_rows
 from iron.tests.support.llama_model import small
+from iron.tests.support.tools import DEVICES
 from iron.tests.support.toys_base_operators import (
     beside,
     beside_chain,
@@ -341,12 +342,28 @@ def test_prefill_s_lookup_beside_the_rotary_table_s_copy_fits(norm, device):
     assert result.ok, result.why
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="fits and builds device-free; its bit-identity run waits on the NPU, "
-    "unmarked once it passes",
-)
 @pytest.mark.supported_devices("npu1", "npu2")
+@pytest.mark.parametrize(
+    "device",
+    [
+        # Passes on npu2; npu1's runs only on host 203.
+        pytest.param(
+            d,
+            id=f"device_{d}",
+            marks=(
+                pytest.mark.xfail(
+                    strict=True,
+                    reason="fits and builds device-free; its bit-identity run waits "
+                    "on the NPU, unmarked once it passes",
+                )
+                if d != "npu2"
+                else ()
+            ),
+        )
+        for d in sorted(DEVICES)
+    ],
+    indirect=True,
+)
 def test_an_embedding_lookup_held_in_ddr_into_its_add_is_bit_identical(device):
     """The embedding lookup's rows, held in DDR into the residual add (a hold ``candidates`` proposes), run bit-identical to the two steps apart.
 
