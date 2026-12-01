@@ -2518,7 +2518,7 @@ class Derivation:
                 f"{len(moved) - len(np.unique(moved))} of them again; restaging "
                 f"an element written twice is not modelled yet"
             )
-        lane_of = np.empty(int(moved.max()) + 1, dtype=np.int64)
+        lane_of = np.empty(int(moved.max(initial=-1)) + 1, dtype=np.int64)
         obj_of = np.empty_like(lane_of)
         for lane, stream in enumerate(produced):
             lane_of[stream] = lane
