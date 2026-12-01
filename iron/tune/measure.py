@@ -388,6 +388,11 @@ class Standalone:
             raise ValueError(f"{name} has no device binding to address")
         return root.address() + view.storage_offset
 
+    def release(self) -> None:
+        """Free a full ELF's run and context now, however long this probe or a traceback holding it lives."""
+        if isinstance(self.callable, FullELFCallable):
+            self.callable.release(force=True)
+
     def digest(self) -> str:
         """Run once: the sha256 of what every step ``written``."""
         self.callable()
@@ -1077,7 +1082,8 @@ def measure(
         load=False,
     )
     first.load()
-    with lock or contextlib.nullcontext():
+    with lock or contextlib.nullcontext(), contextlib.ExitStack() as releasing:
+        releasing.callback(first.release)
         first.callable()
         begun = time.perf_counter()
         first.callable()
@@ -1111,94 +1117,99 @@ def measure(
         log(f"    timing {len(batch)} settings, {len(others) - begin} to go")
         built, short, long = [], [], []
         begun = time.perf_counter()
-        for i in batch:
-            try:
-                for n in (1, repeats):
-                    prebuilt[probes[i, n]].result()
-                one, many = probes[i, 1](), probes[i, repeats]()
-            except RuntimeError as e:
-                # The placer passed it, but the build did not.
-                if i == 0:
-                    raise
-                log(f"    {ops[i]} does not build, not measured: {e}")
-                continue
-            # Not caught: a failed load is the device's state, not the design's.
-            one.load()
-            many.load()
-            built.append(i)
-            short.append(one)
-            long.append(many)
-        building = time.perf_counter() - begun
-        with lock or contextlib.nullcontext(), contextlib.ExitStack() as releasing:
-            # A refusal its caller keeps would keep each probe's context too.
-            for probe in short + long:
-                if isinstance(probe.callable, FullELFCallable):
-                    releasing.callback(probe.callable.release, force=True)
-            outputs = [run.digest() for run in short]
-            batch_timing = sized(timing, [r.callable for r in short + long])
-            # The default is timed in full; the others stop once far behind.
-            groups = [None if i == 0 else i for i in built]
-            n = len(built)
-            first = time_interleaved(
-                [r.callable for r in short + long],
-                dataclasses.replace(batch_timing, rounds=1),
-                groups * 2,
-                fastest,
-                log,
-                lock,
-            )
-            stops = batch_timing.first_round_stops(
-                [
-                    (first[n + j].samples_us[0] - first[j].samples_us[0])
-                    / (repeats - 1)
-                    for j in range(n)
-                ]
-            )
-            if stops:
-                log(f"    {len(stops)} setting(s) stopped after one round")
-            live = [j for j in range(n) if j not in stops]
-            times = [list(f.samples_us) for f in first]
-            if batch_timing.rounds > 1:
-                rest = time_interleaved(
-                    [short[j].callable for j in live]
-                    + [long[j].callable for j in live],
-                    dataclasses.replace(
-                        batch_timing,
-                        rounds=batch_timing.rounds - 1,
-                        settle=max(1, batch_timing.settle - 1),
-                    ),
-                    [groups[j] for j in live] * 2,
+        # Each probe released as it ends: inside the lock, where the stack is
+        # entered again, or here where a load fails. A refusal its caller
+        # keeps would keep the probes, and their contexts, alive.
+        with contextlib.ExitStack() as releasing:
+            for i in batch:
+                try:
+                    for n in (1, repeats):
+                        prebuilt[probes[i, n]].result()
+                    one, many = probes[i, 1](), probes[i, repeats]()
+                except RuntimeError as e:
+                    # The placer passed it, but the build did not.
+                    if i == 0:
+                        raise
+                    log(f"    {ops[i]} does not build, not measured: {e}")
+                    continue
+                # Not caught: a failed load is the device's state, not the design's.
+                for probe in (one, many):
+                    releasing.callback(probe.release)
+                    probe.load()
+                built.append(i)
+                short.append(one)
+                long.append(many)
+            building = time.perf_counter() - begun
+            with lock or contextlib.nullcontext(), releasing:
+                outputs = [run.digest() for run in short]
+                batch_timing = sized(timing, [r.callable for r in short + long])
+                # The default is timed in full; the others stop once far behind.
+                groups = [None if i == 0 else i for i in built]
+                n = len(built)
+                first = time_interleaved(
+                    [r.callable for r in short + long],
+                    dataclasses.replace(batch_timing, rounds=1),
+                    groups * 2,
                     fastest,
                     log,
                     lock,
                 )
-                for k, j in enumerate(live):
-                    times[j] += rest[k].samples_us
-                    times[n + j] += rest[len(live) + k].samples_us
-            run = uuid.uuid4().hex
-            steps = [
-                tuple(
-                    (many - one) / (repeats - 1)
-                    for one, many in zip(times[j], times[n + j])
+                stops = batch_timing.first_round_stops(
+                    [
+                        (first[n + j].samples_us[0] - first[j].samples_us[0])
+                        / (repeats - 1)
+                        for j in range(n)
+                    ]
                 )
-                for j in range(n)
-            ]
-            for j, i in enumerate(built):
-                out[i] = Measurement(
-                    statistics.median(steps[j]),
-                    steps[j],
-                    outputs[j],
-                    run,
-                    mode,
-                    batch_timing.calls,
-                    () if i == 0 else steps[0],
+                if stops:
+                    log(f"    {len(stops)} setting(s) stopped after one round")
+                live = [j for j in range(n) if j not in stops]
+                times = [list(f.samples_us) for f in first]
+                if batch_timing.rounds > 1:
+                    rest = time_interleaved(
+                        [short[j].callable for j in live]
+                        + [long[j].callable for j in live],
+                        dataclasses.replace(
+                            batch_timing,
+                            rounds=batch_timing.rounds - 1,
+                            settle=max(1, batch_timing.settle - 1),
+                        ),
+                        [groups[j] for j in live] * 2,
+                        fastest,
+                        log,
+                        lock,
+                    )
+                    for k, j in enumerate(live):
+                        times[j] += rest[k].samples_us
+                        times[n + j] += rest[len(live) + k].samples_us
+                run = uuid.uuid4().hex
+                steps = [
+                    tuple(
+                        (many - one) / (repeats - 1)
+                        for one, many in zip(times[j], times[n + j])
+                    )
+                    for j in range(n)
+                ]
+                for j, i in enumerate(built):
+                    out[i] = Measurement(
+                        statistics.median(steps[j]),
+                        steps[j],
+                        outputs[j],
+                        run,
+                        mode,
+                        batch_timing.calls,
+                        () if i == 0 else steps[0],
+                    )
+                    if cache is not None:
+                        assert (
+                            keys is not None
+                        ), "built above whenever cache is not None"
+                        cache.put(keys[i], out[i], ops[i].resolved())
+                fastest = min(
+                    fastest, *(statistics.median(times[n + j]) for j in range(n))
                 )
-                if cache is not None:
-                    assert keys is not None, "built above whenever cache is not None"
-                    cache.put(keys[i], out[i], ops[i].resolved())
-            fastest = min(fastest, *(statistics.median(times[n + j]) for j in range(n)))
-            # A probe holds its context while it lives; the next batch needs them.
-            del short, long
+                # A probe holds its context while it lives; the next batch needs them.
+                del short, long
         timed = time.perf_counter() - begun - building
         Spent.charge(build_s=building, timing_s=timed)
         log(f"    waited {building:.0f} s on builds, timed in {timed:.0f} s")
@@ -1591,8 +1602,9 @@ def switch_cost(
                 )
     keys = list(runs)
     building = time.perf_counter() - begun
-    with lock or contextlib.nullcontext():
+    with lock or contextlib.nullcontext(), contextlib.ExitStack() as releasing:
         for run in runs.values():
+            releasing.callback(run.release)
             run.load()
         stats = time_interleaved(
             [runs[k].callable for k in keys], timing, log=log, lock=lock
