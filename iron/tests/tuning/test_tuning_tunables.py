@@ -422,8 +422,11 @@ def test_a_setting_the_array_cannot_hold_is_refused_before_any_build(device):
 
 
 def _logits_into_sample(precision: Precision) -> Recording:
-    """Return a GEMM at ``precision`` writing 4096 logits, which a ``Sample`` draws a token from."""
-    gemm = GEMM(M=32, K=64, N=128, b_col_maj=True, precision=precision)
+    """Return a GEMM at ``precision`` writing 4096 logits, which a ``Sample`` draws a token from.
+
+    Four K tiles of 64, so ``MEDIUM``'s partial sums round between them.
+    """
+    gemm = GEMM(M=32, K=256, N=128, b_col_maj=True, precision=precision)
     sample = Sample(vocab=4096, cores=1, steps=1)
     steps = [
         SequenceStep(gemm, tuple(BufferRef(n) for n in ("A", "B", "logits"))),
@@ -441,8 +444,10 @@ def _logits_into_sample(precision: Precision) -> Recording:
 def test_a_no_worse_change_upstream_of_a_selection_step_is_refused(device):
     """A GEMM's logits moved from ``MEDIUM`` to ``HIGHEST`` precision, upstream of a ``Sample``: refused, since the logits it selects from differ.
 
-    ``MEDIUM`` emulates bf16 through bfp16; ``HIGHEST`` is no worse against
-    the reference, so without the selection no-worse would take it.
+    ``MEDIUM`` rounds its partial sums per K tile, and emulates bf16 through
+    bfp16 where the device has bfp16 macs (npu2); ``HIGHEST`` rounds once and
+    is no worse against the reference, so without the selection no-worse
+    would take it.
     """
     result = check(
         Profile(),

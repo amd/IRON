@@ -2559,9 +2559,10 @@ def fit(
     residency; its calls a command (``Recording.repeated``) must write no
     more scratchpad words than a command holds, nor, where the driver's
     watchdog is readable and every step has a cached standalone time
-    (``measure.Cache``), outrun the watchdog over ``WATCHDOG_HEADROOM`` as
-    the tuner's preflight holds a command; where either is unknown, as
-    there, nothing is refused and the log says which. A pack (a region of
+    (``measure.Cache``, packaged as the schedule runs it), outrun the
+    watchdog over ``WATCHDOG_HEADROOM`` as the tuner's preflight holds a
+    command; where either is unknown, as there, nothing is refused and the
+    log says which. A pack (a region of
     no edges) on an xclbin per step reads no per-call value at run time: a
     dispatch parameter, which a pack's one sequence does not carry. A phased
     region on an xclbin per step (a device with no full ELF, or a schedule
@@ -3214,9 +3215,13 @@ def fit(
                     cache = Cache.here()
                 except (OSError, subprocess.CalledProcessError, RuntimeError):
                     unknown = "xrt-smi reports no platform to key cached times"
+            # Each step timed as the schedule packages it.
+            elf = device.can_dispatch_full_elf and schedule.packaging != "xclbin"
             for i, step in enumerate(recording.steps if unknown is None else ()):
                 with set_current_device(device):
-                    measured = cache.get(cache.key(step.op, dict(timed.values)))
+                    measured = cache.get(
+                        cache.key(step.op, dict(timed.values), full_elf=elf)
+                    )
                 if measured is None:
                     unknown = f"step {i} has no cached standalone time"
                     break
@@ -3431,7 +3436,11 @@ def fit(
                 for s in profile.schedules()
             )
             for part in (region, *(() if isinstance(region, Member) else region.parts)):
-                if xclbin and isinstance(part, Configuration) and part.teardown:
+                if (
+                    (xclbin or not device.can_dispatch_full_elf)
+                    and isinstance(part, Configuration)
+                    and part.teardown
+                ):
                     return Fit(
                         False,
                         "analysis",
@@ -5046,9 +5055,11 @@ def _restaged_on_cores(
     worked = {s: min(w) for w in region.workers for s in w}
     beside: dict[int, set[int]] = {}
     for e, q, r in derivation.wired:
+        # A step spliced into its producer's cores reads no lane beside them.
         if (
             e.kind is EdgeKind.STREAM
             and not e.across_calls
+            and e not in derivation.spliced
             and worked.get(q, q) == worked.get(r, r)
         ):
             matched = derivation.pairs(e, q, r)
@@ -5152,11 +5163,19 @@ def _restaged_on_cores(
     # one only cores fill and drain may hold it on any tile they reach, so
     # it is not counted: the pieces a distribute kept in place sends, not
     # the one its own core reads, nor its other readers' segments.
+    # Another edge reading the source by DMA (through a memtile, its lanes not
+    # meeting core to core) walks a segment of a pool kept in place too.
+    dma_readers = sum(
+        e != edge
+        and (e.producer, e.output) == (edge.producer, edge.output)
+        and not _meets_on_chip(derivation, e, q, r)
+        for e, q, r in derivation.wired
+    )
     for k in cut:
         if cut[k] > 1:
             held[k] += deep * taken_of[k] * item
             read_here = pooled[k] and k in lead and (k, lead[k]) not in landed
-            locks[k] += 2 * (cut[k] - read_here)
+            locks[k] += 2 * (cut[k] - read_here + (dma_readers if pooled[k] else 0))
     for k in range(len(lanes[0])):
         if k in cut and (cut[k] > 1 or k in lead) and not pooled[k] and k not in walked:
             held[k] += own[k] * produce * item
@@ -5480,9 +5499,11 @@ def _bds_past(
     # core of its own is no reader beside its writer.
     beside: dict[int, set[int]] = {}
     for e, p, c in derivation.wired:
+        # A step spliced into its producer's cores reads no lane beside them.
         if (
             e.kind is EdgeKind.STREAM
             and not e.across_calls
+            and e not in derivation.spliced
             and group.get(p, p) == group.get(c, c)
         ):
             matched = derivation.pairs(e, p, c)

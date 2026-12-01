@@ -217,7 +217,8 @@ def test_a_split_mha_s_fed_q_is_read_in_place_and_lowers(npu2, tmp_path):
     src, _ = lower(fed, tmp_path)
     text = src.read_text()
     q = re.escape(f"memref<{fed.num_heads}x{fed.d}xbf16>")
-    assert not re.search(r"call @\w*keep_q\(", text)
-    assert re.search(rf"call @\w*take_q\([^)]*\) : \({q},", text)
+    # A kernel symbol's digest prefix (a hash of host paths) quotes it where it leads with a digit.
+    assert not re.search(r'call @"?\w*keep_q"?\(', text)
+    assert re.search(rf'call @"?\w*take_q"?\([^)]*\) : \({q},', text)
     fifos = [line for line in text.splitlines() if re.search(rf"objectfifo<{q}>", line)]
     assert fifos and not any("dimensionsToStream" in line for line in fifos)

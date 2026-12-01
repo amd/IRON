@@ -15,7 +15,7 @@ from aie.iron import Port, Program
 from aie.iron.dataflow.objectfifo import ObjectFifoHandle
 
 from iron.common.declare import Profile
-from iron.common.declare.composition import Entry, Refinement
+from iron.common.declare.composition import Entry, Refinement, Schedule
 from iron.common.design import OperatorDesign
 from iron.common.graph.fusion import composed
 from iron.common.graph.sdf import Derivation, analyze
@@ -50,6 +50,7 @@ _BUILT_COMBOS = {
     "npu1": {
         (HandOff.RATIO, "fan_out", "later_phase", "min_minus_one", "same", "recorded"),
         (HandOff.RATIO, "fan_in", "l1", "more", "same", "recorded"),
+        (HandOff.SLICES, "fan_out", "l1", "more", "same", "recorded"),
         *(
             (shape, "through_memory", "l1", "min_minus_one", "same", "recorded")
             for shape in (
@@ -151,13 +152,14 @@ _BUILT_COMBOS = {
         (HandOff.EQUAL, "fan_in", "l1", "min_minus_one", "same", "recorded"),
         # Its joining core's channels shared by packets, placed by annealing.
         (HandOff.RATIO, "fan_in", "l1", "more", "same", "recorded"),
+        # Its restage's locks within a core tile's 16 (15 on its worst core).
+        (HandOff.BROADCAST, "skip", "l1", "knee", "same", "recorded"),
         *(
             (shape, "feedback", "l1", "min_minus_one", "same", "recorded")
             for shape in (HandOff.EQUAL, HandOff.JOIN, HandOff.SLICES, HandOff.SPLIT)
         ),
         (HandOff.BROADCAST, "diamond", "l1", "min_minus_one", "same", "recorded"),
         (HandOff.BROADCAST, "fan_out", "l1", "min_minus_one", "same", "recorded"),
-        (HandOff.BROADCAST, "skip", "l1", "knee", "same", "recorded"),
         (HandOff.JOIN, "fan_out", "l1", "min_minus_one", "same", "recorded"),
         (HandOff.SLICES, "fan_out", "l1", "more", "same", "recorded"),
         *(
@@ -191,7 +193,7 @@ _REFUSED_COMBOS = {
     "npu1": dict.fromkeys(_PAST_A_CORE, "input channels"),
     "npu2": {
         **dict.fromkeys(_PAST_A_CORE, "input channels"),
-        (HandOff.SPLIT, "skip", "l1", "min", "same", "recorded"): "takes 21 locks",
+        (HandOff.SPLIT, "skip", "l1", "min", "same", "recorded"): "takes 17 locks",
         (HandOff.SPLIT, "chain", "later_phase", "more", "same", "recorded"): (
             "takes 21 locks"
         ),
@@ -201,6 +203,19 @@ _REFUSED_COMBOS = {
             "input channels"
         ),
     },
+}
+
+# Each device's combos within fit's counts, a lower bound, whose placement
+# every placer fit may try refuses, and what the placers name: fit waits on
+# the placers it does not try. The broadcast held in L1 across the skip on
+# npu1: its restage's locks, as AIE2 groups them, past every core tile's.
+_PLACED_PAST = {
+    "npu1": {
+        (HandOff.BROADCAST, "skip", "l1", "knee", "same", "recorded"): (
+            "lock capacity unsatisfiable"
+        ),
+    },
+    "npu2": {},
 }
 
 
@@ -336,13 +351,14 @@ def test_each_toy_round_trips_and_is_reached_by_candidate_edits(
 
 
 @pytest.mark.parametrize(
-    ("device", "combo", "refused", "refusal"),
+    ("device", "combo", "refused", "refusal", "placed_past"),
     [
         pytest.param(
             name,
             combo,
             _REFUSED_COMBOS[name].get(combo),
             _REFUSED_AT_ANALYSIS.get(combo),
+            _PLACED_PAST[name].get(combo),
             id=f"device_{name}-{_combo_id(combo)}",
             marks=(
                 ()
@@ -350,6 +366,7 @@ def test_each_toy_round_trips_and_is_reached_by_candidate_edits(
                 in _BUILT_COMBOS[name]
                 | _REFUSED_COMBOS[name].keys()
                 | _REFUSED_AT_ANALYSIS.keys()
+                | _PLACED_PAST[name].keys()
                 else unbuilt
             ),
         )
@@ -360,7 +377,7 @@ def test_each_toy_round_trips_and_is_reached_by_candidate_edits(
 )
 @pytest.mark.supported_devices("npu1", "npu2")
 def test_each_toy_is_bit_identical_or_refused_below_the_minimum_depth(
-    combo, refused, refusal, device
+    combo, refused, refusal, placed_past, device
 ):
     """Each toy, at its depth resolved from the analysis, is bit-identical to the steps run apart; below the minimum it is refused.
 
@@ -368,7 +385,9 @@ def test_each_toy_is_bit_identical_or_refused_below_the_minimum_depth(
     at every depth, as is one the analysis finds no depth for (an L1 hold
     across a phase, say).
     One fit refuses at the analysis whatever its depth (``refusal``, a phrase
-    the refusal names) is refused so before any depth is read.
+    the refusal names) is refused so before any depth is read. One every
+    placer fit may try refuses (``placed_past``, a phrase the placers name)
+    is waited on, naming it.
 
     The depth is resolved from ``analyze`` inside this test body, never at
     collection or in the toy builder: a hard-coded depth is not the minimum
@@ -393,6 +412,20 @@ def test_each_toy_is_bit_identical_or_refused_below_the_minimum_depth(
         assert not verdict.ok
         assert verdict.stage == "analysis"
         assert refusal in (verdict.why or "")
+        return
+    if refused is not None:
+        profile = Profile()
+        profile.add_entry(Entry(region))
+        verdict = fit(profile, [call], device)
+        assert not verdict.ok
+        assert verdict.stage == "counts"
+        assert refused in (verdict.why or "")
+        return
+    if placed_past is not None:
+        profile = Profile()
+        profile.add_entry(Entry(region))
+        with pytest.raises(NotImplementedError, match=placed_past):
+            fit(profile, [call], device)
         return
     ceiling = Ceiling.stored(device.name)
     analysis = analyze(
@@ -422,14 +455,30 @@ def test_each_toy_is_bit_identical_or_refused_below_the_minimum_depth(
         assert verdict.stage == "analysis"
         assert f"below its least depth, {least}" in (verdict.why or "")
         return
-    if refused is not None:
-        assert not verdict.ok
-        assert verdict.stage == "counts"
-        assert refused in (verdict.why or "")
-        return
     assert verdict.ok, verdict.why
     base = Profile()
     result = check(profile, base, [call], device, Refinement.EXACT)
+    assert result.ok, result.why
+
+
+@pytest.mark.supported_devices("npu2")
+def test_a_fusion_only_the_annealing_placer_places_builds_as_an_xclbin_per_step(
+    device,
+):
+    """The fan-out of slices held in L1 at its least depth, an xclbin per step: bit-identical to the steps apart.
+
+    The sequential placer finds no core beside the owner of the slices' shared
+    L1 buffer for every reader; the annealing one places them all, as a full
+    ELF's build does.
+    """
+    combo = (HandOff.SLICES, "fan_out", "l1", "more", "same", "recorded")
+    _, recording, region, index = combination_toy(device, *combo)
+    least = analyze(region, recording, device).min_depth[region.edges[index]]
+    profile, base = Profile(), Profile()
+    profile.add_entry(Entry(with_resolved_depth(region, index, least)))
+    for p in (profile, base):
+        p.add_schedule(Schedule(version=recording.version, packaging="xclbin"))
+    result = check(profile, base, [Timed(recording)], device, Refinement.EXACT)
     assert result.ok, result.why
 
 
