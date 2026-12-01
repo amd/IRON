@@ -5584,7 +5584,8 @@ def _bds_past(
                 counted = 0
                 if fifo in read_at:
                     counted = read_at[fifo]
-                elif fifo not in on_chip and not cores:
+                # A host fill several cores read reaches each by its own DMA.
+                elif fifo not in on_chip and (not cores or fifo in hosted):
                     counted = h.depth
                 # A reader beside its writer of an output the host keeps too
                 # receives it by DMA, its pool its own.

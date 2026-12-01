@@ -377,24 +377,25 @@ def test_slices_held_in_l1_sharing_a_core_s_output_channel_are_refused_by_its_de
     assert "a buffer descriptor each" in (result.why or "")
 
 
-def test_a_restage_held_in_l1_on_a_core_taking_three_inputs_waits_on_its_placement(
+def test_a_restage_held_in_l1_on_a_core_taking_three_inputs_is_refused_by_its_input_channels(
     device,
 ):
-    """A ratio held in L1 whose joining core takes three inputs besides its pieces: each GEMV lane delivers its slot of a round, and fit waits on the placers.
+    """A ratio held in L1 whose joining core takes three inputs of its own: refused, before any build, by its input channels.
 
-    GEMV's lanes each send a slot of several of their two-element objects
-    (``Staging.delivers``), each filled in place in its distribute's pool,
-    so the restage is planned and counted: its cores' own fills within a
-    core tile's channels as they share them a call deep, over packets. The
-    placers refuse a joining core's descriptors, its pieces pinned to one
-    channel out of order beside its fills, which fit waits on rather than
-    refusing by a count.
+    The core runs GEMV's first core and the multiply's first lane: GEMV's
+    ``A`` and ``B`` and the multiply's ``b`` each reach it by DMA, ``B`` a
+    host fill every GEMV core reads, so none of its cores shares it. Two
+    sharing one channel means ``A`` held a call deep, 36 objects (72 on
+    npu1), past a memtile's descriptors where it forwards them out of order
+    and past a core tile's 16 where they land, so no assignment of the
+    core's channels takes the three, its descriptors one pool for both.
     """
     recording, region = held_in_l1(*ratio_two_into_three(device))
     profile = Profile()
     profile.add_entry(Entry(region))
-    with pytest.raises(NotImplementedError, match="buffer descriptors"):
-        fit(profile, [Timed(recording)], device)
+    result = fit(profile, [Timed(recording)], device)
+    assert not result.ok and result.stage == "counts", result
+    assert "takes 3 input channels by DMA" in (result.why or ""), result.why
 
 
 def test_a_restage_held_in_l1_past_a_cores_memory_is_refused_before_any_build(
