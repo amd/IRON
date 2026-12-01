@@ -315,7 +315,9 @@ def main(name: str, model: Any, argv: Sequence[str] | None = None) -> None:
     the host passes the pre-flight (``preflight``): the calls ``model``
     plans (``tune_calls``) are coded where that gains (``seeded``) and
     searched from there (``search``) until ``--budget`` has
-    ``RESERVE_SHARE`` left; an entry it adds applies in the versions it
+    ``RESERVE_SHARE`` left, writing what it has kept to
+    ``<device>.found.json`` after each take, which ``--resume`` starts from
+    should the tune stop; an entry it adds applies in the versions it
     searched (``--versions``). What it keeps is timed against the seed at every
     point of every call, and given up for the seed where a version is
     slower. It is written to ``<device>.found.json``, then replaces
@@ -342,15 +344,15 @@ def main(name: str, model: Any, argv: Sequence[str] | None = None) -> None:
     shipped = Profile.load(path) if path.exists() else Profile()
     if args.resume and not found_path.exists():
         command.error(f"--resume: no {found_path} to resume from")
-    start = (
-        Profile()
-        if args.blank
-        else Profile.load(found_path) if args.resume else shipped
-    )
     lock = None if args.npu_lock is None else NpuLock(args.npu_lock)
 
     def record(profile: Profile) -> list[Timed]:
         return model.tune_calls(command, args, profile)
+
+    start = Profile.load(found_path) if args.resume else shipped
+    if args.blank:
+        # No profile for these calls; what they never run is kept as it is.
+        start = partition(shipped, record(Profile()), dev)[1]
 
     log(f"power mode: {pmode()}")
     preflight(
@@ -380,6 +382,7 @@ def main(name: str, model: Any, argv: Sequence[str] | None = None) -> None:
         hold=frozenset(CATALOG[n] for n in args.hold),
         lock=lock,
         ledger=Ledger() if args.record_failures else None,
+        progress=found_path,
     )
     final = None
     if found is not seed:
@@ -409,22 +412,21 @@ def main(name: str, model: Any, argv: Sequence[str] | None = None) -> None:
         if any(c.loses for c in final.calls):
             log("a version is slower end to end with what the search kept: the seed")
             found = seed
-    saved = found.join(partition(shipped, calls, dev)[1]) if args.blank else found
     path.parent.mkdir(parents=True, exist_ok=True)
-    saved.save(found_path)
+    found.save(found_path)
     log(f"wrote {found_path}")
     report = {
         "profile": str(path),
         "start": "blank" if args.blank else "resumed" if args.resume else "shipped",
-        "added": sorted(lines(saved) - lines(shipped)),
-        "dropped": sorted(lines(shipped) - lines(saved)),
+        "added": sorted(lines(found) - lines(shipped)),
+        "dropped": sorted(lines(shipped) - lines(found)),
         "against the seed": [] if final is None else [repr(c) for c in final.calls],
         "seconds": time.perf_counter() - begun,
         "budget": args.budget,
     }
-    if saved.dumps() != shipped.dumps():
+    if found.dumps() != shipped.dumps():
         battery = validate(
-            model, args.checkpoint, saved, shipped, config=dict(args.config)
+            model, args.checkpoint, found, shipped, config=dict(args.config)
         )
         report["validate"] = battery
         if not battery["bit_identical"]:
@@ -443,7 +445,7 @@ def main(name: str, model: Any, argv: Sequence[str] | None = None) -> None:
                     + f"; it stays in {found_path}"
                 )
             report["held"] = "no worse"
-        saved.save(path)
+        found.save(path)
         log(f"wrote {path}")
     else:
         log(f"the tune kept nothing new; {path} stays as it was")

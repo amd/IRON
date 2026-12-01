@@ -26,6 +26,7 @@ from collections import Counter
 from collections.abc import Hashable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from fractions import Fraction
+from pathlib import Path
 from typing import Any, Literal, Protocol
 
 import numpy as np
@@ -7172,6 +7173,7 @@ def search(
     hold: frozenset[type] = frozenset(),
     lock: NpuLock | None = None,
     ledger: Ledger | None = None,
+    progress: Path | None = None,
 ) -> Profile:
     """Return the fastest profile found from ``start`` that passes every check.
 
@@ -7222,6 +7224,9 @@ def search(
         ledger: Where each edit that does not build, hangs the device, or
             builds wrong (priced, or at its check) is recorded with its
             profile (``Ledger.refused``); none kept where None.
+        progress: Where the profile kept so far is written after each take,
+            what the search returns were it to stop there, so a run that dies
+            leaves what it found; none written where None.
 
     Raises:
         NotImplementedError: ``max_images`` is given (counting the images a
@@ -7410,6 +7415,8 @@ def search(
             incumbent = pruned(edited, calls, device)
             if edit.refinement is not Refinement.EXACT:
                 moved = incumbent
+            if progress is not None:
+                incumbent.join(rest).save(progress)
         if incumbent is base:
             break
     if incumbent is running:
