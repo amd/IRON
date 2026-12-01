@@ -890,7 +890,7 @@ def test_search_keeps_the_reordering_that_pays(device):
 
 @pytest.mark.supported_devices("npu1", "npu2")
 def test_a_non_convex_set_is_refused(device):
-    """``{gemv_q, consumer}`` is not convex: ``rope_q``, the only path between them, is outside the set.
+    """``{gemv_q, consumer}``, the entry's first match alone, is not convex: ``rope_q``, the only path between them, is outside the set.
 
     No hold of its edges changes that, so it is no stepping stone (``Fit.held``).
     """
@@ -898,11 +898,34 @@ def test_a_non_convex_set_is_refused(device):
         parts=(Member(GEMV, dict(M=M, K=M)), Member(ElementwiseAdd, dict(size=M)))
     )
     profile = Profile()
-    profile.add_entry(Entry(root=region))
+    profile.add_entry(Entry(root=region, scope=Scope(occurrences=(0,))))
     recording = toys.qkv_among_rope_recording("non_convex")
     verdict = fit(profile, [Timed(recording)], device)
     assert not verdict.ok and verdict.stage == "analysis"
     assert not verdict.held
+
+
+def test_a_match_after_one_run_apart_is_gathered_where_it_overlaps_it(device):
+    """A GEMV and the add, matching ``gemv_q`` (``rope_q`` between), then ``gemv_k`` and ``gemv_v``: the first runs apart, the second is built.
+
+    The match run apart takes none of its steps, so the schedule gathers
+    ``gemv_k`` beside the add, and fit fits the pack the composer builds there.
+    """
+    region = Region(
+        parts=(Member(GEMV, dict(M=M, K=M)), Member(ElementwiseAdd, dict(size=M)))
+    )
+    profile = Profile()
+    profile.add_entry(Entry(root=region))
+    recording = toys.qkv_among_rope_recording("apart_then_gathered")
+    assert recording.occurrences(Entry(region)) == ((0, 5), (2, 5), (4, 5))
+    verdict = fit(profile, [Timed(recording)], device)
+    assert verdict.ok, verdict.why
+    ordered = recording.ordered(profile)
+    _, fused = composed(ordered, profile)
+    assert [f.steps for f in verdict.fused] == [f.steps for f in fused] == [(3, 4)]
+    assert [ordered.steps[s].op for s in (3, 4)] == [
+        recording.steps[s].op for s in (2, 5)
+    ]
 
 
 def test_two_regions_each_depending_on_the_other_are_refused(device):

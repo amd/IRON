@@ -4474,6 +4474,7 @@ def fit(
                 "analysis",
                 f"no match of it is gatherable: its steps at {list(steps)} of "
                 f"{name} run apart, a step outside them on a path between two",
+                held=False,
             )
     # A width left to the placer was placed with its pack, above.
     for group, at_once in concurrent.items():

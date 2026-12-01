@@ -2618,6 +2618,10 @@ class Recording:
             for match in self.occurrences(entry):
                 if taken & set(match):
                     continue
+                # One no order gathers runs apart and takes none of its steps
+                # from a later match, as the composer and fit read it.
+                if len(match) > 1 and not self.gatherable(sorted(match)):
+                    continue
                 taken.update(match)
                 for region, first in root.nested():
                     if len(region.parts) < 2 or all(
@@ -2666,7 +2670,7 @@ class Recording:
                     (index[a], index[b])
                     for a, b in self.memory_waits(by_place, flat.edges)
                 )
-                if len(match) > 1 and self.gatherable(match):
+                if len(match) > 1:
                     regions.append(match)
                 if chosen is None:
                     continue
