@@ -1427,6 +1427,22 @@ def fused_configuration(
                 f"{len(pieces)} such, past the device's {len(channels)} shim "
                 f"sending channels"
             )
+        # A chain of lanes whose length a per-call value sets has not run on
+        # the device yet: it stays a wait until it has.
+        for j, operand in sorted(
+            {(j, operand) for p in pieces if len(p) > 1 for j, operand, _ in p}
+        ):
+            (chained,) = [b for b in arrays[j].op.buffers if b.name == operand]
+            try:
+                bound = chained.bounded is not None
+            except ValueError:  # bounded with no word: still a per-call length
+                bound = True
+            if bound:
+                raise CoupledPacketFills(
+                    f"{why}: their lanes share shim channels in chains, and a "
+                    f"fused dispatch of chained lanes whose lengths a per-call "
+                    f"value sets is not proven on the device"
+                )
         at_lane: dict[tuple[int, str, int], tuple[int, int]] = {
             lane: at for piece, at in zip(pieces, channels) for lane in piece
         }

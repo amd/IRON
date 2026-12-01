@@ -9,9 +9,12 @@ import dataclasses
 import re
 from collections import Counter
 
+import numpy as np
 import pytest
 from aie.iron import Program
 
+import iron
+from iron import Scratchpad
 from iron.common.declare.composition import Entry, Member, Refinement, Region
 from iron.common.declare.operand import CoupledPacketFills
 from iron.common.declare.profile import Profile
@@ -380,6 +383,35 @@ def test_a_crossing_reached_over_a_switchbox_s_circuit_is_refused():
 """
     crossed = crossed_ports(routed)
     assert crossed is not None and "(0, 2)'s DMA : 0" in crossed, crossed
+
+
+class _TwoAddsBounded(iron.Graph):
+    """An add, then an add of that, over the first ``n`` rows."""
+
+    def body(self, x, b, c, *, n: Scratchpad[np.int32]):
+        y = ElementwiseAdd.step(x[:n], b[:n], tile_size=256)
+        return ElementwiseAdd.step(y, c[:n], tile_size=256)
+
+
+@pytest.mark.parametrize(
+    "device", [pytest.param("npu2", id="device_npu2")], indirect=True
+)
+def test_chained_fills_a_per_call_value_bounds_wait(device):
+    """Two adds over the first ``n`` rows at npu2's width, their 24 lanes in chains: fit waits.
+
+    A fused dispatch of chained lanes whose lengths a per-call value sets is
+    not proven on the device yet.
+    """
+    recording = _TwoAddsBounded().record(x=(8192, 256), b=(8192, 256), c=(8192, 256))
+    region = Region(
+        parts=tuple(member(s.op) for s in recording.steps),
+        edges=(Edge(0, "y", 1, "a", kind=EdgeKind.STREAM),),
+    )
+    profile = Profile()
+    profile.add_entry(Entry(root=region))
+    call = Timed(recording, values={"n": 8192})
+    with pytest.raises(NotImplementedError, match="not proven on the device"):
+        fit(profile, [call], device)
 
 
 def test_coupled_packet_fills_past_a_chain_s_queue_wait_naming_the_channels(device):
