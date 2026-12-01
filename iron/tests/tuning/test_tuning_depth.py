@@ -328,11 +328,16 @@ def test_skip_diamond_minimum_depth_runs_bit_identical(device):
 
 _HANG_S = 60
 
+# The rate skip in tiles past what its route holds in flight: one fifo
+# broadcasts the add's tiles to the memtile and the skip in lockstep, so a
+# 64-element tile waiting in stream switch words lets it run one shallower.
+_WIDE_SKIP = dict(tile=256, row=1024, size=8192)
+
 
 def _run_rate_skip(device_name: str, depth: int) -> None:
-    """Build ``toys.rate_skip`` at skip depth ``depth`` and run it once on ``device_name``'s NPU: the target a hang-safe child runs."""
+    """Build the wide ``toys.rate_skip`` at skip depth ``depth`` and run it once on ``device_name``'s NPU: the target a hang-safe child runs."""
     device = DEVICES[device_name]()
-    region, recording = toys.rate_skip(depth=depth)
+    region, recording = toys.rate_skip(depth=depth, **_WIDE_SKIP)
     profile = Profile()
     profile.add_entry(Entry(region))
     rng = np.random.default_rng(0)
@@ -651,22 +656,39 @@ def test_a_rate_skip_with_no_chosen_depth_runs_bit_identical(device):
     assert result.ok, result.why
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="the analysis counts a reading end alone, not its producer's own "
-    "buffers: on npu2 this skip runs read three deep and hangs at two, one "
-    "below the analysis's minimum of four",
-)
 @pytest.mark.extensive
+@pytest.mark.parametrize(
+    "device",
+    [
+        pytest.param(
+            name,
+            id=f"device_{name}",
+            # npu1's has not run on its device yet.
+            marks=(
+                ()
+                if name == "npu2"
+                else pytest.mark.xfail(
+                    strict=True,
+                    raises=AssertionError,
+                    reason="the analysis counts a reading end alone, not its "
+                    "producer's own buffers: on npu2 this skip runs read three deep "
+                    "and hangs at two, one below the analysis's minimum of four",
+                )
+            ),
+        )
+        for name in sorted(DEVICES)
+    ],
+    indirect=True,
+)
 @pytest.mark.supported_devices("npu1", "npu2")
 def test_rate_skip_deadlocks_one_below_its_minimum_opt_in_device_check(device):
     """One below the analysis's minimum really deadlocks on the device, confirming the analysis is tight and not merely safe.
 
-    Run in a spawned child killed past ``_HANG_S``: the deliberate exception
-    to "a hang always fails a test".
+    In tiles wider than its route holds in flight (``_WIDE_SKIP``). Run in a
+    spawned child killed past ``_HANG_S``: the deliberate exception to "a
+    hang always fails a test".
     """
-    region, recording = toys.rate_skip()
+    region, recording = toys.rate_skip(**_WIDE_SKIP)
     minimum = analyze(region, recording, device).min_depth[region.edges[1]]
     child = multiprocessing.get_context("spawn").Process(
         target=_run_rate_skip, args=(device.resolve().name, minimum - 1)
@@ -676,6 +698,8 @@ def test_rate_skip_deadlocks_one_below_its_minimum_opt_in_device_check(device):
     hung = child.is_alive()
     if hung:
         child.kill()
+        # The NPU stays wedged until the hung process is gone.
+        child.join()
     assert hung, f"skip depth {minimum - 1} ran; the analysis's minimum is {minimum}"
 
 
