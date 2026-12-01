@@ -54,7 +54,9 @@ class Plan:
         """Return the commands a call with ``values`` leaves without work.
 
         Each of their ``steps`` bounded to nothing, so the call need not
-        start them.
+        start them: an extent at 0 or below bounds an axis of every output
+        it drains. A bound on a reduction alone (GEMM's ``valid_k``) still
+        writes each output, zeros at 0, so its step runs.
 
         Args:
             steps: The recording's steps.
@@ -63,17 +65,23 @@ class Plan:
                 xclbin per step's dispatches. This plan's commands where None.
         """
         edges = (*((0, *self.commands) if starts is None else starts), len(steps))
-        return frozenset(
-            k
-            for k in range(len(edges) - 1)
-            if all(
-                any(
-                    b is not None and b.evaluate(values) <= 0
-                    for b in s.op.bound_extents.values()
-                )
-                for s in steps[edges[k] : edges[k + 1]]
-            )
-        )
+        idle = set()
+        for k in range(len(edges) - 1):
+            for s in steps[edges[k] : edges[k + 1]]:
+                zero = [
+                    name
+                    for name, b in s.op.bound_extents.items()
+                    if b is not None and b.evaluate(values) <= 0
+                ]
+                if not zero or not all(
+                    any(buf.extent_axis(s.op.value(name)) is not None for name in zero)
+                    for buf in s.op.buffers
+                    if buf.drains
+                ):
+                    break
+            else:
+                idle.add(k)
+        return frozenset(idle)
 
     def report(self, name: str) -> str:
         image = "one full ELF" if self.full_elf else "an xclbin per step"
