@@ -52,7 +52,7 @@ from iron.tests.support.toys_settings import kv_rows
 from iron.tests.support.tuning import planned_by_candidates
 from iron.tune.autotune import Timed
 from iron.tune.fusions import Applied
-from iron.tune.search import PlanRegion, candidates, check, fit, search
+from iron.tune.search import AddEntry, PlanRegion, candidates, check, fit, search
 
 
 def _window_region(
@@ -472,7 +472,12 @@ def test_prefetch_fills_the_next_phase_s_weight_in_the_phase_before(device):
 
 @pytest.mark.parametrize("device", ["npu2"], indirect=True)
 def test_prefetch_in_one_phase_fills_nothing_early(device):
-    """A region of one phase has no phase before its members': prefetch hoists nothing, building what no overlap builds, and ``candidates`` does not propose it."""
+    """A region of one phase has no phase before its members': prefetch hoists nothing, building what no overlap builds, and ``candidates`` does not propose it as it is.
+
+    It proposes it with the edge held a phase later, one edit in the
+    region's place: the later phase alone costs a little, and prefetch
+    needs it.
+    """
     region, recording = _prefetch_region(phased=False)
     profile = Profile()
     profile.add_entry(Entry(root=region))
@@ -480,11 +485,20 @@ def test_prefetch_in_one_phase_fills_nothing_early(device):
         (fusion,) = Applied.of(Timed(recording), profile, device).fused
     assert fusion.hoisted == ()
     plain = Profile()
-    plain.add_entry(Entry(root=_prefetch_region(prefetch=False, phased=False)[0]))
+    plain_entry = Entry(root=_prefetch_region(prefetch=False, phased=False)[0])
+    plain.add_entry(plain_entry)
+    found = list(candidates([Timed(recording)], plain, device))
     assert not any(
-        isinstance(edit, PlanRegion) and edit.value == "prefetch"
-        for edit in candidates([Timed(recording)], plain, device)
+        isinstance(edit, PlanRegion) and edit.value == "prefetch" for edit in found
     )
+    (joint,) = [
+        edit
+        for edit in found
+        if isinstance(edit, AddEntry)
+        and edit.replaces == plain_entry
+        and edit.entry.root.runtime is not None
+    ]
+    assert joint.entry.root == _prefetch_region()[0]
 
 
 @pytest.mark.parametrize("device", ["npu2"], indirect=True)
