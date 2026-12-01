@@ -407,3 +407,33 @@ def test_the_seed_codes_a_weight_only_where_it_holds_bit_identical(tmp_path, dev
     kept = seeded(record, device, Profile(), ledger=ledger)
     assert not [e for e in ledger.entries() if e.kind == Kind.MISMATCH.value]
     assert all(c is GEMV for c, _, _, _ in kept)
+
+
+def test_a_coded_seed_a_busy_host_refuses_to_time_is_not_kept(device):
+    """The wide GEMV's coded seed timed pinned beside a busy loop as a batch thread: the guard refuses it, so its coding is taken back and the tune starts plain."""
+    rng = np.random.default_rng(0)
+    graph = _Wide((rng.standard_normal((4096, 2048)) * 0.05).astype(bfloat16))
+
+    def record(profile: Profile) -> list[Timed]:
+        graph.profile = profile
+        return [Timed(graph.record(x=(1, 2048)))]
+
+    # Its builds compiled unpinned, by a first seeding.
+    seeded(record, device, Profile(), log=lambda _: None)
+    logged: list[str] = []
+    mask = os.sched_getaffinity(0)
+    policy = os.sched_getscheduler(0)
+    cpu = min(mask)
+    os.sched_setaffinity(0, {cpu})
+    busy = subprocess.Popen([sys.executable, "-c", "while True: pass"])
+    try:
+        os.sched_setaffinity(busy.pid, {cpu})
+        os.sched_setscheduler(0, os.SCHED_BATCH, os.sched_param(0))
+        kept = seeded(record, device, Profile(), log=logged.append)
+    finally:
+        os.sched_setscheduler(0, policy, os.sched_param(0))
+        busy.kill()
+        busy.wait()
+        os.sched_setaffinity(0, mask)
+    assert any("not confirmed, its timing refused" in line for line in logged)
+    assert kept.dumps() == Profile().dumps()

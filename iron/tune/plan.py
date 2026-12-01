@@ -23,7 +23,7 @@ from iron.common.declare.operator import coding_tunables
 from .autotune import Shape, Timed, merged, replacing
 from .failures import Kind, Ledger
 from .fusions import Applied, Compared, NotBitIdentical, compare_graphs
-from .measure import NpuLock, Timing
+from .measure import CheckTooLong, CpuWaitRefused, NpuLock, Timing
 from .packings import MIN_SWITCH_SHARE
 from .search import CallTime
 from .survey import Survey
@@ -210,8 +210,10 @@ def seeded(
     Each version the seed builds otherwise than ``start`` is timed against
     ``start``'s at its call's shortest point (a weight read costs alike at
     every point), held bit-identical (``compare_graphs``). A version slower
-    beyond its noise (``CallTime.loses``), or not bit-identical (recorded in
-    ``ledger`` where given), takes ``start``'s coding back: the shapes it
+    beyond its noise (``CallTime.loses``), not bit-identical (recorded in
+    ``ledger`` where given), or whose timing the host refuses
+    (``CpuWaitRefused``, ``CheckTooLong``), takes ``start``'s coding back:
+    the shapes it
     runs read plain again, with every shape sharing an array with one
     (``Coding.whole``), and the rest is timed again, until no changed
     version loses. The seed is kept where one then gains; ``start`` where
@@ -258,6 +260,12 @@ def seeded(
                     ledger.refused(
                         Kind.MISMATCH, dev.name, str(e), "the coded seed", seed
                     )
+                lost.add(version)
+                continue
+            except (CpuWaitRefused, CheckTooLong) as e:
+                log(
+                    f"coded seed: {call.recording.name} not confirmed, its timing refused: {e}"
+                )
                 lost.add(version)
                 continue
             found = known.weighted(first)
