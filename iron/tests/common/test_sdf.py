@@ -6,9 +6,12 @@
 import random
 from fractions import Fraction
 
+import numpy as np
 import pytest
+from aie.helpers.taplib import Affine, PerCall
 
-from iron.common.graph.sdf import Channel, Event, Flow, _priced
+from iron.common.graph.sdf import Channel, Event, Flow, _priced, changes
+from iron.common.image.packaging import Kind
 
 
 def test_a_two_to_three_edge_needs_p_plus_q_minus_their_gcd():
@@ -312,3 +315,31 @@ def test_a_span_not_read_leaves_its_work_access_unpriced():
     """A work access with a span its program does not read among its calls is priced as the operator says (None), not by the calls read around it."""
     spans = [((0, (1,)),), None, ((0, (2,)),)]
     assert _priced(spans, [0, 2]) == [((0, (1,)),), None]
+
+
+def test_a_form_changes_exactly_where_a_scan_of_every_value_finds_it():
+    """On 2000 random forms of a per-call value, ``changes`` gives each value in ``(lo, hi]`` where the form differs from the value before, as a scan of every one does."""
+    rng = random.Random(2)
+    n = PerCall("n", Kind.SCRATCHPAD, np.int32)
+    for _ in range(2000):
+        form = Affine(
+            n,
+            scale=rng.choice([-3, -1, 0, 1, 2, 5]),
+            bias=rng.randint(-40, 40),
+            down=rng.randint(0, 6),
+            mul=rng.choice([-2, -1, 0, 1, 3]),
+            add=rng.randint(-5, 5),
+            lo=rng.choice([None, rng.randint(-10, 10)]),
+            hi=rng.choice([None, rng.randint(0, 30)]),
+            mod=rng.choice([None, None, rng.randint(1, 7)]),
+            post=rng.randint(0, 3),
+        )
+        lo = rng.randint(-20, 20)
+        hi = lo + rng.randint(0, 300)
+        scanned = [
+            v
+            for v in range(lo + 1, hi + 1)
+            if form.evaluate({"n": v}) != form.evaluate({"n": v - 1})
+        ]
+        assert changes(form, lo, hi, 10**6) == scanned, form
+        assert changes(form, lo, hi, 0) in (None, []), form
