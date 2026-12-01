@@ -119,6 +119,7 @@ from .autotune import CONFIDENCE, Point, Timed, refusal, settings
 from .cli import WATCHDOG_HEADROOM, watchdog_s
 from .costmodel import CostModel
 from .ddr import Ceiling
+from .failures import Kind, Ledger, device_timeout
 from .fusions import (
     MEMTILE_PAST,
     Applied,
@@ -7087,6 +7088,7 @@ def search(
     timing: Timing = PRICING,
     hold: frozenset[type] = frozenset(),
     lock: NpuLock | None = None,
+    ledger: Ledger | None = None,
 ) -> Profile:
     """Return the fastest profile found from ``start`` that passes every check.
 
@@ -7134,6 +7136,9 @@ def search(
         lock: Held around each check's and pricing's runs on the NPU, from
             the first until its builds are released, so another process
             taking it never dispatches meanwhile; none taken where None.
+        ledger: Where each edit that does not build, hangs the device, or
+            builds wrong (priced, or at its check) is recorded with its
+            profile (``Ledger.refused``); none kept where None.
 
     Raises:
         NotImplementedError: ``max_images`` is given (counting the images a
@@ -7213,12 +7218,24 @@ def search(
                 )
             except NotBitIdentical as e:
                 logger.warning("search: refused, built wrong: %s: %s", edit, e)
+                if ledger is not None:
+                    ledger.refused(
+                        Kind.MISMATCH, device.name, str(e), f"search: {edit}", edited
+                    )
                 continue
             except NotImplementedError as e:
                 logger.info("search: %s waits: %s", edit, e)
                 continue
             except (ValueError, RuntimeError, ir.MLIRError) as e:
                 logger.warning("search: refused, does not build: %s: %s", edit, e)
+                if ledger is not None:
+                    ledger.refused(
+                        Kind.HANG if device_timeout(e) else Kind.BUILD,
+                        device.name,
+                        str(e),
+                        f"search: {edit}",
+                        edited,
+                    )
                 continue
             logger.info(
                 "search: %.3f for %s; %s",
@@ -7279,6 +7296,14 @@ def search(
                 continue
             if not checked.ok:
                 logger.info("search: %s fails its check: %s", edit, checked.why)
+                if ledger is not None:
+                    ledger.refused(
+                        Kind.MISMATCH,
+                        device.name,
+                        checked.why or "",
+                        f"search, its check against {checked.refinement.value}: {edit}",
+                        edited,
+                    )
                 continue
             measured = measure(
                 edited,
