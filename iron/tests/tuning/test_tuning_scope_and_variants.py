@@ -59,6 +59,7 @@ from iron.tune.search import (
     AddVariants,
     BindValue,
     CallTime,
+    DepthEdge,
     Measured,
     Substitute,
     Switches,
@@ -311,7 +312,7 @@ class _TwoBound(iron.Graph):
 
 
 def test_a_fusion_of_steps_a_context_sizes_is_priced_at_every_point(device):
-    """Fusing two steps the context sizes saves a round trip that grows with it: no fixed cost, though neither step's design changes; the shortest point is the least by value, wherever it is listed."""
+    """Fusing two steps the context sizes saves a round trip that grows with it, as deepening an edge of the fusion changes what grows: no fixed cost, though neither step's design changes; the shortest point is the least by value, wherever it is listed."""
     recording = _TwoBound().record(x=(64, 256), b=(64, 256), c=(64, 256))
     call = Timed(recording, points=(Point(0.5, {"n": 64}), Point(0.5, {"n": 2})))
     fusion = next(
@@ -328,6 +329,15 @@ def test_a_fusion_of_steps_a_context_sizes_is_priced_at_every_point(device):
     assert fixed_cost(call, before, before, device)
     assert not fixed_cost(call, before, after, device)
     assert call.shortest().points == [Point(1.0, {"n": 2})]
+    # A deeper edge in the kept fusion: the same steps fused, at another depth.
+    kept = fusion.apply(Profile())
+    deeper = next(
+        Applied.of(call, e.apply(kept), device)
+        for e in candidates([call], kept, device)
+        if isinstance(e, DepthEdge)
+    )
+    assert [f.steps for f in deeper.fused] == [(0, 1)]
+    assert not fixed_cost(call, after, deeper, device)
 
 
 def test_a_call_timed_once_neither_gains_nor_hides_a_loss():

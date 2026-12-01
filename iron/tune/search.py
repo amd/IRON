@@ -8436,7 +8436,8 @@ def fixed_cost(call: Timed, before: Applied, after: Applied, device: Device) -> 
     """Return whether ``call``'s change from ``before`` to ``after``, two builds of it, is a fixed cost, which its shortest point shows.
 
     That is where no step it changes, in its design (``OperatorDesign``) or
-    in the fusion it runs in, follows the call's points (``Timed.op_points``:
+    in the fusion it runs in (its ``Fusion``: members, edges, their holds
+    and depths), follows the call's points (``Timed.op_points``:
     a step a context sizes); False where the builds' steps differ in number
     from the call's.
     """
@@ -8450,7 +8451,7 @@ def fixed_cost(call: Timed, before: Applied, after: Applied, device: Device) -> 
             [
                 (
                     OperatorDesign(s.op.resolved(device)).identity,
-                    next(((f.kind, f.steps) for f in a.fused if i in f.steps), None),
+                    next((f for f in a.fused if i in f.steps), None),
                 )
                 for i, s in enumerate(a.recording.steps)
             ]
