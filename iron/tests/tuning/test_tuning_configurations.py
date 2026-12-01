@@ -141,6 +141,24 @@ def _decode_shapes(layers: int) -> tuple[Recording, list[Member]]:
     ]
 
 
+def test_members_whose_runs_overlap_each_take_a_run_of_their_own(device):
+    """GEMV named by M alone runs twice, beside a GEMV named whole that runs once, the first of those: the whole one takes its run and the other the second, so it fits rather than being refused."""
+    a = GEMV(M=256, K=256, tile_size_input=4, tile_size_output=64)
+    b = GEMV(M=256, K=512, tile_size_input=4, tile_size_output=64)
+    recording = Recording.of_steps(
+        "overlap",
+        sequences.steps((a, "A", "x", "y"), (b, "B", "z", "w")),
+        ["A", "x", "B", "z"],
+        ["y", "w"],
+    )
+    entry = Entry(Configuration((Member(GEMV, {"M": 256}), member(a))))
+    assert recording.runs(entry) == ((0, 1), (0,))
+    assert recording.occurrences(entry) == ((1, 0),)
+    profile = Profile()
+    profile.add_entry(entry)
+    assert fit(profile, [Timed(recording)], device).ok
+
+
 @pytest.mark.parametrize("named", ["whole", "partly"])
 def test_a_configuration_naming_a_shape_past_its_runs_is_refused_by_name(named, device):
     """A configuration of steps names a design for each run of a shape: GEMV named twice where it runs once, the second time by its dims or by fewer, is refused by the counts, naming it, not raised."""

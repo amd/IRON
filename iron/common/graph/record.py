@@ -3085,9 +3085,12 @@ class Recording:
         (``Profile.for_part``).
 
         A configuration that names designs (``Configuration.by_shape``) has
-        one match, the first run of each step whose shape runs here that no
-        step before it took (its first where all are), its configuration
-        then ``Configuration.present``; ``runs`` gives the rest.
+        one match, a run of its own for each step whose shape runs here: its
+        earliest free run, else one an earlier step gives up for another of
+        its runs (a step to a run each, where any assignment gives one); a
+        step no assignment frees a run for takes its first, which ``fit``
+        refuses by name. Its configuration is then
+        ``Configuration.present``; ``runs`` gives the rest.
 
         Raises:
             ValueError: A step's dims name one of its class's tunables, or
@@ -3108,14 +3111,37 @@ class Recording:
         ):
             return ()
         if isinstance(entry.root, Configuration) and entry.root.by_shape:
-            # Each step at its first run no step before it took, as an
-            # ordered match puts two steps of one shape on two runs.
-            taken: set[int] = set()
-            match = []
-            for run in (r for r in self.runs(entry) if r):
-                match.append(next((s for s in run if s not in taken), run[0]))
-                taken.add(match[-1])
-            return (tuple(match),) if match else ()
+            # Each step on a run of its own, as an ordered match puts two
+            # steps of one shape on two runs: a bipartite matching, each step
+            # in turn taking its earliest free run, else the end of the
+            # shortest path of steps each giving up its run for another.
+            runs = [r for r in self.runs(entry) if r]
+            assigned: dict[int, int] = {}
+            owner: dict[int, int] = {}
+            for k in range(len(runs)):
+                came: dict[int, int] = {}
+                frontier, free = [k], None
+                while frontier and free is None:
+                    later = []
+                    for j in frontier:
+                        for r in runs[j]:
+                            if r in came:
+                                continue
+                            came[r] = j
+                            if r not in owner:
+                                free = r
+                                break
+                            later.append(owner[r])
+                        if free is not None:
+                            break
+                    frontier = later
+                while free is not None:
+                    j = came[free]
+                    given_up = assigned.get(j)
+                    assigned[j], owner[free] = free, j
+                    free = None if j == k else given_up
+            match = tuple(assigned.get(k, run[0]) for k, run in enumerate(runs))
+            return (match,) if match else ()
         fits = self._fitting(members)
         wired, fed = entry.root.wiring()
         edges = [(p, e.output, c, e.input) for e, p, c in wired]
