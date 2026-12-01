@@ -2762,7 +2762,9 @@ def fit(
 ) -> Fit:
     """Decide whether ``profile``'s compositions fit ``device``, before any build.
 
-    Each step a substitution names first runs as its graph
+    A configuration naming designs (``Configuration.by_shape``) that names
+    a shape more times than it runs in a call is refused by the counts
+    first. Each step a substitution names first runs as its graph
     (``Recording.substituted``): a graph its operator refuses to record is
     refused by the counts, and each of its operators is resolved and placed
     alone. Each call's steps are then tuned as the profile's tunable entries
@@ -2916,6 +2918,24 @@ def fit(
     """
     if designed is None:
         designed = Designs()
+    for entry in profile.entries():
+        root = entry.root
+        if not (isinstance(root, Configuration) and root.by_shape):
+            continue
+        for call in calls:
+            runs = call.recording.runs(entry)
+            for k, run in enumerate(runs):
+                named = sum(r == run for r in runs)
+                if run and named > len(run):
+                    m = root.steps()[k]
+                    return Fit(
+                        False,
+                        "counts",
+                        f"a configuration names {m.cls.__name__} {dict(m.dims)} "
+                        f"{named} times, more than its {len(run)} runs in "
+                        f"{call.recording.name}: it loads each run's design once",
+                        held=False,
+                    )
     parts = sorted({e.scope.device_part for e in profile.entries()} - {None}, key=str)
     if parts:
         # Each part builds its own entries and the unscoped ones
