@@ -862,8 +862,9 @@ def candidates(
 
     Last, the edits of what ``profile`` holds beyond its regions' edges and
     plans (its entries' scopes, its configurations' teardown, widths,
-    concurrency and residency, its regions' member widths and transfer
-    sizes) and of its values' bindings, as ``_chosen`` lists them.
+    concurrency and residency, its regions' member widths, transfer sizes
+    and burst lengths) and of its values' bindings, as ``_chosen`` lists
+    them.
 
     Before the schedules, after each call's tunables, its configurations,
     each the designs it loads together (``Configuration``): designs that
@@ -2508,9 +2509,9 @@ def _chosen(
     there (a tie too: timed alone, it never gains). Its runtime plan's each
     transfer size, a power of two from its largest object to below its
     largest host lane, where the lanes of at most one operand fill a
-    channel's queue (none in one step's own sequence) (``PlanRegion``). No
-    burst length: None leaves mlir-aie's own, the target model's longest,
-    which no shorter one beats.
+    channel's queue (none in one step's own sequence), and each burst length
+    the target model lists (its longest too, which names what None leaves to
+    mlir-aie) (``PlanRegion``).
 
     Beside the entries, each per-call value bound each other way it builds
     (``BindValue``): at run time; per range where the profile's variants
@@ -2966,6 +2967,11 @@ def _chosen(
                     continue
                 offered.append((entry, "transfer_bytes", value))
                 yield PlanRegion(entry, "transfer_bytes", value, touches)
+            for value in model.get_shim_burst_lengths():
+                if value == plan.burst or (entry, "burst", value) in offered:
+                    continue
+                offered.append((entry, "burst", value))
+                yield PlanRegion(entry, "burst", value, touches)
         for _, retile in sorted(retiles, key=lambda pair: -pair[0]):
             yield retile
     for timed in calls:
