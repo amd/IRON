@@ -657,12 +657,21 @@ def test_a_lane_delivering_its_slot_out_of_order_lands_an_object_a_descriptor(de
         Program.compose([configured], entry=configured.runtimes[0]).resolve_program()
     )
     pieced = re.findall(
-        r"objectfifo @\w+\(%\w+, \{%\w+, %\w+\}, [^)]*\) \{[^\n]*out_of_order = "
-        r"true[^\n]*\} : !aie\.objectfifo<memref<96xbf16>> *$",
+        r"objectfifo @\w+\(%\w+, \{%\w+, %\w+\}, \[(\d+) : i32[^)]*\) \{[^\n]*"
+        r"out_of_order = true[^\n]*\} : !aie\.objectfifo<memref<96xbf16>> *$",
         text,
         re.M,
     )
     assert len(pieced) == 8, pieced
+    # Each lane sends from as many buffers as the RMSNorm join receives into:
+    # its pool's depth, two descriptors a slot.
+    (joined,) = re.findall(
+        r"objectfifo\.link \[(?:@\w+, ){7}@\w+\] -> \[@(\w+)\]", text
+    )
+    (pool,) = re.findall(
+        rf"objectfifo @{joined}\(%\w+, \{{%\w+\}}, \[(\d+) : i32, (\d+) : i32\]\)", text
+    )
+    assert {int(d) for d in pieced} == {2 * max(map(int, pool))}, (pieced, pool)
     model = get_target_model(device.resolve())
     joins = {}
     for depth in (1, 2, 3):
