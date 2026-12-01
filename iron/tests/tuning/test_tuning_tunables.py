@@ -36,8 +36,9 @@ from iron.tests.support.tools import DEVICES
 from iron.tests.support.toys_base_operators import alone
 from iron.tests.support.toys_composition import decode_attention_ops
 from iron.tests.support.toys_edges import member
+from iron.tests.support.toys_schedule import StridedGEMVs
 from iron.tests.support.tuning import unbuilt
-from iron.tune.autotune import Timed
+from iron.tune.autotune import Timed, settings
 from iron.tune.fusions import Applied
 from iron.tune.packings import width_tunables
 from iron.tune.search import Substitute, candidates, check, fit, measure, search
@@ -459,3 +460,11 @@ def test_a_no_worse_change_upstream_of_a_selection_step_is_refused(device):
     )
     assert not result.ok
     assert "selects" in (result.why or "")
+
+
+def test_a_setting_not_built_yet_is_dropped_from_the_shape_s_settings(device):
+    """A GEMV reading its weight through a view has no coded setting (its build waits): ``settings`` drops it, as one it cannot resolve, rather than raising out of ``candidates``."""
+    recording = StridedGEMVs(columns=device.cols).recording()
+    viewed = recording.steps[1].op
+    found = settings(viewed, device)
+    assert found and not any(s.get("coded_a") for s in found)
