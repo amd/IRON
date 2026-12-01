@@ -3393,7 +3393,11 @@ def fit(
                 for s in profile.schedules()
             )
             for part in (region, *(() if isinstance(region, Member) else region.parts)):
-                if xclbin and isinstance(part, Configuration) and part.teardown:
+                if (
+                    (xclbin or not device.can_dispatch_full_elf)
+                    and isinstance(part, Configuration)
+                    and part.teardown
+                ):
                     return Fit(
                         False,
                         "analysis",
