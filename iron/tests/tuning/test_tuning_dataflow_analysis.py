@@ -372,6 +372,23 @@ def test_a_lane_moves_the_objects_its_transfers_fill_in_turn(device):
     assert derivation.analysis().consistent
 
 
+def test_a_reader_its_call_bounds_to_nothing_joins_no_core_of_its_producer_s_worker(
+    device,
+):
+    """The add into a multiply on its worker, at ``n`` = 0: the multiply's cores run none of the call, so they join no actor, and the add's pieces restaged to them are written and never read.
+
+    The multiply reads the first ``n`` of the add's output, which a memtile
+    cuts into a piece for each of its four cores.
+    """
+    _, recording, region, _ = toys_edges.combination_toy(
+        device, HandOff.BROADCAST, "feedback", "later_phase", "more", "same", "smaller"
+    )
+    assert region.workers == ((0, 1),)
+    assert "objects written a call, 0 read" in (
+        analyze(region, recording, device, {"n": 0}).why or ""
+    )
+
+
 def test_each_channel_runs_in_the_phase_its_reader_runs_in(device):
     """Every channel is read in the phase its reader runs in, as the composer groups them.
 
@@ -393,9 +410,14 @@ def test_each_channel_runs_in_the_phase_its_reader_runs_in(device):
         ),
     )
     flow = analyze(region, recording, device).flow
-    assert flow.phases is not None and any(flow.phases)
-    assert [c.phase for c in flow.channels] == [
-        flow.phases[c.consumer] for c in flow.channels
+    assert flow.phases is not None and any(any(q) for q in flow.phases)
+    assert [{c.phase} for c in flow.channels] == [
+        {
+            q
+            for ev, q in zip(flow.programs[c.consumer], flow.phases[c.consumer])
+            if ev.channel == e
+        }
+        for e, c in enumerate(flow.channels)
     ]
 
 

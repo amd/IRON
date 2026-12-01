@@ -909,7 +909,14 @@ def test_a_reload_beside_a_teardown_is_refused(device):
 
 
 @pytest.mark.extensive
-@unbuilt
+@pytest.mark.parametrize(
+    "device",
+    [
+        pytest.param(name, id=f"device_{name}", marks=() if name == "npu2" else unbuilt)
+        for name in sorted(DEVICES)
+    ],
+    indirect=True,
+)
 @pytest.mark.supported_devices("npu1", "npu2")
 def test_switch_kinds_are_bit_identical_and_priced_per_core(device):
     """Every ``Switch`` kind (RELOAD, CHANGED_CORES, CONTROL_PACKETS) is bit-identical; (c) the tuner prices the switch per core and keeps what pays."""

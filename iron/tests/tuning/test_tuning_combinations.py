@@ -197,6 +197,11 @@ _REFUSED_COMBOS = {
         (HandOff.SPLIT, "chain", "later_phase", "more", "same", "recorded"): (
             "takes 21 locks"
         ),
+        # Five inputs on the diamond's one core: a fill sharing a channel holds
+        # its call of a GEMV's weights on a memtile, past its memory.
+        (HandOff.EQUAL, "diamond", "later_phase", "knee", "same", "recorded"): (
+            "input channels"
+        ),
     },
 }
 
@@ -222,6 +227,7 @@ _REFUSED_AT_ANALYSIS = dict.fromkeys(
         (HandOff.SPLIT, "diamond", "l1", "min_minus_one", "different", "smaller"),
         (HandOff.RATIO, "skip", "l1", "min", "same", "smaller"),
         (HandOff.JOIN, "fan_in", "ddr", "knee", "same", "smaller"),
+        (HandOff.BROADCAST, "feedback", "later_phase", "more", "same", "smaller"),
     ),
     "at n = 0,",
 )

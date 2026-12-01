@@ -33,6 +33,7 @@ from iron.common.graph.record import Recording
 from iron.common.image.packaging import Kind
 from iron.common.image.step import BufferRef
 from iron.operators.copy import Copy
+from iron.operators.decode import Decode
 from iron.operators.elementwise_add import ElementwiseAdd
 from iron.operators.elementwise_mul import ElementwiseMul
 from iron.operators.flm.gemm.design import Epilogue
@@ -47,7 +48,7 @@ from iron.operators.softmax import Softmax
 from iron.tests.support import sequences
 from iron.tests.support.graphs import Chain, Walk
 from iron.tests.support.llama_model import llama_1b, small
-from iron.tests.support.toys_settings import RangedPair
+from iron.tests.support.toys_settings import RangedPair, small_integer_weight
 from iron.tests.support.xrt import without_xrt
 
 E, H = 2048, 8192
@@ -780,6 +781,17 @@ def test_the_trace_records_the_range_each_per_call_index_and_bound_holds():
         assert m.expression.evaluate(dict(chunk=3, rows=C, pos=L - 2)) < m.hi
     (outside,) = [m for m in t.limits if str(m.expression) == "pos + 1"]
     assert outside.expression.evaluate(dict(pos=L - 1)) == outside.hi
+
+
+def test_the_reference_reads_coded_rows_the_host_writes_as_the_weight_they_code(npu2):
+    """A ``Decode`` recorded alone, its coded rows the host's input: the reference returns the weight they code."""
+    op = Decode(M=64, K=128, num_aie_columns=1, rows=1).resolved(npu2)
+    recording = Recording.of_step(op)
+    weight = small_integer_weight((64, 128), 0)
+    (coded,) = [b for b in op.buffers if b.fills]
+    (a,) = recording.inputs
+    (out,), _ = recording.reference({a.name: coded.device_form(weight)}, {})
+    assert np.array_equal(np.asarray(out).view(np.uint16), weight.view(np.uint16))
 
 
 def test_the_reference_writes_a_given_output_of_an_operator_that_returns_one(npu2):

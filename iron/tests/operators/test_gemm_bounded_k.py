@@ -19,6 +19,7 @@ from ml_dtypes import bfloat16
 import iron
 from iron import Precision, Scratchpad
 from iron.operators.gemm import GEMM
+from iron.operators.relu import ReLU
 from iron.operators.softmax import Softmax
 
 ROWS, SEQ, D = 128, 2048, 128
@@ -75,6 +76,52 @@ def test_the_reduction_stops_at_the_per_call_length(mode, full_elf):
         bound = tolerance.bound(a_k, b_k.T if b_col_maj else b_k)
         verdict = compare(got, want, tolerance, bound=bound)
         assert verdict, f"n={n}: {verdict.detail}"
+
+
+class _Product(iron.Graph):
+    def body(self, a, b, *, n: Scratchpad[np.int32]):
+        return GEMM.step(a[:, :n], b[:n], precision=Precision.HIGHEST)
+
+
+class _StagedProduct(iron.Graph):
+    """A's ReLU staged on the host, then the product over its first ``n`` columns: the host step ends a command, so the product runs a command of its own."""
+
+    def __init__(self):
+        self.staged = iron.state((ROWS, SEQ))
+
+    def body(self, a, b, *, n: Scratchpad[np.int32]):
+        iron.on_host(self.stage, ReLU.step(a), writes=(self.staged,))
+        return GEMM.step(self.staged[:, :n], b[:n], precision=Precision.HIGHEST)
+
+    def stage(self, y, staged):
+        staged[:] = y
+
+
+@pytest.mark.parametrize(
+    ("graph", "full_elf"),
+    [(_Product, False), (_StagedProduct, None)],
+    ids=["xclbin", "full_elf_commands"],
+)
+def test_a_reduction_bounded_to_nothing_writes_zeros_not_the_last_call_s(
+    graph, full_elf
+):
+    """At ``n`` = 0 the product reduces over no keys and writes zeros, after a call at 1000 wrote other values.
+
+    The bound limits the reduction, not C: its step runs, where one whose
+    bound empties every output it drains is idled (``Plan.idle``).
+    """
+    product = graph()
+    net = product.compile(a=(ROWS, SEQ), b=(SEQ, D), full_elf=full_elf)
+    if full_elf is None:
+        assert net.plan.commands
+    rng = np.random.default_rng(0)
+    a = rng.standard_normal((ROWS, SEQ)).astype(bfloat16)
+    b = rng.standard_normal((SEQ, D)).astype(bfloat16)
+    before = np.asarray(net(a, b, n=1000)).reshape(ROWS, D).copy()
+    want = np.asarray(product.reference(a, b, n=0)).reshape(ROWS, D)
+    got = np.asarray(net(a, b, n=0)).reshape(ROWS, D)
+    assert (want == 0).all() and not (before == 0).all()
+    assert np.array_equal(got.view(np.uint16), want.view(np.uint16))
 
 
 def test_attention_reduces_over_the_valid_keys():
