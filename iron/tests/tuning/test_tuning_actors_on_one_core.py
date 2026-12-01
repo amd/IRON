@@ -581,10 +581,11 @@ def test_a_memtile_past_its_channels_is_no_core_s_shortfall(device):
     assert not core_short(refused, device), refused
 
 
-def test_a_held_line_read_by_its_lane_s_readers_is_no_end_a_call_deep(device):
-    """RowwiseAdd's held row, built with a reader a core (``fifos(readers=)``), is no end that may share its core's channel.
+def test_a_held_line_read_by_its_lane_s_readers_is_an_end_a_call_deep(device):
+    """RowwiseAdd's held row, built with a reader a core (``fifos(readers=)``), is an end that may share its core's channel.
 
-    ``fifos()`` would refuse to share it.
+    ``fifos()`` shares it as a broadcast out of order onto each reader's
+    input channel 0.
     """
     array = BuiltArray(
         OperatorDesign(
@@ -600,8 +601,7 @@ def test_a_held_line_read_by_its_lane_s_readers_is_no_end_a_call_deep(device):
         if isinstance(h, ObjectFifoHandle)
     )
     names = {b.name for b, *_ in call_ends(array, on_cores, (), device)}
-    assert "row" not in names
-    assert names, "its other lanes are still ends a call deep"
+    assert "row" in names
 
 
 def test_fit_and_the_build_take_one_placer_and_transport(device):

@@ -513,6 +513,44 @@ def test_a_fusion_only_the_annealing_placer_places_builds_as_an_xclbin_per_step(
     assert result.ok, result.why
 
 
+@pytest.mark.parametrize(
+    "combo",
+    [
+        (HandOff.JOIN, "chain", "l1", "min_minus_one", "same", "recorded"),
+        (HandOff.LAYOUT, "fan_in", "l1", "min_minus_one", "same", "recorded"),
+    ],
+    ids=_combo_id,
+)
+@pytest.mark.supported_devices("npu2")
+def test_a_toy_the_table_holds_below_its_least_depth_is_bit_identical_at_it(
+    combo, device
+):
+    """A toy whose L1 join takes whole source lanes over packets, tabled only below its least depth, is bit-identical at that least depth.
+
+    Its held join's whole lanes ride out-of-order packet flows onto the
+    joining tile's one shared input channel (``Staging.whole_joined``).
+    """
+    _, recording, region, index = combination_toy(device, *combo)
+    call = Timed(
+        recording,
+        values={
+            v.name: limit.hi - 1 for v, limit in zip(recording.values, recording.limits)
+        },
+    )
+    ceiling = Ceiling.stored(device.name)
+    least = analyze(
+        region,
+        recording,
+        device,
+        call.values,
+        None if ceiling is None else ceiling.mixed,
+    ).min_depth[region.edges[index]]
+    profile = Profile()
+    profile.add_entry(Entry(with_resolved_depth(region, index, least)))
+    result = check(profile, Profile(), [call], device, Refinement.EXACT)
+    assert result.ok, result.why
+
+
 @pytest.mark.extensive
 @pytest.mark.parametrize("combo", COMBOS, ids=_combo_id)
 @pytest.mark.supported_devices("npu1", "npu2")

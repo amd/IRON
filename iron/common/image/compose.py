@@ -1830,15 +1830,16 @@ def call_ends(
 ) -> Iterator[tuple[Operand, ObjectFifo, str, int]]:
     """Yield each of ``array``'s lane fifo ends a core's DMA channel may share a call deep: its operand, fifo, side and bytes a call.
 
-    An input its step reads off the host (each lane read on one core),
-    another core or a memtile, or an output its core releases, each lane's
-    call count known (not ``Operator.repeated``) and its lanes built plain
-    (not ``Operand.formed``): each pool may hold a call, so none waits on
-    another sharing its channel. A reader beside its writer, on its core,
-    stays on its edge's own fifo: where the fifo moves by DMA (its output
-    kept) it takes a channel, never shared. ``short_channels``
-    shares a core's channel among them, and fit
-    (``search._bds_past``, ``search._restaged_on_cores``) counts them alike.
+    An input its step reads off the host (each lane read on one core, or
+    broadcast to its ``readers``), another core or a memtile, or an output
+    its core releases, each lane's call count known (not
+    ``Operator.repeated``) and its lanes built plain (not
+    ``Operand.formed``): each pool may hold a call, so none waits on another
+    sharing its channel. A reader beside its writer, on its core, stays on
+    its edge's own fifo: where the fifo moves by DMA (its output kept) it
+    takes a channel, never shared. ``short_channels`` shares a core's
+    channel among them, and fit (``search._bds_past``,
+    ``search._restaged_on_cores``) counts them alike.
 
     Args:
         array: A step's array.
@@ -1870,7 +1871,7 @@ def call_ends(
             # its feed's, built plain there however its own were formed.
             fifos = b.lane_fifos
         elif b.fills and b.fed_from is None:
-            fifos = [f for f in b.lane_fifos if on_cores[id(f)] == 1]
+            fifos = [f for f in b.lane_fifos if on_cores[id(f)] in (1, b.readers or 1)]
         else:
             fifos = []
         if not b.drains:
