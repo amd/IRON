@@ -2783,11 +2783,10 @@ class Derivation:
                     continue
                 outs, produced = self._made(p, edge.output)
                 ins = self.lanes[c].get(edge.input, [])
-                # A call neither step's cores run (bounded at 0) joins nothing.
-                cores = [a for a, s in enumerate(actor_step) if s in (p, c)]
-                if {actor_step[a] for a in cores} == {p, c} and not any(
-                    programs[a] for a in cores
-                ):
+                # A call the reader's cores run none of (bounded at 0) joins
+                # nothing: they read none of what the edge moves.
+                cores = [a for a, s in enumerate(actor_step) if s == c]
+                if cores and not any(programs[a] for a in cores):
                     continue
                 if (
                     any(not readers.get(f) for f in ins)
