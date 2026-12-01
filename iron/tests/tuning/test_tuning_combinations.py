@@ -154,6 +154,9 @@ _BUILT_COMBOS = {
         (HandOff.RATIO, "fan_in", "l1", "more", "same", "recorded"),
         # Its restage's locks within a core tile's 16 (15 on its worst core).
         (HandOff.BROADCAST, "skip", "l1", "knee", "same", "recorded"),
+        # 16 locks on each lead core, their barriers homed on a core tile
+        # beside them.
+        (HandOff.SPLIT, "skip", "l1", "min", "same", "recorded"),
         *(
             (shape, "feedback", "l1", "min_minus_one", "same", "recorded")
             for shape in (HandOff.EQUAL, HandOff.JOIN, HandOff.SLICES, HandOff.SPLIT)
@@ -188,14 +191,13 @@ _PAST_A_CORE = {
 # Each device's combos fit refuses at every depth before any build, however
 # placed, and the count it names: a core's own ends past its channels, or a
 # restage held in L1 on a core past a core tile's locks, a pair a segment a
-# DMA there fills or drains and its barrier.
+# DMA there fills or drains.
 _REFUSED_COMBOS = {
     "npu1": dict.fromkeys(_PAST_A_CORE, "input channels"),
     "npu2": {
         **dict.fromkeys(_PAST_A_CORE, "input channels"),
-        (HandOff.SPLIT, "skip", "l1", "min", "same", "recorded"): "takes 17 locks",
         (HandOff.SPLIT, "chain", "later_phase", "more", "same", "recorded"): (
-            "takes 21 locks"
+            "takes 20 locks"
         ),
     },
 }
@@ -569,7 +571,7 @@ _LOCKS = {
     ),
     "split_chain": (
         (HandOff.SPLIT, "chain", "later_phase", "more", "same", "recorded"),
-        "takes 21 locks",
+        "takes 20 locks",
     ),
 }
 
