@@ -3028,8 +3028,9 @@ class Recording:
         (``Profile.for_part``).
 
         A configuration that names designs (``Configuration.by_shape``) has
-        one match, the first run of each step whose shape runs here, its
-        configuration then ``Configuration.present``; ``runs`` gives the rest.
+        one match, the first run of each step whose shape runs here that no
+        step before it took (its first where all are), its configuration
+        then ``Configuration.present``; ``runs`` gives the rest.
 
         Raises:
             ValueError: A step's dims name one of its class's tunables, or
@@ -3050,8 +3051,14 @@ class Recording:
         ):
             return ()
         if isinstance(entry.root, Configuration) and entry.root.by_shape:
-            runs = self.runs(entry)
-            return (tuple(r[0] for r in runs if r),) if runs else ()
+            # Each step at its first run no step before it took, as an
+            # ordered match puts two steps of one shape on two runs.
+            taken: set[int] = set()
+            match = []
+            for run in (r for r in self.runs(entry) if r):
+                match.append(next((s for s in run if s not in taken), run[0]))
+                taken.add(match[-1])
+            return (tuple(match),) if match else ()
         fits = self._fitting(members)
         wired, fed = entry.root.wiring()
         edges = [(p, e.output, c, e.input) for e, p, c in wired]
@@ -3077,6 +3084,31 @@ class Recording:
         if entry.scope.occurrences is None:
             return tuple(found)
         return tuple(found[k] for k in entry.scope.occurrences if k < len(found))
+
+    def holds(self, entry: Entry, match: Sequence[int]) -> bool:
+        """Return whether ``match`` puts ``entry``'s steps, depth-first, on steps of their shapes, as ``occurrences`` matches it, its recorded order aside.
+
+        Each step distinct, of its member's class and dims (``_fitting``),
+        each edge's producer writing through its output the buffer its
+        consumer reads through its input, and each inflow's consumer
+        reading its buffer; found without enumerating the entry's matches.
+        """
+        members = entry.root.steps()
+        if len(match) != len(members) or len(set(match)) != len(match):
+            return False
+        fits = self._fitting(members)
+        if any(s not in fit for s, fit in zip(match, fits, strict=True)):
+            return False
+        names = [
+            {b.name: ref.root for ref, b in zip(step.refs(), step.op.buffers)}
+            for step in self.steps
+        ]
+        wired, fed = entry.root.wiring()
+        return all(
+            names[match[p]].get(e.output) is not None
+            and names[match[p]].get(e.output) == names[match[c]].get(e.input)
+            for e, p, c in wired
+        ) and all(names[match[c]].get(i.input) == i.buffer for i, c in fed)
 
     def _fitting(self, members: Sequence[Member]) -> list[list[int]]:
         """Return the steps each of ``members`` may be: of its class, its dims named, ascending.

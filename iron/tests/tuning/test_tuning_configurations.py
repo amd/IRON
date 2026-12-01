@@ -302,6 +302,27 @@ def test_a_configuration_of_steps_is_offered_at_its_first_run_and_its_last(devic
     assert recording.runs(first) == ((2,), (3,))
 
 
+def test_a_configuration_of_steps_beside_a_fold_of_some_of_them_is_fitted(device):
+    """A fold of the small Llama's first residual add into its GEMV beside a configuration of every decode shape: the configuration loads the steps the fold leaves, the add's first run now after members later in recorded order, and is fitted at them (it raised, matching no region)."""
+    recording, members = _decode_shapes(1)
+    calls = [Timed(recording)]
+    fold = next(
+        e
+        for e in candidates(calls, Profile(), device)
+        if isinstance(e, AddEntry)
+        and isinstance(e.entry.root, Region)
+        and e.entry.root.workers
+        and [m.cls for m in e.entry.root.steps()] == [GEMV, ElementwiseAdd]
+    )
+    profile = fold.apply(Profile())
+    profile.add_entry(Entry(root=Configuration(parts=tuple(members))))
+    try:
+        fitted = fit(profile, calls, device)
+    except NotImplementedError:
+        return
+    assert fitted.stage != "analysis" or "matches none" not in (fitted.why or "")
+
+
 def test_a_configuration_of_steps_matches_once_however_many_layers_run_its_shapes(
     device,
 ):

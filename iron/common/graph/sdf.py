@@ -772,14 +772,18 @@ class Derivation:
     ) -> None:
         if designs is None:
             designs = Designs()
-        matches = recording.occurrences(Entry(region))
-        if not matches:
-            raise ValueError("the region matches none of the recording's steps")
-        if match is not None and match not in matches:
+        # A given match is checked as it is: enumerating a region of steps
+        # alone runs to every ordered choice of their runs.
+        if match is not None and not recording.holds(Entry(region), match):
             raise ValueError(f"the region does not match steps {list(match)}")
+        if match is None:
+            matches = recording.occurrences(Entry(region))
+            if not matches:
+                raise ValueError("the region matches none of the recording's steps")
+            match = matches[0]
         self.region = region
         self.recording = recording
-        self.match = matches[0] if match is None else match
+        self.match = match
         self.device = device
         self.values = dict(values or {})
         # No rates measured are none given: the host streams wait on them.

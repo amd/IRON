@@ -2453,6 +2453,7 @@ def _chosen(
                                 recording,
                                 device,
                                 timed.values,
+                                match=tuple(reading[0]),
                                 designs=designed,
                             ).ops
                             for op, s in zip(ops, reading[0], strict=True):
@@ -5831,7 +5832,12 @@ def _configuration_fit(
         with set_current_device(device):
             configuration = narrowed(configuration, match, recording, runs)
         derivation = Derivation(
-            Region(configuration.parts), recording, device, values, designs=designed
+            Region(configuration.parts),
+            recording,
+            device,
+            values,
+            match=tuple(match),
+            designs=designed,
         )
     except NotImplementedError as e:
         return [str(e)]
