@@ -9,12 +9,17 @@ Version labels, live-fusion and live-packing accounting, bisection's profile sub
 import pytest
 
 from iron import Profile
-from iron.common.declare.profile import FusionEntry
+from iron.common.declare.composition import (
+    Configuration,
+    Entry,
+    Member,
+    Region,
+    Scope,
+)
 from iron.common.graph.coded import CodedWeight
 from iron.common.graph.fusion import candidates
-from iron.common.image.step import FusionKind
+from iron.common.image.step import Edge
 from iron.lm import validate
-from iron.lm.validate import touches
 from iron.operators.elementwise_mul import ElementwiseMul
 from iron.operators.gemv import GEMV
 from iron.operators.mha import MHA
@@ -24,8 +29,8 @@ from iron.tests.support.llama_model import small
 pytestmark = pytest.mark.usefixtures("npu2")
 
 
-def _silu_mul_entry(recording):
-    """Return the ``(SiLU, dims)`` -> ``(ElementwiseMul, dims)`` fusion entry ``recording`` admits, in ``Profile.add_fusion``'s own shape, unscoped."""
+def _silu_mul_entry(recording) -> Entry:
+    """Return the region streaming ``(SiLU, dims)`` into ``(ElementwiseMul, dims)`` that ``recording`` admits, unscoped."""
     fusion = next(
         f
         for f in candidates(recording)
@@ -35,28 +40,19 @@ def _silu_mul_entry(recording):
     gate = recording.steps[fusion.steps[0]].op.resolved()
     mul = recording.steps[fusion.steps[1]].op.resolved()
     edge = fusion.edges[0]
-    return FusionEntry(
-        FusionKind.STREAM,
-        (
-            (SiLU, dict(size=gate.size), None),
-            (ElementwiseMul, dict(size=mul.size), None),
-        ),
-        ((0, edge.output, 1, edge.input),),
+    return Entry(
+        Region(
+            parts=(
+                Member(SiLU, dict(size=gate.size)),
+                Member(ElementwiseMul, dict(size=mul.size)),
+            ),
+            edges=(Edge(0, edge.output, 1, edge.input),),
+        )
     )
 
 
 def test_version_labels_names_decode_and_prompt():
     assert validate.version_labels(small()) == ["decode", "prompt"]
-
-
-def test_an_entry_touches_only_the_recording_it_was_taken_from():
-    model = small()
-    decode_shape, prompt_shape = model.shapes()
-    decode = model.record(**decode_shape)
-    prompt = model.record(**prompt_shape)
-    entry = _silu_mul_entry(decode)
-    assert touches("fusion", entry, decode)
-    assert not touches("fusion", entry, prompt)  # a different size
 
 
 def test_classify_entries_tags_by_matching_version():
@@ -68,46 +64,46 @@ def test_classify_entries_tags_by_matching_version():
     }
     entry = _silu_mul_entry(recordings["decode"])
     candidate = Profile()
-    candidate.add_fusion(entry.kind, entry.steps, entry.edges)
-    [(tag, matches)] = validate.classify_entries(candidate, recordings)
-    assert tag == ("fusion", candidate.fusions()[0])
-    assert matches == {"decode"}
+    candidate.add_entry(entry)
+    # The prompt's SiLU runs at another size.
+    assert validate.classify_entries(candidate, recordings) == [(entry, {"decode"})]
 
 
-def test_classify_entries_tags_a_packing_by_the_versions_it_names():
-    """Both versions run SiLU and a multiply; a packing naming the decode step's version is tagged decode alone, one naming none both."""
+def test_classify_entries_tags_a_configuration_by_the_versions_it_names():
+    """Both versions run SiLU and a multiply; a configuration scoped to the decode step's version is tagged decode alone, one scoped to none both."""
     model = small()
     decode_shape, prompt_shape = model.shapes()
     recordings = {
         "decode": model.record(**decode_shape),
         "prompt": model.record(**prompt_shape),
     }
-    members = [(SiLU, {}), (ElementwiseMul, {})]
+    members = Configuration(parts=(Member(SiLU, {}), Member(ElementwiseMul, {})))
     candidate = Profile()
-    candidate.add_packing(members, versions=[recordings["decode"].version])
-    candidate.add_packing(members)
+    candidate.add_entry(
+        Entry(members, Scope(versions=frozenset({recordings["decode"].version})))
+    )
+    candidate.add_entry(Entry(members))
     scoped, everywhere = validate.classify_entries(candidate, recordings)
     assert scoped[1] == {"decode"}
     assert everywhere[1] == {"decode", "prompt"}
 
 
-def _raw_entry():
-    return FusionEntry(
-        FusionKind.STREAM,
-        ((SiLU, {"size": 2048}, None), (ElementwiseMul, {"size": 2048}, None)),
-        ((0, "y", 1, "a"),),
-    )
-
-
-def test_build_variant_adds_tagged_entries_to_the_stock_profile():
+def test_build_variant_adds_the_entries_stock_does_not_hold():
     stock = Profile()
     stock.add(SiLU, tile_size=1024)
-    entry = _raw_entry()
-    expected = Profile()
-    expected.add_fusion(entry.kind, entry.steps, entry.edges)
-    variant = validate.build_variant(stock, [("fusion", entry)])
-    assert variant.fusions() == expected.fusions()
+    entry = Entry(
+        Region(
+            parts=(
+                Member(SiLU, {"size": 2048}),
+                Member(ElementwiseMul, {"size": 2048}),
+            ),
+            edges=(Edge(0, "y", 1, "a"),),
+        )
+    )
+    variant = validate.build_variant(stock, [entry])
+    assert variant.entries() == [entry]
     assert list(variant) == list(stock)
+    assert validate.build_variant(variant, [entry]).entries() == [entry]
 
 
 def test_verify_live_and_changed_versions_see_a_candidates_live_fusion():
@@ -121,7 +117,7 @@ def test_verify_live_and_changed_versions_see_a_candidates_live_fusion():
     candidate_profile = Profile()
     for cls, dims, tunables, scope in stock_model.profile:
         candidate_profile.add(cls, scope, **dims, **tunables)
-    candidate_profile.add_fusion(entry.kind, entry.steps, entry.edges)
+    candidate_profile.add_entry(entry)
     candidate_model = small()
     candidate_model.profile = candidate_profile
 
@@ -178,7 +174,7 @@ def test_verify_live_reads_an_xclbin_per_step(npu1):
     entry = _silu_mul_entry(stock_model.record(**stock_model.shapes()[0]))
     candidate_profile = Profile()
     candidate_profile.add(MHA, seq_pad=1, num_pipelines=2)
-    candidate_profile.add_fusion(entry.kind, entry.steps, entry.edges)
+    candidate_profile.add_entry(entry)
     candidate_model = small()
     candidate_model.profile = candidate_profile
 

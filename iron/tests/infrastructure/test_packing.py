@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""A profile's packing on the device.
+"""A profile's configuration on the device.
 
 A graph whose designs share one device configuration computes what it does with each
 design configured apart, bit for bit, and its reference.
@@ -16,7 +16,8 @@ from ml_dtypes import bfloat16
 
 import iron
 from iron import Profile
-from iron.common.image.step import FusionKind
+from iron.common.declare.composition import Configuration, Entry, Member, Region
+from iron.common.image.step import Edge
 from iron.operators.elementwise_mul import ElementwiseMul
 from iron.operators.gemv import GEMV
 from iron.operators.silu import SiLU
@@ -31,16 +32,23 @@ class Projection(iron.Graph):
         return ElementwiseMul.step(gate, up, tile_size=256)
 
 
+def _projection_configuration() -> Entry:
+    """Return the configuration loading ``Projection``'s three designs together, each narrowed to share the array."""
+    return Entry(
+        Configuration(
+            parts=(
+                Member(GEMV, {}, {"num_aie_columns": 2, "num_channels": 2}),
+                Member(SiLU, {}, {"num_aie_columns": 1}),
+                Member(ElementwiseMul, {}, {"num_aie_columns": 1}),
+            )
+        )
+    )
+
+
 @pytest.mark.supported_devices("npu2")
 def test_a_packed_graph_matches_its_designs_apart():
     packing = Profile()
-    packing.add_packing(
-        [
-            (GEMV, {}, {"num_aie_columns": 2, "num_channels": 2}),
-            (SiLU, {}, {"num_aie_columns": 1}),
-            (ElementwiseMul, {}, {"num_aie_columns": 1}),
-        ]
-    )
+    packing.add_entry(_projection_configuration())
     packed_graph = Projection()
     packed_graph.profile = packing
     shapes = dict(w=(2048, 2048), x=(2048,), up=(2048,))
@@ -75,17 +83,14 @@ def test_a_packed_graph_matches_its_designs_apart():
 def test_a_window_inside_a_pack_matches_its_designs_apart():
     """GEMV packs beside SiLU and Mul's stream window, all three one device configuration."""
     profile = Profile()
-    profile.add_fusion(
-        FusionKind.STREAM,
-        [(SiLU, {}), (ElementwiseMul, {})],
-        [(0, "y", 1, "a")],
-    )
-    profile.add_packing(
-        [
-            (GEMV, {}, {"num_aie_columns": 2, "num_channels": 2}),
-            (SiLU, {}, {"num_aie_columns": 1}),
-            (ElementwiseMul, {}, {"num_aie_columns": 1}),
-        ]
+    profile.add_entry(_projection_configuration())
+    profile.add_entry(
+        Entry(
+            Region(
+                parts=(Member(SiLU, {}), Member(ElementwiseMul, {})),
+                edges=(Edge(0, "y", 1, "a"),),
+            )
+        )
     )
     packed_graph = Projection()
     packed_graph.profile = profile

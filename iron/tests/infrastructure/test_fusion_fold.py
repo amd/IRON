@@ -16,9 +16,10 @@ from ml_dtypes import bfloat16
 
 import iron
 from iron import Scratchpad
+from iron.common.declare.composition import Entry, Member, Region
 from iron.common.declare.profile import Profile
 from iron.common.design import BuiltArray, OperatorDesign
-from iron.common.graph.fold import apply_folds, chosen_folds, fold_candidates
+from iron.common.graph.fold import apply_folds, composed_folds, fold_candidates
 from iron.common.graph.record import Recording
 from iron.common.image.link import FullELF
 from iron.common.image.sequence import Image
@@ -309,24 +310,32 @@ def test_gemv_rides_a_when_feed_b_leaves_no_channel():
     BuiltArray(OperatorDesign(op))
 
 
-def test_chosen_folds_matches_the_profile_and_is_applied_once():
-    """``chosen_folds`` names the fusion a profile adds (the exact JSON form a ``Profile`` already carries any fusion kind in).
+def _fold_profile() -> Profile:
+    """Return a profile whose one region runs SiLU and the multiply it feeds on one worker: IRON's fold of them."""
+    profile = Profile()
+    profile.add_entry(
+        Entry(
+            Region(
+                parts=(Member(SiLU, {}), Member(ElementwiseMul, {})),
+                edges=(Edge(0, "y", 1, "a"),),
+                workers=((0, 1),),
+            )
+        )
+    )
+    return profile
 
-    A step in at most one.
-    """
+
+def test_composed_folds_matches_the_profile_and_is_applied_once():
+    """``composed_folds`` names the fold a profile's region of one worker composes, a step in at most one."""
     silu, mul = fusable.silu_mul(2048, 256)
     rec = fusable.silu_mul_recording("profile_pick", silu, mul)
-    profile = Profile()
-    profile.add_fusion(
-        FusionKind.FOLD, [(SiLU, {}), (ElementwiseMul, {})], [(0, "y", 1, "a")]
-    )
-    picked = chosen_folds(rec, profile)
+    picked = composed_folds(rec, _fold_profile())
     assert len(picked) == 1
     folded = apply_folds(rec, picked)
     assert len(folded.steps) == 1
 
     empty = Profile()
-    assert chosen_folds(rec, empty) == ()
+    assert composed_folds(rec, empty) == ()
 
 
 def test_the_folded_design_builds():
@@ -607,12 +616,8 @@ def test_a_bounded_fold_matches_across_different_per_call_counts():
             y = SiLU.step(x[:n], tile_size=tile)
             return ElementwiseMul.step(y, up, tile_size=tile)
 
-    profile = Profile()
-    profile.add_fusion(
-        FusionKind.FOLD, [(SiLU, {}), (ElementwiseMul, {})], [(0, "y", 1, "a")]
-    )
     folded_graph = Gated()
-    folded_graph.profile = profile
+    folded_graph.profile = _fold_profile()
     folded = folded_graph.compile(x=(size,), up=(size,))
     assert len(folded.recording.steps) == 1
     folded.load()

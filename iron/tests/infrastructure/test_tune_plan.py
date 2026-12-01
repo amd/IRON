@@ -15,7 +15,6 @@ import iron
 from iron import Profile, Scratchpad
 from iron.common.declare.composition import Configuration, Entry, Member, Schedule
 from iron.common.graph.compiled import apply_profile
-from iron.common.image.step import FusionKind
 from iron.lm.tune import contexts
 from iron.operators.elementwise_mul import ElementwiseMul
 from iron.operators.gemv import GEMV
@@ -141,20 +140,29 @@ def test_a_seeded_shape_records_coded():
     }
 
 
-def plain_packing() -> list:
-    """``wide`` and ``square`` packed, each read plain there, as a profile tuned before coding gives them."""
-    return [
-        (GEMV, {"M": 2 * E, "K": E}, {"tile_size_input": 4, "coded_a": False}),
-        (GEMV, {"M": E, "K": E}, {"tile_size_input": 4, "coded_a": False}),
-    ]
-
-
 def test_a_packed_step_reads_its_weight_as_recorded():
-    """A packing giving ``coded_a=False`` to a shape its entry codes still reads the coded rows its slot holds, not as bf16."""
+    """A configuration giving ``coded_a=False`` to a shape its entry codes still reads the coded rows its slot holds, not as bf16."""
     record = recorder("none")
     dev = aie_utils.ensure_current_device()
     profile = coded_seed(record, dev, Profile())
-    profile.add_packing(plain_packing())
+    # ``wide`` and ``square`` loaded together, each read plain there, as a
+    # profile tuned before coding gives them.
+    profile.add_entry(
+        Entry(
+            Configuration(
+                parts=(
+                    Member(
+                        GEMV,
+                        {"M": 2 * E, "K": E},
+                        {"tile_size_input": 4, "coded_a": False},
+                    ),
+                    Member(
+                        GEMV, {"M": E, "K": E}, {"tile_size_input": 4, "coded_a": False}
+                    ),
+                )
+            )
+        )
+    )
     [call] = record(profile)
     call.recording.code_weights()
     recording, _, packing = apply_profile(call.recording, profile, dev)
@@ -173,25 +181,6 @@ def test_a_packed_step_reads_its_weight_as_recorded():
         (E, E): np.dtype(np.uint8),
         (E, E // 2): np.dtype(np.uint8),
     }
-
-
-def test_the_seed_codes_a_shape_in_the_packings_and_fusions_naming_it():
-    start = Profile()
-    start.add_packing(plain_packing())
-    start.add_fusion(
-        FusionKind.STAGED,
-        [(GEMV, {"M": E, "K": E // 2}, {"coded_a": False}), (SiLU, {}, None)],
-        [(0, "C", 1, "x")],
-    )
-    seed = coded_seed(recorder("none"), aie_utils.ensure_current_device(), start)
-    [entry] = seed.fusions()
-    steps = entry.steps
-    [packing] = seed.packings()
-    assert [t for _, _, t in packing.members] == [
-        {"tile_size_input": 4, "coded_a": True},
-        {"tile_size_input": 4, "coded_a": True},
-    ]
-    assert [t for _, _, t in steps] == [{"coded_a": True}, None]
 
 
 def test_a_decoder_is_timed_small_medium_and_large_up_to_its_context():
@@ -215,13 +204,17 @@ class Gated(iron.Graph):
 
 
 def test_a_packed_step_is_valued_from_the_recording_its_profile_builds():
-    """A packing rebuilds its steps as new operators; the call under the profile values each at the call's bound."""
+    """A configuration rebuilds its steps as new operators; the call under the profile values each at the call's bound."""
     profile = Profile()
-    profile.add_packing(
-        [
-            (SiLU, {}, {"num_aie_columns": 1}),
-            (ElementwiseMul, {}, {"num_aie_columns": 1}),
-        ]
+    profile.add_entry(
+        Entry(
+            Configuration(
+                parts=(
+                    Member(SiLU, {}, {"num_aie_columns": 1}),
+                    Member(ElementwiseMul, {}, {"num_aie_columns": 1}),
+                )
+            )
+        )
     )
     graph = Gated()
     graph.profile = profile

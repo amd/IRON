@@ -456,8 +456,8 @@ def candidates(
     """Return every admissible fusion of ``kinds`` (default the on-chip edge kinds, stream and staged).
 
     Stream and staged runs (``_stream_runs``) and pack runs (``_pack_runs``), ordered by
-    first step then length. The tuner prices each and ``fusions`` picks among them. A
-    merge is not one: it is what a packing runs as on an xclbin (``packing.merges``).
+    first step then length. A merge is not one: it is what a configuration runs as on
+    an xclbin (``packing.merges``).
     """
     found: list[Fusion] = []
     if FusionKind.STREAM in kinds or FusionKind.STAGED in kinds:
@@ -467,69 +467,13 @@ def candidates(
     return tuple(found)
 
 
-_EVERY_KIND = (
-    FusionKind.STREAM,
-    FusionKind.STAGED,
-    FusionKind.PACK,
-)
-
-
-def named(
-    recording: Recording, profile: Profile, ordered: Sequence[Fusion]
-) -> tuple[Fusion, ...]:
-    """Return the fusions of ``ordered`` that ``profile`` names (``Profile.fused``) in ``recording.version``, a step in at most one.
-
-    The first of ``ordered`` wins; a stream or staged candidate is matched as it is or, failing
-    that, phased (``Fusion.phased``), so a profile naming the phased form of an admissible
-    window is honoured without ``candidates`` itself doubling every stream and staged run.
-    """
-    found: list[Fusion] = []
-    taken: set[int] = set()
-    version = recording.version
-    for fusion in ordered:
-        if taken & set(fusion.steps):
-            continue
-        steps = [recording.steps[i].op.resolved() for i in fusion.steps]
-        forms = (
-            (fusion, dataclasses.replace(fusion, phased=True))
-            if (fusion.kind in (FusionKind.STREAM, FusionKind.STAGED))
-            else (fusion,)
-        )
-        form = next(
-            (
-                f
-                for f in forms
-                if profile.fused(f.kind, steps, f.local_edges, version, f.phased)
-            ),
-            None,
-        )
-        if form is None:
-            continue
-        found.append(form)
-        taken.update(form.steps)
-    return tuple(found)
-
-
-def fusions(recording: Recording, profile: Profile) -> tuple[Fusion, ...]:
-    """Return ``candidates(recording, kinds)`` of every kind that ``profile`` names, a step in at most one fusion (``named``).
-
-    First in step order wins: the earliest first step, at a tie a stream or staged run
-    before a pack, then the shorter.
-    """
-    return named(
-        recording,
-        profile,
-        sorted(candidates(recording, _EVERY_KIND), key=lambda f: f.steps[0]),
-    )
-
-
 def narrowed(
     configuration: Configuration,
     match: Sequence[int],
     recording: Recording,
     runs: Sequence[Sequence[int]] | None = None,
 ) -> Configuration:
-    """Return ``configuration`` with each step at ``match`` wider than its ``columns`` narrowed to fit, as a packing member's tunables narrow it to co-reside.
+    """Return ``configuration`` with each step at ``match`` wider than its ``columns`` narrowed to fit, as a member's tunables narrow it to co-reside.
 
     Each step reading a buffer it keeps on chip is at the settings that
     keep it (``Operator.resident_settings``); given ``runs``, each step's

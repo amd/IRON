@@ -19,7 +19,6 @@ from ..declare.composition import Member, Region
 from ..declare.operator import Operator, Unresolvable
 from ..declare.profile import Profile
 from ..image.step import Edge, Fusion, FusionKind
-from .fusion import named
 from .record import Recording, Step
 
 
@@ -146,16 +145,6 @@ def fold_candidates(recording: Recording) -> tuple[Fusion, ...]:
             )
             found.append(Fusion(FusionKind.FOLD, tuple(range(lo, hi + 1)), edges))
     return tuple(found)
-
-
-def chosen_folds(recording: Recording, profile: Profile) -> tuple[Fusion, ...]:
-    """Return the ``fold_candidates(recording)`` that ``profile`` names, a step in at most one (``fusion.named``).
-
-    Named in ``recording.version``, so a fold entry scoped to another version never
-    takes here; first in step order wins, as ``Graph.compile`` picks among a graph's
-    other fusion kinds (``fusion.fusions``).
-    """
-    return named(recording, profile, fold_candidates(recording))
 
 
 def composed_folds(recording: Recording, profile: Profile) -> tuple[Fusion, ...]:

@@ -88,7 +88,6 @@ from ..common.graph.compiled import (
     apply_profile,
     image_recording,
     packaged,
-    profile_folds,
 )
 from ..common.graph.fold import apply_folds, composed_folds, fold_candidates
 from ..common.graph.fusion import NoCoreHolds, composed, in_turn, keeps, narrowed
@@ -1123,7 +1122,7 @@ def candidates(
         # A step a kept fold takes runs as the fold's: no other entry names it.
         try:
             with set_current_device(device):
-                kept_folds = profile_folds(recording, profile)
+                kept_folds = composed_folds(recording, profile)
         except Unresolvable:
             kept_folds = ()  # fit refuses the fold
         folded = {s for f in kept_folds for s in f.steps}
@@ -3150,9 +3149,8 @@ def fit(
             a state laid out other than as recorded,
             a schedule's choices past its packaging, a range's design at a
             capacity ``Recording.selected`` does not record or fix (a value
-            bound at compile time read other than as an extent), fusion or
-            packing entries, a configuration
-            the composer does not build, an entry rooted at a step, a split by
+            bound at compile time read other than as an extent), a
+            configuration the composer does not build, an entry rooted at a step, a split by
             fission ``Recording.fissioned`` does not build, a placer setting
             the build does not take
             (``BUILT_PLACERS``), a region the composer does not build, and
@@ -3252,14 +3250,7 @@ def fit(
                 once, why=f"a call a command, as Graph.compile builds it: {once.why}"
             )
     # Each wait's reason, or the wait itself where it names its edge.
-    waiting: list[str | NotImplementedError] = [
-        f"fitting {kind} is not built yet"
-        for kind, kept in (
-            ("fusion entries", profile.fusions()),
-            ("packing entries", profile.packings()),
-        )
-        if kept
-    ]
+    waiting: list[str | NotImplementedError] = []
     for timed in calls:
         runtime = [
             b.value

@@ -12,8 +12,8 @@ where each operator's compute is small, that round trip through host memory
 and the change of configuration between steps are a real share of its time.
 
 A **fusion** runs several of a graph's steps as one device configuration.
-`body` does not change: a profile (Section 7) names which steps fuse, and
-`compile` builds them together.
+`body` does not change: a profile (Section 7) names which steps fuse, as a
+region, and `compile` builds them together.
 
 ## Walkthrough of [swiglu_fusion.py](./swiglu_fusion.py)
 
@@ -47,6 +47,7 @@ for fusion in candidates(recording):
 consecutive steps that could stream on-chip. For `SwiGLU` it prints:
 
 ```
+candidate stream: steps (0, 1, 2) (GEMV, GEMV, SiLU)
 candidate stream: steps (0, 1, 2, 3) (GEMV, GEMV, SiLU, ElementwiseMul)
 candidate stream: steps (1, 2, 3) (GEMV, SiLU, ElementwiseMul)
 candidate stream: steps (2, 3) (SiLU, ElementwiseMul)
@@ -54,47 +55,54 @@ candidate stream: steps (2, 3) (SiLU, ElementwiseMul)
 
 A candidate is only what the recording allows: each intermediate one step
 in the run writes, later steps in the run read whole, and no host step or
-graph output reads. The second run is the up projection, SiLU and the
-multiply, the gate projection's output still coming from host memory.
+graph output reads. The first run stops before the multiply, which reads
+SiLU's output from host memory; the third is the up projection, SiLU and
+the multiply, the gate projection's output still coming from host memory.
 Whether a candidate fits on the array, and whether it is faster, depends on
 the tunables its members run at, so nothing fuses until a profile names it.
 
 ### Naming the fusion in a profile
 
 ```python
-MLP_EDGES = [(0, "C", 2, "x"), (1, "C", 3, "b"), (2, "y", 3, "a")]
+MLP_EDGES = (Edge(0, "C", 2, "x"), Edge(1, "C", 3, "b"), Edge(2, "y", 3, "a"))
 
 profile = tuned_profile()
-gemv = (GEMV, {"M": INTERMEDIATE, "K": HIDDEN})
-profile.add_fusion(
-    iron.FusionKind.STREAM,
-    [
-        gemv,
-        gemv,
-        (SiLU, {"size": INTERMEDIATE}),
-        (ElementwiseMul, {"size": INTERMEDIATE}),
-    ],
-    MLP_EDGES,
+gemv = Member(GEMV, {"M": INTERMEDIATE, "K": HIDDEN})
+profile.add_entry(
+    Entry(
+        Region(
+            parts=(
+                gemv,
+                gemv,
+                Member(SiLU, {"size": INTERMEDIATE}),
+                Member(ElementwiseMul, {"size": INTERMEDIATE}),
+            ),
+            edges=MLP_EDGES,
+        )
+    )
 )
 ```
 
-`Profile.add_fusion(kind, steps, edges)` adds one fusion entry. `steps` are
-matched like `Profile.add`'s entries, by class and the dimensions named, in
-the order `body` records them. Each edge is `(producer, output, consumer,
-input)`, indices into `steps` and the operators' own operand names: the gate
-projection's `C` feeds SiLU's `x`, the up projection's `C` feeds the
-multiply's `b`, and SiLU's `y` feeds its `a`. A step may also give tunables
-it takes only inside this fusion, as a third element; this example keeps
-the ones `tuned_profile()` gives every step.
+`Profile.add_entry(Entry(Region(parts, edges)))` adds one composition
+entry (`iron.common.declare.composition`). Its parts are `Member`s matched
+like `Profile.add`'s entries, by class and the dimensions named. Each
+`Edge(producer, output, consumer, input)` names parts by index and the
+operators' own operand names: the gate projection's `C` feeds SiLU's `x`,
+the up projection's `C` feeds the multiply's `b`, and SiLU's `y` feeds its
+`a`. A member may also give tunables its step takes only inside this
+region, as its third field; this example keeps the ones `tuned_profile()`
+gives every step.
 
-`iron.common.graph.fusion.fusions(recording, profile)` is the pick: the
-candidates a profile names, a step in at most one. The example prints it:
+`iron.common.graph.fusion.composed(recording, profile)` is what a compile
+builds from a profile's composition entries: each step's tunables, and each
+region at every place it matches the recording (`Recording.occurrences`)
+as a fusion, a step in at most one. The example prints it:
 
 ```
 the profile fuses steps (0, 1, 2, 3) as one stream
 ```
 
-`Graph.compile` makes the same pick and builds each fusion as one device
+`Graph.compile` builds the same fusions, each as one device
 configuration. In a full ELF (NPU2's default) the fused steps are one part
 of the one call; per step (NPU1's default) the fusion is one xclbin and one
 dispatch.
@@ -105,11 +113,11 @@ dispatch.
 
 | Kind | What runs together |
 |---|---|
-| `STREAM` | An edge's producer streams its output straight into the consumer's cores; one output may feed several consumers. This example. |
-| `STAGED` | As `STREAM`, where the two sides' lanes differ in count, tile or order and are rejoined through memory tiles. |
-| `FOLD` | The consumer's kernel runs in its producer's own cores, after the producer's (SiLU's cores finishing with the multiply). |
-| `PACK` | Independent steps placed side by side and issued at once (the q, k and v projections). |
-| `MERGE` | Consecutive steps that share one configuration, run back to back. A profile names it with `Profile.add_packing`, not `add_fusion`: it is how a packing runs on an xclbin. |
+| `STREAM` | An edge's producer streams its output straight into the consumer's cores; one output may feed several consumers. A region's edges are streams unless they say otherwise. This example. |
+| `STAGED` | As `STREAM`, where the two sides' lanes differ in count, tile or order and are rejoined through memory tiles: an edge of `kind=EdgeKind.STAGED`. |
+| `FOLD` | The consumer's kernel runs in its producer's own cores, after the producer's (SiLU's cores finishing with the multiply): a region whose one worker holds both, `workers=((0, 1),)`. |
+| `PACK` | Independent steps placed side by side and issued at once (the q, k and v projections): a region with no edges. |
+| `MERGE` | Consecutive steps that share one configuration, run back to back. A profile names it with a `Configuration`, not a `Region`: it is how a configuration's steps run on an xclbin. |
 
 ### Checking and timing it
 
@@ -144,19 +152,21 @@ configuration.
 
 ### Letting the tuner choose
 
-Writing a fusion entry by hand is how to try one. For a whole model,
-`python -m iron.lm.tune <application> --fusions-only` prices every
-candidate in the model's recordings against its profile, confirms that a
-fused version is bit-identical to the steps apart, and writes the fusions
-that gain into the application's `profiles/<device>.json`.
+Writing a region by hand is how to try one. For a whole model,
+`python -m iron.lm.tune <application>` searches the regions and
+configurations its recordings admit (Section 10), holds what it keeps
+bit-identical to the profile it started from, and writes what gains into
+the application's `profiles/<device>.json`.
 
 ## <u>Exercises</u>
 
 1. Run `python3 swiglu_fusion.py` on an attached NPU2. It lists the
    candidates, checks both versions and prints their NPU times.
-2. Drop the edge `(1, "C", 3, "b")` from `MLP_EDGES` and compile again.
-   The entry no longer matches the recording's candidate, so the graph
-   compiles unfused.
+2. Drop the edge `Edge(1, "C", 3, "b")` from `MLP_EDGES` and print
+   `composed(recording, profile)` again. The region still matches, but the
+   multiply now reads the up projection's output from host memory: its
+   fusion runs phased (`Fusion.phased`), the multiply waiting on the
+   projection (`Fusion.waits`).
 3. Give `body` a second input `y` in place of the `up` projection,
    `return SiLU.step(GEMV.step(self.w_gate, x)) * y`. Which stream
    candidates does the recording admit now? `candidates` leaves folds out;

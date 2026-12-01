@@ -241,34 +241,30 @@ values, weights, state and profiles are named. The rules:
   reference and raises at the first step outside its tolerance.
 - `graph.reference(...)` runs the body through each operator's
   `reference()` on the host.
-- A profile's `"fusions"` entries name steps to run fused: a kind, its
-  steps' classes and dims, the edges between them, and the tunables a step
-  takes only inside it. `iron.common.graph.fusion.candidates` lists what a
-  recording admits. `Graph.compile` (not with `check=True`) applies the
-  folds a profile names, then builds each other fusion as one device
-  configuration: in a full ELF, one call; per step, one xclbin dispatched
-  once. The kinds:
-  - `stream`: an edge feeds a consumer's input from a producer's output
-    on-chip, their lanes meeting directly (`Operand.feed`); one output may
-    feed several consumers.
-  - `staged`: as `stream`, an edge whose lanes differ in count, tile or
-    order joined, split, or joined and split again through memtiles
-    (`Staging`).
-  - `pack`: independent steps issued concurrently.
-  - `fold`: a consumer's kernel run in its producer's cores
-    (`Operator.fold`).
-- A profile's `"packings"` entries name shapes whose designs share one
-  device configuration wherever a version runs them, so its steps run
-  without reconfiguring between them: in a full ELF one configuration, and
-  per step its steps in a row one xclbin dispatched once (a merge,
-  `iron.common.graph.packing.merges`); a member gives the
-  tunables every step of its shape takes there (narrower, so they
-  co-reside). An entry's `"versions"` (each a version's inputs by name,
-  `Recording.version`) limit it to those versions: a decode step and a
+- A profile's `"compositions"` entries (`iron.common.declare.composition`)
+  name steps that run together, matched on their classes and dims
+  (`Recording.occurrences`); a member gives the tunables its step takes
+  only there. `Graph.compile` (not with `check=True`) builds each match:
+  - A `Region` runs as one device configuration. Its edges feed a
+    consumer's input from a producer's output on-chip: `stream`, their
+    lanes meeting directly (`Operand.feed`), one output feeding several
+    consumers where several edges name it; `staged`, lanes that differ in
+    count, tile or order joined, split, or joined and split again through
+    memtiles (`Staging`). Parts with no edge between them are issued at
+    once. A region whose one worker holds its steps in order runs as a
+    fold, a consumer's kernel run in its producer's cores
+    (`Operator.fold`). `iron.common.graph.fusion.candidates` lists the
+    stream and staged runs a recording admits.
+  - A `Configuration` names designs loaded together, so its steps run
+    without reconfiguring between them: in a full ELF one configuration,
+    and per step its steps in a row one xclbin dispatched once (a merge,
+    `iron.common.graph.packing.merges`).
+  An entry's `Scope(versions=...)` (each a version's inputs by name,
+  `Recording.version`) limits it to those versions: a decode step and a
   prompt chunk run the same arrays at other extents, so a grouping that
   pays in one can cost in the other. A switch between configurations costs
   about 40 us plus 7 us per column on npu2, and a dispatch per step about
-  120 us, the costs a packing removes (`iron.common.graph.packing`).
+  120 us, the costs a configuration removes (`iron.common.graph.packing`).
   The search (`iron.tune.search.search`) prices groupings as
   configurations. Its estimate of what a grouping costs beyond its steps'
   own times is a per-device model each priced change of configurations
@@ -467,9 +463,10 @@ tunables and profiles already do that job.
   package's lazy `__getattr__`.
 - `validate.py`: `python -m iron.lm.validate <application> --checkpoint DIR
   --candidate PROFILE_DIR`, a candidate profile against the model's own on
-  real weights: live fusions and packings, bit identity over a prompt
+  real weights: live fusions and packed groups, bit identity over a prompt
   ending in a partial chunk, KL against golden, TTFT and decode tok/s
-  interleaved, and with `--bisect` the entries a mismatch comes from.
+  interleaved, and with `--bisect` the composition entries a mismatch
+  comes from.
 - `generation.py`, `testing.py`: sampling and the device tests' checks;
   they need only `logits(tokens)`. `tune.py`: `python -m iron.lm.tune`.
 

@@ -9,17 +9,20 @@ No NPU above ``# On the device``.
 import aie.utils as aie_utils
 import pytest
 
+import iron
 from iron import Profile
+from iron.common.declare.composition import Configuration, Entry, Member
 from iron.lm.generation import Sampler
 from iron.lm.tune import calls
 from iron.operators.gemm import GEMM
 from iron.operators.gemv import GEMV
 from iron.operators.mha import MHA
 from iron.operators.relu import ReLU
+from iron.operators.tanh import Tanh
 from iron.tests.support.llama_model import small
 from iron.tune.autotune import Shape, Timed, merged, settings, shapes
-from iron.tune.measure import LONG_STEP_US, MIN_CALLS, Timing, measure
-from iron.tune.survey import step_points
+from iron.tune.measure import LONG_STEP_US, MIN_CALLS, Cache, Timing, measure, platform
+from iron.tune.survey import step_points, step_times
 
 pytestmark = pytest.mark.usefixtures("npu2")
 
@@ -77,19 +80,48 @@ def test_a_tuned_attention_entry_applies_to_the_calls_it_was_tuned_for():
 
 
 def test_a_packed_version_s_steps_are_timed_where_its_calls_run(npu2):
-    """A packing rebuilds its steps at its members' tunables; each is timed at its call's points, not the recorded call's (``KeyError: 'kv_valid'``)."""
+    """A configuration rebuilds its steps at its members' tunables; each is timed at its call's points, not the recorded call's (``KeyError: 'kv_valid'``)."""
     model = small()
     decode, _ = calls(model, 0, 0, 256, 1, Sampler(0.7, 50), small(max_seq_len=512))
     assert decode.points
     profile = Profile()
-    profile.add_packing(
-        [(MHA, None, {"num_pipelines": 1}), (GEMV, None, {"num_aie_columns": 4})]
+    profile.add_entry(
+        Entry(
+            Configuration(
+                parts=(
+                    Member(MHA, {}, {"num_pipelines": 1}),
+                    Member(GEMV, {}, {"num_aie_columns": 4}),
+                )
+            )
+        )
     )
     timed = step_points(decode, profile, npu2)
     rebuilt = [(op, points) for op, points, _ in timed if isinstance(op, MHA)]
     assert rebuilt and all(op.num_pipelines == 1 for op, _ in rebuilt)
     for op, points in rebuilt:
         assert all(set(op.bound_extents) <= values.keys() for _, values in points)
+
+
+class Chain(iron.Graph):
+    def body(self, x):
+        return Tanh.step(ReLU.step(x))
+
+
+@pytest.mark.supported_devices("npu2")
+def test_step_times_times_each_design_of_a_version(tmp_path):
+    dev = aie_utils.ensure_current_device()
+    report = platform()
+    cache = Cache(report["Name"], report["Power Mode"], root=tmp_path / "c")
+    times = step_times(
+        Timed(Chain().record(x=(2**20,))),
+        Profile(),
+        dev,
+        full_elf=True,
+        timing=Timing(rounds=2),
+        repeats=5,
+        cache=cache,
+    )
+    assert len(times) == 2 and all(t > 0 for t in times.values())
 
 
 @pytest.mark.supported_devices("npu2")

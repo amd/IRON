@@ -757,7 +757,7 @@ def replacing(
     By shape key: what covers it (``covering``, for ``Shape.named``) and what it
     already gives (``held``, kept where a new entry for it does not move it, as GEMM's
     ``tile_k`` below ``HIGHEST``), what a shape's own new entry is written from
-    (``autotune``, the coded seed's ``coded``).
+    (the coded seed's ``coded``).
     """
     covering: dict[Hashable, list[Mapping[str, Any]]] = {s.key: [] for s in found}
     held: dict[Hashable, dict[str, Any]] = {s.key: {} for s in found}

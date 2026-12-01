@@ -378,14 +378,12 @@ def group_fit_verdict(
             return str(e)
         if isinstance(found, str):
             return found  # composing itself refused; no placement pass to cache
-        text, record, refused = found
+        text, record = found
         if placer != SEQUENTIAL:
             record = record.with_name(f"{record.name}-{placer}")
         if streams:
             record = record.with_name(f"{record.name}-streams")
-        if refused.exists():
-            verdict = refused.read_text()
-        elif record.exists():
+        if record.exists():
             verdict = record.read_text()
         else:
             outcome, diagnostic = run_placement(
@@ -462,15 +460,12 @@ def _fit_record(
     bypassed: Sequence[tuple[int, str, int, str]] = (),
     least: Mapping[tuple[int, str, int, str], int] | None = None,
     held: Sequence[KeptLane] = (),
-) -> tuple[str, Path, Path] | str:
-    """``ops`` composed into one module, its text and its verdicts' files under ``fit_cache``; or why composing them refused.
+) -> tuple[str, Path] | str:
+    """``ops`` composed into one module, its text and its placement verdict's file under ``fit_cache``; or why composing them refused.
 
-    The files are its placement verdict's and a refusal's past placement
-    (``refuse_group``). The placement verdict is keyed on the module's text,
-    the designs' builds, the ``aie-opt`` that places it
-    (``aie_opt_identity``), the fit pipeline and ``FIT_RULES``; a refusal
-    past placement on the designs' builds, the ``aie-opt``, ``kind`` and
-    ``edges`` alone.
+    The verdict is keyed on the module's text, the designs' builds, the
+    ``aie-opt`` that places it (``aie_opt_identity``), the fit pipeline and
+    ``FIT_RULES``.
 
     A refusal is the module's own (``MLIRError``) or a typed one: a walk no
     descriptor takes, designs that cannot share a configuration, a restage
@@ -518,10 +513,7 @@ def _fit_record(
     key = hashlib.sha256(
         repr((FIT_RULES, _FIT_PIPELINE, opt, text, builds)).encode()
     ).hexdigest()[:24]
-    refused = hashlib.sha256(
-        repr((opt, kind, tuple(edges), builds)).encode()
-    ).hexdigest()[:24]
-    return text, fit_cache / key, fit_cache / f"refused-{refused}"
+    return text, fit_cache / key
 
 
 def drawn_inputs(recording: Recording, seed: int) -> list[np.ndarray]:

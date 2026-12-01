@@ -50,13 +50,10 @@ from ..image.sequence import Image
 from ..image.step import BufferRef, Fusion
 from .carried import CARRY, EmitSite, attach_emit, compose
 from .coded import CodedWeight, Source
-from .fold import apply_folds, chosen_folds, composed_folds
+from .fold import apply_folds, composed_folds
 from .fusion import composed
-from .fusion import fusions as graph_fusions
-from .fusion_tunables import apply as apply_fusion_tunables
 from .fusion_tunables import rebuild
 from .handle import Carry, Dense, Handle, Range, State, Weight, _Param, is_operand
-from .packing import apply as apply_packings
 from .packing import configured, merges
 from .record import HostStep, Limit, Recorder, Recording, version_key
 
@@ -894,22 +891,6 @@ class Graph:
         return profile
 
 
-def profile_folds(recording: Recording, profile: Profile) -> tuple[Fusion, ...]:
-    """Return the folds ``profile`` applies to ``recording``, as its image does.
-
-    Its folds chosen (``chosen_folds``), then each its entries compose
-    (``composed_folds``) over steps none of those takes.
-
-    Raises:
-        Unresolvable: A fold an entry composes does not resolve.
-    """
-    folds = chosen_folds(recording, profile)
-    folded = {s for f in folds for s in f.steps}
-    return folds + tuple(
-        f for f in composed_folds(recording, profile) if not folded & set(f.steps)
-    )
-
-
 def image_recording(
     recording: Recording, profile: Profile, batched: bool = False
 ) -> Recording:
@@ -932,7 +913,7 @@ def image_recording(
     profile = profile.for_part(attached_part()).for_version(recording.version)
     recording = recording.substituted(profile)
     recording = recording.scheduled(profile) if batched else recording.ordered(profile)
-    folds = profile_folds(recording, profile)
+    folds = composed_folds(recording, profile)
     if folds:
         recording = apply_folds(recording, folds)
     return recording
@@ -946,11 +927,9 @@ def apply_profile(
     The recording its image is composed from (``image_recording``, its calls
     batched where ``batched``), its composition entries' tunables and
     regions (``composed``), which win over a tunable entry's
-    (``Profile.as_built``), its fusions and their steps'
-    tunables, and its packings and configurations (``configured``). A
-    fusion entry's fusion overlapping a composed region gives way to it. A
-    region of one step whose runtime plan chooses a burst length or a
-    transfer size gives them to its step's operator
+    (``Profile.as_built``), and the designs its configurations load
+    together (``configured``). A region of one step whose runtime plan
+    chooses a burst length or a transfer size gives them to its step's operator
     (``Operator.burst_length``, ``Operator.transfer_bytes``). A buffer a
     configuration keeps on chip is read from there by its steps
     (``Recording.resided``). An entry scoped to a device part applies only
@@ -1010,14 +989,7 @@ def apply_profile(
     # configuration keeps on chip: its steps read it from there.
     with aie_utils.set_current_device(dev):
         recording = recording.laid(profile.state_layouts()).resided(profile)
-    taken = {s for f in regions for s in f.steps}
-    fused = regions + tuple(
-        f for f in graph_fusions(recording, profile) if not taken & set(f.steps)
-    )
-    if fused:
-        recording = apply_fusion_tunables(recording, profile, fused, dev)
-    recording, packing = apply_packings(recording, profile, fused, dev)
-    return recording, fused, configured(recording, profile, fused, packing, dev)
+    return recording, regions, configured(recording, profile, regions, dev)
 
 
 def packaged(

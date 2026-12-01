@@ -10,7 +10,6 @@ rather than a timing, checked end to end before the search starts from them.
 from __future__ import annotations
 
 from collections.abc import Callable, Hashable, Sequence
-from typing import Any
 
 from aie.iron.device import Device
 
@@ -25,20 +24,6 @@ from .measure import CheckTooLong, CpuWaitRefused, NpuLock, Timing
 from .search import CallTime
 
 
-def _coded_member(
-    member: tuple[type, dict[str, Any], dict[str, Any] | None],
-    coded: Sequence[tuple[type, dict[str, Any], set[str]]],
-) -> tuple[type, dict[str, Any], dict[str, Any] | None]:
-    """``member``, a fusion step or packing member, with each coding flag its tunables name set where it matches a resolved shape in ``coded``."""
-    cls, dims, tunables = member
-    if tunables is None:
-        return member
-    for kind, resolved, names in coded:
-        if issubclass(kind, cls) and Profile.matches(dims, resolved):
-            tunables = {**tunables, **{n: True for n in names if n in tunables}}
-    return cls, dims, tunables
-
-
 class Coding:
     """The shapes ``profile``'s calls could read coded, and ``profile`` with a set of them coded."""
 
@@ -47,8 +32,6 @@ class Coding:
         self.resolved = [s.op.resolved(dev) for c in calls for s in c.recording.steps]
         self.shapes: dict[Hashable, Shape] = {}
         self.flags: dict[Hashable, set[str]] = {}
-        # A fusion or packing entry names the dims a resolved operator holds.
-        self.dims: dict[Hashable, dict[str, Any]] = {}
         self.arrays: dict[Hashable, set[Hashable]] = {}
         for call in calls:
             for step in call.recording.steps:
@@ -59,11 +42,10 @@ class Coding:
                 self.shapes.setdefault(shape.key, shape)
                 self.flags.setdefault(shape.key, set()).update(names)
                 op = step.op.resolved(dev)
-                self.dims.setdefault(shape.key, Profile.dims(type(op), vars(op)))
                 self.arrays.setdefault(op.array_key(), set()).add(shape.key)
 
     def profile(self, keys) -> Profile:
-        """Return the profile with the shapes ``keys`` name coded, in their entries, fusions and packings, its other choices as they are.
+        """Return the profile with the shapes ``keys`` name coded in their entries, its other choices as they are.
 
         A composition entry's member keeps its coding flag as given: a build
         reads coding as recorded (``Member.uncoded_tunables``), so the shape
@@ -81,19 +63,6 @@ class Coding:
                 for k in keys
             ],
         )
-        given = [(self.shapes[k].cls, self.dims[k], self.flags[k]) for k in keys]
-        for f in self.base.fusions():
-            out.add_fusion(
-                f.kind,
-                [_coded_member(s, given) for s in f.steps],
-                f.edges,
-                f.versions,
-                f.phased,
-            )
-        for packing in self.base.packings():
-            out.add_packing(
-                [_coded_member(m, given) for m in packing.members], packing.versions
-            )
         for entry in self.base.entries():
             out.add_entry(entry)
         for schedule in self.base.schedules():

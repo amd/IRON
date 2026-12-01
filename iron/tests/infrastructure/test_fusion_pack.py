@@ -21,6 +21,7 @@ from aie.utils.verify import compare
 
 from iron import Profile
 from iron.common import Operator
+from iron.common.declare.composition import Configuration, Entry, Member
 from iron.common.design import OperatorDesign
 from iron.common.graph.compiled import apply_profile
 from iron.common.graph.fusion import candidates
@@ -415,15 +416,17 @@ def test_pack_candidates_on_small_llama(llama_recordings):
         assert len(triples) == 2
 
 
-def test_a_packing_runs_as_merges_on_an_xclbin(llama_recordings):
-    """On an xclbin a packing's steps in a row are one merged dispatch (``merges``), joining every consecutive pair whose designs it groups.
+def test_a_configuration_runs_as_merges_on_an_xclbin(llama_recordings):
+    """On an xclbin a configuration's steps in a row are one merged dispatch (``merges``), joining every consecutive pair whose designs it groups.
 
     Not across a host step or into a fusion's step.
     """
     decode, _ = llama_recordings
     dev = aie_utils.ensure_current_device()
     profile = Profile()
-    profile.add_packing([(RMSNorm, None), (GEMV, None)])
+    profile.add_entry(
+        Entry(Configuration(parts=(Member(RMSNorm, {}), Member(GEMV, {}))))
+    )
     recording, fused, packing = apply_profile(decode, profile, dev)
     grouped = [isinstance(s.op, (RMSNorm, GEMV)) for s in recording.steps]
     hosted = {h.at for h in recording.host}

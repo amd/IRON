@@ -3,13 +3,13 @@
 
 """Validate a candidate profile against a model's stock one, on real weights.
 
-Which fusions and packings are live in each compiled version, then a decoder's own
+Which fusions and packed groups are live in each compiled version, then a decoder's own
 battery (bit identity of greedy logits over a prompt that crosses a prefill chunk and
 ends in a partial one, KL against the model's golden, stock's and candidate's, and TTFT / decode tokens per
 second, stock and candidate interleaved) or, for any other graph model (an encoder among
 them), each changed version compared on its own tune points (``compare_graphs``): bit
 identity within each output's bound, then latency, stock and candidate interleaved.
-``--bisect`` narrows a decoder's bit-identity mismatch to the candidate's profile
+``--bisect`` narrows a decoder's bit-identity mismatch to the candidate's composition
 entries at fault, one version at a time.
 
 ``python -m iron.lm.validate <application> --checkpoint DIR --candidate
@@ -31,16 +31,13 @@ import aie.utils as aie_utils
 from aie.iron.device import from_name
 
 from iron import Profile
-from iron.common.declare.composition import Refinement
+from iron.common.declare.composition import Entry, Refinement
 from iron.common.declare.profile import Version
 from iron.common.graph.coded import CodedWeight
 from iron.common.graph.compiled import CompiledGraph
-from iron.common.graph.fold import chosen_folds
-from iron.common.graph.fusion import fusions as graph_fusions
 from iron.common.graph.record import Recording
 from iron.common.image.link import FullELF, PerStep
 from iron.common.image.packaging import require_device
-from iron.common.image.step import FusionKind
 from iron.tune.autotune import Timed
 from iron.tune.fusions import Applied, NotBitIdentical, compare_graphs
 from iron.tune.measure import Timing
@@ -72,14 +69,14 @@ def version_labels(model: Model) -> list[str]:
 
 
 def verify_live(label: str, model: Model) -> dict[str, dict[str, Any]]:
-    """Return, for each of ``model``'s compiled versions (``version_labels``), how live its fusions and packings are.
+    """Return, for each of ``model``'s compiled versions (``version_labels``), how live its fusions and packed groups are.
 
     Returns:
         Fusion counts by kind, design and fusion-device counts, packed groups,
         composition identity (a full ELF's) and ``images`` (the full ELF, or each
         distinct xclbin and instruction stream dispatched) -- proof a profile's
-        fusions and packings matched the live recording, not just that the profile
-        file has entries.
+        regions and configurations matched the live recording, not just that the
+        profile file has entries.
 
     Raises:
         TypeError: A version is packaged neither as a full ELF nor as an
@@ -144,7 +141,7 @@ def verify_live(label: str, model: Model) -> dict[str, dict[str, Any]]:
 
 
 def changed_versions(stock_live: dict, candidate_live: dict) -> list[str]:
-    """Return ``version_labels`` whose candidate compile is not stock's image: its fusions, packings or tunables changed it.
+    """Return ``version_labels`` whose candidate compile is not stock's image: its regions, configurations or tunables changed it.
 
     Raises:
         AssertionError: A version shares stock's compiled image while its
@@ -253,73 +250,26 @@ def speed(
     }
 
 
-def touches(kind: str, entry: Any, recording: Recording) -> bool:
-    """Whether a profile entry applies to a step of ``recording``.
-
-    ``kind`` ``"tunable"`` (``(cls, dims, tunables, scope)``), ``"fusion"``
-    (``Profile.fusions``'s) or ``"packing"`` (a ``PackingEntry``).
-    """
-    version = recording.version
-    if kind == "tunable":
-        cls, dims, _, scope = entry
-        if not scope.applies(version):
-            return False
-        return any(
-            isinstance(s.op, cls)
-            and Profile.matches(dims, Profile.dims(type(s.op), vars(s.op)))
-            for s in recording.steps
-        )
-    probe = Profile()
-    if kind == "fusion":
-        if entry.versions is not None and version not in entry.versions:
-            return False
-        probe.add_fusion(entry.kind, entry.steps, entry.edges, phased=entry.phased)
-        found = (
-            chosen_folds(recording, probe)
-            if entry.kind is FusionKind.FOLD
-            else graph_fusions(recording, probe)
-        )
-        return bool(found)
-    if entry.versions is not None and version not in entry.versions:
-        return False
-    probe.add_packing(entry.members)
-    return any(probe.packings_of(s.op.resolved(), version) for s in recording.steps)
-
-
 def classify_entries(
     candidate: Profile, recordings: dict[str, Recording]
-) -> list[tuple[tuple[str, Any], set[str]]]:
-    """Return each of ``candidate``'s fusion and packing entries, tagged ``("fusion"|"packing", entry)``.
+) -> list[tuple[Entry, set[str]]]:
+    """Return each of ``candidate``'s composition entries, in the order it holds them.
 
-    With the labels of ``recordings``' versions it matches (``touches``), in the order
-    ``candidate`` holds them, fusions first.
+    With the labels of ``recordings``' versions it matches
+    (``Recording.occurrences``).
     """
-    classified = []
-    for entry in candidate.fusions():
-        matches = {k for k, r in recordings.items() if touches("fusion", entry, r)}
-        classified.append((("fusion", entry), matches))
-    for entry in candidate.packings():
-        matches = {k for k, r in recordings.items() if touches("packing", entry, r)}
-        classified.append((("packing", entry), matches))
-    return classified
+    return [
+        (entry, {k for k, r in recordings.items() if r.occurrences(entry)})
+        for entry in candidate.entries()
+    ]
 
 
-def build_variant(stock: Profile, tags) -> Profile:
-    """Return ``stock`` plus ``tags`` (``classify_entries``'s tagged entries), a profile ``save`` can write for a bisection trial."""
-    profile = Profile()
-    for cls, dims, tunables, scope in stock:
-        profile.add(cls, scope, **dims, **tunables)
-    for f in stock.fusions():
-        profile.add_fusion(f.kind, f.steps, f.edges, f.versions, f.phased)
-    for packing in stock.packings():
-        profile.add_packing(packing.members, packing.versions)
-    for kind, entry in tags:
-        if kind == "fusion":
-            profile.add_fusion(
-                entry.kind, entry.steps, entry.edges, entry.versions, entry.phased
-            )
-        else:
-            profile.add_packing(entry.members, entry.versions)
+def build_variant(stock: Profile, entries: Sequence[Entry]) -> Profile:
+    """Return ``stock`` plus those of ``entries`` it does not hold, a profile ``save`` can write for a bisection trial."""
+    profile = stock.copy()
+    for entry in entries:
+        if entry not in profile.entries():
+            profile.add_entry(entry)
     return profile
 
 
@@ -358,7 +308,7 @@ def bisect(
 ) -> dict:
     """Narrow a bit-identity mismatch to one version's entries, then to a prefix of them.
 
-    Classifies ``candidate``'s fusion and packing entries by which version each
+    Classifies ``candidate``'s composition entries by which version each
     matches (``classify_entries``), tries one version's entries at a time against the
     stock profile, and halves a version whose variant still mismatches. Saves the
     smallest failing profile under ``out_dir``; the first version to reproduce the

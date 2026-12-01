@@ -17,6 +17,7 @@ from aie.iron.device import from_name
 
 import iron
 from iron import Profile, Scratchpad
+from iron.common.declare.composition import Configuration, Entry, Member
 from iron.common.design import OperatorDesign
 from iron.common.graph.compiled import CompiledGraph, _step_words, apply_profile
 from iron.common.graph.fusion import candidates
@@ -205,7 +206,7 @@ class BoundedChain(iron.Graph):
 @pytest.mark.supported_devices("npu2")
 @pytest.mark.parametrize("full_elf", [True, False])
 def test_a_narrowed_packing_holds_bit_identical_at_partial_bounds(full_elf):
-    """A packing narrowing two bounded steps, against them unpacked at the full bound and at half of it.
+    """A configuration narrowing two bounded steps, against them unpacked at the full bound and at half of it.
 
     A narrowed design whose per-call values went unwritten agrees at the full bound but not at half (``compare_graphs`` raises).
     """
@@ -213,11 +214,15 @@ def test_a_narrowed_packing_holds_bit_identical_at_partial_bounds(full_elf):
     call = Timed(BoundedChain().record(x=(4096,)), values=dict(n=4096))
     assert _bound_points(call.recording, call.values) == [dict(n=2048)]
     packed = Profile()
-    packed.add_packing(
-        [
-            (ReLU, dict(size=4096), {"num_aie_columns": 2}),
-            (Tanh, dict(size=4096), {"num_aie_columns": 2}),
-        ]
+    packed.add_entry(
+        Entry(
+            Configuration(
+                parts=(
+                    Member(ReLU, dict(size=4096), {"num_aie_columns": 2}),
+                    Member(Tanh, dict(size=4096), {"num_aie_columns": 2}),
+                )
+            )
+        )
     )
     versions = []
     for profile in (Profile(), packed):
