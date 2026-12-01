@@ -174,13 +174,21 @@ def test_chained_axis_round_trips_and_is_proposed(tmp_path, device):
         ]
 
 
-def test_burst_and_transfer_bytes_round_trip_and_are_proposed(tmp_path, device):
-    """``RuntimePlan.burst`` and ``transfer_bytes`` (DDR access shape) round-trip and are candidates, each burst one the device's shim DMA has."""
+def test_burst_and_transfer_bytes_round_trip_and_transfer_bytes_are_proposed(
+    tmp_path, device
+):
+    """``RuntimePlan.burst`` and ``transfer_bytes`` (DDR access shape) round-trip; transfer sizes are candidates and burst lengths are not.
+
+    None leaves mlir-aie's burst, the device's longest, and on npu2 no
+    shorter one beats it (a GEMV of 2048x8192: 64 B 1.878x, 128 B 1.301x,
+    256 B 1.047x, 512 B 0.999x).
+    """
     lengths = get_target_model(device.resolve()).get_shim_burst_lengths()
     for burst, transfer_bytes in (
         (None, None),
         (lengths[-2], 4096),
         (lengths[-1], 8192),
+        (None, 4096),
     ):
         gemv, silu, mul = gemv_silu_mul(M=256, cols=4, tile=64)
         runtime = RuntimePlan(burst=burst, transfer_bytes=transfer_bytes)
@@ -197,9 +205,15 @@ def test_burst_and_transfer_bytes_round_trip_and_are_proposed(tmp_path, device):
         profile.save(tmp_path / f"burst_{burst}_{transfer_bytes}.json")
         loaded = Profile.load(tmp_path / f"burst_{burst}_{transfer_bytes}.json")
         assert loaded.entries() == [entry]
-        assert planned_by_candidates(region, [Timed(recording)], device).entries() == [
-            entry
-        ]
+        if burst is None:
+            reached = planned_by_candidates(region, [Timed(recording)], device)
+            assert reached.entries() == [entry]
+        held = Profile()
+        held.add_entry(Entry(root=dataclasses.replace(region, runtime=None)))
+        assert not any(
+            isinstance(edit, PlanRegion) and edit.field == "burst"
+            for edit in candidates([Timed(recording)], held, device)
+        )
 
 
 def test_phase_boundaries_round_trip_and_are_proposed(tmp_path, device):
