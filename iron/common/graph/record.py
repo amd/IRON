@@ -3404,6 +3404,35 @@ class Recording:
             | set(self.residents)
         )
 
+    def carried(self) -> list[tuple[str, int]]:
+        """Return each buffer root a step writes that outlasts the call, and the first step writing it.
+
+        Feedback, states, inputs, residents and pinned buffers, but a
+        returned output each step reads only where this call already wrote
+        it: the host's after each call, though pinned as written in parts.
+        """
+        readers, writers = self.users()
+        handed = self.reads_only_written(
+            {
+                root
+                for root in {h.ref().root for h in self.returned}
+                if -1 not in writers.get(root, [-1]) + readers.get(root, [])
+            }
+        )
+        persist = (
+            set(self.feedback)
+            | {h.ref().root for _, h in self.states.values()}
+            | {h.ref().root for h in self.inputs}
+            | set(self.pinned) - handed
+            | set(self.residents)
+        )
+        return [
+            (root, w)
+            for root, ws in writers.items()
+            if root in persist
+            for w in sorted(set(ws) - {-1})[:1]
+        ]
+
     def users(self) -> tuple[dict[str, list[int]], dict[str, list[int]]]:
         """Return the steps reading and writing each buffer root, a host step's index -1.
 

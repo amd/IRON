@@ -38,7 +38,7 @@ from aie.dialects.aie import (
     get_target_model,
     object_fifo_can_take_turns,
 )
-from aie.helpers.npdtypes import np_ndarray_type_get_dtype
+from aie.helpers.npdtypes import np_ndarray_type_get_dtype, np_ndarray_type_get_shape
 from aie.helpers.taplib import Affine
 from aie.iron import Buffer, Worker
 from aie.iron.dataflow.objectfifo import ObjectFifo, ObjectFifoHandle, ObjectFifoLink
@@ -4966,28 +4966,7 @@ def fit(
                         )
                     else:
                         return Fit(False, "placer", why)
-        # A returned output each step reads only where this call already wrote
-        # it is the host's after each call, though pinned as written in parts.
-        handed = recording.reads_only_written(
-            {
-                root
-                for root in {h.ref().root for h in recording.returned}
-                if -1 not in writers.get(root, [-1]) + readers.get(root, [])
-            }
-        )
-        persist = (
-            set(recording.feedback)
-            | {h.ref().root for _, h in recording.states.values()}
-            | {h.ref().root for h in recording.inputs}
-            | set(recording.pinned) - handed
-            | set(recording.residents)
-        )
-        carried = [
-            (root, w)
-            for root, ws in writers.items()
-            if root in persist
-            for w in sorted(set(ws) - {-1})[:1]
-        ]
+        carried = recording.carried()
         for number, schedule in enumerate(profile.schedules()):
             if schedule.version != recording.version:
                 continue
@@ -5021,18 +5000,28 @@ def fit(
                 f"building a schedule's {what} is not built yet"
                 for what, kept in (
                     ("calls overlapped", schedule.calls_overlapped),
-                    (
-                        "commands in flight on an xclbin per step",
-                        schedule.commands_in_flight != 1
-                        and (
-                            schedule.packaging == "xclbin"
-                            or not device.can_dispatch_full_elf
-                        ),
-                    ),
                     ("versions interleaved", schedule.interleave_with),
                 )
                 if kept
             ]
+            if schedule.commands_in_flight != 1 and (
+                schedule.packaging == "xclbin" or not device.can_dispatch_full_elf
+            ):
+                # Each dispatch runs every command's in turn: what a later step
+                # writes for the next call would reach its earlier steps late.
+                if carried:
+                    root, w = carried[0]
+                    waiting.append(
+                        f"building a schedule's commands in flight on an xclbin "
+                        f"per step holding {root}, which step {w} "
+                        f"({type(recording.steps[w].op).__name__}) writes, from "
+                        f"one call to the next is not built yet"
+                    )
+                if recording.host:
+                    waiting.append(
+                        "building a schedule's commands in flight on an xclbin "
+                        "per step around a host step is not built yet"
+                    )
     for index, (name, steps) in first_apart.items():
         if index not in built_or_waiting:
             return Fit(
@@ -5426,9 +5415,12 @@ def _restaged_on_cores(
     Counted as ``Staging`` holds it lane by lane: a source lane cut into
     several pieces distributes them from its core, and a sink lane taking
     several joins them on its own core, on its source lane's where its first
-    piece leads that lane's slot (``Staging.pairs``), else alone. Each pool
-    is the edge's chosen depth in rounds, or the objects a source lane moves
-    a call as the composer chooses it, and a call's rounds at least. A
+    piece leads that lane's slot (``Staging.pairs``), else alone; there,
+    a join every piece of which lands by DMA sits on a free core tile beside
+    it (``Staging.beside``), which holds its pool, landings and locks. Each
+    pool is the edge's chosen depth in rounds, or the objects a source lane
+    moves a call as the composer chooses it (its slots, where it delivers
+    each round's whole, ``Staging.delivers``), and a call's rounds at least. A
     pair's leading piece (``Staging.pairs``) is a slot of its pool, in
     place; any other piece takes a buffer descriptor a round at each end
     and a channel. A source lane of rank 1 is kept in its link's pool, read
@@ -5495,6 +5487,7 @@ def _restaged_on_cores(
     (sink,) = [b for b in derivation.recorded[c][0].op.buffers if b.name == edge.input]
     produce, consume = math.prod(source.obj_shape), math.prod(sink.obj_shape)
     sliced = (c, edge.input) in {(k, name) for k, name, _ in derivation.slices}
+    whole = math.prod(source.obj_shape)
     if sliced:
         # A slice read in place on its producer's core: a view of its one
         # object a call, the reader's one object (Slicing, held).
@@ -5533,11 +5526,13 @@ def _restaged_on_cores(
         # Unplanned, the steps' own fifos alone are counted.
         pieces = staging.pieces if planned else []
         produce = staging.produce
+        if staging.delivers is not None:
+            # Each lane delivers its slot of a round whole: its pool's object.
+            produce = whole = math.prod(np_ndarray_type_get_shape(staging.delivers))
         taken_of = {k: t for ins, ts, _, _ in staging.groups for k, t in zip(ins, ts)}
         given_of = {j: g for _, _, outs, gs in staging.groups for j, g in zip(outs, gs)}
     chosen = edge.depth
     if chosen is None:
-        whole = math.prod(source.obj_shape)
         chosen = max(
             -(-n // whole) for n in source.moved_per_lane(derivation.device).values()
         )
@@ -5713,6 +5708,15 @@ def _restaged_on_cores(
         for k, f in enumerate(lanes[0])
     ]
     released = [(id(f), "prod") in calls for f in lanes[0]]
+    # A join every piece of which lands by DMA sits on a free core tile beside
+    # its lane's core (``Staging.beside``), which holds its pool, landings and
+    # locks.
+    beside = staging.beside if staging is not None and planned else set()
+    for j in sorted(beside):
+        core[j] = len(on_core)
+        on_core.append([])
+        for counted in (inputs, outputs, held, bds, locks, calls_in, calls_out):
+            counted.append(0)
     # The restage's flows per core: into it, those a join takes sharing one
     # channel over packets (``taken``) and the rest a channel each
     # (``alone``); out of it, those it pushes as it releases them sharing one
@@ -5750,8 +5754,14 @@ def _restaged_on_cores(
         held[core[j]] += deep * given_of[j] * item
         # Its pieces arrive by DMA but a whole lane leading it in place, read
         # in place where the sink lane's objects are of rank 1.
-        led = len(sink.obj_shape) == 1 and any(
-            cut[k] == 1 and to == 0 and pooled[k] for k, i, _, to, _ in pieces if i == j
+        led = (
+            len(sink.obj_shape) == 1
+            and j not in beside
+            and any(
+                cut[k] == 1 and to == 0 and pooled[k]
+                for k, i, _, to, _ in pieces
+                if i == j
+            )
         )
         locks[core[j]] += 2 * (taking[j] - led)
     # Pieces moved by DMA take a channel each on circuits. Out of order over

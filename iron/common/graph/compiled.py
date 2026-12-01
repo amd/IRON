@@ -40,6 +40,7 @@ from ..image.callable import (
     FullELFCallable,
     FullELFRun,
     PerStepCallable,
+    PerStepSlot,
     ScratchArena,
 )
 from ..image.compose import Packing
@@ -1266,13 +1267,16 @@ class CompiledGraph:
         tensor,
         release: Callable[[np.ndarray], None] | None = None,
         piece_bytes: int = UPLOAD_PIECE,
-        run: FullELFRun | None = None,
+        run: FullELFRun | PerStepSlot | None = None,
     ) -> None:
         call = self.callable
         if run is None:
             storage = call.get_storage(name)
-        else:
+        elif isinstance(run, FullELFRun):
             assert isinstance(call, FullELFCallable), "a run is a full ELF's"
+            storage = call.get_storage(name, run)
+        else:
+            assert isinstance(call, PerStepCallable), "a slot is an xclbin per step's"
             storage = call.get_storage(name, run)
         _store(storage.numpy_view()[: np.size(tensor)], tensor, release, piece_bytes)
 
@@ -1405,15 +1409,22 @@ class CompiledGraph:
         start = h.ref().start // bfp.itemsize(h.dtype)
         return whole[start : start + h.elements].reshape(h.shape)
 
-    def returned(self, run: FullELFRun | None = None) -> dict[str, np.ndarray]:
+    def returned(
+        self, run: FullELFRun | PerStepSlot | None = None
+    ) -> dict[str, np.ndarray]:
         """Return a copy of each output the last call returned, by name, from ``run``'s own buffers where it holds them."""
         call = self.callable
         out = {}
         for h in self.recording.returned:
             if run is None:
                 buf = call.get_buffer(h.ref())
-            else:
+            elif isinstance(run, FullELFRun):
                 assert isinstance(call, FullELFCallable), "a run is a full ELF's"
+                buf = call.get_buffer(h.ref(), run)
+            else:
+                assert isinstance(
+                    call, PerStepCallable
+                ), "a slot is an xclbin per step's"
                 buf = call.get_buffer(h.ref(), run)
             out[h.name] = np.array(buf.numpy()[: int(np.prod(h.shape))]).reshape(
                 h.shape
@@ -1436,6 +1447,25 @@ class CompiledGraph:
         assert isinstance(call, FullELFCallable), "a run is a full ELF's"
         call.start(run, idle=self.plan.idle(self.recording.steps, values))
 
+    def stage(self, slot: PerStepSlot, /, *tensors, **values) -> None:
+        """Write a call of this xclbin per step into ``slot``, to run with others in flight (``PerStepCallable.run_in_flight``).
+
+        Its buffers, and the dispatches the call leaves without work
+        (``Plan.idle``), which the slot does not start.
+
+        Raises:
+            ValueError: A host step runs between its dispatches.
+        """
+        if self.recording.host:
+            raise ValueError(
+                f"{self.recording.name}: a host step runs between its dispatches; "
+                f"call it, which waits on each"
+            )
+        self._stage(tensors, values, slot)
+        call = self.callable
+        assert isinstance(call, PerStepCallable), "a slot is an xclbin per step's"
+        slot.idle = self.plan.idle(self.recording.steps, values, call.starts)
+
     def emit_to(self, target: CompiledGraph) -> None:
         """Program this version's Emit to start a call of ``target``."""
         if self.emit is None:
@@ -1454,7 +1484,9 @@ class CompiledGraph:
         )
         self.write(self.emit.program, program)
 
-    def _stage(self, tensors, values, run: FullELFRun | None = None) -> None:
+    def _stage(
+        self, tensors, values, run: FullELFRun | PerStepSlot | None = None
+    ) -> None:
         if len(tensors) != len(self.recording.inputs):
             raise TypeError(
                 f"{self.recording.name} takes {len(self.recording.inputs)} input(s), "
@@ -1522,7 +1554,9 @@ class CompiledGraph:
                 nxt[name] = int(buf.numpy().reshape(-1)[0])
         return Carry(**nxt)
 
-    def _write_values(self, values, run: FullELFRun | None = None) -> None:
+    def _write_values(
+        self, values, run: FullELFRun | PerStepSlot | None = None
+    ) -> None:
         if self.emit is not None:
             n = len(self.emit.carried)
             head = self._storage(self.emit.carry).numpy_view()
