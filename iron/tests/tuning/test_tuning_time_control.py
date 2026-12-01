@@ -19,7 +19,7 @@ from iron.tests.support.fusable import gemv_silu_mul, gemv_silu_mul_recording
 from iron.tune.autotune import Timed
 from iron.tune.cli import dry_run
 from iron.tune.measure import Cache, Measurement
-from iron.tune.pace import Pace, Paced
+from iron.tune.pace import Expected, Pace, Paced
 from iron.tune.search import (
     AddEntry,
     Headroom,
@@ -147,24 +147,32 @@ def test_a_step_no_cache_holds_leaves_an_edit_over_it_unknown(device, tmp_path):
     assert cached.order(edits) == edits
 
 
-def test_pace_round_trips_and_means_a_kind_or_every_record(tmp_path):
+def test_pace_round_trips_and_expects_an_edit_from_the_records_most_like_it(
+    tmp_path,
+):
     pace = Pace("toy")
-    pace.add(Paced("AddEntry/Region", 10.0, 6.0, 3.0), root=tmp_path)
-    pace.add(Paced("AddEntry/Region", 20.0, 12.0, 5.0), root=tmp_path)
-    pace.add(Paced("SetTunables", 4.0, 0.0, 2.0), root=tmp_path)
+    pace.add(Paced("AddEntry/Region", 2, 10.0, 6.0, 3.0), root=tmp_path)
+    pace.add(Paced("AddEntry/Region", 2, 20.0, 12.0, 0.0), root=tmp_path)
+    pace.add(Paced("AddEntry/Region", 9, 0.5, 0.0, 0.0), root=tmp_path)
+    pace.add(Paced("SetTunables", 1, 4.0, 0.0, 2.0), root=tmp_path)
     loaded = Pace.load("toy", root=tmp_path)
     assert loaded.records == pace.records and not loaded.seeded
-    assert loaded.seconds("AddEntry/Region") == Paced("AddEntry/Region", 15.0, 9.0, 4.0)
-    assert loaded.seconds("Retile") == Paced("Retile", 34 / 3, 6.0, 10 / 3)
-    assert Pace("none").seconds("SetTunables") is None
+    assert loaded.expected("AddEntry/Region", 2) == Expected(
+        15.0, 9.0, 1.5, 0.5, "kind and steps"
+    )
+    assert loaded.expected("AddEntry/Region", 3) == Expected(
+        30.5 / 3, 6.0, 1.0, 1 / 3, "kind"
+    )
+    assert loaded.expected("Retile", 1) == Expected(8.625, 4.5, 1.25, 0.5, "every kind")
+    assert Pace("none").expected("SetTunables", 1) is None
 
 
 def test_a_dry_run_sizes_the_first_round_from_its_edits_and_pace(device, tmp_path):
-    """The toy's edits by kind at the pace recorded; the first composition, a region over all three steps, comes first."""
+    """The toy's edits by kind at the pace recorded: every region timed, the first composition timed by the first edit."""
     recording, edits = _toy(device)
     pace = Pace(device.name)
     for kind, wall in (("AddEntry/Region", 10.0), ("SetTunables", 2.0)):
-        pace.add(Paced(kind, wall, wall / 2, wall / 4), root=tmp_path)
+        pace.add(Paced(kind, 1, wall, wall / 2, wall / 4), root=tmp_path)
     lines = dry_run(
         [Timed(recording)],
         Profile(),
@@ -173,15 +181,13 @@ def test_a_dry_run_sizes_the_first_round_from_its_edits_and_pace(device, tmp_pat
         pace,
         budget_s=100.0,
     )
+    report = "\n".join(lines)
     assert f"{len(edits)} edits in round 1" in lines[0]
     assert "3 of 3 steps' times cached" in lines[0]
     kinds = Counter(kind_of(e) for e in edits)
-    assert (
-        f"  SetTunables: {kinds['SetTunables']} edits, about 2.0 s each"
-        in "\n".join(lines)
-    )
-    each = {k: (pace.seconds(k).wall_s) for k in kinds}
-    total = sum(n * each[k] for k, n in kinds.items())
-    assert f"round 1: about {total:.0f} s in all" in "\n".join(lines)
-    assert "its first composition, edit 1, priced at about 0 s" in "\n".join(lines)
+    n = kinds["SetTunables"]
+    assert f"  SetTunables: {n} edits, about 2.0 s each, {2 * n} s in all" in report
+    total = sum(pace.expected(kind_of(e), len(e.touches)).wall_s for e in edits)
+    assert f"round 1: about {total:.0f} s in all" in report
+    assert "its first composition timed by about edit 1, at about 10 s" in report
     assert "--budget 100 s: about 60 s searching" in lines[-1]

@@ -8518,7 +8518,7 @@ def search(
             if headroom is not None and headroom.out_of_reach(edit, floors):
                 out_of_reach += 1
                 continue
-            handling = _Handling.of(kind_of(edit), spent)
+            handling = _Handling.of(kind_of(edit), len(edit.touches), spent)
             judged = Alone(None)
             if by_share and alone is not None and alone not in tried and not screened:
                 try:
@@ -8692,7 +8692,7 @@ def search(
         for _, edit in sorted(priced, key=lambda pair: pair[0]):
             if handling is not None and pace is not None:
                 pace.add(handling.done(spent))
-            handling = _Handling.of(f"take {kind_of(edit)}", spent)
+            handling = _Handling.of(f"take {kind_of(edit)}", len(edit.touches), spent)
             try:
                 edited = edit.apply(incumbent)
             except ValueError as e:
@@ -8859,22 +8859,24 @@ def kind_of(edit: Edit) -> str:
 
 @dataclass(frozen=True)
 class _Handling:
-    """An edit a search has taken up: its kind, when, and what the tune had spent on builds and timing by then."""
+    """An edit a search has taken up: its kind and steps, when, and what the tune had spent on builds and timing by then."""
 
     kind: str
+    steps: int
     began: float
     build_s: float
     timing_s: float
 
     @classmethod
-    def of(cls, kind: str, spent: Spent) -> _Handling:
-        """Return ``kind`` taken up now, against ``spent`` so far."""
-        return cls(kind, time.perf_counter(), spent.build_s, spent.timing_s)
+    def of(cls, kind: str, steps: int, spent: Spent) -> _Handling:
+        """Return an edit of ``kind`` over ``steps`` steps taken up now, against ``spent`` so far."""
+        return cls(kind, steps, time.perf_counter(), spent.build_s, spent.timing_s)
 
     def done(self, spent: Spent) -> Paced:
         """Return it handled now: its seconds since taken up, and what ``spent`` grew by."""
         return Paced(
             self.kind,
+            self.steps,
             time.perf_counter() - self.began,
             spent.build_s - self.build_s,
             spent.timing_s - self.timing_s,

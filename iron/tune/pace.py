@@ -30,15 +30,39 @@ class Paced:
 
     Attributes:
         kind: What it edits (``search.kind_of``).
+        steps: The steps it touches (``Edit.touches``).
         wall_s: Its seconds, from taking it up to the next edit's.
-        build_s: Of them, the seconds waited on builds.
-        timing_s: Of them, the seconds loading, checking and timing on the device.
+        build_s: Of them, the seconds counted waiting on builds.
+        timing_s: Of them, the seconds counted loading, checking and timing
+            on the device; none where it was refused before it was timed.
     """
 
     kind: str
+    steps: int
     wall_s: float
     build_s: float
     timing_s: float
+
+
+@dataclasses.dataclass(frozen=True)
+class Expected:
+    """What an edit of one kind takes, from the records like it.
+
+    Attributes:
+        wall_s: Its mean seconds.
+        build_s: Of them, the mean counted on builds.
+        timing_s: Of them, the mean counted timing.
+        timed: The share of them timed on the device, the rest refused
+            before (at fit, say).
+        alike: Which records it is from: ``"kind and steps"``, ``"kind"``,
+            or ``"every kind"`` where none is of its kind.
+    """
+
+    wall_s: float
+    build_s: float
+    timing_s: float
+    timed: float
+    alike: str
 
 
 @dataclasses.dataclass
@@ -79,14 +103,28 @@ class Pace:
         with open(root / f"{self.device}.jsonl", "a") as f:
             f.write(json.dumps(dataclasses.asdict(paced)) + "\n")
 
-    def seconds(self, kind: str) -> Paced | None:
-        """Return the mean of ``kind``'s records, or of every record where it has none; None where there is none at all."""
-        records = [r for r in self.records if r.kind == kind] or self.records
-        if not records:
-            return None
-        return Paced(
-            kind,
-            statistics.fmean(r.wall_s for r in records),
-            statistics.fmean(r.build_s for r in records),
-            statistics.fmean(r.timing_s for r in records),
-        )
+    def expected(self, kind: str, steps: int) -> Expected | None:
+        """Return what an edit of ``kind`` over ``steps`` steps takes, from the records most like it; None where there is none.
+
+        From the records of its kind and steps, else of its kind, else every
+        record: a kind's edits over more steps are refused at fit more often
+        (a region whose steps take more cores than the array has), so the
+        records alike in both say most.
+        """
+        for alike, records in (
+            (
+                "kind and steps",
+                [r for r in self.records if (r.kind, r.steps) == (kind, steps)],
+            ),
+            ("kind", [r for r in self.records if r.kind == kind]),
+            ("every kind", self.records),
+        ):
+            if records:
+                return Expected(
+                    statistics.fmean(r.wall_s for r in records),
+                    statistics.fmean(r.build_s for r in records),
+                    statistics.fmean(r.timing_s for r in records),
+                    sum(r.timing_s > 0 for r in records) / len(records),
+                    alike,
+                )
+        return None

@@ -36,7 +36,7 @@ from pathlib import Path
 from typing import Any
 
 import aie.utils as aie_utils
-from aie.iron.device import Device
+from aie.iron.device import Device, from_name
 from aie.utils.benchmark import other_npu_users
 
 from iron import operators
@@ -184,11 +184,12 @@ def graph_arguments(parser: argparse.ArgumentParser, profiles: Path) -> None:
     )
     parser.add_argument(
         "--dry-run",
-        action="store_true",
-        help="log what the tune's first round would take, from the edits it "
-        "proposes and the seconds earlier tunes took over each kind (the pace "
-        "records under $NPU_CACHE_HOME/iron/pace), building, timing and "
-        "writing nothing",
+        choices=("npu1", "npu2"),
+        metavar="DEVICE",
+        help="log what the tune's first round would take on DEVICE (npu1 or "
+        "npu2), from the edits it proposes and the seconds earlier tunes took "
+        "over each kind (the pace records under $NPU_CACHE_HOME/iron/pace), "
+        "using no NPU and building, timing and writing nothing",
     )
     start.add_argument(
         "--resume",
@@ -666,9 +667,9 @@ def tune(
 ) -> Path | None:
     """Tune ``profiles/<device>.json`` for the calls ``record`` gives, and return its path; None for a dry run.
 
-    Under ``--dry-run``, log what its first round would take (``dry_run``)
-    from where it would start, and nothing else: no build, no timing, no
-    file written.
+    Under ``--dry-run DEVICE``, log what its first round would take on
+    ``DEVICE`` (``dry_run``) from where it would start, and nothing else: no
+    NPU, no build, no timing, no file written.
 
     From ``<device>.json`` (``--profiles``), no profile (``--blank``) or
     what an earlier tune found (``--resume``), once the host passes the
@@ -720,29 +721,35 @@ def tune(
     iron_log.addHandler(handler)
     try:
         logging.getLogger("iron.tune.search").setLevel(logging.INFO)
-        dev = require_device()
+        dev = (
+            from_name(args.dry_run, n_cols=None)
+            if args.dry_run is not None
+            else require_device()
+        )
         path = profiles / f"{dev.name}.json"
         found_path = path.with_suffix(".found.json")
         shipped = Profile.load(path) if path.exists() else Profile()
-        if args.dry_run:
-            start = (
-                Profile.load(found_path)
-                if args.resume
-                else (
-                    partition(shipped, record(Profile()), dev)[1]
-                    if args.blank
-                    else shipped
+        if args.dry_run is not None:
+            with aie_utils.set_current_device(dev):
+                start = (
+                    Profile.load(found_path)
+                    if args.resume
+                    else (
+                        partition(shipped, record(Profile()), dev)[1]
+                        if args.blank
+                        else shipped
+                    )
                 )
-            )
-            for line in dry_run(
-                record(start),
-                start,
-                dev,
-                Cache.here(),
-                Pace.load(dev.name),
-                args.budget,
-                frozenset(operators.CATALOG[n] for n in args.hold),
-            ):
+                lines = dry_run(
+                    record(start),
+                    start,
+                    dev,
+                    Cache.here(),
+                    Pace.load(dev.name),
+                    args.budget,
+                    frozenset(operators.CATALOG[n] for n in args.hold),
+                )
+            for line in lines:
                 log(line)
             return None
         lock = None if args.npu_lock is None else NpuLock(args.npu_lock)
@@ -876,10 +883,11 @@ def dry_run(
 
     Its edits (``search.candidates``), in the order the search takes them
     where ``cache`` holds the steps' times (``Headroom.cached``), else as
-    proposed. Each kind's count and its seconds an edit by ``pace``'s
-    records (``Pace.seconds``), the round's seconds, when its first
-    composition is priced, and how many edits the search's share of
-    ``budget_s`` reaches.
+    proposed. Each edit is expected to take what ``pace``'s records alike
+    took (``Pace.expected``): each kind's count, seconds and how many are
+    timed rather than refused before, the round's seconds, the edit by
+    which a composition is expected timed, and how many edits the search's
+    share of ``budget_s`` reaches.
 
     Args:
         calls: The graph's calls, every version.
@@ -926,37 +934,39 @@ def dry_run(
         f"pace: {len(pace.records)} records "
         + ("from the seed, none on this host yet" if pace.seeded else "on this host")
     )
+    expected = [pace.expected(kind_of(e), len(e.touches)) for e in ordered]
+    assert all(x is not None for x in expected), "records exist"
     for kind, n in kinds.most_common():
-        each = pace.seconds(kind)
-        assert each is not None, "records exist"
+        mine = [x for e, x in zip(ordered, expected) if kind_of(e) == kind]
+        wall = sum(x.wall_s for x in mine)
+        timed = sum(x.timed for x in mine)
+        alike = Counter(x.alike for x in mine)
         lines.append(
-            f"  {kind}: {n} edits, about {each.wall_s:.1f} s each (builds "
-            f"{each.build_s:.1f} s, timing {each.timing_s:.1f} s): {n * each.wall_s:.0f} s"
-            + (
-                ""
-                if any(r.kind == kind for r in pace.records)
-                else " (no record of the kind: every record's mean)"
-            )
+            f"  {kind}: {n} edits, about {wall / n:.1f} s each, {wall:.0f} s in "
+            f"all, about {timed:.0f} of them timed (from records alike in "
+            + ", ".join(f"{a} for {m}" for a, m in alike.most_common())
+            + ")"
         )
     elapsed = 0.0
+    priced = 0.0
     first: tuple[int, float] | None = None
     reach = (1 - RESERVE_SHARE) * budget_s if budget_s is not None else None
     reached = len(ordered)
-    for k, edit in enumerate(ordered):
-        kind = kind_of(edit)
-        if first is None and kind in ("AddEntry/Region", "AddEntry/Configuration"):
-            first = (k + 1, elapsed)
-        each = pace.seconds(kind)
-        assert each is not None, "records exist"
-        elapsed += each.wall_s
+    for k, (edit, x) in enumerate(zip(ordered, expected)):
+        elapsed += x.wall_s
+        if kind_of(edit) in ("AddEntry/Region", "AddEntry/Configuration"):
+            priced += x.timed
+            if first is None and priced >= 1:
+                first = (k + 1, elapsed)
         if reach is not None and elapsed > reach and reached == len(ordered):
             reached = k
     lines.append(
         f"round 1: about {elapsed:.0f} s in all; "
         + (
-            "no composition proposed"
+            "no composition expected timed"
             if first is None
-            else f"its first composition, edit {first[0]}, priced at about {first[1]:.0f} s"
+            else f"its first composition timed by about edit {first[0]}, at "
+            f"about {first[1]:.0f} s"
         )
     )
     if reach is not None:
