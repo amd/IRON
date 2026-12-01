@@ -394,14 +394,14 @@ class _TwoAddsBounded(iron.Graph):
         return ElementwiseAdd.step(y, c[:n], tile_size=256)
 
 
-@pytest.mark.parametrize(
-    "device", [pytest.param("npu2", id="device_npu2")], indirect=True
-)
-def test_chained_fills_a_per_call_value_bounds_wait(device):
-    """Two adds over the first ``n`` rows at npu2's width, their 24 lanes in chains: fit waits.
+@pytest.mark.supported_devices("npu2")
+def test_chained_fills_a_per_call_value_bounds_are_bit_identical(device):
+    """Two adds over the first ``n`` rows at npu2's width, their 24 lanes in chains, are bit-identical to the adds run apart (COMPILER-FAILURES #29).
 
-    A fused dispatch of chains where a member takes a per-call value is not
-    proven on the device yet.
+    Each BD takes its length from ``n``. The router keeps a lane of one add
+    and the lane of the other its core waits on off a shared arbiter only
+    where it counts those lengths at their largest; counted at 0, they shared
+    one and a 512 KB packet held it, which hung the device.
     """
     recording = _TwoAddsBounded().record(x=(8192, 256), b=(8192, 256), c=(8192, 256))
     region = Region(
@@ -411,8 +411,10 @@ def test_chained_fills_a_per_call_value_bounds_wait(device):
     profile = Profile()
     profile.add_entry(Entry(root=region))
     call = Timed(recording, values={"n": 8192})
-    with pytest.raises(NotImplementedError, match="a member takes a per-call value"):
-        fit(profile, [call], device)
+    verdict = fit(profile, [call], device)
+    assert verdict.ok, verdict.why
+    result = check(profile, Profile(), [call], device, Refinement.EXACT)
+    assert result.ok, result.why
 
 
 def test_a_chained_fill_whose_s2mm_takes_another_packet_flow_is_refused():

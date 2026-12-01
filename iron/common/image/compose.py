@@ -1533,22 +1533,6 @@ def fused_configuration(
         chained = sorted(
             {(j, operand) for p in pieces if len(p) > 1 for j, operand, _ in p}
         )
-        # Chains in a dispatch any member of which takes a per-call value have
-        # not run on the device: they wait until they have.
-        per_call = False
-        for j, array in arrays.items():
-            per_call = per_call or bool(array.op.values)
-            for b in array.op.buffers:
-                try:
-                    per_call = per_call or b.bounded is not None
-                except ValueError:  # bounded with no word: still per call
-                    per_call = True
-        if chained and per_call:
-            raise CoupledPacketFills(
-                f"{why}: their lanes share shim channels in chains, and a fused "
-                f"dispatch of chains where a member takes a per-call value is not "
-                f"proven on the device"
-            )
         # A chained lane relayed through a memtile has a second leg no route
         # check follows yet.
         for j, operand in chained:
