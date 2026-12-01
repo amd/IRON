@@ -271,6 +271,9 @@ class Operand:
         # Its host transfers ride packet flows, sharing the shim's channels; a
         # held restage's pieces into a join share the joining core's.
         self.packeted = False
+        # Each lane's shim column and sending channel where its fills over
+        # packets are spread apart (``compose.coupled_fills``).
+        self.spread: list[tuple[int, int]] | None = None
         self.shared_depths: list[int] | None = None
         self.shared_pieces = False
         # Its lanes built, by any call, with several readers, on given tiles
@@ -593,7 +596,7 @@ class Operand:
             sends = get_target_model(
                 self.op.dev.resolve()
             ).get_num_source_shim_mux_connections(0, 0, WireBundle.DMA)
-            if len(fills) > sends:
+            if len(fills) > sends and self.spread is None:
                 raise PacketFillsPastShim(
                     f"{type(self.op).__name__}'s {len(fills)} host fills over "
                     f"packet flows, past a shim's {sends} sending channels: two of "
@@ -739,7 +742,15 @@ class Operand:
             if tiles is not None:
                 return made
             return [f.prod() for f in made]
-        self.bind([f.prod(tile=t, port=port) for f, t in zip(made, lane_tiles)])
+        if self.spread is not None:
+            self.bind(
+                [
+                    f.prod(tile=Tile(column, 0), port=Port.dma(channel))
+                    for f, (column, channel) in zip(made, self.spread, strict=True)
+                ]
+            )
+        else:
+            self.bind([f.prod(tile=t, port=port) for f, t in zip(made, lane_tiles)])
         if readers is None:
             return [f.cons() for f in made]
         return [[f.cons() for _ in range(readers)] for f in made]
@@ -1604,8 +1615,20 @@ class Undescribed(NotImplementedError):
     """An operand its operator's own sequence moves, bounded per call with no word counting its tiles, whose lanes ``lane_transfers`` does not describe."""
 
 
-class PacketFillsPastShim(NotImplementedError):
+class SharedChannelDeadlock(NotImplementedError):
+    """Host fills over packet flows that may deadlock on a shared shim channel, refused for that transport.
+
+    A shim channel sends each fill's call whole before the next, while their
+    consumers may advance together.
+    """
+
+
+class PacketFillsPastShim(SharedChannelDeadlock):
     """An operator's host fills over packet flows, more than a shim's sending channels: two of one core's would share one, a whole call after the other."""
+
+
+class CoupledPacketFills(SharedChannelDeadlock):
+    """Host fills over packet flows into steps an on-chip edge couples within a call, on more lanes than the device has shim sending channels: two would share one."""
 
 
 class Unstageable(ValueError):

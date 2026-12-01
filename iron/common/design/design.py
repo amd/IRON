@@ -208,6 +208,8 @@ class BuiltArray:
             edge's reading end where none is chosen (``Operand.least_depth``).
         packeted: Operand names whose host fills, or a held restage's
             pieces, ride packet flows (``Operand.packeted``).
+        spread: Operand name -> each lane's shim column and sending channel,
+            where its fills over packets are spread apart (``Operand.spread``).
         shared: Operand names whose ends on their cores share a channel
             there with other fifos': a host fill's or drain's, each lane's
             pool a call's objects deep (``Operand.shared_depths``); a
@@ -251,6 +253,7 @@ class BuiltArray:
         depths: Mapping[str, int] | None = None,
         leasts: Mapping[str, int] | None = None,
         packeted: Collection[str] = (),
+        spread: Mapping[str, Sequence[tuple[int, int]]] | None = None,
         shared: Collection[str] = (),
         splices: Collection[str] = (),
         restaged_by: Mapping[str, Operand] | None = None,
@@ -288,6 +291,8 @@ class BuiltArray:
             built.chosen_depth = (depths or {}).get(mine.name)
             built.least_depth = (leasts or {}).get(mine.name)
             mine.packeted = built.packeted = mine.name in packeted
+            lanes = (spread or {}).get(mine.name)
+            mine.spread = built.spread = None if lanes is None else list(lanes)
             if mine.name in shared and mine.name not in held:
                 moved = mine.moved_per_lane(op.dev)
                 per_object = math.prod(mine.obj_shape)
