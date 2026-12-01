@@ -594,7 +594,7 @@ class Operand:
                 self.op.dev.resolve()
             ).get_num_source_shim_mux_connections(0, 0, WireBundle.DMA)
             if len(fills) > sends:
-                raise NotImplementedError(
+                raise PacketFillsPastShim(
                     f"{type(self.op).__name__}'s {len(fills)} host fills over "
                     f"packet flows, past a shim's {sends} sending channels: two of "
                     f"one core's would share one, each sent a whole call after the "
@@ -1602,6 +1602,10 @@ class Operand:
 
 class Undescribed(NotImplementedError):
     """An operand its operator's own sequence moves, bounded per call with no word counting its tiles, whose lanes ``lane_transfers`` does not describe."""
+
+
+class PacketFillsPastShim(NotImplementedError):
+    """An operator's host fills over packet flows, more than a shim's sending channels: two of one core's would share one, a whole call after the other."""
 
 
 class Unstageable(ValueError):

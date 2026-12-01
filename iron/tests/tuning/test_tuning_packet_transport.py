@@ -15,10 +15,18 @@ from iron.common.declare.composition import Entry, Member, Refinement, Region
 from iron.common.declare.profile import Profile
 from iron.common.design import OperatorDesign
 from iron.common.graph.fusion import composed
-from iron.common.image.compose import fused_configuration, packed_arrays
+from iron.common.image.compose import (
+    fits,
+    fused_configuration,
+    packed_arrays,
+    placement,
+)
 from iron.common.image.step import Edge, EdgeKind
+from iron.operators.elementwise_add import ElementwiseAdd
 from iron.tests.support import toys_composition, toys_schedule
+from iron.tests.support.toys_base_operators import embedded
 from iron.tune.autotune import Timed
+from iron.tune.fusions import group_fit_verdict
 from iron.tune.search import check, fit
 
 
@@ -128,3 +136,37 @@ def test_more_packet_shared_fills_of_one_operator_than_a_shim_sends_wait(device)
     mha = toys_composition.decode_attention_operator(128, 64, 32).resolved(device)
     with pytest.raises(NotImplementedError, match="sending channels: two of one core"):
         packed_arrays({"0": OperatorDesign(mha)}, packets=True)
+
+
+def test_a_pack_whose_packet_fills_pass_a_shim_is_fitted_as_the_build_places_it(
+    device, tmp_path
+):
+    """A pack whose packet transport waits on one operator's fills: fit tries the next placer as the build does, and the two agree.
+
+    A lookup, a decode MHA's three fills and an add's run the shims' channels
+    short as circuits. Fit waits naming the fills where no placer places the
+    pack; the build's chooser (``compose.placement`` over ``compose.fits``)
+    refuses it so.
+    """
+    ops = [
+        embedded().steps[0].op,
+        toys_composition.decode_attention_operator(128, 64, 32),
+        ElementwiseAdd(
+            size=4096 * device.cols,
+            num_aie_columns=device.cols,
+            num_channels=1,
+            tile_size=512,
+        ),
+    ]
+    designs = {str(i): OperatorDesign(op.resolved(device)) for i, op in enumerate(ops)}
+    built = placement(
+        [(False, 1), (True, 1)],
+        lambda placer, packets, _: fits(designs, placer=placer, packets=packets),
+        device,
+    )
+    if isinstance(built, str):
+        assert "sending channels: two of one core" in built
+        with pytest.raises(NotImplementedError, match="sending channels: two of one"):
+            group_fit_verdict(ops, tmp_path)
+    else:
+        assert group_fit_verdict(ops, tmp_path) is None

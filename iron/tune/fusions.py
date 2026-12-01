@@ -48,7 +48,11 @@ from aie.utils.compile.jit.operator import Unresolvable
 
 from iron.common.declare import Operator, Profile
 from iron.common.declare.composition import Switch
-from iron.common.declare.operand import DescriptorRefused, PastMemtile
+from iron.common.declare.operand import (
+    DescriptorRefused,
+    PacketFillsPastShim,
+    PastMemtile,
+)
 from iron.common.declare.profile import Version
 from iron.common.design import OperatorDesign, configuration
 from iron.common.graph.compiled import (
@@ -590,33 +594,43 @@ def group_fit_verdict(
     ``autotune.refusal`` keeps a single design's): a change to any code path composing
     takes invalidates it by construction, not only one to ``compose.py``'s own source.
     The placer runs in a process of its own (``compose.run_placement``): a compiler crash
-    refuses the group, recorded in ``ledger`` where one is given.
+    refuses the group, recorded in ``ledger`` where one is given. A transport
+    whose packet-shared fills pass a shim's channels (``PacketFillsPastShim``)
+    is refused as the build refuses it, the next tried; it is waited on only
+    where no placer places the group.
 
     Raises:
         NotImplementedError: Composing them is not built yet.
     """
+    unbuilt: list[PacketFillsPastShim] = []
 
     def refusal(placer: str, packets: bool, drains: int) -> str | None:
-        found = _fit_record(
-            ops,
-            fit_cache,
-            kind,
-            edges,
-            kept,
-            depths,
-            waits,
-            workers,
-            cascades,
-            packets,
-            phases,
-            drains,
-            slices,
-            filled,
-            inflows,
-            bypassed,
-            least,
-            held,
-        )
+        try:
+            found = _fit_record(
+                ops,
+                fit_cache,
+                kind,
+                edges,
+                kept,
+                depths,
+                waits,
+                workers,
+                cascades,
+                packets,
+                phases,
+                drains,
+                slices,
+                filled,
+                inflows,
+                bypassed,
+                least,
+                held,
+            )
+        except PacketFillsPastShim as e:
+            # The build's ``compose.fits`` refuses this transport and tries the
+            # next; fit too, waiting on it only where none places.
+            unbuilt.append(e)
+            return str(e)
         if isinstance(found, str):
             return found  # composing itself refused; no placement pass to cache
         text, record, refused = found
@@ -673,6 +687,8 @@ def group_fit_verdict(
     else:
         tries = [(False, 1)]
     chosen = placement(tries, refusal, dev, placers)
+    if isinstance(chosen, str) and unbuilt:
+        raise unbuilt[0]
     return chosen if isinstance(chosen, str) else None
 
 
