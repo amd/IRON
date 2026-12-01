@@ -1136,7 +1136,9 @@ def fused_configuration(
             raise CoupledPacketFills(
                 f"{why}: their {len(lanes)} lanes over packet flows take a shim "
                 f"channel each, sent a whole call after another's on a shared "
-                f"one, past the device's {len(channels)} shim sending channels"
+                f"one, past the device's {len(channels)} shim sending channels; "
+                f"sharing one in an order where no lane waits behind a lane its "
+                f"steps wait on is not built yet"
             )
         spread_of: dict[int, dict[str, list[tuple[int, int]]]] = {}
         for (j, operand), at in zip(lanes, channels):
