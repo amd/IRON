@@ -23,7 +23,7 @@ from typing import Any
 from aie.iron.device import Device
 
 from iron.common.declare import Profile
-from iron.common.declare.composition import Refinement, Scope, Version
+from iron.common.declare.composition import Entry, Refinement, Scope, Version
 from iron.common.graph.record import version_key
 from iron.common.image.packaging import require_device
 from iron.operators import CATALOG
@@ -34,7 +34,15 @@ from iron.tune.failures import Ledger
 from iron.tune.fusions import NotBitIdentical
 from iron.tune.measure import RESERVE_SHARE, Cache, NpuLock, Timing, pmode
 from iron.tune.plan import seeded
-from iron.tune.search import PRICING, check, measure, partition, search
+from iron.tune.search import (
+    PRICING,
+    CallTime,
+    built_alike,
+    check,
+    measure,
+    partition,
+    search,
+)
 
 from .causal import CausalLM
 from .cli import application_model, config_argument, parse_args, sampling_arguments
@@ -311,46 +319,139 @@ def lines(profile: Profile) -> set[str]:
     }
 
 
-def scoped_to(found: Profile, seed: Profile, versions: frozenset[Version]) -> Profile:
-    """Return ``found`` with what it adds to ``seed`` applying in ``versions`` alone.
+def additions(
+    found: Profile, seed: Profile
+) -> list[Entry | tuple[type, dict[str, Any], dict[str, Any], Scope]]:
+    """Return what ``found`` adds to ``seed``: each shape entry it holds that ``seed`` does not, then each composition entry, each in ``found``'s order."""
+    held = list(seed)
+    return [e for e in found if e not in held] + [
+        e for e in found.entries() if e not in seed.entries()
+    ]
 
-    Each composition entry ``seed`` does not hold and each shape setting it
-    does not give, where ``found`` scopes it to no versions: a shape entry
-    ``seed`` holds at the same dims keeps its own tunables in every version,
-    and those ``found`` changes apply in ``versions``.
+
+def given_up(
+    found: Profile,
+    seed: Profile,
+    addition: Entry | tuple[type, dict[str, Any], dict[str, Any], Scope],
+    kept: frozenset[Version],
+    every: frozenset[Version],
+) -> Profile:
+    """Return ``found`` with ``addition`` (one of ``additions``) applying in ``kept`` alone of where it applied.
+
+    Where it applied is its scope's versions, ``every`` where it names
+    none; none left removes it. A shape entry ``seed`` holds at the same
+    dims and scope keeps its own tunables as they were, and those the
+    addition changes apply in what is left.
     """
     out = found.copy()
-    held = list(seed)
-    for cls, dims, tunables, scope in found:
-        if scope.versions is not None:
-            continue
-        given = next(
-            (
-                t
-                for c, d, t, at in held
-                if c is cls
-                and at == scope
-                and d.keys() == dims.keys()
-                and Profile.matches(d, dims)
-            ),
-            {},
-        )
-        changed = {n: v for n, v in tunables.items() if given.get(n) != v}
-        if not changed:
-            continue
-        out.remove(cls, dims)
-        if given:
-            out.add(cls, **dims, **given)
-        out.put(cls, Scope(versions=versions), **dims, **changed)
-    for entry in found.entries():
-        if entry not in seed.entries() and entry.scope.versions is None:
+    if isinstance(addition, Entry):
+        scope = addition.scope
+        left = (scope.versions or every) & kept
+        if left == scope.versions:
+            return out
+        if not left:
+            out.remove_entry(addition)
+        else:
             out.replace_entry(
-                entry,
+                addition,
                 dataclasses.replace(
-                    entry, scope=dataclasses.replace(entry.scope, versions=versions)
+                    addition, scope=dataclasses.replace(scope, versions=left)
                 ),
             )
+        return out
+    cls, dims, tunables, scope = addition
+    left = (scope.versions or every) & kept
+    if left == scope.versions:
+        return out
+    given = next(
+        (
+            t
+            for c, d, t, at in seed
+            if c is cls
+            and at == scope
+            and d.keys() == dims.keys()
+            and Profile.matches(d, dims)
+        ),
+        {},
+    )
+    out.remove(cls, dims, scope)
+    if given:
+        out.add(cls, scope, **dims, **given)
+    changed = {n: v for n, v in tunables.items() if given.get(n) != v}
+    if left and changed:
+        out.put(cls, Scope(versions=left), **dims, **changed)
     return out
+
+
+def scoped_to(found: Profile, seed: Profile, versions: frozenset[Version]) -> Profile:
+    """Return ``found`` with what it adds to ``seed`` applying in ``versions`` alone (``given_up``, each of its ``additions``).
+
+    A shape entry ``seed`` holds at the same dims keeps its own tunables in
+    every version, and those ``found`` changes apply in ``versions``.
+    """
+    out = found
+    for addition in additions(found, seed):
+        out = given_up(out, seed, addition, versions, versions)
+    return out
+
+
+def confirmed(
+    found: Profile,
+    seed: Profile,
+    calls: Sequence[Timed],
+    dev: Device,
+    *,
+    lock: NpuLock | None,
+    log: Callable[[str], None],
+) -> tuple[Profile, tuple[CallTime, ...]]:
+    """Return ``found`` with what makes a version slower end to end given up in that version, and each call's time against ``seed`` then.
+
+    Each call timed against ``seed`` at every point (``measure``); in a
+    version slower beyond the noise, ``found``'s ``additions``, the last
+    first, give that version up (``given_up``) one at a time, each that
+    changes how it builds timed there again, until it is no slower or none
+    is left. The other versions keep them, as the staged tuner confirmed
+    what it took version by version (``confirm_fusions``).
+    """
+    every = frozenset().union(*({c.recording.version, *c.versions} for c in calls))
+    timing = Timing(rounds=3, calls=10)
+    final = list(
+        measure(
+            partition(found, calls, dev)[0],
+            partition(seed, calls, dev)[0],
+            calls,
+            dev,
+            timing=timing,
+            lock=lock,
+        ).calls
+    )
+    for version in dict.fromkeys(c.version for c in final if c.loses):
+        at = [k for k, c in enumerate(calls) if c.recording.version == version]
+        mine = [calls[k] for k in at]
+        for addition in reversed(additions(found, seed)):
+            without = given_up(found, seed, addition, every - {version}, every)
+            if built_alike(
+                partition(without, mine, dev)[0],
+                partition(found, mine, dev)[0],
+                mine,
+                dev,
+            ):
+                continue
+            found = without
+            again = measure(
+                partition(found, mine, dev)[0],
+                partition(seed, mine, dev)[0],
+                mine,
+                dev,
+                timing=timing,
+                lock=lock,
+            ).calls
+            for k, c in zip(at, again, strict=True):
+                final[k] = c
+            log(f"given up where it is slower: {addition}")
+            if not any(c.loses for c in again):
+                break
+    return found, tuple(final)
 
 
 def starts(
@@ -404,8 +505,8 @@ def main(name: str, model: Any, argv: Sequence[str] | None = None) -> None:
     ``<device>.found.hung.json``, never priced again, and stops the tune);
     an entry or shape setting it adds applies in the versions it searched
     (``--versions``, ``scoped_to``). What it keeps is timed against the
-    seed at every point of every call, and given up for the seed where a
-    version is slower. It is written to
+    seed at every point of every call, and in a version slower with it,
+    given up there, the last of what it adds first (``confirmed``). It is written to
     ``<device>.found.json``, then replaces ``<device>.json`` once the
     model's battery (``validate``) holds it bit-identical to the profile the
     tune began from (``starts``; a resumed tune's, the one the tune it
@@ -476,25 +577,15 @@ def main(name: str, model: Any, argv: Sequence[str] | None = None) -> None:
         by_share=True,
         hung=found_path.with_suffix(".hung.json"),
     )
-    final = None
+    final: tuple[CallTime, ...] = ()
     if found is not seed:
         # A version left out (--versions) keeps what it ran.
         searched = frozenset(c.recording.version for c in calls)
         if searched != frozenset().union(searched, *(c.versions for c in calls)):
             found = scoped_to(found, seed, searched)
-        final = measure(
-            partition(found, calls, dev)[0],
-            partition(seed, calls, dev)[0],
-            calls,
-            dev,
-            timing=Timing(rounds=3, calls=10),
-            lock=lock,
-        )
-        for c in final.calls:
+        found, final = confirmed(found, seed, calls, dev, lock=lock, log=log)
+        for c in final:
             log(f"against the seed: {c}")
-        if any(c.loses for c in final.calls):
-            log("a version is slower end to end with what the search kept: the seed")
-            found = seed
     path.parent.mkdir(parents=True, exist_ok=True)
     found.save(found_path)
     log(f"wrote {found_path}")
@@ -503,7 +594,7 @@ def main(name: str, model: Any, argv: Sequence[str] | None = None) -> None:
         "start": "blank" if args.blank else "resumed" if args.resume else "shipped",
         "added": sorted(lines(found) - lines(shipped)),
         "dropped": sorted(lines(shipped) - lines(found)),
-        "against the seed": [] if final is None else [repr(c) for c in final.calls],
+        "against the seed": [repr(c) for c in final],
         "seconds": time.perf_counter() - begun,
         "budget": args.budget,
     }

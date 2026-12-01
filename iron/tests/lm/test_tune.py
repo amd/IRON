@@ -21,7 +21,7 @@ from safetensors.numpy import save_file
 from iron import Profile
 from iron.applications.llama.model import Llama
 from iron.common.declare.composition import Entry, Member, Region, Schedule, Scope
-from iron.lm.tune import lines, scoped_to, starts, tune_parser
+from iron.lm.tune import additions, given_up, lines, scoped_to, starts, tune_parser
 from iron.operators.gemv import GEMV
 from iron.operators.silu import SiLU
 from iron.tests.support.llama_model import PROFILE, SMALL, shapes
@@ -91,6 +91,35 @@ def test_what_a_tune_adds_applies_in_the_versions_it_searched_alone():
     ]
     assert out.entries() == [dataclasses.replace(region, scope=only)]
     assert list(scoped_to(seed, seed, frozenset({decode}))) == list(seed)
+
+
+def test_what_a_version_gives_up_applies_in_the_others_alone():
+    """A version slower with what a tune adds gives it up (``given_up``): a region then applies in the other version, a retuned shape's change too while the seed's own tunables stay in both, and what applied in that version alone goes."""
+    decode, prompt = (("ids", (1,), "int32"),), (("ids", (64,), "int32"),)
+    every = frozenset({decode, prompt})
+    seed = Profile()
+    seed.add(GEMV, M=2048, K=2048, tile_size_input=4)
+    found = seed.copy()
+    found.put(GEMV, M=2048, K=2048, tile_size_input=8)
+    region = Entry(Region((Member(GEMV, {"M": 2048, "K": 2048}),)))
+    found.add_entry(region)
+    shape, entry = additions(found, seed)
+    assert entry == region
+    only = Scope(versions=frozenset({prompt}))
+    out = given_up(
+        given_up(found, seed, shape, every - {decode}, every),
+        seed,
+        entry,
+        every - {decode},
+        every,
+    )
+    assert list(out) == [
+        (GEMV, {"M": 2048, "K": 2048}, {"tile_size_input": 4}, Scope()),
+        (GEMV, {"M": 2048, "K": 2048}, {"tile_size_input": 8}, only),
+    ]
+    assert out.entries() == [dataclasses.replace(region, scope=only)]
+    (scoped,) = out.entries()
+    assert not given_up(out, seed, scoped, every - {prompt}, every).entries()
 
 
 def test_a_resumed_tune_is_held_to_the_profile_the_tune_it_resumes_began_from(
