@@ -5445,11 +5445,12 @@ def _restaged_on_cores(
     there; any other reaches the link by DMA, back into its own core, a
     pool of its own. A pool holds a lock pair a slot on its core where a
     DMA there fills or drains that slot; one only cores touch may hold its
-    pair on any tile they reach, as the lock allocator places it. Each core
-    also holds its steps' other fifos, once where both ends are on it, and
-    a lock pair, a channel and descriptors for each with an end off the
-    array or in a memtile, and a runtime-parameter barrier a phase; one an on-chip stream or cascade carries,
-    or between two cores of a step, may be free in the fused build (in one
+    pair on any tile they reach, as the lock allocator places it, as may a
+    runtime-parameter barrier only its core and the sequence touch. Each
+    core also holds its steps' other fifos, once where both ends are on it,
+    and a lock pair, a channel and descriptors for each with an end off the
+    array or in a memtile; one an on-chip stream or cascade carries, or
+    between two cores of a step, may be free in the fused build (in one
     core, or a neighbour's memory), so it is not counted.
 
     Channels are shared as the build shares them (``compose.short_channels``):
@@ -5723,7 +5724,6 @@ def _restaged_on_cores(
                     placed.add(id(words))
                     held[k] += math.prod(words.shape) * bfp.itemsize(words.dtype)
     for k, handles in enumerate(on_core):
-        locks[k] += _barriers(derivation, run_on[k])
         here = Counter(h.object_fifo for h in handles)
         for h in handles:
             # Both ends on this core: one buffer and lock pair, no channel.
@@ -6434,38 +6434,19 @@ def _meets_on_chip(derivation: Derivation, edge: Edge, p: int, c: int) -> bool:
     return sink.mismatch(source, derivation.device) is None
 
 
-def _barriers(derivation: Derivation, workers: Mapping[int, Worker]) -> int:
-    """Return the runtime-parameter barriers a core running each step's worker in ``workers`` holds.
-
-    One a phase, and one each where a step's sequence writes its own words
-    (``compose.share``).
-    """
-    phases = derivation.region.step_phases()
-    gated: set[int] = set()
-    own = 0
-    for step, worker in workers.items():
-        if not any(isinstance(a, Rtp) for a in worker.fn_args):
-            continue
-        if derivation.ops[step].own_preamble:
-            own += 1
-        else:
-            gated.add(phases[step] if phases is not None else 0)
-    return len(gated) + own
-
-
 def _locks_past(derivation: Derivation, locks: int) -> str | None:
     """Return why a core of ``derivation``'s fused region holds more locks than a core tile has; else None.
 
     A pool a DMA on the core fills or drains holds its lock pair there: a
     fifo end the core moves by DMA (every other end of its fifo off the core
     array, as ``_bds_past`` counts it) and a stream's consumer end where no
-    core produces its lane, each fifo once. Each core also holds a
-    runtime-parameter barrier a phase (``_barriers``). A pool only cores
-    fill and drain (an edge's lane between steps on one core, one meeting
-    another core) may hold its pair on any core tile they reach, as the
-    lock allocator places it, and a restage held in L1 is counted by
-    ``_restaged_on_cores``, so neither is counted here: a lower bound, what
-    the placer adds it counts itself.
+    core produces its lane, each fifo once. A pool only cores fill and
+    drain (an edge's lane between steps on one core, one meeting another
+    core) may hold its pair on any core tile they reach, as the lock
+    allocator places it, as may a runtime-parameter barrier only its core
+    and the sequence touch, and a restage held in L1 is counted by
+    ``_restaged_on_cores``, so none is counted here: a lower bound, what the
+    placer adds it counts itself.
 
     Args:
         derivation: The region's derivation, each step built alone.
@@ -6505,7 +6486,6 @@ def _locks_past(derivation: Derivation, locks: int) -> str | None:
         else:
             read_at.update(taken)
     pools: dict[tuple[int, int], set[ObjectFifo]] = {}
-    workers: dict[tuple[int, int], dict[int, Worker]] = {}
     for s, (_, recorded) in enumerate(derivation.recorded):
         own = list(
             dict.fromkeys(
@@ -6514,7 +6494,6 @@ def _locks_past(derivation: Derivation, locks: int) -> str | None:
         )
         for k, worker in enumerate(own):
             key = (group.get(s, s), k)
-            workers.setdefault(key, {})[s] = worker
             for h in worker.fifos:
                 if not isinstance(h, ObjectFifoHandle):
                     continue
@@ -6528,19 +6507,16 @@ def _locks_past(derivation: Derivation, locks: int) -> str | None:
                     )
                 ):
                     pools.setdefault(key, set()).add(fifo)
-    for key, running in workers.items():
-        barriers = _barriers(derivation, running)
-        n = 2 * len(pools.get(key, ())) + barriers
+    for (s, k), fifos in pools.items():
+        n = 2 * len(fifos)
         if n > locks:
-            s, k = key
             steps = [t for t in range(len(derivation.ops)) if group.get(t, t) == s]
             names = ", ".join(
                 f"{t} ({type(derivation.ops[t]).__name__})" for t in steps
             )
             return (
                 f"step{'s' if len(steps) > 1 else ''} {names}'s core {k} holds {n} "
-                f"locks, a pair a pool and {barriers} runtime-parameter "
-                f"barrier{'s' if barriers != 1 else ''}; a core tile has {locks}"
+                f"locks, a pair a pool; a core tile has {locks}"
             )
     return None
 
