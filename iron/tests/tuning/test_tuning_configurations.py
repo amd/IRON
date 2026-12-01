@@ -2321,7 +2321,7 @@ def test_a_configuration_over_a_kept_fold_names_what_it_folds_into(device):
 def test_a_fold_is_priced_again_with_each_configuration_loading_what_it_folds_into(
     device,
 ):
-    """A fold that does not gain alone may with the configuration its operator loads in (``joined``): each edit adds the fold, then a configuration over the folded recording that takes all its steps."""
+    """A fold that does not gain alone may with the configuration its operator loads in (``joined``): each edit adds the fold, then a configuration over the folded recording that takes all its steps, held no worse where either part is."""
     calls, fold = _fold_beside_a_multiply(device)
     edits = joined(fold, Profile(), calls, device)
     assert edits and len(edits) <= JOINED_CONFIGURATIONS
@@ -2331,6 +2331,12 @@ def test_a_fold_is_priced_again_with_each_configuration_loading_what_it_folds_in
         assert fold.touches <= edit.touches
         assert edit.refinement is Refinement.EXACT
     assert fit(edits[0].apply(Profile()), calls, device).ok
+    # A part held no worse holds the pair no worse: exact would refuse it.
+    loose = dataclasses.replace(fold, refinement=Refinement.NO_WORSE)
+    assert all(
+        e.refinement is Refinement.NO_WORSE
+        for e in joined(loose, Profile(), calls, device)
+    )
 
 
 def test_two_kept_configurations_are_offered_merged_in_place_of_both(device):

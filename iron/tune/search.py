@@ -8470,7 +8470,7 @@ def joined(
 
     The first ``JOINED_CONFIGURATIONS`` configurations ``candidates`` offers
     over ``profile`` with ``fold`` kept whose steps take all of the fold's,
-    held to the stricter of the two's refinements:
+    held no worse where either is (``Refinement.NO_WORSE``), else exact:
     each names the operator the fold makes (configurations are matched on
     the folded recording). A fold saves a switch only where that operator
     loads with its neighbours, so priced alone it can lose what their
@@ -8491,12 +8491,11 @@ def joined(
                 AddEntries(
                     (fold.entry, edit.entry),
                     fold.touches | edit.touches,
-                    # The stricter: a no-worse configuration cannot loosen an
-                    # exact fold.
+                    # A part that moves outputs can pass no worse alone.
                     (
-                        Refinement.EXACT
-                        if Refinement.EXACT in (fold.refinement, edit.refinement)
-                        else Refinement.NO_WORSE
+                        Refinement.NO_WORSE
+                        if Refinement.NO_WORSE in (fold.refinement, edit.refinement)
+                        else Refinement.EXACT
                     ),
                 )
             )
