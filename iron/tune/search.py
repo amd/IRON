@@ -4250,7 +4250,23 @@ def fit(
                     waiting += unplaceable
                     continue
                 # A fill hoisted a phase early lands each lane's call in a
-                # memtile pool, which forwards it to the lane's core.
+                # memtile pool, which forwards it to the lane's core. A pool no
+                # deeper than a lock counts is walked whole, a descriptor id an
+                # end; a deeper one takes an id an object at either end, from
+                # the ids its channel shares. The tile's ends together are the
+                # placer's to count (aie-objectfifo-allocate).
+                walked = model.get_max_lock_value()
+                shared = max(
+                    last - first
+                    for first, last in (
+                        model.get_bd_id_range_for_channel(0, mem_row, c)
+                        for c in range(
+                            model.get_num_dest_switchbox_connections(
+                                0, mem_row, WireBundle.DMA
+                            )
+                        )
+                    )
+                )
                 for s, name in hoisted:
                     op = derivation.ops[position[s]]
                     (buffer,) = [b for b in op.buffers if b.name == name]
@@ -4259,22 +4275,19 @@ def fit(
                     for lane, moved in buffer.moved_per_lane(device).items():
                         pool = -(-moved // per_object)
                         pooled = pool * per_object * item
-                        # Each end of the pool walks it a descriptor an object
-                        # on a channel of its own.
-                        if (
-                            pooled > model.get_mem_tile_size()
-                            or pool > model.get_num_bds(0, mem_row)
+                        if pooled > model.get_mem_tile_size() or (
+                            pool > walked and pool > shared
                         ):
                             return Fit(
                                 False,
                                 "counts",
                                 f"step {s} ({type(op).__name__}) fills {name} a phase "
                                 f"early, its lane {lane}'s call into a memtile pool of "
-                                f"{pool} objects, {pooled} bytes, a buffer descriptor "
-                                f"each at either end; a memtile holds "
-                                f"{model.get_mem_tile_size()} bytes, and each of its "
-                                f"channels walks {model.get_num_bds(0, mem_row)} "
-                                f"descriptors at most",
+                                f"{pool} objects, {pooled} bytes; a memtile holds "
+                                f"{model.get_mem_tile_size()} bytes, and a pool past "
+                                f"{walked} objects is not walked whole, each end "
+                                f"taking a descriptor id an object of the {shared} its "
+                                f"channel shares",
                             )
                 ordered = [
                     (position[a], position[b])

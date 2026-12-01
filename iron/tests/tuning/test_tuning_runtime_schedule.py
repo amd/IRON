@@ -402,13 +402,16 @@ def test_tasks_in_flight_are_bit_identical_with_no_hang(device):
 
 
 def _prefetch_region(
-    prefetch=True, phased=True, rows_a_tile=8, first_columns=None, columns=8
+    prefetch=True, phased=True, rows_a_tile=8, first_columns=None, columns=8, rows=1024
 ):
     """Return GEMV -> GEMV.B (the second fed its vector, a phase boundary) as a region, prefetching the second's weight or not, and its recording.
 
-    Eight columns wide (npu2's) unless ``columns`` says otherwise.
+    Eight columns wide (npu2's) unless ``columns`` says otherwise; the
+    second's weight ``rows`` rows.
     """
-    first, second = toys_schedule.gemv_into_gemv(rows_a_tile, first_columns, columns)
+    first, second = toys_schedule.gemv_into_gemv(
+        rows_a_tile, first_columns, columns, rows
+    )
     region = Region(
         parts=(member(first), member(second)),
         edges=(CompositionEdge(0, "C", 1, "B", kind=EdgeKind.STAGED),),
@@ -486,13 +489,24 @@ def test_prefetch_in_one_phase_fills_nothing_early(device):
 
 @pytest.mark.parametrize("device", ["npu2"], indirect=True)
 def test_a_prefetch_pool_past_a_channel_s_descriptors_is_refused(device):
-    """A weight read two rows an object pools 64 objects a lane, past a memtile channel's descriptors: refused at the counts, naming the pool."""
+    """A weight read two rows an object pools 64 objects a lane, past what a lock counts, so not walked whole, and past a memtile channel's descriptor ids: refused at the counts, naming the pool."""
     region, recording = _prefetch_region(rows_a_tile=2)
     profile = Profile()
     profile.add_entry(Entry(root=region))
     verdict = fit(profile, [Timed(recording)], device)
     assert not verdict.ok and verdict.stage == "counts"
     assert "into a memtile pool of 64 objects" in (verdict.why or "")
+    assert "not walked whole" in (verdict.why or "")
+
+
+@pytest.mark.parametrize("device", ["npu2"], indirect=True)
+def test_a_prefetch_pool_walked_whole_fits_past_a_channel_s_descriptor_ids(device):
+    """A weight of 896 rows read two rows an object pools 56 objects a lane, past a channel's 24 descriptor ids but walked whole, an id at either end: it fits, as it builds."""
+    region, recording = _prefetch_region(rows_a_tile=2, rows=896)
+    profile = Profile()
+    profile.add_entry(Entry(root=region))
+    verdict = fit(profile, [Timed(recording)], device)
+    assert verdict.ok, verdict.why
 
 
 @pytest.mark.supported_devices("npu2")
