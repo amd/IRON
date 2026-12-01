@@ -638,7 +638,8 @@ class PerStepSlot:
 
     A copy of every buffer of the image but those every slot shares
     (``PerStepCallable.shared_by_slots``), and a run of each kernel of each
-    dispatch bound to them; ``values`` are the command's per-call values.
+    dispatch bound to them; ``values`` are the command's per-call values,
+    and ``idle`` the dispatches its call leaves without work (``Plan.idle``).
     """
 
     def __init__(
@@ -653,6 +654,7 @@ class PerStepSlot:
         }
         self._banks = banks
         self.values: dict[str, np.generic] = {}
+        self.idle: frozenset[int] = frozenset()
         self._kernels = kernels
         # Each dispatch's runs, a kernel each, made on the kernels the shared
         # runtime holds; made again where it evicted one.
@@ -919,7 +921,8 @@ class PerStepCallable(ImageCallable):
         A dispatch's kernel holds one hardware context, whose runs keep the
         order they were started in: each slot's run follows the slot
         before's. A command's next dispatch, another context, starts once
-        every slot's run of the one before is done. Each slot holds its own
+        every slot's run of the one before is done. A slot's ``idle``
+        dispatches are not started, as one at a time. Each slot holds its own
         buffers, so its commands share only ``shared_by_slots``, which none
         writes.
         """
@@ -932,8 +935,9 @@ class PerStepCallable(ImageCallable):
                 self.get_storage(root, slot).to("npu")
         for d, link in enumerate(self._links):
             symbols = link.symbols
+            running = [slot for slot in slots if d not in slot.idle]
             for k, npu in enumerate((link.kernel, *link.phases)):
-                for slot in slots:
+                for slot in running:
                     slot.start(
                         d,
                         k,
@@ -942,7 +946,7 @@ class PerStepCallable(ImageCallable):
                             for name in npu.dispatch_params
                         },
                     )
-                for slot in slots:
+                for slot in running:
                     slot.wait(d, k)
         for slot in slots:
             for root in self.op.layout:

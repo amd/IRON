@@ -1431,7 +1431,10 @@ class CompiledGraph:
         call.start(run, idle=self.plan.idle(self.recording.steps, values))
 
     def stage(self, slot: PerStepSlot, /, *tensors, **values) -> None:
-        """Write a call of this xclbin per step into ``slot``'s buffers, to run with others in flight (``PerStepCallable.run_in_flight``).
+        """Write a call of this xclbin per step into ``slot``, to run with others in flight (``PerStepCallable.run_in_flight``).
+
+        Its buffers, and the dispatches the call leaves without work
+        (``Plan.idle``), which the slot does not start.
 
         Raises:
             ValueError: A host step runs between its dispatches.
@@ -1442,6 +1445,9 @@ class CompiledGraph:
                 f"call it, which waits on each"
             )
         self._stage(tensors, values, slot)
+        call = self.callable
+        assert isinstance(call, PerStepCallable), "a slot is an xclbin per step's"
+        slot.idle = self.plan.idle(self.recording.steps, values, call.starts)
 
     def emit_to(self, target: CompiledGraph) -> None:
         """Program this version's Emit to start a call of ``target``."""

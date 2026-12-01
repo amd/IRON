@@ -16,11 +16,15 @@ import time
 
 import numpy as np
 import pytest
+from aie.utils.verify import compare
 from ml_dtypes import bfloat16
 
 import iron
+from iron import Precision, Scratchpad
+from iron.operators.gemm import GEMM
 from iron.operators.relu import ReLU
 from iron.tests.support.graphs import Trail
+from iron.tests.support.toys_settings import BoundRows
 
 N = 64
 STEPS = 3 * N
@@ -115,3 +119,78 @@ def test_an_xclbin_per_step_in_flight_refuses_a_buffer_it_carries_by_name():
     (out,) = got.values()
     want = np.maximum(x[:1024], bfloat16(0))
     assert np.array_equal(out.view(np.uint16), want.view(np.uint16))
+
+
+@pytest.mark.supported_devices("npu2")
+def test_calls_in_flight_on_an_xclbin_per_step_skip_a_step_bounded_to_nothing():
+    """``BoundRows`` at ``n`` = 0, 2, 1, 0, two in flight on an xclbin per step: each returns numpy's first ``n`` rows, a call at 0 starting none of its add.
+
+    As one at a time (``Plan.idle``): a dispatch at 0 rows would refuse its
+    transfers' sizes.
+    """
+    version = BoundRows().compile(x=(2, 256), b=(2, 256), full_elf=False)
+    assert not version.plan.full_elf
+    rng = np.random.default_rng(0)
+    calls = [
+        (
+            rng.standard_normal((2, 256)).astype(bfloat16),
+            rng.standard_normal((2, 256)).astype(bfloat16),
+            n,
+        )
+        for n in (0, 2, 1, 0)
+    ]
+    results = iron.CarriedLoop(version, version, depth=2).calls(
+        [((x, b), {"n": n}) for x, b, n in calls]
+    )
+    for (x, b, n), got in zip(calls, results, strict=True):
+        (out,) = got.values()
+        want = (x[:n].astype(np.float32) + b[:n].astype(np.float32)).astype(bfloat16)
+        rows = np.asarray(out).reshape(2, 256)[:n]
+        assert np.array_equal(rows.view(np.uint16), want.view(np.uint16)), n
+
+
+ROWS, SEQ, D = 128, 2048, 128
+
+
+class _Product(iron.Graph):
+    """GEMM over the first ``n`` keys: ``a``'s columns and ``b``'s rows."""
+
+    def body(self, a, b, *, n: Scratchpad[np.int32]):
+        return GEMM.step(a[:, :n], b[:n], precision=Precision.HIGHEST)
+
+
+@pytest.mark.supported_devices("npu2")
+def test_calls_in_flight_on_an_xclbin_per_step_reduce_over_nothing_to_zeros():
+    """Products over ``n`` = 1000 keys and over none, two in flight on an xclbin per step: numpy's within its tolerance, then numpy's zeros bit for bit.
+
+    The bound limits the reduction, not C, so the step at 0 runs
+    (``Plan.idle`` idles only a step whose bound empties every output).
+    """
+    product = _Product()
+    version = product.compile(a=(ROWS, SEQ), b=(SEQ, D), full_elf=False)
+    assert not version.plan.full_elf
+    rng = np.random.default_rng(0)
+    a = rng.standard_normal((ROWS, SEQ)).astype(bfloat16)
+    b = rng.standard_normal((SEQ, D)).astype(bfloat16)
+    first, second = iron.CarriedLoop(version, version, depth=2).calls(
+        [((a, b), {"n": 1000}), ((a, b), {"n": 0})]
+    )
+    (full,) = first.values()
+    (empty,) = second.values()
+    tile_k = GEMM(M=ROWS, K=SEQ, N=D, precision=Precision.HIGHEST).tile_k
+    k = -(-1000 // tile_k) * tile_k
+    a_k, b_k = np.zeros_like(a[:, :k]), np.zeros_like(b[:k])
+    a_k[:, :1000], b_k[:1000] = a[:, :1000], b[:1000]
+    tolerance = GEMM(M=ROWS, K=k, N=D, precision=Precision.HIGHEST).tolerance()
+    verdict = compare(
+        np.asarray(full).reshape(ROWS, D),
+        product.reference(a, b, n=1000),
+        tolerance,
+        bound=tolerance.bound(a_k, b_k),
+    )
+    assert verdict, verdict.detail
+    zeros = np.asarray(product.reference(a, b, n=0)).reshape(ROWS, D)
+    assert (zeros == 0).all()
+    assert np.array_equal(
+        np.asarray(empty).reshape(ROWS, D).view(np.uint16), zeros.view(np.uint16)
+    )
