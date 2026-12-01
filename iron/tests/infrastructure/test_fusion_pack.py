@@ -36,7 +36,7 @@ from iron.common.image.compose import (
     placer_and_transport,
     places,
 )
-from iron.common.image.link import FullELF, PerStep
+from iron.common.image.link import FullELF, FusedDesign, PerStep
 from iron.common.image.sequence import Image
 from iron.common.image.step import BufferRef, Edge, Fusion, FusionKind
 from iron.common.testing import vectors
@@ -448,7 +448,9 @@ def test_each_merge_of_llama_s_npu2_packing_places():
     An xclbin's merge is one sequence, so its runs split where a design would
     not place under any transport its build may take
     (``placer_and_transport``), or its steps' host buffers would pass what one
-    kernel takes.
+    kernel takes. Each run's xclbin, its dispatch parameters bound
+    (``FusedDesign.module``), places under the transport ``merges`` chose:
+    some take packets.
     """
     dev = aie_utils.ensure_current_device()
     model = llama_1b(num_hidden_layers=1)
@@ -456,6 +458,7 @@ def test_each_merge_of_llama_s_npu2_packing_places():
     recording, fused, packing = apply_profile(decode, LLAMA_NPU2_PROFILE, dev)
     runs = merges(recording, fused, packing, dev)
     assert any(len(f.steps) > 2 for f in runs)
+    assert any(f.packets for f in runs)
     for f in runs:
         hosted = [b for j in f.steps for b in recording.steps[j].op.buffers]
         assert sum(not b.on_chip for b in hosted) <= HOST_BUFFERS, f.steps
@@ -468,6 +471,9 @@ def test_each_merge_of_llama_s_npu2_packing_places():
         designs = [OperatorDesign(recording.steps[j].op.resolved(dev)) for j in steps]
         _, _, refused = placer_and_transport(Fusion(FusionKind.MERGE, steps), designs)
         assert refused is None, (f.steps, refused)
+        design = FusedDesign(f, [recording.steps[j].op.resolved(dev) for j in f.steps])
+        module = design.module(**dict.fromkeys(design.symbols, 1))
+        assert places(module, SEQUENTIAL) is None, f.steps
 
 
 class _Exported(Operator):

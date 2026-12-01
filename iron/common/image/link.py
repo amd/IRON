@@ -238,7 +238,11 @@ class FusedDesign:
         configuration and sequence (``fused_configuration``).
 
         """
-        placer, fusion, _ = placer_and_transport(self.fusion, self.designs)
+        # Placed as fit and ``packing.merges`` place it, by its arrays and shim
+        # ends: an xclbin's dispatch parameters do not compose there.
+        placer, fusion, _ = placer_and_transport(
+            self.fusion, [OperatorDesign(d.op) for d in self.designs]
+        )
         configured, _ = fused_configuration(
             self.name,
             fusion,

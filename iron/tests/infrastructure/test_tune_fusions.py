@@ -970,7 +970,9 @@ def test_a_narrowed_packing_holds_bit_identical_at_partial_bounds(full_elf):
         versions.append(
             CompiledGraph(recording, chosen, fusions=fused, packing=packing)
         )
-    merged = () if full_elf else (Fusion(FusionKind.MERGE, (0, 1)),)
+    merged = (
+        () if full_elf else (Fusion(FusionKind.MERGE, (0, 1), packets=False, drains=1),)
+    )
     assert versions[1].sequence.fusions == merged
     compare_graphs(call, *versions, timing=Timing(rounds=1, calls=2))
 
