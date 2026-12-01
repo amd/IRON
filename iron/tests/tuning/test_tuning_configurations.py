@@ -202,6 +202,44 @@ def test_a_configuration_of_steps_loads_those_a_version_runs_as_a_packing_does(
     )
 
 
+class _TwoLayers(iron.Graph):
+    """Two GEMV layers of one shape, each its own weight, a residual add after each."""
+
+    def __init__(self, M: int):
+        self.w0 = iron.param(small_integer_weight((M, M), 0))
+        self.w1 = iron.param(small_integer_weight((M, M), 1))
+
+    def body(self, x):
+        y = GEMV.step(self.w0, x, tile_size_input=4, tile_size_output=64)
+        h = ElementwiseAdd.step(y, x)
+        z = GEMV.step(self.w1, h, tile_size_input=4, tile_size_output=64)
+        return ElementwiseAdd.step(z, h)
+
+
+def _two_layers(per_command: int) -> tuple[Recording, Entry, Profile]:
+    """Return ``_TwoLayers``' recording, a configuration of its GEMV's shape, and a profile holding it, ``per_command`` calls a command."""
+    recording = _TwoLayers(256).record(x=(256,))
+    entry = Entry(root=Configuration(parts=(member(recording.steps[0].op),)))
+    profile = Profile()
+    profile.add_entry(entry)
+    profile.add_schedule(
+        Schedule(version=recording.version, calls_per_command=per_command)
+    )
+    return recording, entry, profile
+
+
+def test_a_weight_only_a_later_run_reads_is_proposed_kept_on_chip(device):
+    """A configuration of a shape two layers run, each reading its own weight: each weight is proposed kept on chip, the second read by the second run alone."""
+    recording, entry, profile = _two_layers(per_command=2)
+    assert recording.runs(entry) == ((0, 2),)
+    kept = [
+        edit.value
+        for edit in candidates([Timed(recording)], profile, device)
+        if isinstance(edit, ConfigureEntries) and edit.field == "resident"
+    ]
+    assert kept == [("w0",), ("w1",)]
+
+
 def test_a_configuration_of_steps_matches_once_however_many_layers_run_its_shapes(
     device,
 ):

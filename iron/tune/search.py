@@ -2299,13 +2299,32 @@ def _chosen(
                     - set(writers)
                     - set(root.resident)
                 ):
-                    reading = [
-                        match
-                        for match in found
-                        if any(
-                            ref.root == name for s in match for ref in steps[s].refs()
+                    if root.by_shape:
+                        # A run reading it stands for its step, the others at
+                        # their first: one naming designs matches once.
+                        at = tuple(
+                            next(
+                                (
+                                    s
+                                    for s in run
+                                    if any(ref.root == name for ref in steps[s].refs())
+                                ),
+                                run[0],
+                            )
+                            for run in recording.runs(entry)
+                            if run
                         )
-                    ]
+                        reading = [at]
+                    else:
+                        reading = [
+                            match
+                            for match in found
+                            if any(
+                                ref.root == name
+                                for s in match
+                                for ref in steps[s].refs()
+                            )
+                        ]
                     # Its steps' every run reads it, where it names designs.
                     counted = (
                         [
