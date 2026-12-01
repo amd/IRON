@@ -26,6 +26,7 @@ from iron.common.image.compose import (
     CHAINED,
     CROSSED,
     SEQUENTIAL,
+    UNTRACED,
     crossed_ports,
     fits,
     fused_configuration,
@@ -399,8 +400,8 @@ class _TwoAddsBounded(iron.Graph):
 def test_chained_fills_a_per_call_value_bounds_wait(device):
     """Two adds over the first ``n`` rows at npu2's width, their 24 lanes in chains: fit waits.
 
-    A fused dispatch of chained lanes whose lengths a per-call value sets is
-    not proven on the device yet.
+    A fused dispatch of chains where a member takes a per-call value is not
+    proven on the device yet.
     """
     recording = _TwoAddsBounded().record(x=(8192, 256), b=(8192, 256), c=(8192, 256))
     region = Region(
@@ -410,8 +411,50 @@ def test_chained_fills_a_per_call_value_bounds_wait(device):
     profile = Profile()
     profile.add_entry(Entry(root=region))
     call = Timed(recording, values={"n": 8192})
-    with pytest.raises(NotImplementedError, match="not proven on the device"):
+    with pytest.raises(NotImplementedError, match="a member takes a per-call value"):
         fit(profile, [call], device)
+
+
+def test_a_chained_fill_whose_s2mm_takes_another_packet_flow_is_refused():
+    """A chained fill whose receiving S2MM another packet flow also feeds is refused, naming the S2MM: no route check follows that flow."""
+    routed = """module attributes {iron.chained_fills = {made_0 = 0 : i32, made_1 = 1 : i32}} {
+  aie.device(npu2) @routed {
+    %shim_noc_tile_0_0 = aie.tile(0, 0)
+    %switchbox_0_0 = aie.switchbox(%shim_noc_tile_0_0) {
+      %0 = aie.amsel<0> (0)
+      %1 = aie.amsel<1> (0)
+      %2 = aie.masterset(DMA : 0, %0)
+      %3 = aie.masterset(DMA : 1, %1)
+      aie.packet_rules(South : 3) {
+        aie.rule(31, 0, %0)
+      }
+      aie.packet_rules(South : 7) {
+        aie.rule(31, 1, %1)
+      }
+      aie.packet_rules(North : 0) {
+        aie.rule({mask}, 2, %0)
+      }
+    }
+    %shim_mux_0_0 = aie.shim_mux(%shim_noc_tile_0_0) {
+      aie.connect<DMA : 0, North : 3>
+      aie.connect<DMA : 1, North : 7>
+    }
+    aie.shim_dma_allocation @made_0__shim_alloc(%shim_noc_tile_0_0, MM2S, 0, <pkt_id = 0>)
+    aie.shim_dma_allocation @made_1__shim_alloc(%shim_noc_tile_0_0, MM2S, 1, <pkt_id = 1>)
+  }
+}
+"""
+    refused = crossed_ports(routed.replace("{mask}", "31"))
+    assert refused is not None and UNTRACED in refused and "DMA : 0" in refused
+    assert (
+        crossed_ports(
+            routed.replace(
+                "      aie.packet_rules(North : 0) {\n        aie.rule({mask}, 2, %0)\n      }\n",
+                "",
+            )
+        )
+        is None
+    )
 
 
 def test_coupled_packet_fills_past_a_chain_s_queue_wait_naming_the_channels(device):

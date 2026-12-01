@@ -69,6 +69,7 @@ from iron.common.image.compose import (
     CROSSED,
     PLACERS,
     SEQUENTIAL,
+    UNTRACED,
     CoResidenceError,
     KeptLane,
     Packing,
@@ -688,7 +689,7 @@ def group_fit_verdict(
             # not kept.
             if outcome not in ("hang", "killed"):
                 write(record, verdict)
-        if CROSSED in verdict:
+        if CROSSED in verdict or UNTRACED in verdict:
             # The build's ``compose.places`` refuses this route and tries the
             # next placer; fit too, waiting on it only where none places.
             unbuilt.append(CoupledPacketFills(verdict.removeprefix("refused: ")))

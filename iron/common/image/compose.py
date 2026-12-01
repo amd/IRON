@@ -727,6 +727,10 @@ CHAINED = "iron.chained_fills"
 # one switch port (``crossed_ports``).
 CROSSED = "of two components off two shim channels"
 
+# A routed module's chained fill sharing its receiving S2MM with a packet flow
+# no route check follows (``crossed_ports``).
+UNTRACED = "which no route check follows yet"
+
 
 def stamp_chains(module: ir.Module, arrays: Mapping[int, BuiltArray]) -> None:
     """Mark ``module`` with its chained fill lanes, by fifo, and their components (``CHAINED``).
@@ -837,6 +841,20 @@ def crossed_ports(routed: str) -> str | None:
                     if bundle in onward:
                         dx, dy, back = onward[bundle]
                         reach.append(((at[0] + dx, at[1] + dy), f"{back} : {number}"))
+    # A chained lane's receiving S2MM takes its flow alone: another packet
+    # flow into it (an uncoupled fill, a memtile's out-of-order forward, a
+    # restage's pieces) is one no trace here follows.
+    for (at, port), pkts in sorted(held.items()):
+        if not port.startswith("DMA"):
+            continue
+        feeds = {
+            (mask, rule) for _, mask, rule, ports in rules.get(at, []) if port in ports
+        }
+        if any(feed not in {(31, pkt) for pkt in pkts} for feed in feeds):
+            return (
+                f"coupled fill {fills[pkts[0]][0]}'s receiving S2MM on tile "
+                f"{at}, {port}, takes another packet flow too, {UNTRACED}"
+            )
     for (at, port), pkts in sorted(held.items()):
         for first, then in itertools.combinations(sorted(pkts), 2):
             (one, *off_one), (other, *off_other) = fills[first], fills[then]
@@ -1427,21 +1445,34 @@ def fused_configuration(
                 f"{len(pieces)} such, past the device's {len(channels)} shim "
                 f"sending channels"
             )
-        # A chain of lanes whose length a per-call value sets has not run on
-        # the device yet: it stays a wait until it has.
-        for j, operand in sorted(
+        chained = sorted(
             {(j, operand) for p in pieces if len(p) > 1 for j, operand, _ in p}
-        ):
-            (chained,) = [b for b in arrays[j].op.buffers if b.name == operand]
-            try:
-                bound = chained.bounded is not None
-            except ValueError:  # bounded with no word: still a per-call length
-                bound = True
-            if bound:
+        )
+        # Chains in a dispatch any member of which takes a per-call value have
+        # not run on the device: they wait until they have.
+        per_call = False
+        for j, array in arrays.items():
+            per_call = per_call or bool(array.op.values)
+            for b in array.op.buffers:
+                try:
+                    per_call = per_call or b.bounded is not None
+                except ValueError:  # bounded with no word: still per call
+                    per_call = True
+        if chained and per_call:
+            raise CoupledPacketFills(
+                f"{why}: their lanes share shim channels in chains, and a fused "
+                f"dispatch of chains where a member takes a per-call value is not "
+                f"proven on the device"
+            )
+        # A chained lane relayed through a memtile has a second leg no route
+        # check follows yet.
+        for j, operand in chained:
+            (lanes,) = [b for b in arrays[j].op.buffers if b.name == operand]
+            if any(f.links for f in lanes.lane_fifos):
                 raise CoupledPacketFills(
-                    f"{why}: their lanes share shim channels in chains, and a "
-                    f"fused dispatch of chained lanes whose lengths a per-call "
-                    f"value sets is not proven on the device"
+                    f"{why}: their lanes share shim channels in chains, and "
+                    f"{operand}'s lanes reach their cores through a memtile, "
+                    f"whose relay no route check follows yet"
                 )
         at_lane: dict[tuple[int, str, int], tuple[int, int]] = {
             lane: at for piece, at in zip(pieces, channels) for lane in piece
