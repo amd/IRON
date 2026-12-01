@@ -32,8 +32,7 @@ from iron.tests.support.toys_edges import kv_write_then_read, member
 from iron.tests.support.toys_settings import shared_kv_state
 from iron.tests.support.tuning import scheduled_by_candidates, unbuilt
 from iron.tune.autotune import Timed
-from iron.tune.cli import WATCHDOG_HEADROOM, watchdog_s
-from iron.tune.measure import Cache, Timing
+from iron.tune.measure import WATCHDOG_HEADROOM, Cache, Timing, watchdog_s
 from iron.tune.measure import measure as time_steps
 from iron.tune.search import check, fit, measure, search
 

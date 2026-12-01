@@ -16,8 +16,8 @@ from iron import Profile
 from iron.operators.relu import ReLU
 from iron.tests.support.graphs import Chain
 from iron.tune.autotune import Timed
-from iron.tune.cli import preflight, watchdog_s
-from iron.tune.measure import Cache, Timing, platform
+from iron.tune.cli import preflight
+from iron.tune.measure import Cache, Timing, platform, watchdog_s
 
 LONG = 2**22
 

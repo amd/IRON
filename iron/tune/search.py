@@ -116,7 +116,6 @@ from ..common.image.compose import (
 from ..common.image.packaging import SCRATCHPAD_WORDS, attached_part
 from ..common.image.step import Edge, EdgeKind, Fusion, FusionKind, HandOff
 from .autotune import CONFIDENCE, Point, Timed, refusal, settings
-from .cli import WATCHDOG_HEADROOM, watchdog_s
 from .costmodel import CostModel
 from .ddr import Ceiling
 from .failures import Kind, Ledger, device_timeout
@@ -132,7 +131,16 @@ from .fusions import (
     drawn_inputs,
     group_fit_verdict,
 )
-from .measure import Cache, NpuLock, Spent, Timing, standard_error, switch_cost
+from .measure import (
+    WATCHDOG_HEADROOM,
+    Cache,
+    NpuLock,
+    Spent,
+    Timing,
+    standard_error,
+    switch_cost,
+    watchdog_s,
+)
 
 
 class Edit(Protocol):

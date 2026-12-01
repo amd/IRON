@@ -49,28 +49,22 @@ from .autotune import (
 from .costmodel import CostModel
 from .failures import Ledger
 from .fusions import price_fusions
-from .measure import Budget, Cache, NpuLock, Timing, measure, pmode, switch_cost
+from .measure import (
+    WATCHDOG,
+    WATCHDOG_HEADROOM,
+    Budget,
+    Cache,
+    NpuLock,
+    Timing,
+    measure,
+    pmode,
+    switch_cost,
+    watchdog_s,
+)
 from .packings import price_folds_before_packing, price_packings
 from .plan import coded_seed, searches
 from .survey import Survey, step_points, step_times, survey
 from .verify import Phases, entries, verify, write_report
-
-# Where amdxdna keeps its parameters, its command timeout among them.
-WATCHDOG = Path("/sys/module/amdxdna/parameters")
-
-# Where modprobe reads the options it loads a module with, in its own order of
-# precedence (modprobe.d(5)).
-MODPROBE = (
-    Path("/etc/modprobe.d"),
-    Path("/run/modprobe.d"),
-    Path("/usr/local/lib/modprobe.d"),
-    Path("/usr/lib/modprobe.d"),
-    Path("/lib/modprobe.d"),
-)
-
-# The watchdog must allow this many times the longest command a tune times at
-# the starting profile: a narrowed setting runs slower.
-WATCHDOG_HEADROOM = 2.0
 
 
 def parser(description: str) -> argparse.ArgumentParser:
@@ -386,50 +380,6 @@ def tune(
     )
     print(f"wrote {path} and its report")
     return path
-
-
-def watchdog_s(
-    directory: Path = WATCHDOG, options: Sequence[Path] = MODPROBE
-) -> float | None:
-    """Return the driver's command timeout, seconds; None where it is neither readable nor set, or 0 (no timeout).
-
-    amdxdna's ``tdr_timeout_ms`` on newer drivers, ``timeout_in_sec`` on older,
-    read from the module's parameters in ``directory``. Where those are
-    root's alone (``-r--------``, as amdxdna 2.25 makes them), the value an
-    ``options amdxdna`` line in a modprobe configuration under ``options``
-    loads the module with, the first directory's that sets it.
-
-    Args:
-        directory: The module's parameters.
-        options: Modprobe's configuration directories, by precedence.
-    """
-    timeouts = (("tdr_timeout_ms", 1e-3), ("timeout_in_sec", 1.0))
-    for name, seconds in timeouts:
-        try:
-            limit = int((directory / name).read_text())
-        except (OSError, ValueError):
-            continue
-        return limit * seconds or None
-    for folder in options:
-        try:
-            conf = sorted(folder.glob("*.conf"))
-        except OSError:
-            continue
-        for path in conf:
-            try:
-                lines = path.read_text().splitlines()
-            except OSError:
-                continue
-            for line in lines:
-                words = line.split("#", 1)[0].split()
-                if words[:2] != ["options", "amdxdna"]:
-                    continue
-                for word in words[2:]:
-                    name, _, value = word.partition("=")
-                    for timeout, seconds in timeouts:
-                        if name == timeout and value.isdigit():
-                            return int(value) * seconds or None
-    return None
 
 
 def preflight(
