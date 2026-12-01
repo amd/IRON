@@ -78,6 +78,7 @@ from iron.tune.search import (
     AddEntry,
     ConfigureEntries,
     Retile,
+    ScheduleVersion,
     _reconfigures,
     candidates,
     check,
@@ -172,6 +173,36 @@ def test_members_whose_runs_overlap_each_take_a_run_of_their_own(device):
     profile = Profile()
     profile.add_entry(entry)
     assert fit(profile, [Timed(recording)], device).ok
+
+
+def test_a_configuration_naming_a_shape_that_runs_nowhere_here_orders_only_its_runs(
+    device,
+):
+    """A configuration naming designs, one of a shape this call runs nowhere, beside a step of its own: its parts are the steps that run, ordered.
+
+    A model's profile names its other versions' shapes so. An empty part had
+    no first step to order by: candidates raised (``min()`` of nothing), as
+    Llama 3.2 1B's dry run did.
+    """
+    a = GEMV(M=256, K=256, tile_size_input=4, tile_size_output=64)
+    b = GEMV(M=256, K=512, tile_size_input=4, tile_size_output=64)
+    recording = Recording.of_steps(
+        "elsewhere",
+        sequences.steps((a, "A", "x", "y"), (b, "B", "z", "w")),
+        ["A", "x", "B", "z"],
+        ["y", "w"],
+    )
+    elsewhere = Member(GEMV, {"M": 512, "K": 1024})
+    profile = Profile()
+    profile.add_entry(Entry(Configuration((member(a), elsewhere))))
+    profile.add_entry(Entry(Region((member(b),))))
+    assert recording.parts(profile) == [((0,), (0,)), ((1,), (1,))]
+    orders = [
+        edit
+        for edit in candidates([Timed(recording)], profile, device)
+        if isinstance(edit, ScheduleVersion) and edit.field == "order"
+    ]
+    assert [edit.value for edit in orders] == [((1, 0),)]
 
 
 @pytest.mark.parametrize("named", ["whole", "partly"])

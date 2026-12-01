@@ -2511,7 +2511,7 @@ class Recording:
         as the composer builds them: an entry of one step one part, each
         other one each of its root's parts, depth-first; a configuration
         naming designs (``Configuration.by_shape``) each step part's every
-        run (``runs``).
+        run (``runs``), none for a part whose shape runs nowhere here.
         """
         found: list[tuple[tuple[int, ...], tuple[int, ...]]] = []
         taken: set[int] = set()
@@ -2525,7 +2525,7 @@ class Recording:
                     if taken & set(match):
                         continue
                     taken.update(match)
-                    found += [(match, run) for run in runs]
+                    found += [(match, run) for run in runs if run]
                     continue
                 if taken & set(match):
                     continue
