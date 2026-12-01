@@ -205,7 +205,7 @@ def test_verify_keeps_the_version_that_gains_and_reverts_the_one_that_loses():
         recorded, dev, base, candidate, timing=Timing(rounds=3, calls=10)
     )
 
-    assert [(c.__name__, d, t) for c, d, t in kept] == [
+    assert [(c.__name__, d, t) for c, d, t, _ in kept] == [
         ("ReLU", {"size": LARGE}, {"num_aie_columns": 8})
     ]
     [(version, check)] = checks.items()
@@ -271,7 +271,7 @@ def test_the_final_verify_times_only_the_points_the_search_did_not():
         0.5 * first[0] + 0.5 * known.points[(("n", LARGE),)][0]
     )
     assert check.gains, check
-    assert [(c.__name__, d, t) for c, d, t in kept] == [
+    assert [(c.__name__, d, t) for c, d, t, _ in kept] == [
         ("ReLU", {"size": LARGE}, {"num_aie_columns": 8})
     ]
 
