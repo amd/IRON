@@ -739,6 +739,8 @@ def fused_configuration(
             delivered[(e.producer, e.output)] = taken.obj_type
     # A restage held in L1 of lanes each sending a round's slot of several of
     # their objects: each lane's fifo delivers its slot (``Staging.delivers``).
+    # Offered before the producer builds, which may join its cores instead.
+    slotted: set[tuple[int, str]] = set()
     for e in fusion.edges:
         if (
             e.kind is not EdgeKind.STREAM
@@ -769,6 +771,7 @@ def fused_configuration(
             continue
         if slot is not None:
             delivered[(e.producer, e.output)] = slot
+            slotted.add((e.producer, e.output))
     arrays: dict[int, BuiltArray] = {}
     scalars = [None] * len(designs) if dispatch is None else dispatch
     # A member's buffers on-chip edges carry stay circuits: fed inputs, and
@@ -982,6 +985,11 @@ def fused_configuration(
             },
             passes={o: n for (p, o), n in passes.items() if p == j},
         )
+        # Joined, an output's cores deliver their own slots (``Staging``'s
+        # cores), so a slot offered its lanes is not its reader's.
+        for b in arrays[j].op.buffers:
+            if (j, b.name) in slotted and b.join is not None:
+                b.delivers = None
         # A slice read in place pairs its core with its producer's, and links
         # once share() makes them one (``Slicing.wire``).
         for b in arrays[j].op.buffers:
