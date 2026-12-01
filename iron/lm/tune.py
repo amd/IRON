@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from iron.common.declare import Profile
-from iron.common.declare.composition import Refinement
+from iron.common.declare.composition import Refinement, Scope, Version
 from iron.common.graph.record import version_key
 from iron.common.image.packaging import require_device
 from iron.operators import CATALOG
@@ -308,6 +308,48 @@ def lines(profile: Profile) -> set[str]:
     }
 
 
+def scoped_to(found: Profile, seed: Profile, versions: frozenset[Version]) -> Profile:
+    """Return ``found`` with what it adds to ``seed`` applying in ``versions`` alone.
+
+    Each composition entry ``seed`` does not hold and each shape setting it
+    does not give, where ``found`` scopes it to no versions: a shape entry
+    ``seed`` holds at the same dims keeps its own tunables in every version,
+    and those ``found`` changes apply in ``versions``.
+    """
+    out = found.copy()
+    held = list(seed)
+    for cls, dims, tunables, scope in found:
+        if scope.versions is not None:
+            continue
+        given = next(
+            (
+                t
+                for c, d, t, at in held
+                if c is cls
+                and at == scope
+                and d.keys() == dims.keys()
+                and Profile.matches(d, dims)
+            ),
+            {},
+        )
+        changed = {n: v for n, v in tunables.items() if given.get(n) != v}
+        if not changed:
+            continue
+        out.remove(cls, dims)
+        if given:
+            out.add(cls, **dims, **given)
+        out.put(cls, Scope(versions=versions), **dims, **changed)
+    for entry in found.entries():
+        if entry not in seed.entries() and entry.scope.versions is None:
+            out.replace_entry(
+                entry,
+                dataclasses.replace(
+                    entry, scope=dataclasses.replace(entry.scope, versions=versions)
+                ),
+            )
+    return out
+
+
 def main(name: str, model: Any, argv: Sequence[str] | None = None) -> None:
     """Run the command line that tunes ``name``'s profile.
 
@@ -319,15 +361,16 @@ def main(name: str, model: Any, argv: Sequence[str] | None = None) -> None:
     calls' time, costliest first) until ``--budget`` has
     ``RESERVE_SHARE`` left, writing what it has kept to
     ``<device>.found.json`` after each take, which ``--resume`` starts from
-    should the tune stop; an entry it adds applies in the versions it
-    searched (``--versions``). What it keeps is timed against the seed at every
-    point of every call, and given up for the seed where a version is
-    slower. It is written to ``<device>.found.json``, then replaces
-    ``<device>.json`` once the model's battery (``validate``) holds it
-    bit-identical to the profile there, or, where it kept a change held no
-    worse (``Refinement.NO_WORSE``), no worse: a decoder's accuracy against
-    its golden at most the profile's (``no_worse``); ``<device>.report.txt`` (and
-    ``.json``) says what it added and dropped and each version's time.
+    should the tune stop; an entry or shape setting it adds applies in the
+    versions it searched (``--versions``, ``scoped_to``). What it keeps is
+    timed against the seed at every point of every call, and given up for
+    the seed where a version is slower. It is written to
+    ``<device>.found.json``, then replaces ``<device>.json`` once the
+    model's battery (``validate``) holds it bit-identical to the profile
+    there, or, where it kept a change held no worse
+    (``Refinement.NO_WORSE``), no worse: a decoder's accuracy against its
+    golden at most the profile's (``no_worse``); ``<device>.report.txt``
+    (and ``.json``) says what it added and dropped and each version's time.
 
     Raises:
         NotBitIdentical: The battery holds what the search found neither
@@ -390,19 +433,10 @@ def main(name: str, model: Any, argv: Sequence[str] | None = None) -> None:
     )
     final = None
     if found is not seed:
-        # A version left out (--versions) keeps what it ran: each entry the
-        # search added applies in the versions it was priced in.
+        # A version left out (--versions) keeps what it ran.
         searched = frozenset(c.recording.version for c in calls)
         if searched != frozenset().union(searched, *(c.versions for c in calls)):
-            for entry in found.entries():
-                if entry not in seed.entries() and entry.scope.versions is None:
-                    found.replace_entry(
-                        entry,
-                        dataclasses.replace(
-                            entry,
-                            scope=dataclasses.replace(entry.scope, versions=searched),
-                        ),
-                    )
+            found = scoped_to(found, seed, searched)
         final = measure(
             partition(found, calls, dev)[0],
             partition(seed, calls, dev)[0],

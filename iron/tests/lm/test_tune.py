@@ -9,6 +9,7 @@ the small Llama's tune calls recorded on a synthetic checkpoint of
 """
 
 import argparse
+import dataclasses
 from pathlib import Path
 
 import numpy as np
@@ -18,8 +19,8 @@ from safetensors.numpy import save_file
 
 from iron import Profile
 from iron.applications.llama.model import Llama
-from iron.common.declare.composition import Entry, Member, Region, Schedule
-from iron.lm.tune import lines, tune_parser
+from iron.common.declare.composition import Entry, Member, Region, Schedule, Scope
+from iron.lm.tune import lines, scoped_to, tune_parser
 from iron.operators.gemv import GEMV
 from iron.operators.silu import SiLU
 from iron.tests.support.llama_model import PROFILE, SMALL, shapes
@@ -68,6 +69,27 @@ def test_a_report_lists_each_choice_a_profile_holds_once():
     assert any(line.startswith("tunables SiLU") for line in added)
     assert repr(region) in added
     assert not lines(before) - lines(after)
+
+
+def test_what_a_tune_adds_applies_in_the_versions_it_searched_alone():
+    """Tuning some versions (``--versions``), a shape setting and an entry the search added apply in those alone; what the seed gave at the same dims stays in every version."""
+    decode = (("ids", (1,), "int32"),)
+    seed = Profile()
+    seed.add(GEMV, M=2048, K=2048, tile_size_input=4)
+    found = seed.copy()
+    found.put(GEMV, M=2048, K=2048, tile_size_input=8, feed_b=True)
+    found.add(SiLU, size=8192, tile_size=1024)
+    region = Entry(Region((Member(GEMV, {"M": 2048, "K": 2048}),)))
+    found.add_entry(region)
+    only = Scope(versions=frozenset({decode}))
+    out = scoped_to(found, seed, frozenset({decode}))
+    assert list(out) == [
+        (GEMV, {"M": 2048, "K": 2048}, {"tile_size_input": 4}, Scope()),
+        (GEMV, {"M": 2048, "K": 2048}, {"tile_size_input": 8, "feed_b": True}, only),
+        (SiLU, {"size": 8192}, {"tile_size": 1024}, only),
+    ]
+    assert out.entries() == [dataclasses.replace(region, scope=only)]
+    assert list(scoped_to(seed, seed, frozenset({decode}))) == list(seed)
 
 
 def test_a_fitted_edit_s_profile_is_written_loaded_and_built_as_fitted(tmp_path, npu2):
