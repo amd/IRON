@@ -74,12 +74,14 @@ from iron.tune.autotune import Timed
 from iron.tune.fusions import Applied, compare_graphs
 from iron.tune.measure import Timing
 from iron.tune.search import (
+    JOINED_CONFIGURATIONS,
     AddEntry,
     ConfigureEntries,
     _reconfigures,
     candidates,
     check,
     fit,
+    joined,
     search,
 )
 
@@ -2228,3 +2230,54 @@ def test_a_phased_region_on_an_xclbin_is_bit_identical(device):
     profile, recording = _phased_on_an_xclbin("config_phased_xclbin_check")
     result = check(profile, Profile(), [Timed(recording)], device, Refinement.EXACT)
     assert result.ok, result.why
+
+
+def _fold_beside_a_multiply(device):
+    """Return GEMV -> SiLU -> mul's call and the fold of GEMV with SiLU, as ``candidates`` offers it."""
+    recording = gemv_silu_mul_recording(
+        "fold_then_configure",
+        *(op.resolved(device) for op in gemv_silu_mul(256, 1, 64)),
+    )
+    calls = [Timed(recording)]
+    fold = next(
+        e
+        for e in candidates(calls, Profile(), device)
+        if isinstance(e, AddEntry)
+        and isinstance(e.entry.root, Region)
+        and e.entry.root.workers
+        and e.touches == frozenset({0, 1})
+    )
+    return calls, fold
+
+
+def test_a_configuration_over_a_kept_fold_names_what_it_folds_into(device):
+    """A kept fold runs as the operator it folds into, which a build configures: ``candidates`` offers a configuration naming that operator beside the multiply, touching every step, and it fits and loads both together."""
+    calls, fold = _fold_beside_a_multiply(device)
+    kept = fold.apply(Profile())
+    offer = next(
+        e
+        for e in candidates(calls, kept, device)
+        if isinstance(e, AddEntry)
+        and isinstance(e.entry.root, Configuration)
+        and len(e.entry.root.steps()) == 2
+    )
+    assert offer.touches == frozenset({0, 1, 2})
+    both = offer.apply(kept)
+    assert fit(both, calls, device).ok
+    applied = Applied.of(calls[0], both, device)
+    assert len(applied.recording.steps) == 2
+    assert [len(g) for g in applied.packing.groups] == [2]
+
+
+def test_a_fold_is_priced_again_with_each_configuration_loading_what_it_folds_into(
+    device,
+):
+    """A fold that does not gain alone may with the configuration its operator loads in (``joined``): each edit adds the fold, then a configuration over the folded recording that takes all its steps."""
+    calls, fold = _fold_beside_a_multiply(device)
+    edits = joined(fold, Profile(), calls, device)
+    assert edits and len(edits) <= JOINED_CONFIGURATIONS
+    for edit in edits:
+        first, then = edit.entries
+        assert first == fold.entry and isinstance(then.root, Configuration)
+        assert fold.touches <= edit.touches
+    assert fit(edits[0].apply(Profile()), calls, device).ok

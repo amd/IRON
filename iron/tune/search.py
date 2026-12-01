@@ -249,6 +249,31 @@ class SetTunables:
 
 
 @dataclass(frozen=True)
+class AddEntries:
+    """An edit adding several composition entries, each after the rest: one that pays only with the others.
+
+    A fold with a configuration loading what it folds into (``joined``).
+
+    Attributes:
+        entries: The entries added, in order.
+        touches: The steps they compose, by index in the recording they
+            were found in.
+        refinement: How the edited build relates to the untuned build.
+    """
+
+    entries: tuple[Entry, ...]
+    touches: frozenset[int]
+    refinement: Refinement = Refinement.EXACT
+
+    def apply(self, profile: Profile) -> Profile:
+        """Return a copy of ``profile`` with ``entries`` added after its own."""
+        edited = profile.copy()
+        for entry in self.entries:
+            edited.add_entry(entry)
+        return edited
+
+
+@dataclass(frozen=True)
 class HoldEdge:
     """An edit holding one edge of a region the profile composes at another place (``Region.held``).
 
@@ -582,6 +607,10 @@ SCHEDULE_DOUBLINGS = 2
 # or memory dependences join is proposed as a region; a window of
 # consecutive steps runs to the array's cores.
 CONNECTED_STEPS = 8
+
+# A fold that does not gain alone is priced again with each of at most this
+# many configurations loading what it folds into (``joined``).
+JOINED_CONFIGURATIONS = 3
 
 logger = logging.getLogger(__name__)
 
@@ -1065,9 +1094,10 @@ def candidates(
         # A step a kept fold takes runs as the fold's: no other entry names it.
         try:
             with set_current_device(device):
-                folded = {s for f in profile_folds(recording, profile) for s in f.steps}
+                kept_folds = profile_folds(recording, profile)
         except Unresolvable:
-            folded = set()  # fit refuses the fold
+            kept_folds = ()  # fit refuses the fold
+        folded = {s for f in kept_folds for s in f.steps}
         # A part of a step split by fission is named by its step and its share.
         members = []
         for step in steps:
@@ -1445,13 +1475,37 @@ def candidates(
                         yield Substitute(substitution, at, refined, (edit.entry,))
                 inner.close()
         # ---- End of substitutions.
+        # A kept fold runs as the operator it folds into, which a build
+        # configures (``image_recording`` folds first): a configuration names
+        # that operator, over the folded recording, and touches its steps.
+        image, image_members = recording, members
+        recorded_of = [(i,) for i in range(len(steps))]
+        if kept_folds:
+            with set_current_device(device):
+                image = apply_folds(recording, kept_folds)
+            runs = {f.steps[0]: f.steps for f in kept_folds}
+            recorded_of = [
+                runs.get(i, (i,))
+                for i in range(len(steps))
+                if i in runs or i not in folded
+            ]
+            image_members = [
+                (
+                    members[at[0]]
+                    if len(at) == 1
+                    else dataclasses.replace(
+                        _member(step.op, device, sized, named_shapes), part=step.part
+                    )
+                )
+                for at, step in zip(recorded_of, image.steps, strict=True)
+            ]
         piece_of: dict[int, tuple[Region, tuple[int, ...]]] = {}
         design_of: dict[int, tuple] = {}
         for k, entry in enumerate(profile.entries()):
             root = entry.root
             if not isinstance(root, Region):
                 continue
-            for match in recording.occurrences(entry):
+            for match in image.occurrences(entry):
                 if match == tuple(
                     range(match[0], match[0] + len(match))
                 ) and not piece_of.keys() & set(match):
@@ -1459,7 +1513,7 @@ def candidates(
                     design_of.update({s: ("region", k) for s in match})
         with set_current_device(device):
             try:
-                resolved = [step.op.resolved(device) for step in steps]
+                resolved = [step.op.resolved(device) for step in image.steps]
             except ValueError:
                 continue  # a step its device cannot run loads in no configuration
             for s, op in enumerate(resolved):
@@ -1480,18 +1534,18 @@ def candidates(
         for s, design in design_of.items():
             if design[0] == "array" and frozenset([design]) not in memberships:
                 at = []
-                for t in range(len(steps)):
+                for t in range(len(image.steps)):
                     if design_of[t] == design and all(
-                        members[t] != members[u] for u in at
+                        image_members[t] != image_members[u] for u in at
                     ):
                         at.append(t)
                 memberships[frozenset([design])] = (
-                    tuple(members[t] for t in at),
+                    tuple(image_members[t] for t in at),
                     at,
                 )
-        for lo in range(len(steps)):
-            for hi in range(lo + 1, min(lo + cores, len(steps))):
-                if recording.crosses_host(lo, hi):
+        for lo in range(len(image.steps)):
+            for hi in range(lo + 1, min(lo + cores, len(image.steps))):
+                if image.crosses_host(lo, hi):
                     break
                 if lo in piece_of and piece_of[lo][1][0] < lo:
                     break  # it cuts a region the profile composes
@@ -1507,8 +1561,8 @@ def candidates(
                         at += match
                         s = match[-1] + 1
                         continue
-                    if members[s] not in parts:
-                        parts.append(members[s])
+                    if image_members[s] not in parts:
+                        parts.append(image_members[s])
                         at.append(s)
                     s += 1
                 designs = frozenset(design_of[t] for t in at)
@@ -1533,7 +1587,9 @@ def candidates(
                         try:
                             given = m.uncoded_tunables()
                             op = (
-                                steps[s].op._with_tunables(**given).resolved(device)
+                                image.steps[s]
+                                .op._with_tunables(**given)
+                                .resolved(device)
                                 if given
                                 else resolved[s]
                             )
@@ -1556,7 +1612,7 @@ def candidates(
                 try:
                     with set_current_device(device):
                         narrow = narrowed(
-                            Configuration(parts, columns=width), tuple(at), recording
+                            Configuration(parts, columns=width), tuple(at), image
                         )
                 except NotImplementedError:
                     break  # a step declares no column count
@@ -1566,7 +1622,7 @@ def candidates(
             predicted = []
             for merged in (frozenset(), designs):
                 group = {d: merged if d in merged else d for d in cores_of}
-                order = [group[design_of[s]] for s in range(len(steps))]
+                order = [group[design_of[s]] for s in range(len(image.steps))]
                 into = [b for a, b in zip([None, *order], order) if a != b]
                 predicted.append(
                     model.predict(
@@ -1578,18 +1634,21 @@ def candidates(
                             ),
                             "packed_steps": sum(
                                 group[design_of[s]] == merged
-                                for s in range(len(steps))
+                                for s in range(len(image.steps))
                                 if len(merged) > 1
                             ),
                         }
                     )
                 )
-            touches = frozenset(s for s in range(len(steps)) if design_of[s] in designs)
+            touches = frozenset(
+                r
+                for s in range(len(image.steps))
+                if design_of[s] in designs
+                for r in recorded_of[s]
+            )
             offers.append((predicted[0] - predicted[1], configuration, touches))
         for _, configuration, touches in sorted(offers, key=lambda o: -o[0]):
             entry = Entry(configuration)
-            if touches & folded:
-                continue
             if repr(entry) not in proposed:
                 proposed.add(repr(entry))
                 yield AddEntry(entry, touches)
@@ -7918,7 +7977,9 @@ def search(
     timing's noise and none slower (``Measured.gains``), however the calls'
     times weigh; an added entry faster in some versions and slower in others
     is priced again, next, scoped to the versions it gains in, and a shape's
-    setting so as a region of its step (``SetTunables.scoped``). One
+    setting so as a shape entry scoped to them; a fold that does not gain
+    alone is priced again, next, with each of the first configurations
+    loading what it folds into (``joined``), as one edit. One
     that does not build, or builds wrong, is refused and logged. The gainers are
     then taken best first (``Measured.change``), each applied to the profile so far (a region and
     a shape's tunables, a shape entry, compose whichever is taken first; a
@@ -8090,6 +8151,16 @@ def search(
                 edit,
                 _per_call(measured),
             )
+            if (
+                not stone
+                and not measured.gains
+                and isinstance(edit, AddEntry)
+                and isinstance(edit.entry.root, Region)
+                and edit.entry.root.workers
+            ):
+                # A fold can pay only where what it folds into loads with its
+                # neighbours, the configuration it saves a switch of.
+                stones += joined(edit, base, calls, device, designed)
             if measured.gains:
                 priced.append((measured.change, edit))
             elif not stone and measured.gaining and isinstance(edit, SetTunables):
@@ -8106,6 +8177,23 @@ def search(
                         entry=dataclasses.replace(
                             edit.entry,
                             scope=dataclasses.replace(scope, versions=versions),
+                        ),
+                    )
+                )
+            elif measured.gaining and isinstance(edit, AddEntries):
+                stones.append(
+                    dataclasses.replace(
+                        edit,
+                        entries=tuple(
+                            dataclasses.replace(
+                                e,
+                                scope=dataclasses.replace(
+                                    e.scope,
+                                    versions=measured.gaining
+                                    & (e.scope.versions or measured.gaining),
+                                ),
+                            )
+                            for e in edit.entries
                         ),
                     )
                 )
@@ -8184,6 +8272,46 @@ def search(
     if incumbent is running:
         return start
     return rest.join(incumbent)
+
+
+def joined(
+    fold: AddEntry,
+    profile: Profile,
+    calls: Sequence[Timed],
+    device: Device,
+    designed: Designs | None = None,
+) -> list[AddEntries]:
+    """Return ``fold`` added with each configuration that loads what it folds into, one edit each.
+
+    The first ``JOINED_CONFIGURATIONS`` configurations ``candidates`` offers
+    over ``profile`` with ``fold`` kept whose steps take all of the fold's:
+    each names the operator the fold makes (configurations are matched on
+    the folded recording). A fold saves a switch only where that operator
+    loads with its neighbours, so priced alone it can lose what their
+    configuration saves; the staged tuner priced folds packed for that
+    reason (``price_folds_before_packing``).
+    """
+    out = []
+    edits = candidates(
+        calls, fold.apply(profile), device, substitutes=False, designed=designed
+    )
+    for edit in edits:
+        if (
+            isinstance(edit, AddEntry)
+            and isinstance(edit.entry.root, Configuration)
+            and fold.touches <= edit.touches
+        ):
+            out.append(
+                AddEntries(
+                    (fold.entry, edit.entry),
+                    fold.touches | edit.touches,
+                    fold.refinement,
+                )
+            )
+            if len(out) == JOINED_CONFIGURATIONS:
+                break
+    edits.close()
+    return out
 
 
 def _shares(
