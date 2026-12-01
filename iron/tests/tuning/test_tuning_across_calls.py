@@ -244,22 +244,29 @@ def test_per_call_parameters_updated_inside_one_command_are_bit_identical(device
     assert result.ok, result.why
 
 
+@pytest.mark.parametrize("packaging", [None, "xclbin"])
 @pytest.mark.parametrize("calls_per_command", [2, 3])
 @pytest.mark.supported_devices("npu1", "npu2")
 def test_per_call_values_of_calls_in_one_command_are_each_their_own(
-    calls_per_command, device
+    calls_per_command, packaging, device
 ):
     """A cache write then a read bounded per call, several calls a command, bit-identical to a command each.
 
     Each call reads its own count (the call's and its bound halved, in
-    turn), from a cache state the calls before wrote on the device.
+    turn), from a cache state the calls before wrote on the device. An
+    xclbin per step binds the written row, which starts inside a coherence
+    line, as a region of the cache.
     """
     recording, _ = kv_write_then_read(3)
     call = Timed(recording, values={"n": 4})
     base = Profile()
     profile = Profile()
     profile.add_schedule(
-        Schedule(version=recording.version, calls_per_command=calls_per_command)
+        Schedule(
+            version=recording.version,
+            calls_per_command=calls_per_command,
+            packaging=packaging,
+        )
     )
     assert fit(profile, [call], device).ok
     result = check(profile, base, [call], device, Refinement.EXACT)

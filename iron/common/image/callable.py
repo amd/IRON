@@ -16,6 +16,7 @@ import aie.utils as aie_utils
 import ml_dtypes
 import numpy as np
 from aie.utils.benchmark import CPU_WAIT_US
+from aie.utils.hostruntime.tensor_class import TensorRegion
 from aie.utils.npukernel import NPUKernel
 from aie.utils.trace import get_trace_buffer
 
@@ -238,6 +239,15 @@ class FullELFRun:
             state = handle.wait()
             if state != pyxrt.ert_cmd_state.ERT_CMD_STATE_COMPLETED:
                 raise RuntimeError(f"{self.name}: the run ended in {state}")
+
+
+def _on_host(argument: XRTTensor | TensorRegion) -> np.ndarray:
+    """Return a step argument's data on the host: a region's read through its buffer."""
+    if isinstance(argument, TensorRegion):
+        start = argument.storage_offset - argument.tensor.storage_offset
+        whole = argument.tensor.numpy().view(np.uint8)
+        return whole[start : start + argument.nbytes].view(argument.dtype)
+    return argument.numpy()
 
 
 def _line_view(parent: XRTTensor, offset: int, length: int, dtype) -> XRTTensor:
@@ -681,19 +691,27 @@ class PerStepCallable(ImageCallable):
         self._bind_steps()
 
     def _bind_steps(self) -> None:
-        """Each step's arguments: a whole buffer's storage, else its part."""
+        """Each step's arguments: a whole buffer's storage, else its part (``_bound``)."""
         self._steps = [
-            (
-                step_op,
-                kernel,
-                refs,
-                [
-                    self._storage[r.root] if r.nbytes is None else self.get_buffer(r)
-                    for r in refs
-                ],
-            )
+            (step_op, kernel, refs, [self._bound(r) for r in refs])
             for step_op, kernel, refs, _ in self._steps
         ]
+
+    def _bound(self, ref: BufferRef) -> XRTTensor | TensorRegion:
+        """Return what a step binds for ``ref``: its buffer's storage, or its part.
+
+        A part starting inside a coherence line, which no view of its own can
+        sync, is a region of its buffer, which the runtime reconciles whole
+        (``NpuTensor.region``).
+        """
+        if ref.nbytes is None:
+            return self._storage[ref.root]
+        if ref.start % ALIGNMENT == 0:
+            return self.get_buffer(ref)
+        dtype = self.op.buffer_dtype(ref)
+        return self._storage[ref.root].region(
+            ref.start, (ref.nbytes // dtype.itemsize,), dtype
+        )
 
     def _follow_arena(self) -> None:
         """View the residents in the arena's banks, again once it has grown."""
@@ -788,7 +806,7 @@ class PerStepCallable(ImageCallable):
                 )
             if checked:
                 written = {
-                    spec.name: buf.numpy()[: spec.elements]
+                    spec.name: _on_host(buf)[: spec.elements]
                     for buf, spec in zip(args, step_op.buffers)
                     if spec.drains
                 }
@@ -815,7 +833,7 @@ class PerStepCallable(ImageCallable):
         Inputs are read as its buffers hold them, a coded one decoded.
         """
         held = {
-            spec.name: buf.numpy()[: spec.elements].reshape(spec.shape).copy()
+            spec.name: _on_host(buf)[: spec.elements].reshape(spec.shape).copy()
             for buf, spec in zip(args, step_op.buffers)
         }
         inputs = {b.name: b.logical_form(held[b.name]) for b in step_op.inputs}
