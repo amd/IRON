@@ -387,6 +387,14 @@ def test_each_toy_is_bit_identical_or_refused_below_the_minimum_depth(
         assert verdict.stage == "analysis"
         assert refusal in (verdict.why or "")
         return
+    if refused is not None:
+        profile = Profile()
+        profile.add_entry(Entry(region))
+        verdict = fit(profile, [call], device)
+        assert not verdict.ok
+        assert verdict.stage == "counts"
+        assert refused in (verdict.why or "")
+        return
     ceiling = Ceiling.stored(device.name)
     analysis = analyze(
         region,
@@ -414,11 +422,6 @@ def test_each_toy_is_bit_identical_or_refused_below_the_minimum_depth(
         assert not verdict.ok
         assert verdict.stage == "analysis"
         assert f"below its least depth, {least}" in (verdict.why or "")
-        return
-    if refused is not None:
-        assert not verdict.ok
-        assert verdict.stage == "counts"
-        assert refused in (verdict.why or "")
         return
     assert verdict.ok, verdict.why
     base = Profile()
