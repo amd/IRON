@@ -603,10 +603,12 @@ def group_fit_verdict(
     refuses the group, recorded in ``ledger`` where one is given. A transport
     whose packet-shared fills may deadlock on a shared shim channel
     (``SharedChannelDeadlock``) is refused as the build refuses it, the next
-    tried; it is waited on only where no placer places the group.
+    tried; it is waited on only where no placer places the group, at the
+    placer, in fit's own words.
 
     Raises:
-        NotImplementedError: Composing them is not built yet.
+        NotImplementedError: Composing them is not built yet, or no transport
+            places them and a deadlocking one waits on what is not built.
     """
     unbuilt: list[SharedChannelDeadlock] = []
 
@@ -695,7 +697,9 @@ def group_fit_verdict(
         tries = [(False, 1)]
     chosen = placement(tries, refusal, dev, placers)
     if isinstance(chosen, str) and unbuilt:
-        raise unbuilt[0]
+        raise NotImplementedError(
+            f"the placer refuses it under every transport: {chosen}"
+        ) from unbuilt[0]
     return chosen if isinstance(chosen, str) else None
 
 

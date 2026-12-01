@@ -510,21 +510,24 @@ def placer_and_transport(
 def coupled_fills(
     fusion: Fusion,
     arrays: Mapping[int, BuiltArray],
-    depths: Mapping[Edge, int],
+    chosen: Mapping[Edge, int],
+    least: Mapping[Edge, int],
     exempt: Collection[Edge],
 ) -> tuple[str, list[tuple[int, str, int]]] | None:
     """Return the host fills over packet flows that must not share a shim channel, and why; else None.
 
     A shim channel sends each fill's call whole before the next. An on-chip
     edge whose producer moves more objects a lane a call than its reader
-    holds (``depths``, the build's: chosen, else least, else 2) couples its
-    steps within a call, as do the edges chained to it. A fill whose lane
-    takes more objects a call than its fifo holds lands only as its core
-    consumes it; on a channel ahead of another fill into the coupled steps,
-    its call waits on that fill's consumer, which waits behind it. Where
-    such a fill and a second lane over packets feed coupled steps, every
-    such lane takes a channel of its own. An edge in ``exempt`` (a restage
-    whose pools hold the call) and a DDR edge couple nothing.
+    holds couples its steps within a call, as do the edges chained to it.
+    The reader holds its ``chosen`` depth; else, a lane's first on-chip
+    reader, the end its build bound (the lane's own depth, never shallower
+    than the analysis's ``least``); else ``least``, else 2. A fill whose
+    lane takes more objects a call than its fifo holds lands only as its
+    core consumes it; on a channel ahead of another fill into the coupled
+    steps, its call waits on that fill's consumer, which waits behind it.
+    Where such a fill and a second lane over packets feed coupled steps,
+    every such lane takes a channel of its own. An edge in ``exempt`` (a
+    restage whose pools hold the call) and a DDR edge couple nothing.
 
     Returns:
         Why, and each coupled step's fills over packets: its step, operand
@@ -532,11 +535,22 @@ def coupled_fills(
     """
     group = {j: frozenset([j]) for j in fusion.steps}
     reasons: dict[frozenset[int], str] = {}
+    first_reader: dict[tuple[int, str], Edge] = {}
+    for e in sorted(fusion.edges, key=lambda e: fusion.steps.index(e.consumer)):
+        first_reader.setdefault((e.producer, e.output), e)
     for e in fusion.edges:
         if e.kind is EdgeKind.DDR or e in exempt:
             continue
         (source,) = [b for b in arrays[e.producer].op.buffers if b.name == e.output]
-        depth = depths.get(e, 2)
+        if e in chosen:
+            depth = chosen[e]
+        elif (
+            first_reader[(e.producer, e.output)] is e
+            and (e.producer, e.output) not in fusion.kept
+        ):
+            depth = min(h.depth for h in source.handles)
+        else:
+            depth = least.get(e, 2)
         try:
             moved = source.moved_per_lane(source.op.dev)
         except ValueError:  # a count only the sequence knows: no depth holds it
@@ -762,7 +776,7 @@ def fused_configuration(
     # A lane's first reader of several objects run a phase after its producer
     # holds the producer's call: at its end, or restaged, in memtile pools (a
     # slice's memtile holds the whole output already).
-    later: set[Edge] = set()
+    later: list[Edge] = []
     phase = dict(
         zip(fusion.steps, fusion.phases or [0] * len(fusion.steps), strict=True)
     )
@@ -790,7 +804,7 @@ def fused_configuration(
             fusion.kind is FusionKind.STAGED
             and sink.mismatch(source, sink.op.dev) is not None
         ):
-            later.add(e)
+            later.append(e)
             continue
         per_object = math.prod(source.obj_shape)
         call = max(
@@ -913,12 +927,12 @@ def fused_configuration(
     )
     # A stream within one worker group whose producer joins its cores' fifos
     # in a memtile: its consumer's kernel is spliced into those cores.
-    joined_in = {
+    joined_in = [
         e
         for e in fusion.edges
         if e.kind is EdgeKind.STREAM
         and any({e.producer, e.consumer} <= set(group) for group in fusion.workers)
-    }
+    ]
     spliced: dict[int, Spliced] = {}
     spliced_from: dict[int, int] = {}
     slice_at = {(c, name): at for c, name, at in fusion.slices}
@@ -1133,7 +1147,7 @@ def fused_configuration(
                 (drained,) = [b for b in arrays[j].op.buffers if b.name == output]
                 drained.keeps_host = True
     coupled = (
-        coupled_fills(fusion, arrays, {**least, **chosen}, later)
+        coupled_fills(fusion, arrays, chosen, least, later)
         if fusion.packets and spread is None
         else None
     )
@@ -1159,7 +1173,9 @@ def fused_configuration(
             raise CoupledPacketFills(
                 f"{why}: their {len(lanes)} lanes over packet flows take a shim "
                 f"channel each, sent a whole call after another's on a shared "
-                f"one, past the device's {len(channels)} shim sending channels"
+                f"one, past the device's {len(channels)} shim sending channels; "
+                f"sharing one in an order where no lane waits behind a lane its "
+                f"steps wait on is not built yet"
             )
         spread_of: dict[int, dict[str, list[tuple[int, int]]]] = {}
         for (j, operand), at in zip(lanes, channels):

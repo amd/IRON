@@ -377,24 +377,23 @@ def test_slices_held_in_l1_sharing_a_core_s_output_channel_are_refused_by_its_de
     assert "a buffer descriptor each" in (result.why or "")
 
 
-def test_a_restage_held_in_l1_on_a_core_taking_three_inputs_waits_on_its_placement(
-    device,
-):
-    """A ratio held in L1 whose joining core takes three inputs besides its pieces: each GEMV lane delivers its slot of a round, and fit waits on the placers.
+@unbuilt
+@pytest.mark.supported_devices("npu1", "npu2")
+def test_a_restage_held_in_l1_on_a_core_taking_three_inputs_is_bit_identical(device):
+    """A ratio held in L1 whose joining core takes three inputs of its own is bit-identical to its steps run apart.
 
-    GEMV's lanes each send a slot of several of their two-element objects
-    (``Staging.delivers``), each filled in place in its distribute's pool,
-    so the restage is planned and counted: its cores' own fills within a
-    core tile's channels as they share them a call deep, over packets. The
-    placers refuse a joining core's descriptors, its pieces pinned to one
-    channel out of order beside its fills, which fit waits on rather than
-    refusing by a count.
+    The core runs GEMV's first core and the multiply's first lane: GEMV's
+    ``A`` and ``B`` and the multiply's ``b`` each reach it by DMA. ``A``
+    shared a call deep is past a memtile's descriptors, so ``B``, a host
+    fill every GEMV core reads, shares a channel with ``b`` instead, an
+    out-of-order packet broadcast onto each reader's channel: not built
+    yet, so fit waits on it.
     """
     recording, region = held_in_l1(*ratio_two_into_three(device))
     profile = Profile()
     profile.add_entry(Entry(region))
-    with pytest.raises(NotImplementedError, match="buffer descriptors"):
-        fit(profile, [Timed(recording)], device)
+    result = check(profile, Profile(), [Timed(recording)], device, Refinement.EXACT)
+    assert result.ok, result.why
 
 
 def test_a_restage_held_in_l1_past_a_cores_memory_is_refused_before_any_build(
