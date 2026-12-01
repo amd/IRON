@@ -157,6 +157,7 @@ _BUILT_COMBOS = {
         ),
         (HandOff.BROADCAST, "diamond", "l1", "min_minus_one", "same", "recorded"),
         (HandOff.BROADCAST, "fan_out", "l1", "min_minus_one", "same", "recorded"),
+        (HandOff.BROADCAST, "skip", "l1", "knee", "same", "recorded"),
         (HandOff.JOIN, "fan_out", "l1", "min_minus_one", "same", "recorded"),
         (HandOff.SLICES, "fan_out", "l1", "more", "same", "recorded"),
         *(
