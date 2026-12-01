@@ -921,6 +921,12 @@ def fused_configuration(
             ).whole_joined
         except Unstageable:
             continue
+        if lanes and (e.producer, e.output) in slotted:
+            raise NotImplementedError(
+                f"{e}: a held restage's lanes {sorted(lanes)} joined out of order, "
+                f"each delivering slots of several of its objects, which an "
+                f"out-of-order flow does not take, is not built yet"
+            )
         if lanes:
             out_of_order.setdefault((e.producer, e.output), set()).update(lanes)
     arrays: dict[int, BuiltArray] = {}

@@ -562,7 +562,9 @@ def test_an_output_restages_read_in_l1_and_through_memtiles_delivers_both_its_sl
 
     The region's staged edge stays staged in the fusion: its reader restages
     through memtiles, taking the slot as ``y``'s object. Fit then waits on
-    the placers, no longer on the slot.
+    the join's seven DMA lanes past its core's channels: over packets each
+    would ride an out-of-order flow, whose one descriptor fills one whole
+    receiving descriptor, not a slot of two objects.
     """
     combo = (HandOff.JOIN, "skip", "later_phase", "more", "different", "recorded")
     _, recording, region, _ = combination_toy(device, *combo)
@@ -582,13 +584,17 @@ def test_an_output_restages_read_in_l1_and_through_memtiles_delivers_both_its_sl
         text,
     )
     assert len(delivered) == 8, delivered
+    with pytest.raises(NotImplementedError, match="an out-of-order flow does not"):
+        fused_configuration(
+            "skip_join", dataclasses.replace(fusion, packets=True), designs
+        )
     call = Timed(
         recording,
         values={
             v.name: limit.hi - 1 for v, limit in zip(recording.values, recording.limits)
         },
     )
-    with pytest.raises(NotImplementedError, match="the placer refuses it"):
+    with pytest.raises(NotImplementedError, match="an out-of-order flow does not take"):
         fit(profile, [call], device)
 
 

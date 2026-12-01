@@ -5272,6 +5272,8 @@ def _restaged_on_cores(
     # pieces a distribute sends, or whole lanes riding out-of-order flows
     # (``Staging.whole_joined``).
     shares = [True] * len(on_core)
+    # The whole source lanes a join takes by DMA, by joining core.
+    whole_in = [0] * len(on_core)
     sends: set[int] = set()
     for k, j, at, to, size in pieces:
         whole = cut[k] == 1
@@ -5290,6 +5292,7 @@ def _restaged_on_cores(
         (sent if (released[k] if whole else pooled[k]) else apart)[k] += 1
         if taking[j] > 1:
             taken[core[j]] += 1
+            whole_in[core[j]] += whole
         else:
             alone[core[j]] += 1
         if taking[j] > 1 and len(sink.obj_shape) != 1:
@@ -5377,6 +5380,20 @@ def _restaged_on_cores(
             and inputs[k] + alone[k] + taken[k] + (calls_in[k] > 0) > most_in
         ):
             waits.append(f"{taken[k]} pieces joined on core {k} into one input channel")
+        # Past circuits, whole lanes ride out-of-order flows into the join: one
+        # out-of-order descriptor fills one whole receiving descriptor, so a
+        # lane delivering slots of several of its objects cannot.
+        if (
+            staging is not None
+            and staging.delivers is not None
+            and whole_in[k]
+            and inputs[k] + alone[k] + taken[k] + (calls_in[k] > 0) > most_in
+        ):
+            waits.append(
+                f"{whole_in[k]} lanes joined on core {k} out of order, each "
+                f"delivering slots of several of its objects, which an "
+                f"out-of-order flow does not take"
+            )
     if waits:
         raise NotImplementedError(
             f"{edge}: a restage held in L1 on packet-shared core channels "
