@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""``python -m iron.lm.tune``: a decoder's calls tuned (``iron.tune.cli.tune``), device-free.
+"""``python -m iron.tune``: a decoder's calls tuned (``iron.tune.cli.tune``), device-free.
 
 The command line, where a tune starts, and the profile a take writes, on
 the small Llama's tune calls recorded on a synthetic checkpoint of
@@ -20,10 +20,10 @@ from safetensors.numpy import save_file
 
 from iron import Profile
 from iron.applications.llama.model import Llama
-from iron.lm.tune import main, tune_parser
 from iron.operators.gemv import GEMV
 from iron.operators.silu import SiLU
 from iron.tests.support.llama_model import PROFILE, SMALL, shapes
+from iron.tune.__main__ import main, tune_parser
 from iron.tune.autotune import Timed
 from iron.tune.cli import starts
 from iron.tune.fusions import Applied

@@ -5,7 +5,7 @@
 
 ``MiniMLP`` is SwiGLU's shape (Section 9) at a size small enough to tune in a
 couple of minutes: two GEMVs, SiLU and a multiply. ``record`` and
-``validate`` are the two callables a model's own tune (``iron.lm.tune``)
+``validate`` are the two callables a model's own tune (``python -m iron.tune``)
 passes for a decoder: its calls under a profile, and its battery. ``main``
 passes them to ``iron.tune.cli.tune`` directly, so it searches
 ``MiniMLP``'s settings and the compositions its steps admit, and writes a

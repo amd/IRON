@@ -362,8 +362,8 @@ class CausalLM(Model):
 
     @classmethod
     def tune_arguments(cls, parser) -> None:
-        """Add the flags ``tune_calls`` follows from (``tune.arguments``)."""
-        from .tune import arguments  # which imports this module
+        """Add the flags ``tune_calls`` follows from (``calls.arguments``)."""
+        from .calls import arguments  # which imports this module
 
         arguments(parser)
 
@@ -396,12 +396,12 @@ class CausalLM(Model):
 
     @classmethod
     def tune_calls(cls, parser, args, profile: Profile | None = None) -> list:
-        """``tune.calls`` on ``args``, built on the checkpoint's weights (read lazily).
+        """``calls.calls`` on ``args``, built on the checkpoint's weights (read lazily).
 
         What a coded weight's capacity and a build's timing follow; recorded under
         ``profile``, else the model's own.
         """
-        from .tune import calls  # which imports this module
+        from .calls import calls  # which imports this module
 
         weights = weights_file(args.checkpoint)
         config = dataclasses.replace(cls.default_config(weights), **dict(args.config))

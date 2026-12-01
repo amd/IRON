@@ -96,7 +96,7 @@ pydocstyle rules, `D205` and `D401` included.
   `trace=`.
 - `iron/tune/`: autotuning, at the edge: nothing in the core imports it.
   `python -m iron.tune.cli GEMV M=2048 K=8192` times one operator;
-  `python -m iron.lm.tune <application>` tunes a model's profile with
+  `python -m iron.tune <application>` tunes a model's profile with
   `iron.tune.cli.tune`, given the model's calls and its battery: it codes
   the weights where that gains (`iron.tune.plan.seeded`), searches the
   calls from there (`iron.tune.search.search`), writes what it finds to
@@ -294,7 +294,7 @@ values, weights, state and profiles are named. The rules:
   2. Set `coded_a` on every GEMV shape whose steps share an array, or on
      none of them: `coded_a` is part of the array, so coding some steps of
      a shared array splits it, and a packing that fit runs out of cores.
-  3. Run one `python -m iron.lm.tune <application>` from that profile,
+  3. Run one `python -m iron.tune <application>` from that profile,
      then one `python -m iron.lm.validate` against the model's stock
      profile.
   aie2p and aie2 both build the kernel; npu2 is the one measured.
@@ -472,7 +472,8 @@ tunables and profiles already do that job.
   interleaved, and with `--bisect` the composition entries a mismatch
   comes from.
 - `generation.py`, `testing.py`: sampling and the device tests' checks;
-  they need only `logits(tokens)`. `tune.py`: `python -m iron.lm.tune`.
+  they need only `logits(tokens)`. `calls.py`: the calls a decoder is
+  timed in when `python -m iron.tune` tunes it.
 
 A model's device test is `tests/applications/<name>/test.py` and imports
 its application as `iron.applications.<name>`: CI's example suite runs

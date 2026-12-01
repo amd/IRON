@@ -49,7 +49,7 @@ def test_validate_battery_on_small_llama():
     entry = _silu_mul_entry(stock.record(**stock.shapes()[0]))
 
     # A real candidate profile is stock's own tunables plus whatever changed
-    # (iron.lm.tune writes one that way, never a bare diff): a profile holding
+    # (python -m iron.tune writes one that way, never a bare diff): a profile holding
     # the region alone would also lose SMALL's own tuned tile sizes, and the
     # prompt chunk, which the region never touches, would build differently
     # from stock's for that reason alone.

@@ -153,7 +153,7 @@ configuration.
 ### Letting the tuner choose
 
 Writing a region by hand is how to try one. For a whole model,
-`python -m iron.lm.tune <application>` searches the regions and
+`python -m iron.tune <application>` searches the regions and
 configurations its recordings admit (Section 10), holds what it keeps
 bit-identical to the profile it started from, and writes what gains into
 the application's `profiles/<device>.json`.

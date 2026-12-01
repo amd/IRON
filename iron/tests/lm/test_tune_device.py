@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""``python -m iron.lm.tune`` end to end on the NPU, at SMALL's shape on a synthetic checkpoint.
+"""``python -m iron.tune`` end to end on the NPU, at SMALL's shape on a synthetic checkpoint.
 
 Pre-flight, the priced seed, the search under a budget, the confirmation
 against the seed, the battery and the report, as a model's tune runs them.
@@ -20,8 +20,8 @@ from safetensors.numpy import save_file
 
 from iron.applications.llama.model import Llama
 from iron.lm.model import prompt_text
-from iron.lm.tune import main
 from iron.tests.support.llama_model import PROFILE, SMALL, shapes
+from iron.tune.__main__ import main
 
 # The models extra's: the checkpoint's tokenizer is written with it.
 tokenizers = pytest.importorskip("tokenizers")

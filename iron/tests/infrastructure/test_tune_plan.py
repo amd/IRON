@@ -15,7 +15,7 @@ import iron
 from iron import Profile, Scratchpad
 from iron.common.declare.composition import Configuration, Entry, Member, Schedule
 from iron.common.graph.compiled import apply_profile
-from iron.lm.tune import contexts
+from iron.lm.calls import contexts
 from iron.operators.elementwise_mul import ElementwiseMul
 from iron.operators.gemv import GEMV
 from iron.operators.silu import SiLU

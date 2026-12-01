@@ -14,7 +14,7 @@ renormalized. Each graph is checked against Hugging Face's own model of the
 same part in float32. The shared library is [AGENTS.md](../../../AGENTS.md#language-models).
 
 - `model.py`: the text encoder's shape, the largest call each graph is
-  compiled for, the encoder (which `python -m iron.lm.tune
+  compiled for, the encoder (which `python -m iron.tune
   embedding_gemma2` times), `Multimodal`, the tokenizer and the command line
 - `hugging_face.py`: Hugging Face's processors and model, what the goldens
   are recorded from

@@ -8,7 +8,7 @@ SPDX-License-Identifier: Apache-2.0
 Every profile so far was written by hand: Section 7 gave `AXPY` a
 `tile_size` and `num_aie_columns` by eye, and Section 9 named a fusion
 itself. A model's profile has an entry for every shape its decoder builds,
-too many to pick by hand, so `python -m iron.lm.tune <application>` does it
+too many to pick by hand, so `python -m iron.tune <application>` does it
 on the attached NPU, searching the compositions its calls admit, and writes
 `profiles/<device>.json` back. This section tunes one operator with
 `python -m iron.tune.cli`, then a whole toy graph with
@@ -199,13 +199,13 @@ profile as it was: `MiniMLP`'s weight is a few dozen kilobytes, nowhere
 near large enough for the read to dominate the way a real decoder's does.
 Checking a checkpoint fits and setting it is [AGENTS.md](../../AGENTS.md)'s
 "Coded weights" walkthrough; from a profile with it set, `python -m
-iron.lm.tune <application>` searches around the smaller weight and
+iron.tune <application>` searches around the smaller weight and
 `python -m iron.lm.validate <application> --checkpoint DIR --candidate
 PROFILE_DIR` checks the result bit-identical on real weights.
 
 ## One compile for many runs
 
-`tune` and `iron.lm.tune` both spend their time before a single call: once
+`tune` and `python -m iron.tune` both spend their time before a single call: once
 `<device>.json` is written, `graph.compile(...)` (Section 3) builds against
 it once and every later call, at any shape that version covers, runs
 without tuning or compiling again. A model loads its tuned profile the same

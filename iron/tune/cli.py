@@ -6,8 +6,8 @@
 A model's profile is tuned by a module built on this one: it adds the
 arguments its calls follow from and ``graph_arguments``, records the calls
 (``autotune.Timed``) and passes them to ``tune`` with its profiles'
-directory, whose ``<device>.json`` it rewrites, and its battery. A model's
-is ``iron.lm.tune`` (``python -m iron.lm.tune <application>``).
+directory, whose ``<device>.json`` it rewrites, and its battery. An
+application's is ``python -m iron.tune <application>`` (``iron.tune.__main__``).
 
 One operator is timed at every setting it tunes to by this module's own
 command line, its fields as a profile entry names them, and its call alone

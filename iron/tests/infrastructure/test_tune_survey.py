@@ -12,8 +12,8 @@ import pytest
 import iron
 from iron import Profile
 from iron.common.declare.composition import Configuration, Entry, Member
+from iron.lm.calls import calls
 from iron.lm.generation import Sampler
-from iron.lm.tune import calls
 from iron.operators.gemm import GEMM
 from iron.operators.gemv import GEMV
 from iron.operators.mha import MHA

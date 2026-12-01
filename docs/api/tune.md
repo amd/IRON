@@ -26,6 +26,8 @@ profile. Nothing in the graph core imports it.
 
 ::: iron.tune.cli
 
-::: iron.lm.tune
+::: iron.tune.__main__
+
+::: iron.lm.calls
 
 ::: iron.lm.validate
