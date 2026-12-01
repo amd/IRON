@@ -97,6 +97,19 @@ def _alternating_configuration(device) -> tuple[Configuration, object]:
     return configuration, recording
 
 
+def _alternating_configurations(device, **fields) -> tuple[Profile, Recording]:
+    """Return a profile giving the Alternating toy's ReLU and Tanh a configuration each, every step a switch apart, and its recording.
+
+    Each entry takes ``fields`` (a ``Configuration``'s switch, teardown).
+    """
+    size = 2048
+    profile = Profile()
+    for cls in (ReLU, Tanh):
+        member_ = Member(cls, {"size": size}, {"num_aie_columns": device.cols})
+        profile.add_entry(Entry(root=Configuration(parts=(member_,), **fields)))
+    return profile, toys_schedule.Alternating(device.cols).record(x=(size,))
+
+
 def _independent_pair_recording(name: str, gemv, mul) -> Recording:
     """Return ``gemv`` then ``mul`` on other inputs: neither reads the other."""
     return Recording.of_steps(
@@ -408,17 +421,29 @@ def test_width_partial_columns_is_bit_identical(device):
     assert result.ok, result.why
 
 
+@_FULL_ELF
+def test_the_alternating_configurations_switch_at_every_step(device):
+    """ReLU and Tanh in a configuration each compose a configure point a step, their loads expanded: the switch-kind tests' toy switches."""
+    profile, recording = _alternating_configurations(device)
+    with aie_utils.set_current_device(device):
+        applied, fused, packing = apply_profile(recording, profile, device)
+        image = unbuilt_image(
+            applied,
+            Plan(full_elf=True, reasons=[], values=[]),
+            fusions=fused,
+            packing=packing,
+        )
+        text = Composition(image).text()
+    assert len(re.findall(r"aiex\.configure @", text)) == 8
+    assert "iron.expand_load_pdis = true" in text
+
+
 @pytest.mark.supported_devices("npu2")
 @_FULL_ELF
 def test_a_reload_switch_is_bit_identical(device):
     """Configurations entered by a firmware reload (``Switch.RELOAD``) are bit-identical to the expanded loads the build otherwise issues."""
-    configuration, recording = _alternating_configuration(device)
-    base = Profile()
-    base.add_entry(Entry(root=configuration))
-    profile = Profile()
-    profile.add_entry(
-        Entry(root=Configuration(parts=configuration.parts, switch=Switch.RELOAD))
-    )
+    base, recording = _alternating_configurations(device)
+    profile, _ = _alternating_configurations(device, switch=Switch.RELOAD)
     result = check(profile, base, [Timed(recording)], device, Refinement.EXACT)
     assert result.ok, result.why
 
@@ -453,12 +478,8 @@ def test_changed_cores_untorn_down_is_refused(device):
 
     A reset between configurations leaves no core's program to keep.
     """
-    configuration, recording = _alternating_configuration(device)
-    profile = Profile()
-    profile.add_entry(
-        Entry(
-            root=Configuration(parts=configuration.parts, switch=Switch.CHANGED_CORES)
-        )
+    profile, recording = _alternating_configurations(
+        device, switch=Switch.CHANGED_CORES
     )
     result = fit(profile, [Timed(recording)], device)
     assert not result.ok and result.stage == "analysis"
@@ -915,23 +936,15 @@ def test_a_reload_beside_a_teardown_is_refused(device):
 )
 @pytest.mark.supported_devices("npu1", "npu2")
 def test_switch_kinds_are_bit_identical_and_priced_per_core(device):
-    """Every ``Switch`` kind (RELOAD, CHANGED_CORES, CONTROL_PACKETS) is bit-identical; (c) the tuner prices the switch per core and keeps what pays."""
-    configuration, recording = _alternating_configuration(device)
-    base = Profile()
-    base.add_entry(
-        Entry(root=Configuration(parts=configuration.parts, switch=Switch.RELOAD))
-    )
+    """Every ``Switch`` kind (RELOAD, CHANGED_CORES, CONTROL_PACKETS) is bit-identical; (c) the tuner prices the switch per core and keeps what pays.
+
+    ReLU and Tanh each take a configuration, so each of the eight steps switches.
+    """
+    base, recording = _alternating_configurations(device, switch=Switch.RELOAD)
     for switch in (Switch.CHANGED_CORES, Switch.CONTROL_PACKETS):
-        profile = Profile()
         # Changed cores keep what the configuration before leaves: torn down.
-        profile.add_entry(
-            Entry(
-                root=Configuration(
-                    parts=configuration.parts,
-                    switch=switch,
-                    teardown=switch is Switch.CHANGED_CORES or None,
-                )
-            )
+        profile, _ = _alternating_configurations(
+            device, switch=switch, teardown=switch is Switch.CHANGED_CORES or None
         )
         result = check(profile, base, [Timed(recording)], device, Refinement.EXACT)
         assert result.ok, result.why
@@ -947,16 +960,12 @@ def test_teardown_true_and_false_are_bit_identical(device):
     """``Configuration.teardown`` (True or False) is bit-identical to the build's own default.
 
     Where a full ELF is dispatched: npu1's xclbin per step runs only False
-    (``test_a_teardown_on_npu1_is_refused``).
+    (``test_a_teardown_on_npu1_is_refused``). ReLU and Tanh each take a
+    configuration, so a teardown undoes one at each step.
     """
-    configuration, recording = _alternating_configuration(device)
-    base = Profile()
-    base.add_entry(Entry(root=configuration))
+    base, recording = _alternating_configurations(device)
     for teardown in (True, False) if device.can_dispatch_full_elf else (False,):
-        profile = Profile()
-        profile.add_entry(
-            Entry(root=Configuration(parts=configuration.parts, teardown=teardown))
-        )
+        profile, _ = _alternating_configurations(device, teardown=teardown)
         result = check(profile, base, [Timed(recording)], device, Refinement.EXACT)
         assert result.ok, result.why
 
@@ -964,11 +973,7 @@ def test_teardown_true_and_false_are_bit_identical(device):
 def test_a_teardown_on_npu1_is_refused():
     """npu1's xclbin per step leaves no configuration for a teardown to undo: fit refuses it before the build does."""
     device = DEVICES["npu1"]()
-    configuration, recording = _alternating_configuration(device)
-    profile = Profile()
-    profile.add_entry(
-        Entry(root=Configuration(parts=configuration.parts, teardown=True))
-    )
+    profile, recording = _alternating_configurations(device, teardown=True)
     verdict = fit(profile, [Timed(recording)], device)
     assert not verdict.ok and verdict.stage == "analysis"
     assert "no configuration to undo" in (verdict.why or "")
