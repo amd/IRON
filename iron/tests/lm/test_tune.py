@@ -155,7 +155,7 @@ def test_what_a_tune_replaced_still_builds_where_its_replacement_does_not():
 
 
 def test_a_tune_of_one_graph_leaves_another_sharing_the_profile_as_it_was(npu2):
-    """Graphs A and B share a profile and its two configurations; A's tune merges them: B builds what the seed gave it, whether A's tune kept the merge in every version of A, in one of them (``--versions``), or then gave it up, and A builds the merge where kept and the seed's where given up."""
+    """Graphs A and B share a profile and its two configurations; A's tune merges them: B builds what the seed gave it, whether A's tune kept the merge in every version of A, in one of them (``--versions``), or then gave it up, or a resumed tune scopes the progress against where the tune began; A builds the merge where kept and the seed's where given up."""
     gemv, silu, mul = (op.resolved(npu2) for op in gemv_silu_mul(256, 1, 64))
     graph_a = gemv_silu_mul_recording("graph_a", gemv, silu, mul)
     graph_b = Recording.of_steps(
@@ -200,6 +200,15 @@ def test_a_tune_of_one_graph_leaves_another_sharing_the_profile_as_it_was(npu2):
             assert built["graph_b", label] == built["graph_b", "seed"]
         assert built["graph_a", "kept"] == built["graph_a", "found"]
         assert built["graph_a", "given up"] == built["graph_a", "seed"]
+    # Resuming, the start is the progress; only the tune's origin keeps B at the seed's.
+    progress = found
+    leaked, resumed = (
+        Applied.of(Timed(graph_b), scoped_to(progress, held, every, every), npu2)
+        for held in (progress, seed)
+    )
+    seeded = Applied.of(Timed(graph_b), seed, npu2)
+    assert leaked.fingerprint(npu2) != seeded.fingerprint(npu2)
+    assert resumed.fingerprint(npu2) == seeded.fingerprint(npu2)
 
 
 def test_a_choice_given_up_applies_in_the_other_versions_and_a_layout_in_none():
