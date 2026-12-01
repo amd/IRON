@@ -147,6 +147,7 @@ from .fusions import (
     group_fit_verdict,
 )
 from .measure import (
+    SPENT,
     WATCHDOG_HEADROOM,
     Cache,
     CheckTooLong,
@@ -158,6 +159,7 @@ from .measure import (
     switch_cost,
     watchdog_s,
 )
+from .pace import Pace, Paced
 from .survey import step_times
 
 
@@ -8273,6 +8275,7 @@ def search(
     hung: Path | None = None,
     settings_a_round: int | None = SETTINGS_A_ROUND,
     screen_share: float | None = SCREEN_SHARE,
+    pace: Pace | None = None,
 ) -> Profile:
     """Return the fastest profile found from ``start`` that passes every check.
 
@@ -8371,6 +8374,10 @@ def search(
         screen_share: Of the budget left at a round's start, the share it
             times shapes' settings alone (``by_share``); None, or no
             ``budget_s``, times each shape's at once.
+        pace: Where each edit handled is recorded, with its kind and its
+            seconds, of them those the tune counts on builds and timing
+            (``measure.SPENT``), a take as ``take <kind>``; none kept
+            where None.
 
     Raises:
         NotImplementedError: ``max_images`` is given (counting the images a
@@ -8395,6 +8402,10 @@ def search(
     held = _Held(calls, device)
     # Each version's least change a pricing has told from its noise so far.
     floors: dict[Version, float] = {}
+    # What the tune spends on builds and timing, where it counts them; the
+    # edit being handled, from when it was taken up.
+    spent = SPENT.get() or Spent()
+    handling: _Handling | None = None
     # Each shape's settings timed alone, where by_share.
     screens = Screens()
     with set_current_device(device):
@@ -8459,6 +8470,9 @@ def search(
         # are fitted in the same round, before the next edit.
         stones: list[Edit] = []
         while budget_s is None or time.perf_counter() - begun < budget_s:
+            if handling is not None and pace is not None:
+                pace.add(handling.done(spent))
+            handling = None
             stone = bool(stones)
             screened = False
             edit: Edit | None
@@ -8504,6 +8518,7 @@ def search(
             if headroom is not None and headroom.out_of_reach(edit, floors):
                 out_of_reach += 1
                 continue
+            handling = _Handling.of(kind_of(edit), spent)
             judged = Alone(None)
             if by_share and alone is not None and alone not in tried and not screened:
                 try:
@@ -8671,7 +8686,13 @@ def search(
                         ),
                     )
                 )
+        if handling is not None and pace is not None:
+            pace.add(handling.done(spent))
+        handling = None
         for _, edit in sorted(priced, key=lambda pair: pair[0]):
+            if handling is not None and pace is not None:
+                pace.add(handling.done(spent))
+            handling = _Handling.of(f"take {kind_of(edit)}", spent)
             try:
                 edited = edit.apply(incumbent)
             except ValueError as e:
@@ -8797,6 +8818,9 @@ def search(
                 moved = incumbent
             if progress is not None:
                 rest.join(incumbent).save(progress)
+        if handling is not None and pace is not None:
+            pace.add(handling.done(spent))
+        handling = None
         logger.info(
             "search: round %d by share: %s; left to come: %s",
             rounds,
@@ -8824,6 +8848,37 @@ def search(
     if incumbent is running:
         return start
     return rest.join(incumbent)
+
+
+def kind_of(edit: Edit) -> str:
+    """Return what ``edit`` edits, as a pace record names it: its class, and an added entry's root kind."""
+    if isinstance(edit, AddEntry) and not isinstance(edit, Retile):
+        return f"{type(edit).__name__}/{type(edit.entry.root).__name__}"
+    return type(edit).__name__
+
+
+@dataclass(frozen=True)
+class _Handling:
+    """An edit a search has taken up: its kind, when, and what the tune had spent on builds and timing by then."""
+
+    kind: str
+    began: float
+    build_s: float
+    timing_s: float
+
+    @classmethod
+    def of(cls, kind: str, spent: Spent) -> _Handling:
+        """Return ``kind`` taken up now, against ``spent`` so far."""
+        return cls(kind, time.perf_counter(), spent.build_s, spent.timing_s)
+
+    def done(self, spent: Spent) -> Paced:
+        """Return it handled now: its seconds since taken up, and what ``spent`` grew by."""
+        return Paced(
+            self.kind,
+            time.perf_counter() - self.began,
+            spent.build_s - self.build_s,
+            spent.timing_s - self.timing_s,
+        )
 
 
 def _hung(path: Path | None, known: str) -> None:
@@ -8950,8 +9005,58 @@ class Headroom:
                 shares[key] = max(shares.get(key, 0.0), us / total if total else 0.0)
         return cls(tuple(recordings), tuple(runs_us), tuple(switches_us), shares)
 
+    @classmethod
+    def cached(
+        cls, calls: Sequence[Timed], profile: Profile, device: Device, cache: Cache
+    ) -> Headroom:
+        """Return ``calls``' headroom under ``profile`` from what ``cache`` holds alone, timing nothing.
+
+        A step whose design ``cache`` holds at none of its points has no
+        time (``nan``), so an edit changing it saves an unknown amount; the
+        switch is ``cache``'s, else the device's cost model's terms
+        (``CostModel.load``).
+        """
+        switch = cache.get_switch_cost(Cache.switch_cost_key(device, False))
+        if switch is None:
+            terms = (CostModel.load(device.name) or CostModel()).terms
+            switch = (terms["switches"], terms["switch_cores"])
+        fixed_us, per_core_us = switch
+        recordings, runs_us, switches_us = [], [], []
+        shares: dict[Hashable, float] = {}
+        full_elf = device.can_dispatch_full_elf
+        for call in calls:
+            with set_current_device(device):
+                built, _, _ = call.under(profile, device)
+                runs: list[float] = []
+                cores: list[int] = []
+                for step in built.recording.steps:
+                    op = step.op.resolved(device)
+                    inputs = built.op_inputs(step.op)
+                    got = [
+                        (weight, cache.get(cache.key(op, values, inputs, full_elf)))
+                        for weight, values in built.op_points(step.op)
+                    ]
+                    runs.append(
+                        math.nan
+                        if any(m is None for _, m in got)
+                        else sum(weight * m.t_step_us for weight, m in got)
+                    )
+                    cores.append(design_cores(op))
+            recordings.append(built.recording)
+            runs_us.append(tuple(runs))
+            switches_us.append(tuple(fixed_us + per_core_us * c for c in cores))
+            total = sum(r for r in runs if not math.isnan(r))
+            per: dict[Hashable, float] = {}
+            for step, us in zip(built.recording.steps, runs):
+                if not math.isnan(us):
+                    key = Shape(step.op).key
+                    per[key] = per.get(key, 0.0) + us
+            for key, us in per.items():
+                shares[key] = max(shares.get(key, 0.0), us / total if total else 0.0)
+        return cls(tuple(recordings), tuple(runs_us), tuple(switches_us), shares)
+
     def saved_us(self, edit: Edit) -> dict[Version, float] | None:
-        """Return the most ``edit`` can save in each call, by version; None where it can change any step."""
+        """Return the most ``edit`` can save in each call, by version; None where it can change any step, or one of no known time."""
         out: dict[Version, float] = {}
         for recording, runs, switches in zip(
             self.recordings, self.runs_us, self.switches_us
@@ -8959,7 +9064,10 @@ class Headroom:
             steps = edit.within(recording)
             if steps is None:
                 return None
-            out[recording.version] = sum(runs[s] + switches[s] for s in steps)
+            saved = sum(runs[s] + switches[s] for s in steps)
+            if math.isnan(saved):
+                return None
+            out[recording.version] = saved
         return out
 
     def order(self, edits: Sequence[Edit]) -> list[Edit]:
@@ -8969,7 +9077,10 @@ class Headroom:
         summed over calls, as ``Measured.change`` counts every version alike.
         Equal shares keep their order, so one shape's settings stay together.
         """
-        totals = [sum(r) + sum(w) for r, w in zip(self.runs_us, self.switches_us)]
+        totals = [
+            sum(r for r in runs if not math.isnan(r)) + sum(switches)
+            for runs, switches in zip(self.runs_us, self.switches_us)
+        ]
         ranked: list[tuple[float, int, Edit]] = []
         rest: list[Edit] = []
         for k, edit in enumerate(edits):

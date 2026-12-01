@@ -20,6 +20,8 @@ profile. Nothing in the graph core imports it.
 
 ::: iron.tune.costmodel
 
+::: iron.tune.pace
+
 ::: iron.tune.failures
 
 ::: iron.tune.cli

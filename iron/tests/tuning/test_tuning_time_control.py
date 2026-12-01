@@ -4,8 +4,12 @@
 """How a search spends its time at a model's scale, device-free.
 
 The most an edit can save (``Headroom``): what orders a round's edits and
-what passes over one no pricing could tell from its noise.
+what passes over one no pricing could tell from its noise. What a search
+took over each kind of edit (``Pace``), and what a dry run sizes a round's
+time from (``cli.dry_run``).
 """
+
+from collections import Counter
 
 from iron.common.declare import Profile
 from iron.common.declare.composition import Region
@@ -13,12 +17,16 @@ from iron.operators.elementwise_mul import ElementwiseMul
 from iron.operators.gemv import GEMV
 from iron.tests.support.fusable import gemv_silu_mul, gemv_silu_mul_recording
 from iron.tune.autotune import Timed
+from iron.tune.cli import dry_run
+from iron.tune.measure import Cache, Measurement
+from iron.tune.pace import Pace, Paced
 from iron.tune.search import (
     AddEntry,
     Headroom,
     ScheduleVersion,
     SetTunables,
     candidates,
+    kind_of,
 )
 
 
@@ -102,3 +110,78 @@ def test_an_edit_saving_less_than_the_noise_floor_in_every_call_is_out_of_reach(
     # No pricing has told a change from its noise yet: any edit may gain.
     assert not headroom.out_of_reach(mul, {})
     assert not headroom.out_of_reach(schedule, {version: 1e9})
+
+
+def _cached(recording, device, root) -> Cache:
+    """Return a cost cache under ``root`` holding the toy's steps at 100, 10 and 10 us and a 5 us switch, as a survey would leave it."""
+    cache = Cache("toy", "turbo", root=root)
+    built, _, _ = Timed(recording).under(Profile(), device)
+    for step, us in zip(built.recording.steps, (100.0, 10.0, 10.0)):
+        op = step.op.resolved(device)
+        for _, values in built.op_points(step.op):
+            key = cache.key(
+                op, values, built.op_inputs(step.op), device.can_dispatch_full_elf
+            )
+            cache.put(key, Measurement(us, (us,), "", "toy", "turbo", 1))
+    cache.put_switch_cost(Cache.switch_cost_key(device), (5.0, 0.0))
+    return cache
+
+
+def test_a_cached_survey_bounds_an_edit_as_a_timed_one_does(device, tmp_path):
+    recording, edits = _toy(device)
+    cached = Headroom.cached(
+        [Timed(recording)], Profile(), device, _cached(recording, device, tmp_path)
+    )
+    assert [cached.saved_us(e) for e in edits] == [
+        _headroom(recording).saved_us(e) for e in edits
+    ]
+
+
+def test_a_step_no_cache_holds_leaves_an_edit_over_it_unknown(device, tmp_path):
+    recording, edits = _toy(device)
+    cached = Headroom.cached(
+        [Timed(recording)], Profile(), device, Cache("toy", "turbo", root=tmp_path)
+    )
+    assert all(cached.saved_us(e) is None for e in edits)
+    # Its order is candidates' own.
+    assert cached.order(edits) == edits
+
+
+def test_pace_round_trips_and_means_a_kind_or_every_record(tmp_path):
+    pace = Pace("toy")
+    pace.add(Paced("AddEntry/Region", 10.0, 6.0, 3.0), root=tmp_path)
+    pace.add(Paced("AddEntry/Region", 20.0, 12.0, 5.0), root=tmp_path)
+    pace.add(Paced("SetTunables", 4.0, 0.0, 2.0), root=tmp_path)
+    loaded = Pace.load("toy", root=tmp_path)
+    assert loaded.records == pace.records and not loaded.seeded
+    assert loaded.seconds("AddEntry/Region") == Paced("AddEntry/Region", 15.0, 9.0, 4.0)
+    assert loaded.seconds("Retile") == Paced("Retile", 34 / 3, 6.0, 10 / 3)
+    assert Pace("none").seconds("SetTunables") is None
+
+
+def test_a_dry_run_sizes_the_first_round_from_its_edits_and_pace(device, tmp_path):
+    """The toy's edits by kind at the pace recorded; the first composition, a region over all three steps, comes first."""
+    recording, edits = _toy(device)
+    pace = Pace(device.name)
+    for kind, wall in (("AddEntry/Region", 10.0), ("SetTunables", 2.0)):
+        pace.add(Paced(kind, wall, wall / 2, wall / 4), root=tmp_path)
+    lines = dry_run(
+        [Timed(recording)],
+        Profile(),
+        device,
+        _cached(recording, device, tmp_path),
+        pace,
+        budget_s=100.0,
+    )
+    assert f"{len(edits)} edits in round 1" in lines[0]
+    assert "3 of 3 steps' times cached" in lines[0]
+    kinds = Counter(kind_of(e) for e in edits)
+    assert (
+        f"  SetTunables: {kinds['SetTunables']} edits, about 2.0 s each"
+        in "\n".join(lines)
+    )
+    each = {k: (pace.seconds(k).wall_s) for k in kinds}
+    total = sum(n * each[k] for k, n in kinds.items())
+    assert f"round 1: about {total:.0f} s in all" in "\n".join(lines)
+    assert "its first composition, edit 1, priced at about 0 s" in "\n".join(lines)
+    assert "--budget 100 s: about 60 s searching" in lines[-1]

@@ -30,6 +30,7 @@ import json
 import logging
 import math
 import time
+from collections import Counter
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
@@ -59,23 +60,30 @@ from .fusions import NotBitIdentical
 from .measure import (
     CPU_WAIT_TRIES,
     RESERVE_SHARE,
+    SPENT,
     WATCHDOG,
     WATCHDOG_HEADROOM,
     Cache,
     CheckTooLong,
     CpuWaitRefused,
     NpuLock,
+    Spent,
     Timing,
     pmode,
     watchdog_s,
 )
 from .measure import measure as measure_alone
+from .pace import Pace
 from .plan import seeded
 from .search import (
     PRICING,
     CallTime,
+    Edit,
+    Headroom,
     built_alike,
+    candidates,
     check,
+    kind_of,
     measure,
     partition,
     search,
@@ -173,6 +181,14 @@ def graph_arguments(parser: argparse.ArgumentParser, profiles: Path) -> None:
         action="store_true",
         help="start from no profile, the calls recorded under none; what "
         "<device>.json holds for other graphs and versions is kept",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="log what the tune's first round would take, from the edits it "
+        "proposes and the seconds earlier tunes took over each kind (the pace "
+        "records under $NPU_CACHE_HOME/iron/pace), building, timing and "
+        "writing nothing",
     )
     start.add_argument(
         "--resume",
@@ -647,8 +663,12 @@ def tune(
     record: Callable[[Profile], Sequence[Timed]],
     profiles: Path,
     validate: Callable[[Profile, Profile], dict],
-) -> Path:
-    """Tune ``profiles/<device>.json`` for the calls ``record`` gives, and return its path.
+) -> Path | None:
+    """Tune ``profiles/<device>.json`` for the calls ``record`` gives, and return its path; None for a dry run.
+
+    Under ``--dry-run``, log what its first round would take (``dry_run``)
+    from where it would start, and nothing else: no build, no timing, no
+    file written.
 
     From ``<device>.json`` (``--profiles``), no profile (``--blank``) or
     what an earlier tune found (``--resume``), once the host passes the
@@ -704,6 +724,27 @@ def tune(
         path = profiles / f"{dev.name}.json"
         found_path = path.with_suffix(".found.json")
         shipped = Profile.load(path) if path.exists() else Profile()
+        if args.dry_run:
+            start = (
+                Profile.load(found_path)
+                if args.resume
+                else (
+                    partition(shipped, record(Profile()), dev)[1]
+                    if args.blank
+                    else shipped
+                )
+            )
+            for line in dry_run(
+                record(start),
+                start,
+                dev,
+                Cache.here(),
+                Pace.load(dev.name),
+                args.budget,
+                frozenset(operators.CATALOG[n] for n in args.hold),
+            ):
+                log(line)
+            return None
         lock = None if args.npu_lock is None else NpuLock(args.npu_lock)
         try:
             start, origin = starts(args, found_path, shipped, record, dev)
@@ -732,19 +773,25 @@ def tune(
             if args.budget is None
             else (1 - RESERVE_SHARE) * args.budget - (time.perf_counter() - begun)
         )
-        found = search(
-            calls,
-            seed,
-            dev,
-            budget_s=None if left is None else max(left, 0.0),
-            timing=Timing(rounds=args.rounds, calls=args.calls),
-            hold=frozenset(operators.CATALOG[n] for n in args.hold),
-            lock=lock,
-            ledger=ledger,
-            progress=found_path,
-            by_share=True,
-            hung=found_path.with_suffix(".hung.json"),
-        )
+        # Each edit's seconds on builds and timing, which its pace records.
+        counted = SPENT.set(Spent())
+        try:
+            found = search(
+                calls,
+                seed,
+                dev,
+                budget_s=None if left is None else max(left, 0.0),
+                timing=Timing(rounds=args.rounds, calls=args.calls),
+                hold=frozenset(operators.CATALOG[n] for n in args.hold),
+                lock=lock,
+                ledger=ledger,
+                progress=found_path,
+                by_share=True,
+                hung=found_path.with_suffix(".hung.json"),
+                pace=Pace.load(dev.name),
+            )
+        finally:
+            SPENT.reset(counted)
         final: tuple[CallTime, ...] = ()
         # What it adds to where it began (a resumed tune's earlier progress too,
         # though this run keeps nothing more) applies in the versions it priced
@@ -814,6 +861,111 @@ def tune(
         return path
     finally:
         iron_log.removeHandler(handler)
+
+
+def dry_run(
+    calls: Sequence[Timed],
+    start: Profile,
+    device: Device,
+    cache: Cache,
+    pace: Pace,
+    budget_s: float | None,
+    hold: frozenset[type] = frozenset(),
+) -> list[str]:
+    """Return what a tune's first round from ``start`` would take on ``device``, building and timing nothing.
+
+    Its edits (``search.candidates``), in the order the search takes them
+    where ``cache`` holds the steps' times (``Headroom.cached``), else as
+    proposed. Each kind's count and its seconds an edit by ``pace``'s
+    records (``Pace.seconds``), the round's seconds, when its first
+    composition is priced, and how many edits the search's share of
+    ``budget_s`` reaches.
+
+    Args:
+        calls: The graph's calls, every version.
+        start: The profile the tune starts from.
+        device: The device the tune runs on.
+        cache: The cost cache the search's survey reads.
+        pace: What earlier tunes took over each kind of edit on ``device``.
+        budget_s: The tune's budget; None for none.
+        hold: The operator classes whose shapes the search leaves as ``start`` gives them.
+    """
+    began = time.perf_counter()
+    headroom = Headroom.cached(calls, start, device, cache)
+    found: list[Edit] = []
+    stopped = None
+    try:
+        for edit in candidates(calls, start, device, hold=hold, shares=headroom.shares):
+            found.append(edit)
+    except NotImplementedError as e:
+        stopped = e
+    proposed_s = time.perf_counter() - began
+    ordered = headroom.order(found)
+    steps = [r for runs in headroom.runs_us for r in runs]
+    timed = sum(not math.isnan(r) for r in steps)
+    lines = [
+        f"dry run on {device.name}: {len(calls)} call(s), {len(ordered)} edits in "
+        f"round 1, proposed in {proposed_s:.0f} s; "
+        + (
+            f"ordered by the most each can save, {timed} of {len(steps)} steps' "
+            f"times cached (the rest the round times first)"
+            if timed
+            else "as proposed, no step's time cached (the round times them first)"
+        )
+    ]
+    if stopped is not None:
+        lines.append(f"proposing stopped there: {stopped}")
+    kinds = Counter(kind_of(e) for e in ordered)
+    if not pace.records:
+        lines.append(
+            f"pace: none recorded for {device.name}, so no seconds estimated; "
+            f"by kind: " + ", ".join(f"{k} {n}" for k, n in kinds.most_common())
+        )
+        return lines
+    lines.append(
+        f"pace: {len(pace.records)} records "
+        + ("from the seed, none on this host yet" if pace.seeded else "on this host")
+    )
+    for kind, n in kinds.most_common():
+        each = pace.seconds(kind)
+        assert each is not None, "records exist"
+        lines.append(
+            f"  {kind}: {n} edits, about {each.wall_s:.1f} s each (builds "
+            f"{each.build_s:.1f} s, timing {each.timing_s:.1f} s): {n * each.wall_s:.0f} s"
+            + (
+                ""
+                if any(r.kind == kind for r in pace.records)
+                else " (no record of the kind: every record's mean)"
+            )
+        )
+    elapsed = 0.0
+    first: tuple[int, float] | None = None
+    reach = (1 - RESERVE_SHARE) * budget_s if budget_s is not None else None
+    reached = len(ordered)
+    for k, edit in enumerate(ordered):
+        kind = kind_of(edit)
+        if first is None and kind in ("AddEntry/Region", "AddEntry/Configuration"):
+            first = (k + 1, elapsed)
+        each = pace.seconds(kind)
+        assert each is not None, "records exist"
+        elapsed += each.wall_s
+        if reach is not None and elapsed > reach and reached == len(ordered):
+            reached = k
+    lines.append(
+        f"round 1: about {elapsed:.0f} s in all; "
+        + (
+            "no composition proposed"
+            if first is None
+            else f"its first composition, edit {first[0]}, priced at about {first[1]:.0f} s"
+        )
+    )
+    if reach is not None:
+        lines.append(
+            f"--budget {budget_s:.0f} s: about {reach:.0f} s searching "
+            f"({100 * RESERVE_SHARE:.0f}% kept back) reaches about {reached} of "
+            f"{len(ordered)} edits"
+        )
+    return lines
 
 
 def preflight(

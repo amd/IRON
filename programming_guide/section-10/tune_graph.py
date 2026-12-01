@@ -94,6 +94,8 @@ def main(argv=None):
         tune_cli.graph_arguments(parser, Path(scratch))
         args = parser.parse_args(argv)
         path = tune_cli.tune(args, record, args.profiles, validate)
+        if path is None:
+            return  # a dry run: what the tune would take is logged
         print(path.with_suffix(".report.txt").read_text())
         tuned = Profile.load(path)
     _, verdict = checked(tuned)

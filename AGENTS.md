@@ -270,7 +270,11 @@ values, weights, state and profiles are named. The rules:
   own times is a per-device model each priced change of configurations
   refits, seeded from `iron/tune/costs/<device>.json`
   and written back to `$NPU_CACHE_HOME/iron/costs/<device>.json`, so one
-  device's tunes start from the last. With a ledger
+  device's tunes start from the last. Each round orders its edits by the
+  most each can save (`iron.tune.search.Headroom`) and records the seconds
+  each kind took (`iron.tune.pace`, `$NPU_CACHE_HOME/iron/pace`);
+  `--dry-run` logs what a tune's first round would take from those
+  records, building and timing nothing. With a ledger
   (`iron.tune.failures.Ledger`) a search keeps each compiler crash, build failure,
   hang or mismatch it hits in this machine's ledger with a repro;
   `python -m iron.tune.failures --recheck` tries them again with the
