@@ -47,7 +47,6 @@ from iron.operators.rms_norm import RMSNorm
 from iron.operators.silu import SiLU
 from iron.tests.support import hang, sequences, toys_composition, toys_edges
 from iron.tests.support.llama_model import llama_1b
-from iron.tests.support.tuning import unbuilt
 from iron.tune.measure import Timing, time_interleaved
 
 pytestmark = pytest.mark.usefixtures("npu2")
@@ -1175,10 +1174,6 @@ def test_fan_out_silu_into_two_muls_matches_reference_and_unfused():
 
 
 @pytest.mark.supported_devices("npu2")
-@unbuilt.with_args(
-    reason="holding a staged edge's least depths over a per-call count's whole range "
-    "past BALANCED_POINTS analyses is not built yet"
-)
 def test_bounded_staged_pair_matches_across_per_call_counts():
     """The bounded join (SiLU's eight lanes into Mul's four), compiled once and called at several counts, whole rounds and not."""
     profile = Profile()
