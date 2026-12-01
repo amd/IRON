@@ -5530,15 +5530,62 @@ def _restaged_on_cores(
         joined = (p, edge.output) in derivation.per_core
         try:
             with set_current_device(derivation.device):
-                # Its lanes deliver their slots where it alone reads the
-                # output, as the composer offers them (``Staging.delivers``).
                 staging = Staging(
                     source,
                     sink,
                     held=True,
                     cores=source.join if joined else None,
-                    delivered=not fanned and not kept,
+                    delivered=not kept,
                 )
+                # Its lanes deliver their slots as the composer offers them
+                # (``Staging.delivers``): one slot to each restage held in L1
+                # reading the output, which one through memtiles takes as
+                # the output's object.
+                slot = staging.delivers
+                for other, _, c_other in derivation.wired:
+                    if slot is None:
+                        break
+                    if (other.producer, other.output) != (
+                        edge.producer,
+                        edge.output,
+                    ) or other == edge:
+                        continue
+                    (read,) = [
+                        b
+                        for b in derivation.recorded[c_other][0].op.buffers
+                        if b.name == other.input
+                    ]
+                    # A slice's reader reads its own fifo, as the composer
+                    # builds it: the output delivers no slot.
+                    if (c_other, other.input) in {
+                        (k, name) for k, name, _ in derivation.slices
+                    }:
+                        slot = None
+                        continue
+                    try:
+                        if other.kind is EdgeKind.STAGED:
+                            Staging(source, read, reading=slot)
+                        elif not (
+                            other.kind is EdgeKind.STREAM
+                            and any(
+                                {other.producer, other.consumer} <= set(group)
+                                for group in region.workers
+                            )
+                            and Staging(
+                                source, read, held=True, delivered=True
+                            ).delivers
+                            == slot
+                        ):
+                            slot = None
+                    except Unstageable:
+                        slot = None
+                if slot is None and staging.delivers is not None:
+                    staging = Staging(
+                        source,
+                        sink,
+                        held=True,
+                        cores=source.join if joined else None,
+                    )
         except Unstageable as e:
             raise NotImplementedError(
                 f"{edge}: a restage held in L1 that Staging does not plan is not "
@@ -5797,6 +5844,8 @@ def _restaged_on_cores(
     # pieces a distribute sends, or whole lanes riding out-of-order flows
     # (``Staging.whole_joined``).
     shares = [True] * len(on_core)
+    # The whole source lanes a join takes by DMA, by joining core.
+    whole_in = [0] * len(on_core)
     sends: set[int] = set()
     for k, j, at, to, size in pieces:
         whole = cut[k] == 1
@@ -5815,6 +5864,7 @@ def _restaged_on_cores(
         (sent if (released[k] if whole else pooled[k]) else apart)[k] += 1
         if taking[j] > 1:
             taken[core[j]] += 1
+            whole_in[core[j]] += whole
         else:
             alone[core[j]] += 1
         if taking[j] > 1 and len(sink.obj_shape) != 1:
@@ -5902,6 +5952,20 @@ def _restaged_on_cores(
             and inputs[k] + alone[k] + taken[k] + (calls_in[k] > 0) > most_in
         ):
             waits.append(f"{taken[k]} pieces joined on core {k} into one input channel")
+        # Past circuits, whole lanes ride out-of-order flows into the join: one
+        # out-of-order descriptor fills one whole receiving descriptor, so a
+        # lane delivering slots of several of its objects cannot.
+        if (
+            staging is not None
+            and staging.delivers is not None
+            and whole_in[k]
+            and inputs[k] + alone[k] + taken[k] + (calls_in[k] > 0) > most_in
+        ):
+            waits.append(
+                f"{whole_in[k]} lanes joined on core {k} out of order, each "
+                f"delivering slots of several of its objects, which an "
+                f"out-of-order flow does not take"
+            )
     if waits:
         raise NotImplementedError(
             f"{edge}: a restage held in L1 on packet-shared core channels "

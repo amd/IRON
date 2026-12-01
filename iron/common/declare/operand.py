@@ -913,7 +913,13 @@ class Operand:
         cores = source.join if held and source.splices else None
         if mismatch is not None or cores is not None:
             self.restage = Staging(
-                source, self, held, later, cores, delivered=source.delivers is not None
+                source,
+                self,
+                held,
+                later,
+                cores,
+                delivered=source.delivers is not None,
+                reading=None if held else source.delivers,
             )
             self.staged = self.restage.build()
         self.fed_from = source
@@ -1646,7 +1652,22 @@ class Undescribed(NotImplementedError):
     """An operand its operator's own sequence moves, bounded per call with no word counting its tiles, whose lanes ``lane_transfers`` does not describe."""
 
 
-class SharedChannelDeadlock(NotImplementedError):
+class PacketsRefused(NotImplementedError):
+    """A fusion's packet transport the build refuses, as it refuses a placement.
+
+    The next transport and placer are tried, and it is waited on only where
+    none places.
+    """
+
+
+class OutOfOrderSlots(PacketsRefused):
+    """Whole lanes a held join takes over out-of-order flows, each delivering slots of several of its objects.
+
+    An out-of-order descriptor fills one whole receiving descriptor.
+    """
+
+
+class SharedChannelDeadlock(PacketsRefused):
     """Host fills over packet flows that may deadlock on a shared shim channel, refused for that transport.
 
     A shim channel sends each fill's call whole before the next, while their
@@ -1719,8 +1740,10 @@ class Staging:
     each of a lane's objects (``Join.core_streams``): its join is not built.
 
     ``delivered``, its source's lanes may deliver it their slots of a round
-    (``delivers``): the composer offers them to an output this restage alone
-    reads, the host's drain none.
+    (``delivers``): the composer offers them to an output restages held in
+    L1 read, one slot to each, the host's drain none. ``reading``, a restage
+    through memtiles of such an output takes the slot each lane delivers as
+    the source's object.
 
     Held, each walk is a core tile objectfifo end's, which the dialect
     moves as a chain of descriptors where one does not hold it
@@ -1764,6 +1787,7 @@ class Staging:
         later: bool = False,
         cores: Join | None = None,
         delivered: bool = False,
+        reading: type[np.ndarray] | None = None,
     ) -> None:
         self.source, self.sink, self.held, self.later = source, sink, held, later
         self.delivered = delivered
@@ -1835,7 +1859,11 @@ class Staging:
             if len(transfers) != side.lanes or sorted(taps) != list(range(side.lanes)):
                 why = f"{edge}: {side.name} has not one transfer a lane"
                 raise Unstageable(why) if own else RuntimeError(why)
-            obj = math.prod(side.obj_shape)
+            obj = math.prod(
+                side.obj_shape
+                if side is sink or reading is None
+                else np_ndarray_type_get_shape(reading)
+            )
             index = np.arange(side.elements)
             stream = [taps[lane].gather(index) for lane in range(side.lanes)]
             if any(len(s) % obj for s in stream) or not np.array_equal(
@@ -1848,7 +1876,10 @@ class Staging:
                 raise Unstageable(why) if own else RuntimeError(why)
             streams.append(stream)
         produced, consumed = streams
-        produce, consume = math.prod(source.obj_shape), math.prod(sink.obj_shape)
+        produce = math.prod(
+            source.obj_shape if reading is None else np_ndarray_type_get_shape(reading)
+        )
+        consume = math.prod(sink.obj_shape)
         self.cores = cores
         if cores is not None:
             if bounds[0] is not None:

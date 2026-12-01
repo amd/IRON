@@ -50,8 +50,8 @@ from iron.common.declare import Operator, Profile
 from iron.common.declare.composition import Switch
 from iron.common.declare.operand import (
     DescriptorRefused,
+    PacketsRefused,
     PastMemtile,
-    SharedChannelDeadlock,
 )
 from iron.common.declare.profile import Version
 from iron.common.design import OperatorDesign, configuration
@@ -594,17 +594,18 @@ def group_fit_verdict(
     ``autotune.refusal`` keeps a single design's): a change to any code path composing
     takes invalidates it by construction, not only one to ``compose.py``'s own source.
     The placer runs in a process of its own (``compose.run_placement``): a compiler crash
-    refuses the group, recorded in ``ledger`` where one is given. A transport
-    whose packet-shared fills may deadlock on a shared shim channel
-    (``SharedChannelDeadlock``) is refused as the build refuses it, the next
-    tried; it is waited on only where no placer places the group, at the
-    placer, in fit's own words.
+    refuses the group, recorded in ``ledger`` where one is given. A packet
+    transport the composer refuses (``PacketsRefused``: fills that may
+    deadlock on a shared shim channel, or slots no out-of-order flow
+    carries) is refused as the build refuses it, the next tried; it is
+    waited on only where no placer places the group, at the placer, in
+    fit's own words.
 
     Raises:
         NotImplementedError: Composing them is not built yet, or no transport
             places them and a deadlocking one waits on what is not built.
     """
-    unbuilt: list[SharedChannelDeadlock] = []
+    unbuilt: list[PacketsRefused] = []
 
     def refusal(placer: str, packets: bool, drains: int) -> str | None:
         try:
@@ -628,7 +629,7 @@ def group_fit_verdict(
                 least,
                 held,
             )
-        except SharedChannelDeadlock as e:
+        except PacketsRefused as e:
             # The build's ``compose.fits`` refuses this transport and tries the
             # next; fit too, waiting on it only where none places.
             unbuilt.append(e)
