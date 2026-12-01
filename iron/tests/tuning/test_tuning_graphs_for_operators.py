@@ -5,7 +5,9 @@
 
 from __future__ import annotations
 
+import dataclasses
 import logging
+import re
 
 import numpy as np
 import pytest
@@ -25,8 +27,13 @@ from iron.common.declare.composition import (
     Substitution,
 )
 from iron.common.declare.profile import Profile
+from iron.common.design import OperatorDesign
+from iron.common.graph.compiled import CompiledGraph, _step_words, apply_profile
+from iron.common.graph.fusion import composed
 from iron.common.graph.record import Recording
 from iron.common.graph.sdf import analyze
+from iron.common.image.compose import fused_configuration, placer_and_transport
+from iron.common.image.packaging import plan
 from iron.common.image.step import EdgeKind
 from iron.operators import GEMM, GEMV, MHA, ElementwiseAdd, ElementwiseMul, Softmax
 from iron.tests.support import sequences
@@ -35,6 +42,8 @@ from iron.tests.support.tools import DEVICES
 from iron.tests.support.toys_edges import member
 from iron.tests.support.tuning import unbuilt
 from iron.tune.autotune import Timed
+from iron.tune.fusions import compare_graphs
+from iron.tune.measure import Timing
 from iron.tune.search import (
     AddEntry,
     Substitute,
@@ -538,6 +547,67 @@ def test_decode_graph_is_no_worse_than_the_fused_mha_it_replaces(device):
         base_calls=[Timed(operator_recording)],
     )
     assert result.ok, result.why
+
+
+def test_the_prefill_region_on_npu1_spreads_its_coupled_packet_fills_and_fits():
+    """On npu1 the prefill region places only over packets: its coupled fills each take a shim channel, so fit admits it and the build takes packets.
+
+    Its mask's lanes feed the add, softmax and PV GEMM, which advance
+    together, and take more objects a call than their fifos hold: on one
+    channel, each sent a whole call after another's, they deadlock (the
+    Phoenix run's command timeout, three of its lanes on one channel).
+    """
+    device = DEVICES["npu1"]()
+    with set_current_device(device):
+        qk, add_mask, softmax, pv = toys.prefill_attention_ops(SEQ, KV_LEN, HEAD_DIM)
+        recording = toys.prefill_attention_recording(
+            "prefill", qk, add_mask, softmax, pv
+        )
+        profile = Profile()
+        profile.add_entry(Entry(root=_prefill_region()))
+        result = fit(profile, [Timed(recording)], device)
+        assert result.ok, result.why
+        _, (fusion,) = composed(recording, profile)
+        designs = [
+            OperatorDesign(recording.steps[j].op.resolved(device)) for j in fusion.steps
+        ]
+        _, chosen, refused = placer_and_transport(fusion, designs)
+        assert refused is None and chosen.packets, refused
+        _, arrays = fused_configuration("prefill", chosen, designs)
+    (mask,) = [b for b in arrays[1].op.buffers if b.name == "b"]
+    assert mask.spread is not None
+    assert len(set(mask.spread)) == mask.lanes
+
+
+@pytest.mark.supported_devices("npu2")
+def test_the_prefill_region_over_packets_spreads_its_coupled_fills_and_is_bit_identical(
+    device,
+):
+    """The prefill region over packet flows, as npu1 must build it: its coupled fills spread over shim channels, bit-identical to its steps apart.
+
+    The mask's lanes feed the add, softmax and PV GEMM, which advance
+    together and take more objects a call than their fifos hold: on one
+    channel, each sent a whole call after another's, they would deadlock.
+    """
+    qk, add_mask, softmax, pv = toys.prefill_attention_ops(SEQ, KV_LEN, HEAD_DIM)
+    recording = toys.prefill_attention_recording("prefill", qk, add_mask, softmax, pv)
+    profile = Profile()
+    profile.add_entry(Entry(root=_prefill_region()))
+    call = Timed(recording)
+    versions = []
+    for given, packets in ((Profile(), False), (profile, True)):
+        steps, fused, packing = apply_profile(call.recording, given, device)
+        fused = tuple(dataclasses.replace(f, packets=packets, drains=1) for f in fused)
+        chosen = plan(device, steps, True, step_words=_step_words(steps), fusions=fused)
+        versions.append(CompiledGraph(steps, chosen, fusions=fused, packing=packing))
+    lowered = versions[1].artifacts.entry.lowered_mlir
+    assert lowered is not None
+    sends = re.findall(
+        r"shim_dma_allocation @\w+\(%(\w+), MM2S, (\d+), <pkt_id", lowered.read_text()
+    )
+    lanes = next(b for b in add_mask.resolved(device).buffers if b.name == "b").lanes
+    assert len(set(sends)) >= lanes, sends
+    compare_graphs(call, *versions, timing=Timing(rounds=1, calls=1))
 
 
 def test_the_prefill_graph_composed_is_past_npu1_s_memtiles():
