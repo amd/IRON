@@ -15,14 +15,12 @@ import iron
 from iron import Profile, Scratchpad
 from iron.common.declare.composition import Configuration, Entry, Member, Schedule
 from iron.common.graph.compiled import apply_profile
-from iron.common.image.step import FusionKind
-from iron.lm.tune import contexts
+from iron.lm.calls import contexts
 from iron.operators.elementwise_mul import ElementwiseMul
 from iron.operators.gemv import GEMV
 from iron.operators.silu import SiLU
 from iron.tune.autotune import Timed, shapes
-from iron.tune.plan import coded_seed, searches
-from iron.tune.survey import Design, Estimate, Survey
+from iron.tune.plan import coded_seed
 
 pytestmark = pytest.mark.usefixtures("npu2")
 
@@ -142,20 +140,29 @@ def test_a_seeded_shape_records_coded():
     }
 
 
-def plain_packing() -> list:
-    """``wide`` and ``square`` packed, each read plain there, as a profile tuned before coding gives them."""
-    return [
-        (GEMV, {"M": 2 * E, "K": E}, {"tile_size_input": 4, "coded_a": False}),
-        (GEMV, {"M": E, "K": E}, {"tile_size_input": 4, "coded_a": False}),
-    ]
-
-
 def test_a_packed_step_reads_its_weight_as_recorded():
-    """A packing giving ``coded_a=False`` to a shape its entry codes still reads the coded rows its slot holds, not as bf16."""
+    """A configuration giving ``coded_a=False`` to a shape its entry codes still reads the coded rows its slot holds, not as bf16."""
     record = recorder("none")
     dev = aie_utils.ensure_current_device()
     profile = coded_seed(record, dev, Profile())
-    profile.add_packing(plain_packing())
+    # ``wide`` and ``square`` loaded together, each read plain there, as a
+    # profile tuned before coding gives them.
+    profile.add_entry(
+        Entry(
+            Configuration(
+                parts=(
+                    Member(
+                        GEMV,
+                        {"M": 2 * E, "K": E},
+                        {"tile_size_input": 4, "coded_a": False},
+                    ),
+                    Member(
+                        GEMV, {"M": E, "K": E}, {"tile_size_input": 4, "coded_a": False}
+                    ),
+                )
+            )
+        )
+    )
     [call] = record(profile)
     call.recording.code_weights()
     recording, _, packing = apply_profile(call.recording, profile, dev)
@@ -174,53 +181,6 @@ def test_a_packed_step_reads_its_weight_as_recorded():
         (E, E): np.dtype(np.uint8),
         (E, E // 2): np.dtype(np.uint8),
     }
-
-
-def test_the_seed_codes_a_shape_in_the_packings_and_fusions_naming_it():
-    start = Profile()
-    start.add_packing(plain_packing())
-    start.add_fusion(
-        FusionKind.STAGED,
-        [(GEMV, {"M": E, "K": E // 2}, {"coded_a": False}), (SiLU, {}, None)],
-        [(0, "C", 1, "x")],
-    )
-    seed = coded_seed(recorder("none"), aie_utils.ensure_current_device(), start)
-    [entry] = seed.fusions()
-    steps = entry.steps
-    [packing] = seed.packings()
-    assert [t for _, _, t in packing.members] == [
-        {"tile_size_input": 4, "coded_a": True},
-        {"tile_size_input": 4, "coded_a": True},
-    ]
-    assert [t for _, _, t in steps] == [{"coded_a": True}, None]
-
-
-def surveyed(
-    steps_us: float, switch_us: float, fold_us: float, fusion_us: float = 0.0
-) -> Survey:
-    design = Design("GEMV M=2048 K=2048", "gemv", 1, steps_us, 0, None, "other")
-    estimates = {
-        "packing": Estimate(switch_us, "switches"),
-        "folds": Estimate(fold_us, "steps"),
-        "fusions": Estimate(fusion_us, "edges"),
-        "coded": Estimate(0.0, "none"),
-    }
-    return Survey("v", (design,), 10, switch_us, estimates)
-
-
-def test_each_search_runs_where_what_it_could_remove_weighs():
-    plan = {s.name: s.runs for s in searches([surveyed(1000, 100, 1)])}
-    assert plan == {"packing": True, "folds": False, "fusions": False}
-    plan = {s.name: s.runs for s in searches([surveyed(1000, 10, 20)])}
-    assert plan == {"packing": False, "folds": True, "fusions": False}
-    plan = {s.name: s.runs for s in searches([surveyed(10**7, 10, 2000)])}
-    assert plan == {"packing": False, "folds": True, "fusions": False}
-
-
-def test_packing_is_no_reason_to_skip_fusions():
-    """Fusions are judged on the packed version, so both run where both could pay."""
-    plan = {s.name: s.runs for s in searches([surveyed(1000, 100, 1, 50)])}
-    assert plan == {"packing": True, "folds": False, "fusions": True}
 
 
 def test_a_decoder_is_timed_small_medium_and_large_up_to_its_context():
@@ -244,13 +204,17 @@ class Gated(iron.Graph):
 
 
 def test_a_packed_step_is_valued_from_the_recording_its_profile_builds():
-    """A packing rebuilds its steps as new operators; the call under the profile values each at the call's bound."""
+    """A configuration rebuilds its steps as new operators; the call under the profile values each at the call's bound."""
     profile = Profile()
-    profile.add_packing(
-        [
-            (SiLU, {}, {"num_aie_columns": 1}),
-            (ElementwiseMul, {}, {"num_aie_columns": 1}),
-        ]
+    profile.add_entry(
+        Entry(
+            Configuration(
+                parts=(
+                    Member(SiLU, {}, {"num_aie_columns": 1}),
+                    Member(ElementwiseMul, {}, {"num_aie_columns": 1}),
+                )
+            )
+        )
     )
     graph = Gated()
     graph.profile = profile

@@ -62,7 +62,7 @@ from iron.operators.gelu import GELU
 from iron.operators.relu import ReLU
 from iron.operators.sigmoid import Sigmoid
 from iron.operators.tanh import Tanh
-from iron.tests.support import sequences, toys_edges, toys_schedule
+from iron.tests.support import llama_model, sequences, toys_edges, toys_schedule
 from iron.tests.support.fusable import gemv_silu_mul, gemv_silu_mul_recording
 from iron.tests.support.llama_model import small
 from iron.tests.support.tools import DEVICES
@@ -191,12 +191,11 @@ def test_a_configuration_naming_a_shape_past_its_runs_is_refused_by_name(named, 
 def test_a_configuration_of_steps_gives_each_its_tunables_at_every_run_of_its_shape(
     layers, device
 ):
-    """A configuration of steps names designs: each step's member at every run of its shape, unordered, all its designs loaded together, as a packing gives them.
+    """A configuration of steps names designs: each step's member at every run of its shape, unordered, all its designs loaded together.
 
     The small Llama's decode step, each shape it runs a member: every residual
     add of every layer is narrowed, the last layer's too, which no member
-    after it in recorded order could reach; and it builds as the packing of
-    the same members does.
+    after it in recorded order could reach.
     """
     recording, members = _decode_shapes(layers)
     entry = Entry(root=Configuration(parts=tuple(members)))
@@ -213,21 +212,13 @@ def test_a_configuration_of_steps_gives_each_its_tunables_at_every_run_of_its_sh
             OperatorDesign(s.op.resolved(device)).name for s in applied.recording.steps
         }
     assert [set(g) for g in applied.packing.groups] == [designs]
-    packed = Profile()
-    packed.add_packing([(m.cls, m.dims, m.tunables) for m in members])
-    assert applied.fingerprint(device) == Applied.of(call, packed, device).fingerprint(
-        device
-    )
 
 
-def test_a_configuration_of_steps_loads_those_a_version_runs_as_a_packing_does(
-    device,
-):
-    """A step whose shape a version does not run loads nothing there; the rest load together, as a packing's members do.
+def test_a_configuration_of_steps_loads_those_a_version_runs(device):
+    """A step whose shape a version does not run loads nothing there; the rest load together.
 
     The small Llama's decode shapes in its prompt chunk, which runs only some
-    of them (its last row's norm and head, say): one match over those, and
-    the same build as the packing of the same members.
+    of them (its last row's norm and head, say): one match over those.
     """
     recording, members = _decode_shapes(1)
     model = small(num_hidden_layers=1)
@@ -240,14 +231,8 @@ def test_a_configuration_of_steps_loads_those_a_version_runs_as_a_packing_does(
     assert len(match) == len(entry.root.present(runs).parts)
     profile = Profile()
     profile.add_entry(entry)
-    packed = Profile()
-    packed.add_packing([(m.cls, m.dims, m.tunables) for m in members])
-    call = Timed(prompt)
-    applied = Applied.of(call, profile, device)
+    applied = Applied.of(Timed(prompt), profile, device)
     assert [len(g) for g in applied.packing.groups] == [len(match)]
-    assert applied.fingerprint(device) == Applied.of(call, packed, device).fingerprint(
-        device
-    )
 
 
 class _TwoLayers(iron.Graph):
@@ -2454,3 +2439,26 @@ def test_retiles_come_by_their_member_s_share_of_the_calls_time(device):
         ]
         assert set(order) == {0, 1}
         assert order[: order.count(costly)] == [costly] * order.count(costly)
+
+
+def test_a_region_over_a_kept_configuration_s_steps_is_fitted_at_the_widths_the_build_gives_them(
+    npu2,
+):
+    """SMALL's decode with round 1's kept configuration first, then a region over 15 of its steps naming no tunables.
+
+    The build gives each step the first entry's widths that name it, the
+    configuration's 4 columns, so the region takes 50 cores of npu2's 32:
+    fit refuses it at the counts, as the placer refuses the build. Without
+    the region, the kept profile fits.
+    """
+    model = small(max_seq_len=4096)
+    call = Timed(model.record(**model.shapes()[0]))
+    joined = Profile.load(
+        Path(llama_model.__file__).with_name("llama_small_take_placement.json")
+    )
+    verdict = fit(joined, [call], npu2)
+    assert not verdict.ok and verdict.stage == "counts"
+    assert "take 50 cores" in verdict.why
+    kept = joined.copy()
+    kept.remove_entry(kept.entries()[-1])
+    assert fit(kept, [call], npu2).ok

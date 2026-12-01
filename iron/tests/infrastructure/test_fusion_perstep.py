@@ -20,7 +20,7 @@ from ml_dtypes import bfloat16
 
 from iron import Profile
 from iron.applications.llama import Llama
-from iron.common.declare.composition import Entry, Region
+from iron.common.declare.composition import Entry, Member, Region
 from iron.common.graph.fusion import candidates, composed
 from iron.common.graph.record import Recording
 from iron.common.image.callable import PerStepCallable
@@ -342,10 +342,16 @@ def test_small_graph_compiled_per_step_with_a_named_fusion_is_bit_equal():
     out_unfused = np.asarray(unfused(a, b))
 
     profile = Profile()
-    profile.add_fusion(
-        FusionKind.STREAM,
-        [(SiLU, dict(size=size)), (ElementwiseMul, dict(size=size))],
-        [(0, "y", 1, "a")],
+    profile.add_entry(
+        Entry(
+            Region(
+                parts=(
+                    Member(SiLU, dict(size=size)),
+                    Member(ElementwiseMul, dict(size=size)),
+                ),
+                edges=(Edge(0, "y", 1, "a"),),
+            )
+        )
     )
     graph = Chain(size=size, tile=tile, columns=cols)
     graph.profile = profile

@@ -61,7 +61,7 @@ Each tunable takes its value from the first of these that gives one:
 
 [`iron/applications/llama/profiles/`](../../iron/applications/llama/profiles/)
 is a full-size example, with one entry per operator shape the decoder
-builds. `python -m iron.lm.tune <application> --checkpoint <directory>`
+builds. `python -m iron.tune <application> --checkpoint <directory>`
 writes it: it times candidate settings of each operator's tunables on the
 attached NPU and rewrites `profiles/<device>.json` with the fastest it
 finds. Review the change with `git diff` before you commit it.

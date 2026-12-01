@@ -44,7 +44,6 @@ from iron.tests.support.toys_schedule import StridedGEMVs
 from iron.tests.support.tuning import unbuilt
 from iron.tune.autotune import Shape, Timed, settings, shapes
 from iron.tune.fusions import Applied
-from iron.tune.packings import width_tunables
 from iron.tune.search import (
     AddEntry,
     Screens,
@@ -356,12 +355,6 @@ def test_a_tunable_is_exact_unless_declared_otherwise():
     assert refinement(GEMV, "tile_size_output") is Refinement.EXACT
     with pytest.raises(ValueError, match="no tunable"):
         refinement(GEMV, "M")
-
-
-def test_a_resolve_derived_tunable_is_never_a_width(device):
-    """``a_depth``, filled by ``resolve()``, is never among a ``GEMV``'s width tunables."""
-    op = GEMV(M=128, K=128).resolved(device)
-    assert "a_depth" not in width_tunables(op)
 
 
 @pytest.mark.extensive

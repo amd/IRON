@@ -89,7 +89,6 @@ from ..common.graph.compiled import (
     apply_profile,
     image_recording,
     packaged,
-    profile_folds,
 )
 from ..common.graph.fold import apply_folds, composed_folds, fold_candidates
 from ..common.graph.fusion import NoCoreHolds, composed, in_turn, keeps, narrowed
@@ -149,6 +148,7 @@ from .fusions import (
     group_fit_verdict,
 )
 from .measure import (
+    SPENT,
     WATCHDOG_HEADROOM,
     Cache,
     CheckTooLong,
@@ -160,6 +160,7 @@ from .measure import (
     switch_cost,
     watchdog_s,
 )
+from .pace import Pace, Paced
 from .survey import step_times
 
 
@@ -180,9 +181,31 @@ class Edit(Protocol):
         """How the edited build relates to the untuned build."""
         ...
 
+    def within(self, recording: Recording) -> frozenset[int] | None:
+        """Return the steps of ``recording`` the edit can change; None where it can change any."""
+        ...
+
     def apply(self, profile: Profile) -> Profile:
         """Return ``profile`` with the edit made."""
         ...
+
+
+def _named(entries: Sequence[Entry], recording: Recording) -> frozenset[int]:
+    """Return each step of ``recording`` a member of one of ``entries`` names by class and dims, in a version its scope applies in.
+
+    What an entry may change at any match, edges aside: a member split by
+    fission names the step it splits, and one naming an operator a fold
+    makes names none, its fold's own members naming the steps it folds.
+    """
+    return frozenset(
+        i
+        for entry in entries
+        if entry.scope.applies(recording.version)
+        for m in entry.root.steps()
+        for i, step in enumerate(recording.steps)
+        if isinstance(step.op, m.cls)
+        and Profile.matches(m.dims, Profile.dims(type(step.op), vars(step.op)))
+    )
 
 
 @dataclass(frozen=True)
@@ -203,6 +226,10 @@ class AddEntry:
     touches: frozenset[int]
     refinement: Refinement = Refinement.EXACT
     replaces: tuple[Entry, ...] = ()
+
+    def within(self, recording: Recording) -> frozenset[int] | None:
+        """Return each step of ``recording`` a member of ``entry`` names, where it applies (``_named``)."""
+        return _named((self.entry,), recording)
 
     def apply(self, profile: Profile) -> Profile:
         """Return a copy of ``profile`` with ``entry`` added, in the place of the first of ``replaces``, the rest removed.
@@ -249,6 +276,10 @@ class SetTunables:
     refinement: Refinement = Refinement.EXACT
     scope: Scope = field(default_factory=Scope)
 
+    def within(self, recording: Recording) -> frozenset[int] | None:
+        """Return the steps of ``recording`` of the shape, where ``scope`` applies (``_named``)."""
+        return _named((Entry(Member(self.cls, self.dims), self.scope),), recording)
+
     def apply(self, profile: Profile) -> Profile:
         """Return a copy of ``profile`` giving the shape ``tunables`` in ``scope``."""
         edited = profile.copy()
@@ -285,6 +316,10 @@ class AddEntries:
     touches: frozenset[int]
     refinement: Refinement = Refinement.EXACT
 
+    def within(self, recording: Recording) -> frozenset[int] | None:
+        """Return each step of ``recording`` a member of one of ``entries`` names, where it applies (``_named``)."""
+        return _named(self.entries, recording)
+
     def apply(self, profile: Profile) -> Profile:
         """Return a copy of ``profile`` with ``entries`` added after its own."""
         edited = profile.copy()
@@ -313,6 +348,10 @@ class HoldEdge:
     place: Hold
     touches: frozenset[int]
     refinement: Refinement = Refinement.EXACT
+
+    def within(self, recording: Recording) -> frozenset[int] | None:
+        """Return each step of ``recording`` a member of ``entry`` names, where it applies (``_named``)."""
+        return _named((self.entry,), recording)
 
     def apply(self, profile: Profile) -> Profile:
         """Return a copy of ``profile`` with ``entry`` replaced by itself, the edge held at ``place``."""
@@ -344,6 +383,10 @@ class DepthEdge:
     depth: int
     touches: frozenset[int]
     refinement: Refinement = Refinement.EXACT
+
+    def within(self, recording: Recording) -> frozenset[int] | None:
+        """Return each step of ``recording`` a member of ``entry`` names, where it applies (``_named``)."""
+        return _named((self.entry,), recording)
 
     def apply(self, profile: Profile) -> Profile:
         """Return a copy of ``profile`` with ``entry`` replaced by itself, the edge ``depth`` deep."""
@@ -378,6 +421,10 @@ class DepthInflow:
     touches: frozenset[int]
     refinement: Refinement = Refinement.EXACT
 
+    def within(self, recording: Recording) -> frozenset[int] | None:
+        """Return each step of ``recording`` a member of ``entry`` names, where it applies (``_named``)."""
+        return _named((self.entry,), recording)
+
     def apply(self, profile: Profile) -> Profile:
         """Return a copy of ``profile`` with ``entry`` replaced by itself, the inflow read ``depth`` deep."""
         edited = profile.copy()
@@ -410,6 +457,10 @@ class PlanRegion:
     value: object
     touches: frozenset[int]
     refinement: Refinement = Refinement.EXACT
+
+    def within(self, recording: Recording) -> frozenset[int] | None:
+        """Return each step of ``recording`` a member of ``entry`` names, where it applies (``_named``)."""
+        return _named((self.entry,), recording)
 
     def apply(self, profile: Profile) -> Profile:
         """Return a copy of ``profile`` with ``entry`` replaced by itself, its plan's ``field`` at ``value``."""
@@ -444,6 +495,10 @@ class ScheduleVersion:
     touches: frozenset[int]
     refinement: Refinement = Refinement.EXACT
 
+    def within(self, recording: Recording) -> frozenset[int] | None:
+        """Return None in ``version``, whose schedule can change any step; none in another."""
+        return None if recording.version == self.version else frozenset()
+
     def apply(self, profile: Profile) -> Profile:
         """Return a copy of ``profile`` with ``version``'s schedule's ``field`` at ``value``."""
         edited = profile.copy()
@@ -471,6 +526,10 @@ class AddVariants:
     variants: Variants
     touches: frozenset[int]
     refinement: Refinement = Refinement.EXACT
+
+    def within(self, recording: Recording) -> frozenset[int] | None:
+        """Return None: a design per range can change any step reading the values."""
+        return None
 
     def apply(self, profile: Profile) -> Profile:
         """Return a copy of ``profile`` with ``variants`` added, in place of each set it holds over any of the same values."""
@@ -501,6 +560,10 @@ class ConfigureEntries:
     value: object
     touches: frozenset[int]
     refinement: Refinement = Refinement.EXACT
+
+    def within(self, recording: Recording) -> frozenset[int] | None:
+        """Return each step of ``recording`` a member of one of ``entries`` names, where it applies (``_named``)."""
+        return _named(self.entries, recording)
 
     def apply(self, profile: Profile) -> Profile:
         """Return a copy of ``profile`` with each of ``entries`` replaced by itself, its configuration's ``field`` at ``value``.
@@ -541,6 +604,10 @@ class BindValue:
     refinement: Refinement = Refinement.EXACT
     variants: Variants | None = None
 
+    def within(self, recording: Recording) -> frozenset[int] | None:
+        """Return None: a value bound otherwise can change any step reading it."""
+        return None
+
     def apply(self, profile: Profile) -> Profile:
         """Return a copy of ``profile`` with ``binding`` its value's one binding, and ``variants`` its sets over the value where given."""
         edited = profile.copy()
@@ -571,6 +638,10 @@ class LayOutState:
     touches: frozenset[int]
     refinement: Refinement = Refinement.EXACT
 
+    def within(self, recording: Recording) -> frozenset[int] | None:
+        """Return None: a state laid out otherwise can change any step walking it."""
+        return None
+
     def apply(self, profile: Profile) -> Profile:
         """Return a copy of ``profile`` with ``layout`` its buffer's one layout."""
         edited = profile.copy()
@@ -597,6 +668,10 @@ class Substitute:
     touches: frozenset[int]
     refinement: Refinement = Refinement.NO_WORSE
     entries: tuple[Entry, ...] = ()
+
+    def within(self, recording: Recording) -> frozenset[int] | None:
+        """Return None: a substitution can change any step it replaces and each it feeds."""
+        return None
 
     def apply(self, profile: Profile) -> Profile:
         """Return a copy of ``profile`` with ``substitution`` and ``entries`` added."""
@@ -641,6 +716,12 @@ SETTINGS_A_ROUND = 2
 # round, so the round's compositions are priced in it however cold the cost
 # cache is.
 SCREEN_SHARE = 0.2
+
+# A round stops pricing one kind of edit (one shape's settings, one kind of
+# composition) once this many of its edits in a row were priced and none
+# gained; its time goes to the other kinds, and the next round prices it
+# afresh on what that round kept.
+STALL_AFTER = 8
 
 logger = logging.getLogger(__name__)
 
@@ -1169,7 +1250,7 @@ def candidates(
         # A step a kept fold takes runs as the fold's: no other entry names it.
         try:
             with set_current_device(device):
-                kept_folds = profile_folds(recording, profile)
+                kept_folds = composed_folds(recording, profile)
         except Unresolvable:
             kept_folds = ()  # fit refuses the fold
         folded = {s for f in kept_folds for s in f.steps}
@@ -3214,9 +3295,8 @@ def fit(
             a state laid out other than as recorded,
             a schedule's choices past its packaging, a range's design at a
             capacity ``Recording.selected`` does not record or fix (a value
-            bound at compile time read other than as an extent), fusion or
-            packing entries, a configuration
-            the composer does not build, an entry rooted at a step, a split by
+            bound at compile time read other than as an extent), a
+            configuration the composer does not build, an entry rooted at a step, a split by
             fission ``Recording.fissioned`` does not build, a placer setting
             the build does not take
             (``BUILT_PLACERS``), a region the composer does not build, and
@@ -3316,14 +3396,7 @@ def fit(
                 once, why=f"a call a command, as Graph.compile builds it: {once.why}"
             )
     # Each wait's reason, or the wait itself where it names its edge.
-    waiting: list[str | NotImplementedError] = [
-        f"fitting {kind} is not built yet"
-        for kind, kept in (
-            ("fusion entries", profile.fusions()),
-            ("packing entries", profile.packings()),
-        )
-        if kept
-    ]
+    waiting: list[str | NotImplementedError] = []
     for timed in calls:
         runtime = [
             b.value
@@ -3932,9 +4005,18 @@ def fit(
                 )
         try:
             with set_current_device(device):
-                recording = profile.tuned(image_recording(raw, profile, batched))
+                imaged = image_recording(raw, profile, batched)
+                recording = profile.tuned(imaged)
         except ValueError as e:
             return Fit(False, "counts", f"{single.name} as its image is built: {e}")
+        # Each step's tunables as the build gives them: every composition entry
+        # naming the step, the first naming each tunable winning (``composed``).
+        # Where the composer refuses the profile, fit's own checks say why.
+        try:
+            with set_current_device(device):
+                built_tunables: dict[int, dict[str, Any]] = composed(imaged, profile)[0]
+        except (NotImplementedError, Unschedulable, Unresolvable, ValueError):
+            built_tunables = {}
         # Its states laid out as built: each region composed below walks them
         # so, under its own runtime plan.
         try:
@@ -4212,9 +4294,10 @@ def fit(
             for region, chosen, match in variants:
                 found = (chosen,)
                 ops = []
-                for s, m, given in zip(
-                    found[0], region.steps(), region.step_tunables()
-                ):
+                for s, m, own in zip(found[0], region.steps(), region.step_tunables()):
+                    # An entry before it naming the step's tunables wins, as
+                    # in the build: a kept configuration's widths, say.
+                    given = built_tunables.get(s, own)
                     op = recording.steps[s].op
                     try:
                         with set_current_device(device):
@@ -7972,8 +8055,7 @@ def measure(
             change no smaller than its noise: the change, with its time
             beyond what its steps' standalone times move
             (``survey.step_times``, at the points it was timed at; none
-            where the host refuses that timing), as the staged packer
-            refitted it; None gives none.
+            where the host refuses that timing); None gives none.
 
     Raises:
         ValueError: ``profile`` does not fit.
@@ -8468,6 +8550,8 @@ def search(
     hung: Path | None = None,
     settings_a_round: int | None = SETTINGS_A_ROUND,
     screen_share: float | None = SCREEN_SHARE,
+    pace: Pace | None = None,
+    stall_after: int | None = STALL_AFTER,
 ) -> Profile:
     """Return the fastest profile found from ``start`` that passes every check.
 
@@ -8498,7 +8582,8 @@ def search(
     (``start`` before one), and measured against the profile so far, and
     kept where it still gains, without each entry it leaves composing
     nowhere (``pruned``: a region whose steps it splits, folds or runs
-    again); one whose check is not built yet is passed over. The next
+    again); one whose check is not built yet is passed over, and one that
+    does not build on what it joins, or builds wrong, is refused and logged. The next
     round's ``candidates`` reach what composes on a take (a hold of an edge
     of a region it adds); an edit an earlier round priced is not priced
     again. The search ends at a round that keeps nothing, or at
@@ -8527,12 +8612,16 @@ def search(
             timing the host refuses is not surveyed): each shape's share of
             the calls' standalone step time (``survey.step_times``) puts its
             settings before the compositions, the costliest shape's first
-            (``candidates``' ``shares``), and a setting no faster than the
+            (``candidates``' ``shares``); the round's edits are then ordered
+            by the most each can save (``Headroom.order``), and one that can
+            save less in every call than any pricing so far has told from
+            its noise is passed over (``Headroom.out_of_reach``); a setting
+            no faster than the
             profile's own standalone (``autotune.time_shape``, cached; for
             ``screen_share`` of the budget left a round, its first shape
             timed whatever, a shape it has not reached or finished screened
             next round) is passed over before it is built
-            in place, as the staged tuner's survey and autotune chose; a
+            in place; a
             member a kept configuration narrows, retiled, is ordered by its
             share and passed over so at its width (``_retile_alone``); of
             what one shape's screen passes, ``settings_a_round`` are priced
@@ -8561,6 +8650,16 @@ def search(
         screen_share: Of the budget left at a round's start, the share it
             times shapes' settings alone (``by_share``); None, or no
             ``budget_s``, times each shape's at once.
+        stall_after: A round stops pricing one kind of edit once this
+            many of its edits in a row were priced and none gained
+            (``Stalls``), its time going to the other kinds, but for a
+            stone; the next round, on what this one kept, prices them
+            afresh, so a round that stalled one is not the last. None
+            stalls none.
+        pace: Where each edit handled is recorded, with its kind and its
+            seconds, of them those the tune counts on builds and timing
+            (``measure.SPENT``), a take as ``take <kind>``; none kept
+            where None.
 
     Raises:
         NotImplementedError: ``max_images`` is given (counting the images a
@@ -8583,6 +8682,12 @@ def search(
     if hung is not None and hung.exists():
         tried.update(json.loads(line) for line in hung.read_text().splitlines())
     held = _Held(calls, device)
+    # Each version's least change a pricing has told from its noise so far.
+    floors: dict[Version, float] = {}
+    # What the tune spends on builds and timing, where it counts them; the
+    # edit being handled, from when it was taken up.
+    spent = SPENT.get() or Spent()
+    handling: _Handling | None = None
     # Each shape's settings timed alone, where by_share.
     screens = Screens()
     with set_current_device(device):
@@ -8611,15 +8716,16 @@ def search(
         later: Counter[str] = Counter()
         # A round's edits share their call-a-command profiles (``fit``).
         unbatched: dict[str, Fit] = {}
-        shares = None
+        headroom = None
         if by_share:
             try:
-                shares = _shares(calls, base, device, lock)
+                headroom = Headroom.surveyed(calls, base, device, lock)
             except (CpuWaitRefused, CheckTooLong) as e:
                 logger.warning(
                     "search: this round not surveyed, its timing refused: %s", e
                 )
-        edits = candidates(
+        shares = None if headroom is None else headroom.shares
+        edits: Iterator[Edit] = candidates(
             calls,
             base,
             device,
@@ -8627,10 +8733,29 @@ def search(
             hold=hold,
             shares=shares,
         )
+        out_of_reach = 0
+        stalls = Stalls(stall_after)
+        if headroom is not None:
+            found: list[Edit] = []
+            try:
+                for proposed in edits:
+                    found.append(proposed)
+            except NotImplementedError as e:
+                logger.info("search: %s", e)
+            ordered = headroom.order(found)
+            logger.info(
+                "search: %d edits of round %d ordered by the most each can save",
+                len(ordered),
+                rounds,
+            )
+            edits = iter(ordered)
         # A region refused or waited on is a stepping stone: its held forms
         # are fitted in the same round, before the next edit.
         stones: list[Edit] = []
         while budget_s is None or time.perf_counter() - begun < budget_s:
+            if handling is not None and pace is not None:
+                pace.add(handling.done(spent))
+            handling = None
             stone = bool(stones)
             screened = False
             edit: Edit | None
@@ -8673,6 +8798,14 @@ def search(
                 if repr(edit) in tried:
                     continue
                 tried.add(repr(edit))
+            if headroom is not None and headroom.out_of_reach(edit, floors):
+                out_of_reach += 1
+                continue
+            if stalls.passes_over(edit, stone):
+                # Not priced: the next round prices it afresh.
+                tried.discard(repr(edit))
+                continue
+            handling = _Handling.of(kind_of(edit), len(edit.touches), spent)
             judged = Alone(None)
             if by_share and alone is not None and alone not in tried and not screened:
                 try:
@@ -8717,6 +8850,7 @@ def search(
                 survived = alone
                 continue
             edited = edit.apply(base)
+            planning = time.perf_counter()
             try:
                 fitted = fit(
                     edited, calls, device, unbatched=unbatched, designed=designed
@@ -8729,6 +8863,8 @@ def search(
                         edit, base, e.role if isinstance(e, EdgeWaits) else None
                     )
                 continue
+            finally:
+                spent.plan_s += time.perf_counter() - planning
             if not fitted.ok:
                 logger.info(
                     "search: %s refused at %s: %s", edit, fitted.stage, fitted.why
@@ -8737,7 +8873,10 @@ def search(
                     stones += held.forms(edit, base)
                 continue
             try:
-                if built_alike(edited, base, calls, device):
+                planning = time.perf_counter()
+                alike = built_alike(edited, base, calls, device)
+                spent.plan_s += time.perf_counter() - planning
+                if alike:
                     continue  # it builds what its base builds
                 sampled = 0 if model is None else len(model.samples)
                 measured = measure(
@@ -8789,6 +8928,12 @@ def search(
                 edit,
                 _per_call(measured),
             )
+            for c in measured.calls:
+                if c.noise_us is not None:
+                    floors[c.version] = min(
+                        floors.get(c.version, math.inf), CONFIDENCE * c.noise_us
+                    )
+            stalls.priced(edit, measured.gains)
             if (
                 not stone
                 and not measured.gains
@@ -8835,7 +8980,13 @@ def search(
                         ),
                     )
                 )
+        if handling is not None and pace is not None:
+            pace.add(handling.done(spent))
+        handling = None
         for _, edit in sorted(priced, key=lambda pair: pair[0]):
+            if handling is not None and pace is not None:
+                pace.add(handling.done(spent))
+            handling = _Handling.of(f"take {kind_of(edit)}", len(edit.touches), spent)
             try:
                 edited = edit.apply(incumbent)
             except ValueError as e:
@@ -8845,6 +8996,7 @@ def search(
                 continue
             # Priced against the round's base, it joins what the takes before
             # it left, which may not fit with it.
+            planning = time.perf_counter()
             try:
                 fitted = fit(
                     edited, calls, device, unbatched=unbatched, designed=designed
@@ -8852,6 +9004,8 @@ def search(
             except NotImplementedError as e:
                 logger.info("search: %s waits on what it joins: %s", edit, e)
                 continue
+            finally:
+                spent.plan_s += time.perf_counter() - planning
             if not fitted.ok:
                 logger.info(
                     "search: %s refused on what it joins at %s: %s",
@@ -8860,7 +9014,10 @@ def search(
                     fitted.why,
                 )
                 continue
-            if built_alike(edited, incumbent, calls, device):
+            planning = time.perf_counter()
+            alike = built_alike(edited, incumbent, calls, device)
+            spent.plan_s += time.perf_counter() - planning
+            if alike:
                 continue  # an earlier take decides what it names
             against = moved if edit.refinement is Refinement.EXACT else running
             try:
@@ -8873,10 +9030,24 @@ def search(
             except (CpuWaitRefused, CheckTooLong) as e:
                 logger.warning("search: %s not taken, its check refused: %s", edit, e)
                 continue
-            except RuntimeError as e:
+            except (ValueError, RuntimeError, ir.MLIRError) as e:
+                logger.warning(
+                    "search: %s not taken, does not build on what it joins: %s",
+                    edit,
+                    e,
+                )
+                if ledger is not None:
+                    ledger.refused(
+                        Kind.HANG if device_timeout(e) else Kind.BUILD,
+                        device.name,
+                        str(e),
+                        f"search, its check on what it joins: {edit}",
+                        edited,
+                    )
                 if device_timeout(e):
                     _hung(hung, repr(edit))
-                raise
+                    raise
+                continue
             if not checked.ok:
                 logger.info("search: %s fails its check: %s", edit, checked.why)
                 if ledger is not None:
@@ -8898,13 +9069,40 @@ def search(
                     refinement=edit.refinement,
                     lock=lock,
                 )
+            except NotBitIdentical as e:
+                logger.warning(
+                    "search: %s not taken, built wrong on what it joins: %s", edit, e
+                )
+                if ledger is not None:
+                    ledger.refused(
+                        Kind.MISMATCH,
+                        device.name,
+                        str(e),
+                        f"search, on what it joins: {edit}",
+                        edited,
+                    )
+                continue
             except (CpuWaitRefused, CheckTooLong) as e:
                 logger.warning("search: %s not taken, its timing refused: %s", edit, e)
                 continue
-            except RuntimeError as e:
+            except (ValueError, RuntimeError, ir.MLIRError) as e:
+                logger.warning(
+                    "search: %s not taken, does not build on what it joins: %s",
+                    edit,
+                    e,
+                )
+                if ledger is not None:
+                    ledger.refused(
+                        Kind.HANG if device_timeout(e) else Kind.BUILD,
+                        device.name,
+                        str(e),
+                        f"search, on what it joins: {edit}",
+                        edited,
+                    )
                 if device_timeout(e):
                     _hung(hung, repr(edit))
-                raise
+                    raise
+                continue
             logger.info(
                 "search: %.3f on what it joins for %s; %s",
                 measured.ratio,
@@ -8920,6 +9118,9 @@ def search(
                 moved = incumbent
             if progress is not None:
                 rest.join(incumbent).save(progress)
+        if handling is not None and pace is not None:
+            pace.add(handling.done(spent))
+        handling = None
         logger.info(
             "search: round %d by share: %s; left to come: %s",
             rounds,
@@ -8934,12 +9135,71 @@ def search(
             or "not surveyed",
             ", ".join(f"{n} of {shape}" for shape, n in later.items()) or "none",
         )
+        if stalls.stalled:
+            logger.info(
+                "search: kinds stalled in round %d: %s",
+                rounds,
+                ", ".join(
+                    f"{n} of {key} after {stall_after} priced in a row gained nothing"
+                    for key, n in stalls.stalled.items()
+                ),
+            )
+        if out_of_reach:
+            logger.info(
+                "search: %d edits of round %d passed over, each saving less "
+                "than a pricing can tell from its noise",
+                out_of_reach,
+                rounds,
+            )
         # Settings left to come are priced next round, even on this base.
-        if incumbent is base and not later:
+        # Edits a stall passed over are priced next round, even on this base.
+        if incumbent is base and not later and not stalls.stalled:
             break
     if incumbent is running:
         return start
     return rest.join(incumbent)
+
+
+def kind_of(edit: Edit) -> str:
+    """Return what ``edit`` edits, as a pace record names it: its class, and an added entry's root kind."""
+    if isinstance(edit, AddEntry) and not isinstance(edit, Retile):
+        return f"{type(edit).__name__}/{type(edit.entry.root).__name__}"
+    return type(edit).__name__
+
+
+@dataclass(frozen=True)
+class _Handling:
+    """An edit a search has taken up: its kind and steps, when, and what the tune had spent fitting, on builds and timing by then."""
+
+    kind: str
+    steps: int
+    began: float
+    plan_s: float
+    build_s: float
+    timing_s: float
+
+    @classmethod
+    def of(cls, kind: str, steps: int, spent: Spent) -> _Handling:
+        """Return an edit of ``kind`` over ``steps`` steps taken up now, against ``spent`` so far."""
+        return cls(
+            kind,
+            steps,
+            time.perf_counter(),
+            spent.plan_s,
+            spent.build_s,
+            spent.timing_s,
+        )
+
+    def done(self, spent: Spent) -> Paced:
+        """Return it handled now: its seconds since taken up, and what ``spent`` grew by."""
+        return Paced(
+            self.kind,
+            self.steps,
+            time.perf_counter() - self.began,
+            spent.plan_s - self.plan_s,
+            spent.build_s - self.build_s,
+            spent.timing_s - self.timing_s,
+        )
 
 
 def _hung(path: Path | None, known: str) -> None:
@@ -8966,8 +9226,7 @@ def joined(
     each names the operator the fold makes (configurations are matched on
     the folded recording). A fold saves a switch only where that operator
     loads with its neighbours, so priced alone it can lose what their
-    configuration saves; the staged tuner priced folds packed for that
-    reason (``price_folds_before_packing``).
+    configuration saves.
     """
     out = []
     edits = candidates(
@@ -8997,36 +9256,226 @@ def joined(
     return out
 
 
-def _shares(
-    calls: Sequence[Timed], profile: Profile, device: Device, lock: NpuLock | None
-) -> dict[Hashable, float]:
-    """Return each shape's largest share of a call's standalone step time under ``profile`` (``survey.step_times``, cached), by ``autotune.Shape.key``."""
-    out: dict[Hashable, float] = {}
-    for call in calls:
+@dataclass(frozen=True)
+class Headroom:
+    """The most an edit can save in each call, under a round's base.
+
+    An edit saves at most the standalone time of each step of a call it can
+    change (``Edit.within``; ``survey.step_times``) and a configuration
+    switch into each (``measure.switch_cost``, at the step's cores): it
+    runs a step in no less than no time, and moves no other step's run or
+    the switch into it.
+
+    Attributes:
+        recordings: Each call's recording as the base builds it.
+        runs_us: Each step's standalone microseconds a call, by call.
+        switches_us: Each step's switch into its configuration at most, by call.
+        shares: Each shape's largest share of a call's standalone step
+            time, by ``autotune.Shape.key``.
+    """
+
+    recordings: tuple[Recording, ...]
+    runs_us: tuple[tuple[float, ...], ...]
+    switches_us: tuple[tuple[float, ...], ...]
+    shares: Mapping[Hashable, float]
+
+    @classmethod
+    def surveyed(
+        cls,
+        calls: Sequence[Timed],
+        profile: Profile,
+        device: Device,
+        lock: NpuLock | None,
+    ) -> Headroom:
+        """Return ``calls``' headroom under ``profile``, each design timed alone (``survey.step_times``, cached) and the switch timed once (cached)."""
+        recordings, runs_us, switches_us = [], [], []
+        shares: dict[Hashable, float] = {}
         with set_current_device(device):
-            times = step_times(
-                call,
-                profile,
-                device,
-                full_elf=device.can_dispatch_full_elf,
-                timing=Timing(),
-                repeats=9,
-                cache=Cache.here(),
-                log=logger.info,
-                lock=lock,
+            fixed_us, per_core_us = switch_cost(
+                device, cache=Cache.here(), log=logger.info, lock=lock
             )
-            built, _, _ = call.under(profile, device)
-            named = {
-                (Shape(step.op).key, OperatorDesign(step.op.resolved(device)).name)
-                for step in built.recording.steps
-            }
-        total = sum(times.values())
-        per: dict[Hashable, float] = {}
-        for key, name in named:
-            per[key] = per.get(key, 0.0) + times.get(name, 0.0)
-        for key, us in per.items():
-            out[key] = max(out.get(key, 0.0), us / total if total else 0.0)
-    return out
+        for call in calls:
+            with set_current_device(device):
+                times = step_times(
+                    call,
+                    profile,
+                    device,
+                    full_elf=device.can_dispatch_full_elf,
+                    timing=Timing(),
+                    repeats=9,
+                    cache=Cache.here(),
+                    log=logger.info,
+                    lock=lock,
+                )
+                built, _, _ = call.under(profile, device)
+                ops = [step.op.resolved(device) for step in built.recording.steps]
+                names = [OperatorDesign(op).name for op in ops]
+                cores = [design_cores(op) for op in ops]
+            runs = Counter(names)
+            recordings.append(built.recording)
+            runs_us.append(tuple(times.get(n, 0.0) / runs[n] for n in names))
+            switches_us.append(tuple(fixed_us + per_core_us * c for c in cores))
+            total = sum(times.values())
+            per: dict[Hashable, float] = {}
+            for key, name in {
+                (Shape(step.op).key, name)
+                for step, name in zip(built.recording.steps, names)
+            }:
+                per[key] = per.get(key, 0.0) + times.get(name, 0.0)
+            for key, us in per.items():
+                shares[key] = max(shares.get(key, 0.0), us / total if total else 0.0)
+        return cls(tuple(recordings), tuple(runs_us), tuple(switches_us), shares)
+
+    @classmethod
+    def cached(
+        cls, calls: Sequence[Timed], profile: Profile, device: Device, cache: Cache
+    ) -> Headroom:
+        """Return ``calls``' headroom under ``profile`` from what ``cache`` holds alone, timing nothing.
+
+        A step whose design ``cache`` holds at none of its points has no
+        time (``nan``), so an edit changing it saves an unknown amount; the
+        switch is ``cache``'s, else the device's cost model's terms
+        (``CostModel.load``).
+        """
+        switch = cache.get_switch_cost(Cache.switch_cost_key(device, False))
+        if switch is None:
+            terms = (CostModel.load(device.name) or CostModel()).terms
+            switch = (terms["switches"], terms["switch_cores"])
+        fixed_us, per_core_us = switch
+        recordings, runs_us, switches_us = [], [], []
+        shares: dict[Hashable, float] = {}
+        full_elf = device.can_dispatch_full_elf
+        for call in calls:
+            with set_current_device(device):
+                built, _, _ = call.under(profile, device)
+                runs: list[float] = []
+                cores: list[int] = []
+                for step in built.recording.steps:
+                    op = step.op.resolved(device)
+                    inputs = built.op_inputs(step.op)
+                    got = [
+                        (weight, cache.get(cache.key(op, values, inputs, full_elf)))
+                        for weight, values in built.op_points(step.op)
+                    ]
+                    runs.append(
+                        math.nan
+                        if any(m is None for _, m in got)
+                        else sum(weight * m.t_step_us for weight, m in got)
+                    )
+                    cores.append(design_cores(op))
+            recordings.append(built.recording)
+            runs_us.append(tuple(runs))
+            switches_us.append(tuple(fixed_us + per_core_us * c for c in cores))
+            total = sum(r for r in runs if not math.isnan(r))
+            per: dict[Hashable, float] = {}
+            for step, us in zip(built.recording.steps, runs):
+                if not math.isnan(us):
+                    key = Shape(step.op).key
+                    per[key] = per.get(key, 0.0) + us
+            for key, us in per.items():
+                shares[key] = max(shares.get(key, 0.0), us / total if total else 0.0)
+        return cls(tuple(recordings), tuple(runs_us), tuple(switches_us), shares)
+
+    def saved_us(self, edit: Edit) -> dict[Version, float] | None:
+        """Return the most ``edit`` can save in each call, by version; None where it can change any step, or one of no known time."""
+        out: dict[Version, float] = {}
+        for recording, runs, switches in zip(
+            self.recordings, self.runs_us, self.switches_us
+        ):
+            steps = edit.within(recording)
+            if steps is None:
+                return None
+            saved = sum(runs[s] + switches[s] for s in steps)
+            if math.isnan(saved):
+                return None
+            out[recording.version] = saved
+        return out
+
+    def order(self, edits: Sequence[Edit]) -> list[Edit]:
+        """Return ``edits`` by the share of the calls' time each can save at most, the most first; one that can change any step after them, as given.
+
+        A share is each call's most saved over its steps' runs and switches,
+        summed over calls, as ``Measured.change`` counts every version alike.
+        Equal shares keep their order, so one shape's settings stay together.
+        """
+        totals = [
+            sum(r for r in runs if not math.isnan(r)) + sum(switches)
+            for runs, switches in zip(self.runs_us, self.switches_us)
+        ]
+        ranked: list[tuple[float, int, Edit]] = []
+        rest: list[Edit] = []
+        for k, edit in enumerate(edits):
+            saved = self.saved_us(edit)
+            if saved is None:
+                rest.append(edit)
+                continue
+            share = sum(
+                saved[r.version] / total
+                for r, total in zip(self.recordings, totals)
+                if total
+            )
+            ranked.append((-share, k, edit))
+        ranked.sort(key=lambda item: (item[0], item[1]))
+        return [edit for _, _, edit in ranked] + rest
+
+    def out_of_reach(self, edit: Edit, floors: Mapping[Version, float]) -> bool:
+        """Return whether ``edit`` can save less than ``floors`` in every call it can change: no pricing can tell its gain from the noise (``CallTime.gains``).
+
+        Args:
+            edit: The edit.
+            floors: Each version's least change a pricing has told from its
+                noise so far (``CONFIDENCE`` standard errors); a version
+                with none yet takes any edit.
+        """
+        saved = self.saved_us(edit)
+        if saved is None:
+            return False
+        return all(
+            us == 0.0 or (version in floors and us < floors[version])
+            for version, us in saved.items()
+        )
+
+
+@dataclass
+class Stalls:
+    """One round's priced edits that did not gain, in a row, by kind (``Stalls.key``).
+
+    Attributes:
+        after: How many in a row stall a kind; None stalls none.
+        misses: Each kind's priced edits since its last gain that did not gain.
+        stalled: The edits a stalled kind passed over, by kind.
+    """
+
+    after: int | None
+    misses: Counter[Hashable] = field(default_factory=Counter)
+    stalled: Counter[Hashable] = field(default_factory=Counter)
+
+    @staticmethod
+    def key(edit: Edit) -> Hashable:
+        """Return ``edit``'s kind as a stall counts it: one shape's settings (a setting, or a retile of one member), else what it edits (``kind_of``)."""
+        if isinstance(edit, SetTunables):
+            return ("settings", edit.cls.__name__, repr(edit.dims))
+        if isinstance(edit, Retile):
+            m = edit.entry.root.steps()[edit.member]
+            return ("retile", m.cls.__name__, repr(m.dims))
+        return kind_of(edit)
+
+    def priced(self, edit: Edit, gains: bool) -> None:
+        """Count ``edit`` priced: a gain clears its kind's misses, else adds one."""
+        key = self.key(edit)
+        self.misses[key] = 0 if gains else self.misses[key] + 1
+
+    def passes_over(self, edit: Edit, stone: bool = False) -> bool:
+        """Return whether ``edit``'s kind is stalled, counting it passed over where so.
+
+        A stone (a held form, a priced edit's version-scoped or joined
+        re-pricing) never is: no later round proposes it again.
+        """
+        key = self.key(edit)
+        if stone or self.after is None or self.misses[key] < self.after:
+            return False
+        self.stalled[key] += 1
+        return True
 
 
 @dataclass
@@ -9201,8 +9650,7 @@ def _alone(
 def switch_features(applied: Applied, device: Device) -> dict[str, float]:
     """Return what a call built as ``applied`` pays beyond its steps' own times depends on (``costmodel.FEATURES``).
 
-    As the staged packer counted them over its units (``Packer.features``),
-    here over the built steps, each in its configuration: a fusion's steps
+    Counted over the built steps, each in its configuration: a fusion's steps
     one, a packing group's designs one, any other design its own. The
     switches into a configuration, the cores of those switched into, the
     steps run in one of several designs, and on an xclbin per step the

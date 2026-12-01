@@ -23,7 +23,6 @@ from iron.operators.silu import SiLU
 from iron.tests.support.busy_host import BusyHost, in_child
 from iron.tests.support.graphs import Adds
 from iron.tune.measure import (
-    Budget,
     Cache,
     CheckTooLong,
     CpuWaitRefused,
@@ -102,11 +101,6 @@ def test_a_cap_trims_a_round_s_calls_then_refuses_a_timing_past_it():
     assert sized(timing, runs, cap_us=2.15e5).calls == 6
     with pytest.raises(CheckTooLong):
         sized(timing, runs, cap_us=4e4)
-
-
-def test_a_check_takes_a_fifth_of_the_budget():
-    assert Budget(3600.0).check_s == 0.2 * 3600.0
-    assert Budget().check_s == math.inf
 
 
 def test_a_cached_measurement_names_the_operator_it_timed(tmp_path, npu2):

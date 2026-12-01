@@ -6,9 +6,9 @@
 ``SwiGLU`` is Llama 3.2 1B's gated MLP for one token, up to its down
 projection: two GEMVs, SiLU and a multiply. Unfused, each is its own step
 and every intermediate goes through host memory. ``fused_profile`` names
-the four as one ``stream`` fusion, so the projections' outputs feed SiLU
-and the multiply on-chip and the version moves only ``x`` in and the
-product out.
+the four as one region of ``stream`` edges, so the projections' outputs
+feed SiLU and the multiply on-chip and the version moves only ``x`` in and
+the product out.
 """
 
 import argparse
@@ -19,14 +19,16 @@ from aie.utils.verify import compare
 from ml_dtypes import bfloat16
 
 import iron
-from iron.common.graph.fusion import candidates, fusions
+from iron.common.declare.composition import Entry, Member, Region
+from iron.common.graph.fusion import candidates, composed
+from iron.common.image.step import Edge
 from iron.operators import GEMV, ElementwiseMul, SiLU
 
 HIDDEN, INTERMEDIATE = 2048, 8192
 
-# Each edge is (producer, output, consumer, input), indices into the steps
-# in the order body() records them: gate, up, SiLU, the multiply.
-MLP_EDGES = [(0, "C", 2, "x"), (1, "C", 3, "b"), (2, "y", 3, "a")]
+# Each edge is (producer, output, consumer, input), indices into the region's
+# parts: gate, up, SiLU, the multiply.
+MLP_EDGES = (Edge(0, "C", 2, "x"), Edge(1, "C", 3, "b"), Edge(2, "y", 3, "a"))
 
 
 class SwiGLU(iron.Graph):
@@ -53,18 +55,21 @@ def tuned_profile() -> iron.Profile:
 
 
 def fused_profile() -> iron.Profile:
-    """``tuned_profile()`` plus one fusion entry naming the whole MLP."""
+    """``tuned_profile()`` plus one region naming the whole MLP."""
     profile = tuned_profile()
-    gemv = (GEMV, {"M": INTERMEDIATE, "K": HIDDEN})
-    profile.add_fusion(
-        iron.FusionKind.STREAM,
-        [
-            gemv,
-            gemv,
-            (SiLU, {"size": INTERMEDIATE}),
-            (ElementwiseMul, {"size": INTERMEDIATE}),
-        ],
-        MLP_EDGES,
+    gemv = Member(GEMV, {"M": INTERMEDIATE, "K": HIDDEN})
+    profile.add_entry(
+        Entry(
+            Region(
+                parts=(
+                    gemv,
+                    gemv,
+                    Member(SiLU, {"size": INTERMEDIATE}),
+                    Member(ElementwiseMul, {"size": INTERMEDIATE}),
+                ),
+                edges=MLP_EDGES,
+            )
+        )
     )
     return profile
 
@@ -91,10 +96,10 @@ def main(argv=None):
     for fusion in candidates(recording):
         names = ", ".join(type(recording.steps[s].op).__name__ for s in fusion.steps)
         print(f"candidate {fusion.kind.value}: steps {fusion.steps} ({names})")
-    # The ones compile() builds fused: those the graph's profile names.
-    (chosen,) = fusions(recording, fused.profile)
+    # What compile() builds fused: the regions the graph's profile names.
+    _, (chosen,) = composed(recording, fused.profile)
     print(f"the profile fuses steps {chosen.steps} as one {chosen.kind.value}")
-    assert fusions(apart.record(x=(HIDDEN,)), apart.profile) == ()
+    assert composed(apart.record(x=(HIDDEN,)), apart.profile)[1] == ()
 
     reference = fused.reference(x)
     versions = {

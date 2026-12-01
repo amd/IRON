@@ -64,8 +64,8 @@ from iron.tests.support.toys_settings import (
     shared_kv_state,
     small_integer_weight,
 )
-from iron.lm.tune import scoped_to
 from iron.tune.autotune import Point, Timed
+from iron.tune.cli import scoped_to
 from iron.tune.fusions import Applied
 from iron.tune.search import (
     AddEntry,

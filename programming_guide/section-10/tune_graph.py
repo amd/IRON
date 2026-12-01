@@ -4,18 +4,20 @@
 """Section-10 example: tuning a toy graph's profile with ``iron.tune.cli.tune``.
 
 ``MiniMLP`` is SwiGLU's shape (Section 9) at a size small enough to tune in a
-couple of minutes: two GEMVs, SiLU and a multiply. ``record`` is the same
-kind of callable a model's own tune (``iron.lm.tune``) passes for a
-decoder's calls; ``main`` passes it to ``iron.tune.cli.tune`` directly, so
-it searches ``MiniMLP``'s tunables, prices the packings and fusions its
-steps admit, and writes a profile and a report the same way.
+couple of minutes: two GEMVs, SiLU and a multiply. ``record`` and
+``validate`` are the two callables a model's own tune (``python -m iron.tune``)
+passes for a decoder: its calls under a profile, and its battery. ``main``
+passes them to ``iron.tune.cli.tune`` directly, so it searches
+``MiniMLP``'s settings and the compositions its steps admit, and writes a
+profile and a report the same way.
 """
 
+import argparse
 import tempfile
 from pathlib import Path
 
 import numpy as np
-from aie.utils.verify import compare
+from aie.utils.verify import Verdict, compare
 from ml_dtypes import bfloat16
 
 import iron
@@ -61,37 +63,42 @@ def record(profile: Profile) -> list[Timed]:
     return [Timed(graph.record(x=(HIDDEN,)))]
 
 
-def main(argv=None):
-    parser = tune_cli.parser("Section 10: tuning a toy graph")
-    parser.add_argument(
-        "--profiles",
-        type=Path,
-        default=None,
-        help="the directory whose <device>.json this writes and its report "
-        "beside it (default: a temporary one, removed once checked)",
-    )
-    args = parser.parse_args(argv)
-
-    cleanup = None
-    profiles = args.profiles
-    if profiles is None:
-        cleanup = tempfile.TemporaryDirectory()
-        profiles = Path(cleanup.name)
-    path = tune_cli.tune(args, record, profiles)
-    tuned = Profile.load(path)
-    print((path.with_suffix(".report.txt")).read_text())
-    if cleanup is not None:
-        cleanup.cleanup()
-
-    w_gate, w_up = weights()
-    graph = MiniMLP(w_gate, w_up)
-    graph.profile = tuned
+def checked(profile: Profile) -> tuple[np.ndarray, Verdict]:
+    """Return ``MiniMLP``'s output under ``profile`` on the device, and its verdict against ``graph.reference()``."""
+    graph = MiniMLP(*weights())
+    graph.profile = profile
     x = np.random.default_rng(1).standard_normal(HIDDEN).astype(bfloat16)
-    reference = graph.reference(x)
     graph.compile(x=(HIDDEN,))
     result = np.asarray(graph(x))
     op = graph.record(x=(HIDDEN,)).steps[0].op
-    verdict = compare(result, reference, op.resolved().tolerance())
+    return result, compare(result, graph.reference(x), op.resolved().tolerance())
+
+
+def validate(origin: Profile, found: Profile) -> dict:
+    """Return the battery ``iron.tune.cli.tune`` holds ``found`` to before writing it.
+
+    ``found``'s output against ``origin``'s on the device, bit for bit, and
+    against ``graph.reference()``.
+    """
+    before, _ = checked(origin)
+    after, verdict = checked(found)
+    return {
+        "bit_identical": np.array_equal(before.view(np.uint16), after.view(np.uint16)),
+        "no_worse": bool(verdict),
+    }
+
+
+def main(argv=None):
+    with tempfile.TemporaryDirectory() as scratch:
+        parser = argparse.ArgumentParser(description="Section 10: tuning a toy graph")
+        tune_cli.graph_arguments(parser, Path(scratch))
+        args = parser.parse_args(argv)
+        path = tune_cli.tune(args, record, args.profiles, validate)
+        if path is None:
+            return  # a dry run: what the tune would take is logged
+        print(path.with_suffix(".report.txt").read_text())
+        tuned = Profile.load(path)
+    _, verdict = checked(tuned)
     print(f"tuned profile vs. graph.reference(): {verdict.detail}")
     assert verdict, verdict.detail
     print("PASS!")

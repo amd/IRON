@@ -1,0 +1,262 @@
+# SPDX-FileCopyrightText: Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""How a search spends its time at a model's scale, device-free.
+
+The most an edit can save (``Headroom``): what orders a round's edits and
+what passes over one no pricing could tell from its noise. What a search
+took over each kind of edit (``Pace``), and what a dry run sizes a round's
+time from (``cli.dry_run``). A kind a round stops pricing (``Stalls``).
+"""
+
+import dataclasses
+from collections import Counter
+
+from iron.common.declare import Profile
+from iron.common.declare.composition import Region
+from iron.operators.elementwise_mul import ElementwiseMul
+from iron.operators.gemv import GEMV
+from iron.tests.support.fusable import gemv_silu_mul, gemv_silu_mul_recording
+from iron.tune.autotune import Timed
+from iron.tune.cli import dry_run
+from iron.tune.measure import Cache, Measurement
+from iron.tune.pace import Expected, Pace, Paced
+from iron.tune.search import (
+    STALL_AFTER,
+    AddEntry,
+    Headroom,
+    ScheduleVersion,
+    SetTunables,
+    Stalls,
+    _Held,
+    candidates,
+    kind_of,
+)
+
+
+def _toy(device):
+    """Return GEMV -> SiLU -> mul's one call, and its edits ``candidates`` proposes with no profile."""
+    recording = gemv_silu_mul_recording(
+        "headroom", *(op.resolved(device) for op in gemv_silu_mul(256, 1, 64))
+    )
+    calls = [Timed(recording)]
+    return recording, list(candidates(calls, Profile(), device))
+
+
+def _headroom(recording) -> Headroom:
+    """Return the toy's headroom: GEMV 100 us, SiLU and the multiply 10 us each, a 5 us switch into each."""
+    return Headroom((recording,), ((100.0, 10.0, 10.0),), ((5.0, 5.0, 5.0),), {})
+
+
+def test_an_edit_saves_at_most_the_runs_and_switches_of_the_steps_it_can_change(
+    device,
+):
+    recording, edits = _toy(device)
+    headroom = _headroom(recording)
+    gemv = next(e for e in edits if isinstance(e, SetTunables) and e.cls is GEMV)
+    mul = next(
+        e for e in edits if isinstance(e, SetTunables) and e.cls is ElementwiseMul
+    )
+    pair = next(
+        e
+        for e in edits
+        if isinstance(e, AddEntry)
+        and isinstance(e.entry.root, Region)
+        and not e.entry.root.workers
+        and e.within(recording) == {1, 2}
+    )
+    # Split by fission, the GEMV is still the step it can change.
+    halves = next(
+        e
+        for e in edits
+        if isinstance(e, AddEntry)
+        and any(m.part is not None and m.cls is GEMV for m in e.entry.root.steps())
+    )
+    schedule = next(e for e in edits if isinstance(e, ScheduleVersion))
+    assert headroom.saved_us(gemv) == {recording.version: 105.0}
+    assert headroom.saved_us(mul) == {recording.version: 15.0}
+    assert headroom.saved_us(pair) == {recording.version: 30.0}
+    assert headroom.saved_us(halves) == {recording.version: 105.0}
+    # A schedule can change any step of its version.
+    assert headroom.saved_us(schedule) is None
+
+
+def test_a_round_orders_its_edits_by_the_most_each_can_save(device):
+    """The most saved first, one shape's settings together; what can change any step last, as proposed."""
+    recording, edits = _toy(device)
+    headroom = _headroom(recording)
+    ordered = headroom.order(edits)
+    assert sorted(map(repr, ordered)) == sorted(map(repr, edits))
+    saved = [headroom.saved_us(e) for e in ordered]
+    known = [s[recording.version] for s in saved if s is not None]
+    assert known == sorted(known, reverse=True) and known[0] == 135.0
+    unknown = [e for e, s in zip(ordered, saved) if s is None]
+    assert ordered[len(known) :] == unknown
+    assert unknown == [e for e in edits if headroom.saved_us(e) is None]
+    gemvs = [
+        k for k, e in enumerate(ordered) if isinstance(e, SetTunables) and e.cls is GEMV
+    ]
+    assert gemvs == list(range(gemvs[0], gemvs[0] + len(gemvs)))
+
+
+def test_an_edit_saving_less_than_the_noise_floor_in_every_call_is_out_of_reach(
+    device,
+):
+    recording, edits = _toy(device)
+    headroom = _headroom(recording)
+    mul = next(
+        e for e in edits if isinstance(e, SetTunables) and e.cls is ElementwiseMul
+    )
+    schedule = next(e for e in edits if isinstance(e, ScheduleVersion))
+    version = recording.version
+    assert headroom.out_of_reach(mul, {version: 16.0})
+    assert not headroom.out_of_reach(mul, {version: 15.0})
+    # No pricing has told a change from its noise yet: any edit may gain.
+    assert not headroom.out_of_reach(mul, {})
+    assert not headroom.out_of_reach(schedule, {version: 1e9})
+
+
+def _cached(recording, device, root) -> Cache:
+    """Return a cost cache under ``root`` holding the toy's steps at 100, 10 and 10 us and a 5 us switch, as a survey would leave it."""
+    cache = Cache("toy", "turbo", root=root)
+    built, _, _ = Timed(recording).under(Profile(), device)
+    for step, us in zip(built.recording.steps, (100.0, 10.0, 10.0)):
+        op = step.op.resolved(device)
+        for _, values in built.op_points(step.op):
+            key = cache.key(
+                op, values, built.op_inputs(step.op), device.can_dispatch_full_elf
+            )
+            cache.put(key, Measurement(us, (us,), "", "toy", "turbo", 1))
+    cache.put_switch_cost(Cache.switch_cost_key(device), (5.0, 0.0))
+    return cache
+
+
+def test_a_cached_survey_bounds_an_edit_as_a_timed_one_does(device, tmp_path):
+    recording, edits = _toy(device)
+    cached = Headroom.cached(
+        [Timed(recording)], Profile(), device, _cached(recording, device, tmp_path)
+    )
+    assert [cached.saved_us(e) for e in edits] == [
+        _headroom(recording).saved_us(e) for e in edits
+    ]
+
+
+def test_a_step_no_cache_holds_leaves_an_edit_over_it_unknown(device, tmp_path):
+    recording, edits = _toy(device)
+    cached = Headroom.cached(
+        [Timed(recording)], Profile(), device, Cache("toy", "turbo", root=tmp_path)
+    )
+    assert all(cached.saved_us(e) is None for e in edits)
+    # Its order is candidates' own.
+    assert cached.order(edits) == edits
+
+
+def test_pace_round_trips_and_expects_an_edit_from_the_records_most_like_it(
+    tmp_path,
+):
+    pace = Pace("toy")
+    pace.add(Paced("AddEntry/Region", 2, 10.0, 1.0, 6.0, 3.0), root=tmp_path)
+    pace.add(Paced("AddEntry/Region", 2, 20.0, 3.0, 12.0, 0.0), root=tmp_path)
+    pace.add(Paced("AddEntry/Region", 9, 0.5, 0.5, 0.0, 0.0), root=tmp_path)
+    pace.add(Paced("SetTunables", 1, 4.0, 0.5, 0.0, 2.0), root=tmp_path)
+    loaded = Pace.load("toy", root=tmp_path)
+    assert loaded.records == pace.records and not loaded.seeded
+    assert loaded.expected("AddEntry/Region", 2) == Expected(
+        15.0, 2.0, 9.0, 1.5, 0.5, "kind and steps"
+    )
+    assert loaded.expected("AddEntry/Region", 3) == Expected(
+        30.5 / 3, 1.5, 6.0, 1.0, 1 / 3, "kind"
+    )
+    assert loaded.expected("Retile", 1) == Expected(
+        8.625, 1.25, 4.5, 1.25, 0.5, "every kind"
+    )
+    assert Pace("none").expected("SetTunables", 1) is None
+
+
+def test_a_dry_run_sizes_the_first_round_from_its_edits_and_pace(device, tmp_path):
+    """The toy's edits by kind at the pace recorded: every region timed, the first composition timed by the first edit."""
+    recording, edits = _toy(device)
+    pace = Pace(device.name)
+    for kind, wall in (("AddEntry/Region", 10.0), ("SetTunables", 2.0)):
+        pace.add(Paced(kind, 1, wall, wall / 4, wall / 2, wall / 4), root=tmp_path)
+    lines = dry_run(
+        [Timed(recording)],
+        Profile(),
+        device,
+        _cached(recording, device, tmp_path),
+        pace,
+        budget_s=100.0,
+    )
+    report = "\n".join(lines)
+    assert f"{len(edits)} edits in round 1" in lines[0]
+    assert "3 of 3 steps' times cached" in lines[0]
+    kinds = Counter(kind_of(e) for e in edits)
+    n = kinds["SetTunables"]
+    assert (
+        f"  SetTunables: {n} edits, about 2.0 s each (fitting 0.5 s), {2 * n} s in all"
+        in report
+    )
+    total = sum(pace.expected(kind_of(e), len(e.touches)).wall_s for e in edits)
+    assert f"round 1: about {total:.0f} s in all" in report
+    assert "its first composition timed by about edit 1, at about 10 s" in report
+    assert "--budget 100 s: about 60 s searching" in lines[-1]
+
+
+def test_a_kind_stalls_after_its_priced_edits_in_a_row_gain_nothing(device):
+    """Three regions priced in a row, none gaining, stall regions; a shape's settings and configurations go on, and a gain clears a kind."""
+    _, edits = _toy(device)
+    regions = [e for e in edits if kind_of(e) == "AddEntry/Region"]
+    gemv = [e for e in edits if isinstance(e, SetTunables) and e.cls is GEMV]
+    stalls = Stalls(3)
+    for edit in regions[:2]:
+        stalls.priced(edit, gains=False)
+    assert not stalls.passes_over(regions[2])
+    stalls.priced(regions[2], gains=False)
+    assert stalls.passes_over(regions[3]) and stalls.passes_over(regions[4])
+    assert not stalls.passes_over(gemv[0])
+    assert stalls.stalled == {"AddEntry/Region": 2}
+    stalls.priced(regions[0], gains=True)
+    assert not stalls.passes_over(regions[3])
+    # One shape's settings stall apart from another's.
+    for edit in gemv[:3]:
+        stalls.priced(edit, gains=False)
+    assert stalls.passes_over(gemv[3])
+    mul = next(
+        e for e in edits if isinstance(e, SetTunables) and e.cls is ElementwiseMul
+    )
+    assert not stalls.passes_over(mul)
+    assert not Stalls(None).passes_over(regions[0])
+
+
+def test_a_stone_is_never_stalled_since_no_later_round_proposes_it(device):
+    """Regions stalled, a region's version-scoped re-pricing and its held forms are still priced.
+
+    Candidates on the same base never propose them again.
+    """
+    recording, edits = _toy(device)
+    calls = [Timed(recording)]
+    regions = [
+        e for e in edits if isinstance(e, AddEntry) and isinstance(e.entry.root, Region)
+    ]
+    stalls = Stalls(STALL_AFTER)
+    for edit in regions[:STALL_AFTER]:
+        stalls.priced(edit, gains=False)
+    parent = regions[0]
+    scoped = dataclasses.replace(
+        parent,
+        entry=dataclasses.replace(
+            parent.entry,
+            scope=dataclasses.replace(
+                parent.entry.scope, versions=frozenset({recording.version})
+            ),
+        ),
+    )
+    stones = [scoped, *_Held(calls, device).forms(parent, Profile())]
+    again = {repr(e) for e in candidates(calls, Profile(), device)}
+    assert repr(scoped) not in again
+    for stone in stones:
+        assert not stalls.passes_over(stone, stone=True)
+    assert not stalls.stalled
+    # As proposed, the same region is passed over, which the next round
+    # prices: a round that stalled a kind is not the search's last.
+    assert stalls.passes_over(scoped) and stalls.stalled

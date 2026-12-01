@@ -18,16 +18,16 @@ profile. Nothing in the graph core imports it.
 
 ::: iron.tune.fusions
 
-::: iron.tune.fold
-
-::: iron.tune.packings
-
 ::: iron.tune.costmodel
 
-::: iron.tune.verify
+::: iron.tune.pace
 
 ::: iron.tune.failures
 
-::: iron.lm.tune
+::: iron.tune.cli
+
+::: iron.tune.__main__
+
+::: iron.lm.calls
 
 ::: iron.lm.validate

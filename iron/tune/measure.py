@@ -50,9 +50,8 @@ from iron.common.graph.record import Recording
 from iron.common.image.callable import FullELFCallable, ImageCallable
 from iron.common.image.compose import Packing
 from iron.common.image.link import FullELF, PerStep
-from iron.common.image.packaging import require_device
 from iron.common.image.sequence import Image
-from iron.common.image.step import BufferRef, Edge, Fusion, FusionKind, SequenceStep
+from iron.common.image.step import BufferRef, Fusion, SequenceStep
 from iron.operators.elementwise_add import ElementwiseAdd
 
 
@@ -89,15 +88,18 @@ class Timing:
 
 @dataclasses.dataclass
 class Spent:
-    """Seconds a tune waited on builds and spent timing on the device, while it is ``SPENT``.
+    """Seconds a tune spent fitting, waited on builds and spent timing on the device, while it is ``SPENT``.
 
     Attributes:
         build_s: Waiting on compiles: a probe's or a version's.
         timing_s: Loading, checking and timing what was built.
+        plan_s: Fitting what a search prices or takes, and telling whether it
+            builds what its base builds (``search.fit``, ``search.built_alike``).
     """
 
     build_s: float = 0.0
     timing_s: float = 0.0
+    plan_s: float = 0.0
 
     @staticmethod
     def charge(build_s: float = 0.0, timing_s: float = 0.0) -> None:
@@ -116,46 +118,6 @@ SPENT: contextvars.ContextVar[Spent | None] = contextvars.ContextVar(
 #: tunes: Granite 4.0-H 1B 6 of its 66 minutes, Granite 4.2 3B about 70 of 170
 #: (its verify times a 2048-token prompt chunk at every context point).
 RESERVE_SHARE = 0.4
-
-#: The share of a tune's budget one end-to-end check's timing may take: the reserve
-#: holds the final verify's check of each of a decoder's two versions.
-CHECK_SHARE = 0.2
-
-
-class Budget:
-    """A tune's wall-clock seconds, ``RESERVE_SHARE`` of them kept back to finish it.
-
-    A search runs its first round regardless and asks ``ends`` before each further one;
-    once less than the reserve is left it stops there, keeping what it found, which the
-    tune then checks, verifies and validates. ``stopped`` names each search it stopped.
-    """
-
-    def __init__(
-        self, seconds: float | None = None, log: Callable[[str], None] = print
-    ):
-        self.seconds, self.log = seconds, log
-        self.began = time.perf_counter()
-        self.stopped: list[str] = []
-
-    @property
-    def check_s(self) -> float:
-        """The seconds one end-to-end check's timing may take: ``CHECK_SHARE`` of the budget, unbounded without one."""
-        return math.inf if self.seconds is None else CHECK_SHARE * self.seconds
-
-    def ends(self, search: str) -> bool:
-        """Whether ``search`` stops here, the time left under the reserve; logged once a search."""
-        if self.seconds is None:
-            return False
-        left = self.seconds - (time.perf_counter() - self.began)
-        if left > RESERVE_SHARE * self.seconds:
-            return False
-        if search not in self.stopped:
-            self.stopped.append(search)
-            self.log(
-                f"budget: {max(left, 0.0):.0f} s of {self.seconds:.0f} s left; "
-                f"{search} stops here"
-            )
-        return True
 
 
 def standard_error(samples: Sequence[float]) -> float | None:
@@ -773,29 +735,6 @@ class Measurement:
         )
 
 
-@dataclasses.dataclass(frozen=True)
-class FusionMeasurement:
-    """A candidate fusion's step, as ``measure_fusion`` timed it.
-
-    Its steps fused on-chip against the same steps run apart, each edge's buffer shared
-    through the host instead, timed in one run so their rounds pair.
-
-    Attributes:
-        fused: The fused steps' step.
-        apart: The same steps', each edge's buffer a normal host round trip.
-        refused: Why the fusion may not replace the steps run apart: its
-            output was not bit-identical. None where it may.
-    """
-
-    fused: Measurement
-    apart: Measurement
-    refused: str | None = None
-
-    def difference(self) -> tuple[float, float | None]:
-        """How much longer the fused steps' step takes than run apart, and that difference's standard error (``Measurement.difference``)."""
-        return self.fused.difference(self.apart)
-
-
 def _hashed(arrays: Mapping[str, np.ndarray] | None) -> list[tuple[str, str]]:
     """``arrays`` by name, each a sha256 of its contents, so a cache key follows what an input holds rather than its identity."""
     return sorted(
@@ -854,44 +793,6 @@ class Cache:
         )
         return hashlib.sha256(repr(key).encode()).hexdigest()[:32]
 
-    @staticmethod
-    def fusion_key(
-        steps: Sequence[Operator],
-        edges: Sequence[tuple[int, str, int, str]],
-        values: Sequence[Mapping[str, int]] | None = None,
-        inputs: Sequence[Mapping[str, np.ndarray]] | None = None,
-        full_elf: bool = True,
-        kind: FusionKind = FusionKind.STREAM,
-        fused: Sequence[Operator] | None = None,
-    ) -> str:
-        """Return the entry a fusion of ``steps`` wired by ``edges`` (local indices) is kept in as each operator.
-
-        Resolved for the current device, is run at its own values on its own inputs,
-        packaged as one full ELF or not: every step's build and the wiring, so an
-        existing operator figure's key (``Cache.key``) is untouched. ``fused``, where it
-        differs from ``steps`` (a joint narrowing search's on-chip combination), is part
-        of the key too, so a narrower setting prices apart from the fusion at its
-        members' own.
-        """
-        designs = [OperatorDesign(op.resolved()).compilable() for op in steps]
-        values = values or [{}] * len(steps)
-        inputs = inputs or [{}] * len(steps)
-        fused_designs = (
-            ()
-            if fused is None
-            else [OperatorDesign(op.resolved()).compilable() for op in fused]
-        )
-        key = (
-            tuple((d.recipe_hash, d.artifact_hash) for d in designs),
-            tuple((d.recipe_hash, d.artifact_hash) for d in fused_designs),
-            tuple(edges),
-            kind.value,
-            tuple(sorted(v.items()) for v in values),
-            tuple(_hashed(i) for i in inputs),
-            full_elf,
-        )
-        return hashlib.sha256(repr(key).encode()).hexdigest()[:32]
-
     def get(self, key: str) -> Measurement | None:
         """Return the measurement at ``key``; None if there is none.
 
@@ -926,34 +827,6 @@ class Cache:
             fields, default=lambda v: v.value if isinstance(v, enum.Enum) else str(v)
         )
         write(self.directory / f"{key}.json", text + "\n")
-
-    def get_fusion(self, key: str) -> FusionMeasurement | None:
-        """Return the fusion measurement at ``key``; None if there is none, or it was written with other fields than ``FusionMeasurement`` has."""
-        path = self.directory / "fusions" / f"{key}.json"
-        if not path.exists():
-            return None
-        fields = json.loads(path.read_text())
-        if fields.keys() != {f.name for f in dataclasses.fields(FusionMeasurement)}:
-            return None
-        sides = {}
-        for side in ("fused", "apart"):
-            m = fields[side]
-            if m.keys() != {f.name for f in dataclasses.fields(Measurement)}:
-                return None
-            sides[side] = Measurement(
-                **{
-                    **m,
-                    "round_us": tuple(m["round_us"]),
-                    "default_round_us": tuple(m["default_round_us"]),
-                }
-            )
-        return FusionMeasurement(sides["fused"], sides["apart"], fields["refused"])
-
-    def put_fusion(self, key: str, m: FusionMeasurement) -> None:
-        write(
-            self.directory / "fusions" / f"{key}.json",
-            json.dumps(dataclasses.asdict(m)) + "\n",
-        )
 
     @staticmethod
     def switch_cost_key(dev, teardown: bool = False) -> str:
@@ -1214,311 +1087,6 @@ def measure(
         Spent.charge(build_s=building, timing_s=timed)
         log(f"    waited {building:.0f} s on builds, timed in {timed:.0f} s")
     return out
-
-
-def _digest(written: Mapping[str, np.ndarray]) -> str:
-    h = hashlib.sha256()
-    for k in sorted(written):
-        h.update(k.encode())
-        h.update(np.ascontiguousarray(written[k]).tobytes())
-    return h.hexdigest()
-
-
-def written_steps(run: Standalone) -> dict[str, np.ndarray]:
-    """Every host-visible output ``run``'s steps wrote (``Standalone .written``, which already leaves out an on-chip one).
-
-    Keyed by step index and buffer name so two steps' same-named output does not
-    collide: what a rewrite's output is judged by, however many final steps it has (a
-    fan-out's several, a fold's one in place of many).
-    """
-    return {
-        f"{k}.{name}": v
-        for k in range(len(run.steps))
-        for name, v in run.written(k).items()
-    }
-
-
-def _rewrite_mismatch(
-    recorded_out: Mapping[str, np.ndarray], rewritten_out: Mapping[str, np.ndarray]
-) -> str | None:
-    """Why ``rewritten_out`` may not replace ``recorded_out``.
-
-    Missing or extra keys, or any key's values differing, named with how many of its
-    elements differ and by how much at most, so a refusal distinguishes a narrower
-    (expected, no gain) outcome from a correctness bug (any mismatch at all, which never
-    should happen for a built fusion).
-    """
-    if recorded_out.keys() != rewritten_out.keys():
-        missing = recorded_out.keys() - rewritten_out.keys()
-        extra = rewritten_out.keys() - recorded_out.keys()
-        return f"keys differ: missing {sorted(missing)}, extra {sorted(extra)}"
-    bad = []
-    for k in sorted(recorded_out):
-        a, b = recorded_out[k], rewritten_out[k]
-        if np.array_equal(a, b):
-            continue
-        diff = np.abs(a.astype(np.float64) - b.astype(np.float64))
-        n = int(np.count_nonzero(diff))
-        bad.append(f"{k}: {n}/{diff.size} elements differ, max abs diff {diff.max():g}")
-    return (
-        None
-        if not bad
-        else "the rewrite's output is not bit-identical to the recorded steps': "
-        + "; ".join(bad)
-    )
-
-
-def measure_rewrite(
-    as_recorded: Callable[[str, int], Standalone],
-    rewritten: Callable[[str, int], Standalone],
-    output: Callable[[Standalone], Mapping[str, np.ndarray]],
-    *,
-    timing: Timing = Timing(),
-    repeats: int = 9,
-    mode: str | None = None,
-    log: Callable[[str], None] = print,
-    lock: NpuLock | None = None,
-) -> tuple[Measurement, Measurement, str | None]:
-    """Time the steps ``rewritten`` builds against the same steps ``as_recorded`` builds.
-
-    Each ``repeats`` times over one, interleaved in one run so rounds pair, the per-pair
-    step excess as ``measure`` finds an operator's. Each built once (at one repeat)
-    first and compared via ``output``: a rewrite whose output is not bit-identical to
-    the recorded steps' is refused. Kind-agnostic: a stream fusion, a fold or a pack
-    calls this the same way, each building its own designs over one dataflow.
-
-    Args:
-        as_recorded: Takes a run's name and its repeat count, and returns the
-            steps as recorded, a loaded (``load=False``) ``Standalone``.
-        rewritten: The same for the steps rewritten.
-        timing: How the two are timed.
-        repeats: Steps in each long run a step's time is taken from.
-        log: Where progress is logged.
-        output: What a run wrote, by name, to compare the two designs by.
-        mode: The NPU's power mode, read now if not given.
-        lock: Held from the first dispatch through releasing every probe's
-            context; none taken where None.
-
-    Returns:
-        The recorded steps' measurement, the rewrite's, and why the rewrite
-        may not replace the recorded steps (None where it may).
-    """
-    begun = time.perf_counter()
-    one_recorded = as_recorded("recorded1", 1)
-    one_rewritten = rewritten("rewritten1", 1)
-    many_recorded = as_recorded(f"recorded{repeats}", repeats)
-    many_rewritten = rewritten(f"rewritten{repeats}", repeats)
-    building = time.perf_counter() - begun
-    for run in (one_recorded, one_rewritten, many_recorded, many_rewritten):
-        run.load()
-
-    with lock or contextlib.nullcontext():
-        one_recorded.callable()
-        one_rewritten.callable()
-        recorded_out = output(one_recorded)
-        rewritten_out = output(one_rewritten)
-        refused = _rewrite_mismatch(recorded_out, rewritten_out)
-
-        times = time_interleaved(
-            [
-                one_recorded.callable,
-                one_rewritten.callable,
-                many_recorded.callable,
-                many_rewritten.callable,
-            ],
-            timing,
-            log=log,
-            lock=lock,
-        )
-        del one_recorded, one_rewritten, many_recorded, many_rewritten
-    Spent.charge(build_s=building, timing_s=time.perf_counter() - begun - building)
-    run_id = uuid.uuid4().hex
-    mode = pmode() if mode is None else mode
-
-    def excess(one: Stats, many: Stats) -> tuple[float, ...]:
-        return tuple(
-            (m - o) / (repeats - 1) for o, m in zip(one.samples_us, many.samples_us)
-        )
-
-    recorded_steps = excess(times[0], times[2])
-    rewritten_steps = excess(times[1], times[3])
-    recorded_m = Measurement(
-        statistics.median(recorded_steps),
-        recorded_steps,
-        _digest(recorded_out),
-        run_id,
-        mode,
-        timing.calls,
-    )
-    rewritten_m = Measurement(
-        statistics.median(rewritten_steps),
-        rewritten_steps,
-        _digest(rewritten_out),
-        run_id,
-        mode,
-        timing.calls,
-    )
-    return recorded_m, rewritten_m, refused
-
-
-# Cheap, surely-built sizes for a spacer distinct from any fusion this prices;
-# the first whose design does not collide with the fusion's own steps.
-_SPACER_SIZES = (1024, 2048, 4096, 8192, 16384)
-
-
-def _spacer(
-    steps: Sequence[Operator], fused: Sequence[Operator] = ()
-) -> ElementwiseAdd:
-    """Return an operator of a design distinct from ``steps`` or ``fused``, to split a many-repeat probe's repeats apart (``measure_fusion``).
-
-    Spliced between them, it makes each configure on entry as it would beside another
-    design in a model's image, rather than merging with the repeat before it. Its own
-    cost is the same whichever side of a fusion's price it is spliced into, so it
-    cancels in the difference.
-    """
-    taken = {OperatorDesign(op.resolved()).identity for op in (*steps, *fused)}
-    for size in _SPACER_SIZES:
-        spacer = ElementwiseAdd(size=size, tile_size=128, num_aie_columns=1).resolved(
-            require_device()
-        )
-        if OperatorDesign(spacer).identity not in taken:
-            return spacer
-    raise RuntimeError("no cheap spacer design distinct from the fusion's own steps")
-
-
-def repeat_fusion(
-    kind: FusionKind, base: int, n: int, edges: Sequence[tuple[int, str, int, str]]
-) -> Fusion:
-    """Return the ``Fusion`` one repeat of a fused probe wires, at step index ``base`` through ``base + n - 1``.
-
-    ``edges`` kept for any kind that takes them (``Fusion`` itself refuses any for
-    ``PACK`` or ``MERGE``), so a fan-out's several edges, or a staged one, stay wired
-    the way ``candidates`` found them. Its host fills stay circuits.
-    """
-    return Fusion(
-        kind,
-        tuple(base + i for i in range(n)),
-        tuple(Edge(base + p, out, base + c, inp) for p, out, c, inp in edges),
-        # narrow_group prunes on "never faster narrower": true of circuits, not
-        # of fills sharing a channel.
-        packets=False,
-    )
-
-
-def measure_fusion(
-    steps: Sequence[Operator],
-    edges: Sequence[tuple[int, str, int, str]],
-    *,
-    full_elf: bool,
-    timing: Timing = Timing(),
-    repeats: int = 9,
-    values: Sequence[Mapping[str, int]] | None = None,
-    inputs: Sequence[Mapping[str, np.ndarray]] | None = None,
-    cache: Cache | None = None,
-    remeasure: bool = False,
-    kind: FusionKind = FusionKind.STREAM,
-    fused_steps: Sequence[Operator] | None = None,
-    log: Callable[[str], None] = print,
-    lock: NpuLock | None = None,
-) -> FusionMeasurement:
-    """Time a ``kind`` fusion of ``steps`` against the same steps run apart.
-
-    ``STREAM`` and ``STAGED`` are wired by ``edges`` (local indices, ``producer``'s
-    drained output into ``consumer``'s filled input, one or more; ``PACK`` or
-    ``MERGE`` take none); apart, an edge is a normal host round trip instead (``measure_rewrite``). A fusion whose
-    host-visible outputs (``written_steps``, every step's, a fan-out's several) are not
-    bit-identical to the steps run apart is refused.
-
-    Args:
-        steps: The steps fused, in order.
-        edges: Each on-chip hand-off, local indices into ``steps``.
-        full_elf: How the steps are packaged.
-        timing: How the two are timed.
-        repeats: Steps in each long run a step's time is taken from.
-        remeasure: Time again what ``cache`` holds.
-        kind: How the steps run as one configuration.
-        log: Where progress is logged.
-        values: Each of ``steps``' per-call values, in its order.
-        inputs: What each of ``steps``' input buffers hold, by name, where
-            random bytes would not be representative.
-        cache: The fusion's figure is taken from it rather than run, unless
-            `remeasure`; what is run is written to it.
-        fused_steps: The same steps at another setting (a joint narrowing
-            search's candidate, narrower columns so they co-reside) to run
-            fused on-chip, priced against ``steps`` run apart at their own;
-            defaults to ``steps`` themselves.
-        lock: Passed through to ``measure_rewrite``.
-
-    A many-repeat probe splices a cheap spacer of another design
-    (``_spacer``) between its repeats on both sides, so a repeat configures
-    on entry as its design does beside another in a model's image, rather
-    than an unfused repeat's two designs costing a configure each while a
-    bare run of the fused one shares a single configure across every repeat.
-    """
-    mode = pmode()
-    if cache is not None and cache.mode != mode:
-        raise ValueError(f"the cost cache is for power mode {cache.mode}, not {mode}")
-    n = len(steps)
-    fused_steps = list(fused_steps) if fused_steps is not None else list(steps)
-    if len(fused_steps) != n:
-        raise ValueError(f"fused_steps has {len(fused_steps)} steps, steps has {n}")
-    values = list(values) if values is not None else [{}] * n
-    inputs = list(inputs) if inputs is not None else [{}] * n
-    key = None
-    if cache is not None:
-        key = Cache.fusion_key(
-            steps, edges, values, inputs, full_elf, kind=kind, fused=fused_steps
-        )
-        if not remeasure:
-            cached = cache.get_fusion(key)
-            if cached is not None:
-                return cached
-    spacer = _spacer(steps, fused_steps)
-
-    def build(name: str, reps: int, fuse: bool) -> Standalone:
-        bsteps = fused_steps if fuse else steps
-        bvalues = {**dict(zip(bsteps, values)), spacer: {"valid": spacer.size}}
-        binputs = dict(zip(bsteps, inputs))
-        # Past DISTINCT_BYTES, distinct copies of the group's buffers per
-        # repeat would not fit a full ELF; shared ones time a cache instead.
-        distinct = (
-            sum(b.nbytes for op in bsteps for b in op.resolved().buffers)
-            <= DISTINCT_BYTES
-        )
-        runlist: list[Operator] = []
-        fusions = []
-        for r in range(reps):
-            base = len(runlist)
-            runlist.extend(bsteps)
-            fusions.append(repeat_fusion(kind, base, n, edges))
-            if r < reps - 1:
-                runlist.append(spacer)
-        return Standalone(
-            name,
-            runlist,
-            values=bvalues,
-            inputs=binputs,
-            distinct=distinct,
-            fusions=fusions,
-            fuse=fuse,
-            full_elf=full_elf,
-            load=False,
-        )
-
-    apart_m, fused_m, refused = measure_rewrite(
-        lambda name, reps: build(f"un{name}", reps, False),
-        lambda name, reps: build(f"fuse_{name}", reps, True),
-        written_steps,
-        timing=timing,
-        repeats=repeats,
-        mode=mode,
-        log=log,
-        lock=lock,
-    )
-    result = FusionMeasurement(fused_m, apart_m, refused)
-    if cache is not None and key is not None:
-        cache.put_fusion(key, result)
-    return result
 
 
 def _switch_cost_probes(dev) -> tuple[ElementwiseAdd, ElementwiseAdd, ElementwiseAdd]:

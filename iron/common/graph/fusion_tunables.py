@@ -1,45 +1,21 @@
 # SPDX-FileCopyrightText: Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Applying a taken fusion's own per-step tunables (``Profile.add_fusion``, ``Profile.fusion_tunables``) to the steps it covers.
+"""Rebuilding a recording's steps at the tunables a region or a configuration gives them.
 
-A profile matches a shape by its dims alone, so a step inside a fusion that needs
-tunables different from the same shape unfused can only say so here, not by moving the
-shape's own entry.
+A profile matches a shape by its dims alone, so a step inside a region that needs
+tunables different from the same shape outside it can only say so in its member, not
+by moving the shape's own entry.
 """
 
 from __future__ import annotations
 
 import dataclasses
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from typing import Any
 
-from ..declare import Profile
 from ..declare.operator import coding_tunables
-from ..image.step import Fusion
 from .record import Recording
-
-
-def apply(
-    recording: Recording, profile: Profile, fused: Sequence[Fusion], dev
-) -> Recording:
-    """Return ``recording`` with each step inside a fusion in ``fused`` at its entry's tunables.
-
-    The tunables are what the step's profile entry gives it (``Profile.fusion_tunables``,
-    matched the way ``iron.common.graph.fusion.fusions`` matches a fusion itself); a
-    step whose entry gives none, or whose fusion matches no entry, is untouched.
-    """
-    given: dict[int, Mapping[str, Any]] = {}
-    version = recording.version
-    for fusion in fused:
-        ops = [recording.steps[i].op.resolved(dev) for i in fusion.steps]
-        tunables = profile.fusion_tunables(
-            fusion.kind, ops, fusion.local_edges, version, fusion.phased
-        )
-        if tunables is None:
-            continue
-        given.update((i, t) for i, t in zip(fusion.steps, tunables) if t)
-    return rebuild(recording, given, dev)
 
 
 def rebuild(

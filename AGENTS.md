@@ -96,9 +96,10 @@ pydocstyle rules, `D205` and `D401` included.
   `trace=`.
 - `iron/tune/`: autotuning, at the edge: nothing in the core imports it.
   `python -m iron.tune.cli GEMV M=2048 K=8192` times one operator;
-  `python -m iron.lm.tune <application>` codes a model's weights where
-  that gains (`iron.tune.plan.seeded`), searches its calls from there
-  (`iron.tune.search.search`), writes what it finds to
+  `python -m iron.tune <application>` tunes a model's profile with
+  `iron.tune.cli.tune`, given the model's calls and its battery: it codes
+  the weights where that gains (`iron.tune.plan.seeded`), searches the
+  calls from there (`iron.tune.search.search`), writes what it finds to
   `<device>.found.json`, and rewrites `<device>.json` once the model's
   battery (`iron.lm.validate`) holds it bit-identical, with
   `<device>.report.txt` beside it (what it added and dropped, each
@@ -240,54 +241,44 @@ values, weights, state and profiles are named. The rules:
   reference and raises at the first step outside its tolerance.
 - `graph.reference(...)` runs the body through each operator's
   `reference()` on the host.
-- A profile's `"fusions"` entries name steps to run fused: a kind, its
-  steps' classes and dims, the edges between them, and the tunables a step
-  takes only inside it. `iron.common.graph.fusion.candidates` lists what a
-  recording admits. `Graph.compile` (not with `check=True`) applies the
-  folds a profile names, then builds each other fusion as one device
-  configuration: in a full ELF, one call; per step, one xclbin dispatched
-  once. The kinds:
-  - `stream`: an edge feeds a consumer's input from a producer's output
-    on-chip, their lanes meeting directly (`Operand.feed`); one output may
-    feed several consumers.
-  - `staged`: as `stream`, an edge whose lanes differ in count, tile or
-    order joined, split, or joined and split again through memtiles
-    (`Staging`).
-  - `pack`: independent steps issued concurrently.
-  - `fold`: a consumer's kernel run in its producer's cores
-    (`Operator.fold`).
-- A profile's `"packings"` entries name shapes whose designs share one
-  device configuration wherever a version runs them, so its steps run
-  without reconfiguring between them: in a full ELF one configuration, and
-  per step its steps in a row one xclbin dispatched once (a merge,
-  `iron.common.graph.packing.merges`); a member gives the
-  tunables every step of its shape takes there (narrower, so they
-  co-reside). An entry's `"versions"` (each a version's inputs by name,
-  `Recording.version`) limit it to those versions: a decode step and a
+- A profile's `"compositions"` entries (`iron.common.declare.composition`)
+  name steps that run together, matched on their classes and dims
+  (`Recording.occurrences`); a member gives the tunables its step takes
+  only there. `Graph.compile` (not with `check=True`) builds each match:
+  - A `Region` runs as one device configuration. Its edges feed a
+    consumer's input from a producer's output on-chip: `stream`, their
+    lanes meeting directly (`Operand.feed`), one output feeding several
+    consumers where several edges name it; `staged`, lanes that differ in
+    count, tile or order joined, split, or joined and split again through
+    memtiles (`Staging`). Parts with no edge between them are issued at
+    once. A region whose one worker holds its steps in order runs as a
+    fold, a consumer's kernel run in its producer's cores
+    (`Operator.fold`). `iron.common.graph.fusion.candidates` lists the
+    stream and staged runs a recording admits.
+  - A `Configuration` names designs loaded together, so its steps run
+    without reconfiguring between them: in a full ELF one configuration,
+    and per step its steps in a row one xclbin dispatched once (a merge,
+    `iron.common.graph.packing.merges`).
+  An entry's `Scope(versions=...)` (each a version's inputs by name,
+  `Recording.version`) limits it to those versions: a decode step and a
   prompt chunk run the same arrays at other extents, so a grouping that
   pays in one can cost in the other. A switch between configurations costs
   about 40 us plus 7 us per column on npu2, and a dispatch per step about
-  120 us, the costs a packing removes (`iron.common.graph.packing`).
-  `iron.tune.packings.price_packings` groups a graph's arrays and narrows
-  their widths, keeping a grouping only where its version is
-  bit-identical and faster end to end, and applying it in another version
-  only where that version is faster with it too. Its estimate of what a grouping
-  costs beyond its steps' own times is a per-device model
-  every end-to-end check refits, seeded from `iron/tune/costs/<device>.json`
+  120 us, the costs a configuration removes (`iron.common.graph.packing`).
+  The search (`iron.tune.search.search`) prices groupings as
+  configurations. Its estimate of what a grouping costs beyond its steps'
+  own times is a per-device model each priced change of configurations
+  refits, seeded from `iron/tune/costs/<device>.json`
   and written back to `$NPU_CACHE_HOME/iron/costs/<device>.json`, so one
-  device's tunes start from the last. With a ledger
+  device's tunes start from the last. Each round orders its edits by the
+  most each can save (`iron.tune.search.Headroom`) and records the seconds
+  each kind took (`iron.tune.pace`, `$NPU_CACHE_HOME/iron/pace`);
+  `--dry-run` logs what a tune's first round would take from those
+  records, building and timing nothing. With a ledger
   (`iron.tune.failures.Ledger`) a search keeps each compiler crash, build failure,
   hang or mismatch it hits in this machine's ledger with a repro;
   `python -m iron.tune.failures --recheck` tries them again with the
   current toolchain.
-  The search runs on the folds the tuner proposes first (a fold only where
-  every step on the producer's array takes it, so no shared array splits),
-  scoped to the versions they were found in; a version whose folds do not
-  gain keeps no folds and takes the packings searched without them. A
-  search leaves another graph's packings (an entry naming a shape these
-  graphs never run) as they are, so one profile holds several models'.
-- `iron.tune.fusions.price_fusions` prices a graph's fusion candidates
-  against its profile and writes the ones that gain.
 - Coded weights: a GEMV with `"coded_a": true` in its profile entry reads
   its weight as mlir-aie's lossless coded rows (`aie.utils.coded`, about
   0.76x the bytes, bit-identical output), so a decode step bound by weight
@@ -303,7 +294,7 @@ values, weights, state and profiles are named. The rules:
   2. Set `coded_a` on every GEMV shape whose steps share an array, or on
      none of them: `coded_a` is part of the array, so coding some steps of
      a shared array splits it, and a packing that fit runs out of cores.
-  3. Run one `python -m iron.lm.tune <application>` from that profile,
+  3. Run one `python -m iron.tune <application>` from that profile,
      then one `python -m iron.lm.validate` against the model's stock
      profile.
   aie2p and aie2 both build the kernel; npu2 is the one measured.
@@ -353,11 +344,11 @@ Check the code before relying on a line here; it is the authority.
   attention grows with the context, and a tower's with its image. The
   driver's command timeout must cover the longest, as the
   [installation](docs/installation.md) sets it.
-- Tuning times each operator's settings alone. A fusion is priced against
-  its steps apart, at the widths its members co-reside at, and kept only
-  where its whole version still gains and stays bit-identical. Kernel cycle
-  counts skip only GEMM settings, only on npu2, and never with a
-  column-major B.
+- Tuning screens each operator's settings alone and prices the ones that
+  pass in place; a composition (a region, a configuration) is priced in
+  place against the profile it joins, and kept only where no version is
+  slower and every check holds it to its refinement. Kernel cycle counts
+  skip only GEMM settings, only on npu2, and never with a column-major B.
 - Fusion: a staged edge under a per-call bound needs both sides to move
   the same whole rounds every call; a staged lane must visit each element
   once, so `flm.ProjectionGEMM`'s A, re-read once per column block, is not
@@ -476,11 +467,13 @@ tunables and profiles already do that job.
   package's lazy `__getattr__`.
 - `validate.py`: `python -m iron.lm.validate <application> --checkpoint DIR
   --candidate PROFILE_DIR`, a candidate profile against the model's own on
-  real weights: live fusions and packings, bit identity over a prompt
+  real weights: live fusions and packed groups, bit identity over a prompt
   ending in a partial chunk, KL against golden, TTFT and decode tok/s
-  interleaved, and with `--bisect` the entries a mismatch comes from.
+  interleaved, and with `--bisect` the composition entries a mismatch
+  comes from.
 - `generation.py`, `testing.py`: sampling and the device tests' checks;
-  they need only `logits(tokens)`. `tune.py`: `python -m iron.lm.tune`.
+  they need only `logits(tokens)`. `calls.py`: the calls a decoder is
+  timed in when `python -m iron.tune` tunes it.
 
 A model's device test is `tests/applications/<name>/test.py` and imports
 its application as `iron.applications.<name>`: CI's example suite runs

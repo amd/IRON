@@ -648,7 +648,7 @@ class Model(iron.Graph):
 
     @classmethod
     def tune_arguments(cls, parser: argparse.ArgumentParser) -> None:
-        """Add the flags the model's ``tune_calls`` follow from (``iron.lm.tune``)."""
+        """Add the flags the model's ``tune_calls`` follow from (``python -m iron.tune``)."""
         raise NotImplementedError(f"{cls.__name__} is not tuned")
 
     @classmethod
@@ -658,7 +658,7 @@ class Model(iron.Graph):
         args: argparse.Namespace,
         profile: Profile | None = None,
     ) -> list[Timed]:
-        """Return the calls its designs are timed in (``iron.lm.tune``), recorded under ``profile``, else its own."""
+        """Return the calls its designs are timed in (``python -m iron.tune``), recorded under ``profile``, else its own."""
         raise NotImplementedError(f"{cls.__name__} is not tuned")
 
     def shapes(self) -> list[dict]:

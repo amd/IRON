@@ -23,10 +23,10 @@ from ml_dtypes import bfloat16
 
 import iron
 from iron import Profile, Scratchpad
+from iron.common.declare.composition import Entry, Member, Region
 from iron.common.declare.operand import Join, Staging
 from iron.common.design import BuiltArray, OperatorDesign, configuration
-from iron.common.graph.fusion import admits, candidates
-from iron.common.graph.fusion import fusions as graph_fusions
+from iron.common.graph.fusion import admits, candidates, composed
 from iron.common.graph.record import Recording
 from iron.common.image.compose import (
     Composition,
@@ -37,7 +37,7 @@ from iron.common.image.compose import (
 )
 from iron.common.image.link import FullELF, FusedDesign, PerStep
 from iron.common.image.sequence import Image
-from iron.common.image.step import BufferRef, Edge, Fusion, FusionKind
+from iron.common.image.step import BufferRef, Edge, EdgeKind, Fusion, FusionKind
 from iron.common.testing import vectors
 from iron.operators.copy import Copy
 from iron.operators.elementwise_add import ElementwiseAdd
@@ -876,34 +876,6 @@ def test_candidates_fan_out_into_b_a_flipped_flag_streams():
     assert not any(s.op.resolved().feed_b for s in recording.steps[1:])
 
 
-def test_profile_round_trips_staged_and_fan_out_entries(tmp_path):
-    add, norm = _add_norm()
-    silu, mul1, mul2 = _silu_muls()
-    profile = Profile()
-    profile.add_fusion(
-        FusionKind.STAGED,
-        [(ElementwiseAdd, {"size": 8 * 2048}), (RMSNorm, {"rows": 8})],
-        [(0, "y", 1, "x")],
-    )
-    profile.add_fusion(
-        FusionKind.STREAM,
-        [(SiLU, None), (ElementwiseMul, None), (ElementwiseMul, None)],
-        [(0, "y", 1, "a"), (0, "y", 2, "a")],
-    )
-    path = tmp_path / "npu2.json"
-    profile.save(path)
-    loaded = Profile.load(path)
-    assert loaded.fusions() == profile.fusions()
-    assert loaded.fused(
-        FusionKind.STAGED, [add.resolved(), norm.resolved()], [(0, "y", 1, "x")]
-    )
-    assert loaded.fused(
-        FusionKind.STREAM,
-        [silu.resolved(), mul1.resolved(), mul2.resolved()],
-        [(0, "y", 1, "a"), (0, "y", 2, "a")],
-    )
-
-
 def test_llama_1b_decode_fuses_its_mlp_up_to_the_down_projection():
     """Llama 1B's decode step (its shape, one layer): the gate and up projections each feed SiLU and the multiply, a window whose edges skip a step."""
     model = llama_1b(num_hidden_layers=1)
@@ -1205,8 +1177,13 @@ def test_fan_out_silu_into_two_muls_matches_reference_and_unfused():
 def test_bounded_staged_pair_matches_across_per_call_counts():
     """The bounded join (SiLU's eight lanes into Mul's four), compiled once and called at several counts, whole rounds and not."""
     profile = Profile()
-    profile.add_fusion(
-        FusionKind.STAGED, [(SiLU, {}), (ElementwiseMul, {})], [(0, "y", 1, "a")]
+    profile.add_entry(
+        Entry(
+            Region(
+                parts=(Member(SiLU, {}), Member(ElementwiseMul, {})),
+                edges=(Edge(0, "y", 1, "a", kind=EdgeKind.STAGED),),
+            )
+        )
     )
     staged_graph = _bounded()
     staged_graph.profile = profile
@@ -1475,10 +1452,11 @@ def test_a_split_built_staged_matches_reference_and_unfused(packaging):
 
 
 def _run_profile_phased() -> list:
-    """Build the mul-into-down pair's fusion by matching a profile, not constructing it.
+    """Build the mul-into-down pair's fusion from a profile's region, not constructing it.
 
-    The profile names it phased (REGIONS-IMPLEMENT 4.2); ``_mul_down_fusion`` builds the
-    same ``Fusion`` directly. Returns numpy data only: an ``Operator`` does not pickle
+    The region runs the projection a phase after the multiply (REGIONS-IMPLEMENT 4.2);
+    ``_mul_down_fusion`` builds the phased fusion directly, its phases the build's
+    (``compose.phases``). Returns numpy data only: an ``Operator`` does not pickle
     (a ``param(derive=lambda op: ...)`` closure), and the child's return crosses the
     queue through a background thread outside ``hang._child``'s own ``try``, so a
     pickling failure there ends the child with nothing on the queue, not an exception.
@@ -1486,14 +1464,20 @@ def _run_profile_phased() -> list:
     mul, down = _mul_down(mul_cols=8)
     rec = _mul_down_recording("fuse_profile_phased", mul, down)
     profile = Profile()
-    profile.add_fusion(
-        FusionKind.STAGED,
-        [(type(mul), {"size": mul.size}), (type(down), {"M": down.M, "K": down.K})],
-        [(0, "y", 1, "B")],
-        phased=True,
+    profile.add_entry(
+        Entry(
+            Region(
+                parts=(
+                    Member(type(mul), {"size": mul.size}),
+                    Member(type(down), {"M": down.M, "K": down.K}),
+                ),
+                edges=(Edge(0, "y", 1, "B", kind=EdgeKind.STAGED),),
+                phases=(1,),
+            )
+        )
     )
-    (fusion,) = graph_fusions(rec, profile)
-    assert fusion.phased, "the profile's phased entry should be the one matched"
+    _, (fusion,) = composed(rec, profile)
+    assert fusion.phased, "the profile's region chooses the projection's phase"
     g, u = vectors(mul).inputs["a"], vectors(mul, seed=7).inputs["b"]
     W = vectors(down, seed=11).inputs["A"]
     inputs = {"g": g, "u": u, "W": down.resolved().A.device_form(W)}

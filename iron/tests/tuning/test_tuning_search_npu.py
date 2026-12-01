@@ -36,7 +36,6 @@ from iron.common.declare.composition import (
     Scope,
 )
 from iron.common.graph.record import Recording
-from iron.lm.tune import additions, confirmed
 from iron.operators.elementwise_add import ElementwiseAdd
 from iron.operators.gemv import GEMV
 from iron.operators.mha import MHA
@@ -48,7 +47,7 @@ from iron.tests.support.toys_composition import prefill_attention_operator_recor
 from iron.tests.support.toys_edges import member
 from iron.tests.support.tuning import unbuilt
 from iron.tune.autotune import Point, Timed, shapes
-from iron.tune.cli import preflight
+from iron.tune.cli import additions, confirmed, preflight
 from iron.tune.costmodel import PRIOR, CostModel
 from iron.tune.failures import Kind, Ledger
 from iron.tune.fusions import Applied

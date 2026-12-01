@@ -21,7 +21,7 @@ from aie.utils.verify import Tolerance, compare
 from ml_dtypes import bfloat16
 
 import iron
-from iron.common.graph.fusion import fusions
+from iron.common.graph.fusion import composed
 
 GUIDE = Path(__file__).resolve().parents[3] / "programming_guide"
 
@@ -282,14 +282,13 @@ def test_section9_profile_names_the_mlp_fusion():
     mod = _example("section-9", "swiglu_fusion")
     fused, _, _ = _section9_graph(mod, mod.fused_profile())
     recording = fused.record(x=(mod.HIDDEN,))
-    (fusion,) = fusions(recording, fused.profile)
+    _, (fusion,) = composed(recording, fused.profile)
     assert fusion.kind is iron.FusionKind.STREAM
     assert fusion.steps == (0, 1, 2, 3)
-    wiring = [(e.producer, e.output, e.consumer, e.input) for e in fusion.edges]
-    assert wiring == mod.MLP_EDGES
+    assert fusion.edges == mod.MLP_EDGES
 
     apart, _, _ = _section9_graph(mod, mod.tuned_profile())
-    assert fusions(apart.record(x=(mod.HIDDEN,)), apart.profile) == ()
+    assert composed(apart.record(x=(mod.HIDDEN,)), apart.profile)[1] == ()
 
 
 def test_section9_reference_matches_numpy():

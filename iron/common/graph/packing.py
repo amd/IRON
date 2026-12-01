@@ -1,106 +1,41 @@
 # SPDX-FileCopyrightText: Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Applying a profile's packings (``Profile.add_packing``) and configurations to a recording.
+"""Grouping the designs a profile's configurations load together.
 
-The steps of each packing's shapes, where it applies in the recording's version, rebuilt
-at the tunables it gives them, and their designs grouped into one device configuration,
-which a full ELF then configures once for every step of them in a row, and an xclbin
-dispatches once (``merges``).
+Each configuration's designs, grouped into one device configuration, which a full ELF
+then configures once for every step of them in a row, and an xclbin dispatches once
+(``merges``).
 """
 
 from __future__ import annotations
 
-import dataclasses
-from collections.abc import Mapping, Sequence
-from typing import Any
+from collections.abc import Sequence
 
 from ..declare import Profile
 from ..declare.composition import Configuration
 from ..design import OperatorDesign
 from ..image.compose import CoResidenceError, Packing, placer_and_transport
 from ..image.step import Fusion, FusionKind
-from .fusion_tunables import rebuild
 from .record import Recording
 
 #: Host buffers one xclbin kernel takes at most (aiecc's ``kMaxHostBOs``).
 HOST_BUFFERS = 16
 
 
-def apply(
-    recording: Recording, profile: Profile, fused: Sequence[Fusion], dev
-) -> tuple[Recording, Packing]:
-    """Return ``recording`` with each step a packing entry applying in its version names (``Profile.packings_of``).
-
-    Rebuilt at its member's tunables, and the packing grouping their designs, one group
-    per entry that names two or more of them. A step inside a fusion in ``fused`` packs
-    by its fusion's own symbol (``compose.Composition``'s), every member riding beside
-    it in the one group its first matching member names; a later member matching
-    another entry does not move it. Where several entries name a step's shape, the one
-    naming most of the recording's shapes takes it, the earlier on a tie: the grouping
-    found for this graph, not another model's that shares one of its shapes.
-    """
-    fusion_of = {i: f for f in fused for i in f.steps}
-    version = recording.version
-    found = {
-        i: matches
-        for i, step in enumerate(recording.steps)
-        if (matches := profile.packings_of(step.op.resolved(dev), version))
-    }
-    covered: dict[int, set[int]] = {}
-    for matches in found.values():
-        for index, member, _ in matches:
-            covered.setdefault(index, set()).add(member)
-    members: dict[int, int] = {}
-    tunables: dict[int, Mapping[str, Any]] = {}
-    for i, matches in found.items():
-        index, _, given = max(matches, key=lambda m: (len(covered[m[0]]), -m[0]))
-        members[i] = index
-        if given:
-            tunables[i] = given
-    recording = rebuild(recording, tunables, dev)
-    groups: dict[int, dict[str, None]] = {}
-    claimed: dict[int, int] = {}  # id(fusion) -> the one entry it packs under
-    symbols: dict[int, str] = {}
-    for i, entry in members.items():
-        f = fusion_of.get(i)
-        if f is not None:
-            if id(f) in claimed and claimed[id(f)] != entry:
-                continue
-            claimed[id(f)] = entry
-            name = symbols.setdefault(
-                id(f),
-                f.name(
-                    [
-                        OperatorDesign(recording.steps[j].op.resolved(dev)).name
-                        for j in f.steps
-                    ]
-                ),
-            )
-        else:
-            name = OperatorDesign(recording.steps[i].op.resolved(dev)).name
-        groups.setdefault(entry, {})[name] = None
-    return recording, Packing(tuple(tuple(g) for g in groups.values() if len(g) > 1))
-
-
 def configured(
-    recording: Recording,
-    profile: Profile,
-    fused: Sequence[Fusion],
-    packing: Packing,
-    dev,
+    recording: Recording, profile: Profile, fused: Sequence[Fusion], dev
 ) -> Packing:
-    """Return ``packing`` with each configuration ``profile``'s entries name loaded together.
+    """Return the packing that loads each configuration ``profile``'s entries name together.
 
     At each match of a configuration entry (``Recording.occurrences``), its
     steps' designs are one group, a step inside a fusion of ``fused`` by its
-    fusion's symbol, as ``apply`` packs it; groups sharing a design are one.
-    One naming designs (``Configuration.by_shape``) groups every run of its
-    steps (``Recording.runs``). The groups are in the order their designs
-    first run, as ``apply`` orders a packing's.
+    fusion's symbol; groups sharing a design are one. One naming designs
+    (``Configuration.by_shape``) groups every run of its steps
+    (``Recording.runs``). The groups are in the order their designs first run.
     """
     fusion_of = {i: f for f in fused for i in f.steps}
-    groups = [dict.fromkeys(g) for g in packing.groups]
+    groups: list[dict[str, None]] = []
     for entry in profile.entries():
         if not isinstance(entry.root, Configuration):
             continue
@@ -121,8 +56,8 @@ def configured(
                 groups.remove(other)
                 group = other | group
             groups.append(group)
-    if not any(isinstance(e.root, Configuration) for e in profile.entries()):
-        return packing
+    if not groups:
+        return Packing()
     first: dict[str, int] = {}
     for i in range(len(recording.steps)):
         f = fusion_of.get(i)
@@ -132,9 +67,7 @@ def configured(
         ]
         first.setdefault(names[0] if f is None else f.name(names), i)
     groups.sort(key=lambda g: min(first.get(n, len(recording.steps)) for n in g))
-    return dataclasses.replace(
-        packing, groups=tuple(tuple(g) for g in groups if len(g) > 1)
-    )
+    return Packing(tuple(tuple(g) for g in groups if len(g) > 1))
 
 
 def merges(
