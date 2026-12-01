@@ -254,6 +254,18 @@ class SetTunables:
 
 
 @dataclass(frozen=True)
+class Retile(AddEntry):
+    """An edit giving a member a kept configuration narrows another setting of its tunables at that width, in the configuration's place (``AddEntry``).
+
+    Attributes:
+        member: The member retiled, by its index in the configuration's
+            parts.
+    """
+
+    member: int = 0
+
+
+@dataclass(frozen=True)
 class AddEntries:
     """An edit adding several composition entries, each after the rest: one that pays only with the others.
 
@@ -2175,7 +2187,7 @@ def candidates(
                 if repr((version, "order", value)) not in planned:
                     planned.add(repr((version, "order", value)))
                     yield ScheduleVersion(version, "order", value, every)
-    yield from _chosen(calls, profile, device, as_run, designed)
+    yield from _chosen(calls, profile, device, as_run, designed, shares)
 
 
 def _member(
@@ -2362,6 +2374,7 @@ def _chosen(
     device: Device,
     as_run: Sequence[tuple[Recording, Recording]],
     designed: Designs | None = None,
+    shares: Mapping[Hashable, float] | None = None,
 ) -> Iterator[Edit]:
     """Yield the edits of what ``profile`` holds beyond its regions' edges and plans, and of its choices beside its entries, as ``candidates`` orders them last.
 
@@ -2420,6 +2433,8 @@ def _chosen(
     for timed, (_, recording) in zip(calls, as_run, strict=True):
         steps = recording.steps
         readers, writers = recording.users()
+        # Each retile, by its member's share of the calls' time where given.
+        retiles: list[tuple[float, Retile]] = []
         # Each step's later readers of what it writes, root by root.
         after: list[set[int]] = [set() for _ in steps]
         for root, ws in writers.items():
@@ -2546,18 +2561,25 @@ def _chosen(
                         if ("tile", revised) in offered:
                             continue
                         offered.append(("tile", revised))
-                        yield AddEntry(
-                            revised,
-                            touches,
+                        retiles.append(
                             (
-                                Refinement.NO_WORSE
-                                if any(
-                                    refinement(type(op), n) is Refinement.NO_WORSE
-                                    for n in moved
-                                )
-                                else Refinement.EXACT
-                            ),
-                            replaces=(entry,),
+                                (shares or {}).get(Shape(steps[s].op).key, 0.0),
+                                Retile(
+                                    revised,
+                                    touches,
+                                    (
+                                        Refinement.NO_WORSE
+                                        if any(
+                                            refinement(type(op), n)
+                                            is Refinement.NO_WORSE
+                                            for n in moved
+                                        )
+                                        else Refinement.EXACT
+                                    ),
+                                    replaces=(entry,),
+                                    member=j,
+                                ),
+                            )
                         )
                 # Each buffer its steps only read, read at least twice a
                 # command (a weight once a call), kept on chip, where each
@@ -2847,6 +2869,8 @@ def _chosen(
                     continue
                 offered.append((entry, "burst", value))
                 yield PlanRegion(entry, "burst", value, touches)
+        for _, retile in sorted(retiles, key=lambda pair: -pair[0]):
+            yield retile
     for timed in calls:
         recording = profile.tuned(timed.recording)
         steps = recording.steps
@@ -8168,7 +8192,9 @@ def search(
             (``candidates``' ``shares``), and a setting no faster than the
             profile's own standalone (``autotune.time_shape``, cached) is
             passed over before it is built in place, as the staged tuner's
-            survey and autotune chose; and each priced change of
+            survey and autotune chose; a member a kept configuration
+            narrows, retiled, is ordered by its share and passed over so at
+            its width (``_retile_slower``); and each priced change of
             configurations refits the device's cost model
             (``measure``'s ``model``), saved for the next round's
             candidates, as its packer refitted it; none of it where False.
@@ -8246,18 +8272,23 @@ def search(
             tried.add(repr(edit))
             # A shape whose settings hung the device timed alone is priced in
             # place, a setting at a time, from then on.
-            alone = (
-                repr(("timed alone", edit.cls.__name__, edit.member.dims))
-                if isinstance(edit, SetTunables)
-                else None
-            )
+            alone = None
+            if isinstance(edit, SetTunables):
+                alone = repr(("timed alone", edit.cls.__name__, edit.member.dims))
+            elif isinstance(edit, Retile):
+                m = edit.entry.root.steps()[edit.member]
+                alone = repr(("timed alone", m.cls.__name__, m.dims, m.tunables))
             try:
                 slower = (
                     by_share
                     and alone is not None
                     and alone not in tried
-                    and _slower_alone(
-                        edit, base, calls, surveyed, device, trials, lock, ledger
+                    and (
+                        _slower_alone(
+                            edit, base, calls, surveyed, device, trials, lock, ledger
+                        )
+                        if isinstance(edit, SetTunables)
+                        else _retile_slower(edit, calls, device, trials, lock, ledger)
                     )
                 )
             except RuntimeError as e:
@@ -8687,6 +8718,81 @@ def switch_features(applied: Applied, device: Device) -> dict[str, float]:
         "packed_steps": sum(len(designs[k]) > 1 for k in keys),
         "dispatches": 0 if full_elf else dispatches,
     }
+
+
+def _retile_slower(
+    edit: Retile,
+    calls: Sequence[Timed],
+    device: Device,
+    trials: dict[Hashable, dict[tuple, Trial]],
+    lock: NpuLock | None,
+    ledger: Ledger | None,
+) -> bool:
+    """Return whether ``edit``'s member at its new setting is no faster standalone than at the one it replaces, at the width the configuration narrows it to, by ``CONFIDENCE`` standard errors.
+
+    Each setting of its shape at that width timed alone once
+    (``autotune.time_shape``, its width and coding held, cached under
+    ``NPU_CACHE_HOME``), kept in ``trials`` by its shape and width; False
+    where either setting was not timed or no call records its shape.
+    """
+    root = edit.entry.root
+    old = edit.replaces[0].root
+    assert isinstance(root, Configuration) and isinstance(
+        old, Configuration
+    ), "candidates retiles configurations naming designs"
+    new, was = root.steps()[edit.member], old.steps()[edit.member]
+    found = next(
+        (
+            (call, step.op)
+            for call in calls
+            for step in call.recording.steps
+            if isinstance(step.op, new.cls)
+            and Profile.matches(new.dims, Profile.dims(type(step.op), vars(step.op)))
+        ),
+        None,
+    )
+    if found is None:
+        return False
+    call, op = found
+    with set_current_device(device):
+        at = op._with_tunables(**was.uncoded_tunables())
+        shape = Shape(at)
+        shape.members.append((at, call.op_points(op), call.op_inputs(op)))
+        shape.pinned = frozenset({"num_aie_columns", *coding_tunables(type(op))})
+        key = (shape.key, "at", vars(at.resolved(device))["num_aie_columns"])
+        if key not in trials:
+            trials[key] = {
+                tuple(sorted(t.tunables.items())): t
+                for t in time_shape(
+                    shape,
+                    device,
+                    full_elf=device.can_dispatch_full_elf,
+                    cache=Cache.here(),
+                    log=logger.info,
+                    lock=lock,
+                    ledger=ledger,
+                    raise_hang=True,
+                )
+            }
+        mine = at._with_tunables(**new.uncoded_tunables()).resolved(device)
+        held = at.resolved(device)
+    own, given = (
+        next(
+            (
+                t
+                for t in trials[key].values()
+                if all(vars(o)[n] == v for n, v in t.tunables.items())
+            ),
+            None,
+        )
+        for o in (mine, held)
+    )
+    if own is None or given is None:
+        return False
+    if own.refused is not None:
+        return True
+    noise = math.sqrt((own.noise_us or 0.0) ** 2 + (given.noise_us or 0.0) ** 2)
+    return not own.delta_us < given.delta_us - CONFIDENCE * noise
 
 
 def fixed_cost(call: Timed, before: Applied, after: Applied, device: Device) -> bool:

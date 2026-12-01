@@ -47,7 +47,9 @@ from iron.tune.plan import seeded
 from iron.tune.search import (
     PRICING,
     AddEntry,
+    Retile,
     SetTunables,
+    _retile_slower,
     candidates,
     check,
     joined,
@@ -212,6 +214,28 @@ def test_a_member_retiled_at_its_narrowed_width_is_held_and_timed(device):
     assert held.ok, held.why
     measured = measure(edited, profile, calls, device, timing=PRICING, curtail=True)
     assert all(math.isfinite(c.delta_us) for c in measured.calls)
+
+
+def test_retiles_are_screened_by_their_standalone_time_at_their_width(device):
+    """GEMV narrowed to one column beside SiLU: its settings at one column timed alone once, each retile judged against the setting it replaces there, a decision for each."""
+    gemv, silu = GEMV(M=256, K=256), SiLU(size=256)
+    recording = Recording.of_steps(
+        "retile_screen",
+        sequences.steps((gemv, "A", "x", "y"), (silu, "y", "z")),
+        ["A", "x"],
+        ["z"],
+    )
+    narrow = dataclasses.replace(member(gemv), tunables={"num_aie_columns": 1})
+    profile = Profile()
+    profile.add_entry(Entry(Configuration((narrow, member(silu)))))
+    calls = [Timed(recording)]
+    retiles = [e for e in candidates(calls, profile, device) if isinstance(e, Retile)]
+    trials = {}
+    decided = [
+        _retile_slower(e, calls, device, trials, None, None) for e in retiles[:8]
+    ]
+    assert len(trials) == 1 and len(next(iter(trials.values()))) > 1
+    assert all(isinstance(d, bool) for d in decided)
 
 
 def test_a_change_of_configurations_refits_the_cost_model(tmp_path, device):

@@ -70,13 +70,14 @@ from iron.tests.support.toys_composition import independent_regions_recording
 from iron.tests.support.toys_edges import combination_toy, member
 from iron.tests.support.toys_settings import small_integer_weight
 from iron.tests.support.tuning import reached_by_candidates, unbuilt
-from iron.tune.autotune import Timed
+from iron.tune.autotune import Shape, Timed
 from iron.tune.fusions import Applied, compare_graphs
 from iron.tune.measure import Timing
 from iron.tune.search import (
     JOINED_CONFIGURATIONS,
     AddEntry,
     ConfigureEntries,
+    Retile,
     _reconfigures,
     candidates,
     check,
@@ -2413,3 +2414,35 @@ def test_a_configuration_of_every_design_is_one_switch_into_them_all(device):
     assert (together["switches"], together["packed_steps"]) == (1, 3)
     assert together["switch_cores"] == alone["switch_cores"] > 0
     assert together["dispatches"] <= alone["dispatches"]
+
+
+def test_retiles_come_by_their_member_s_share_of_the_calls_time(device):
+    """GEMV and SiLU each narrowed to one column in a kept configuration: given each shape's share, the retiles of the costlier shape's member come first, the other's after; reversed shares reverse them."""
+    gemv, silu = GEMV(M=256, K=256), SiLU(size=256)
+    recording = Recording.of_steps(
+        "retile_order",
+        sequences.steps((gemv, "A", "x", "y"), (silu, "y", "z")),
+        ["A", "x"],
+        ["z"],
+    )
+    narrow = {"num_aie_columns": 1}
+    entry = Entry(
+        Configuration(
+            tuple(
+                dataclasses.replace(member(op), tunables=narrow) for op in (gemv, silu)
+            )
+        )
+    )
+    profile = Profile()
+    profile.add_entry(entry)
+    calls = [Timed(recording)]
+    keys = [Shape(step.op).key for step in recording.steps]
+    for costly in (0, 1):
+        shares = {key: 0.9 if k == costly else 0.1 for k, key in enumerate(keys)}
+        order = [
+            e.member
+            for e in candidates(calls, profile, device, shares=shares)
+            if isinstance(e, Retile)
+        ]
+        assert set(order) == {0, 1}
+        assert order[: order.count(costly)] == [costly] * order.count(costly)
