@@ -457,6 +457,49 @@ def test_a_chained_fill_whose_s2mm_takes_another_packet_flow_is_refused():
     )
 
 
+def test_a_memtile_s_packet_flow_crossing_a_chain_of_another_component_is_refused():
+    """A memtile's MM2S packet flow of one component and a chained shim fill of another, meeting on one port: refused, the memtile's flow followed from its own channel."""
+    routed = """module attributes {iron.chained_fills = {made_0 = 0 : i32, fifo_1 = {other} : i32}} {
+  aie.device(npu2) @routed {
+    %shim_noc_tile_0_0 = aie.tile(0, 0)
+    %switchbox_0_0 = aie.switchbox(%shim_noc_tile_0_0) {
+      %0 = aie.amsel<0> (0)
+      %1 = aie.masterset(North : 0, %0)
+      aie.packet_rules(South : 3) {
+        aie.rule(31, 0, %0)
+      }
+    }
+    %switchbox_0_1 = aie.switchbox(%mem_tile_0_1) {
+      %0 = aie.amsel<0> (0)
+      %1 = aie.masterset(North : 0, %0)
+      aie.packet_rules(South : 0) {
+        aie.rule(31, 0, %0)
+      }
+      aie.packet_rules(DMA : 0) {
+        aie.rule(31, 5, %0)
+      }
+    }
+    %shim_mux_0_0 = aie.shim_mux(%shim_noc_tile_0_0) {
+      aie.connect<DMA : 0, North : 3>
+    }
+    %memtile_dma_0_1 = aie.memtile_dma(%mem_tile_0_1) {
+      %0 = aie.dma_start(MM2S, 0, ^bb1, ^bb2)
+    ^bb1:
+      aie.dma_bd_packet(0, 5)
+      aie.dma_bd(%fifo_1__buf0 : memref<64xbf16> offset = 0 len = 64)
+      aie.next_bd ^bb1
+    ^bb2:
+      aie.end
+    }
+    aie.shim_dma_allocation @made_0__shim_alloc(%shim_noc_tile_0_0, MM2S, 0, <pkt_id = 0>)
+  }
+}
+"""
+    crossed = crossed_ports(routed.replace("{other}", "1"))
+    assert crossed is not None and CROSSED in crossed and "fifo_1" in crossed, crossed
+    assert crossed_ports(routed.replace("{other}", "0")) is None
+
+
 def test_coupled_packet_fills_past_a_chain_s_queue_wait_naming_the_channels(device):
     """Eight adds chained on chip at the array's width: their coupled lanes over packets, nine operands of them, need chains longer than a channel's task queue, so the composer waits naming the channels.
 

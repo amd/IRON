@@ -605,61 +605,66 @@ def coupled_fills(
     return "; ".join(why), found
 
 
-def coupled_components(
-    arrays: Mapping[int, BuiltArray], fills: Sequence[tuple[int, str, int]]
-) -> dict[tuple[int, str, int], int]:
-    """Return each of ``fills``' lanes' component, which advances only as a whole.
+def fifo_components(arrays: Mapping[int, BuiltArray]) -> dict[int, tuple[Any, int]]:
+    """Return each fifo ``arrays``' cores touch, and each one a link joins to them, by id: the fifo and its component.
 
-    A lane's component is what its core's fifos, and the links between
-    fifos, join it to across ``arrays``.
-
-    Args:
-        arrays: Each step's array, built.
-        fills: Fills: step, operand and lanes.
-
-    Returns:
-        Each lane's component, by ``(step, operand, lane)``, numbered in
-        ``fills``' order.
+    A component is what cores' fifos, and the links between fifos, join:
+    it advances only as a whole.
     """
     neighbours: dict[int, set[int]] = {}
-    fifos = []
+    fifos: dict[int, Any] = {}
     for array in arrays.values():
         for w in array.workers:
             for h in w.fifos:
                 if isinstance(h, ObjectFifoHandle):
                     neighbours.setdefault(id(w), set()).add(id(h.object_fifo))
                     neighbours.setdefault(id(h.object_fifo), set()).add(id(w))
-                    fifos.append(h.object_fifo)
-    seen = {id(f) for f in fifos}
-    while fifos:
-        fifo = fifos.pop()
+                    fifos[id(h.object_fifo)] = h.object_fifo
+    reach = list(fifos.values())
+    while reach:
+        fifo = reach.pop()
         for link in fifo.links:
             for end in (*link.srcs, *link.dsts):
                 other = end.object_fifo
                 neighbours.setdefault(id(fifo), set()).add(id(other))
                 neighbours.setdefault(id(other), set()).add(id(fifo))
-                if id(other) not in seen:
-                    seen.add(id(other))
-                    fifos.append(other)
-    starts = {
-        (j, operand, lane): id(fifo)
+                if id(other) not in fifos:
+                    fifos[id(other)] = other
+                    reach.append(other)
+    component: dict[int, int] = {}
+    for start in fifos:
+        if start in component:
+            continue
+        label, around = len(set(component.values())), [start]
+        component[start] = label
+        while around:
+            for other in neighbours.get(around.pop(), ()):
+                if other not in component:
+                    component[other] = label
+                    around.append(other)
+    return {key: (fifo, component[key]) for key, fifo in fifos.items()}
+
+
+def coupled_components(
+    arrays: Mapping[int, BuiltArray], fills: Sequence[tuple[int, str, int]]
+) -> dict[tuple[int, str, int], int]:
+    """Return each of ``fills``' lanes' component (``fifo_components``).
+
+    Args:
+        arrays: Each step's array, built.
+        fills: Fills: step, operand and lanes.
+
+    Returns:
+        Each lane's component, by ``(step, operand, lane)``.
+    """
+    of = fifo_components(arrays)
+    return {
+        (j, operand, lane): of[id(fifo)][1]
         for j, operand, _ in fills
         for b in arrays[j].op.buffers
         if b.name == operand
         for lane, fifo in enumerate(b.lane_fifos)
     }
-    component: dict[int, int] = {}
-    for start in starts.values():
-        if start in component:
-            continue
-        label, reach = len(set(component.values())), [start]
-        component[start] = label
-        while reach:
-            for other in neighbours.get(reach.pop(), ()):
-                if other not in component:
-                    component[other] = label
-                    reach.append(other)
-    return {lane: component[start] for lane, start in starts.items()}
 
 
 def coupled_chains(
@@ -725,7 +730,7 @@ CHAINED = "iron.chained_fills"
 
 # A routed module's coupled fills of two components off two shim channels on
 # one switch port (``crossed_ports``).
-CROSSED = "of two components off two shim channels"
+CROSSED = "of two components off two sending channels"
 
 # A routed module's chained fill sharing its receiving S2MM with a packet flow
 # no route check follows (``crossed_ports``).
@@ -733,7 +738,7 @@ UNTRACED = "which no route check follows yet"
 
 
 def stamp_chains(module: ir.Module, arrays: Mapping[int, BuiltArray]) -> None:
-    """Mark ``module`` with its chained fill lanes, by fifo, and their components (``CHAINED``).
+    """Mark ``module`` with each of its fifos, by name, and its component (``CHAINED``).
 
     Only where a shim channel carries several coupled lanes in a chain.
     """
@@ -746,15 +751,12 @@ def stamp_chains(module: ir.Module, arrays: Mapping[int, BuiltArray]) -> None:
     sharing = Counter(at for _, b in spread for at in b.spread)
     if not sharing or max(sharing.values()) < 2:
         return
-    of = coupled_components(arrays, [(j, b.name, len(b.lane_fifos)) for j, b in spread])
     with module.context:
         module.operation.attributes[CHAINED] = ir.DictAttr.get(
             {
-                b.lane_fifos[lane].name: ir.IntegerAttr.get(
-                    ir.IntegerType.get_signless(32), of[(j, b.name, lane)]
-                )
-                for j, b in spread
-                for lane in range(len(b.lane_fifos))
+                fifo.name: ir.IntegerAttr.get(ir.IntegerType.get_signless(32), c)
+                for fifo, c in fifo_components(arrays).values()
+                if fifo.name is not None
             }
         )
 
@@ -763,26 +765,22 @@ def crossed_ports(routed: str) -> str | None:
     """Return why ``routed``, placed, routed and marked ``CHAINED``, may stall its chains; else None.
 
     A packet holds each switch port on its route until its consumer takes
-    it whole. Where a port carries lanes of two components off two shim
-    channels, a later component's lane, stalled mid-call because its own
+    it whole. Where a port carries flows of two components off two sending
+    channels, a later component's flow, stalled mid-call because its own
     next lane waits behind an earlier component's on a channel, can hold
-    the port the earlier one needs: a cycle. Lanes off one channel run one
-    after another, so they never hold each other.
+    the port the earlier one needs: a cycle. Flows off one channel run one
+    after another, so they never hold each other. Every packet flow is
+    followed from its sending channel: a shim's (its fills), a memtile's
+    or a core's MM2S (forwards, pieces, outputs over packets), across
+    packet rules and circuits alike, its component its fifo's (one the
+    module does not name, a component of its own). A receiving S2MM fed
+    by a packet rule no such flow reaches takes a flow no check follows.
     """
     marked = re.search(rf"{CHAINED} = \{{([^}}]*)\}}", routed)
     if marked is None:
         return None
     of = {name: int(c) for name, c in re.findall(r"(\w+) = (\d+) : i32", marked[1])}
     device = next(d for d in routed.split("aie.device(") if "shim_dma_allocation" in d)
-    fills = {
-        int(pkt): (name, int(column), int(channel))
-        for name, column, channel, pkt in re.findall(
-            r"aie\.shim_dma_allocation @(\w+)__shim_alloc\(%\w+_(\d+)_0, MM2S, "
-            r"(\d+), <pkt_id = (\d+)>\)",
-            device,
-        )
-        if name in of
-    }
     rules: dict[tuple[int, int], list[tuple[str, int, int, list[str]]]] = {}
     for column, row, body in re.findall(
         r"%switchbox_(\d+)_(\d+) = aie\.switchbox\(%\w+\) \{(.*?)\n    \}",
@@ -818,6 +816,42 @@ def crossed_ports(routed: str) -> str | None:
             r"aie\.connect<DMA : (\d+), North : (\d+)>", body
         )
     }
+    # Each packet flow: its sending channel, where it enters the switches,
+    # its packet id and its fifo.
+    flows = [
+        (("shim", int(column), int(channel)), (int(column), 0), entry, int(pkt), name)
+        for name, column, channel, pkt in re.findall(
+            r"aie\.shim_dma_allocation @(\w+)__shim_alloc\(%\w+_(\d+)_0, MM2S, "
+            r"(\d+), <pkt_id = (\d+)>\)",
+            device,
+        )
+        if (entry := sent.get((int(column), int(channel)))) is not None
+    ]
+    for column, row, body in re.findall(
+        r"%(?:mem|memtile_dma)_(\d+)_(\d+) = aie\.(?:mem|memtile_dma)\(%\w+\) "
+        r"\{(.*?)\n    \}",
+        device,
+        re.S,
+    ):
+        for channel, chain in re.findall(
+            r"aie\.dma_start\(MM2S, (\d+),(.*?)(?=aie\.dma_start|$)", body, re.S
+        ):
+            flows += [
+                (
+                    ("tile", int(column), int(row), int(channel)),
+                    (int(column), int(row)),
+                    f"DMA : {channel}",
+                    pkt,
+                    name,
+                )
+                for pkt, name in dict.fromkeys(
+                    (int(pkt), name)
+                    for pkt, name in re.findall(
+                        r"aie\.dma_bd_packet\(\d+, (\d+)\)\s+aie\.dma_bd\(%(\w+?)__",
+                        chain,
+                    )
+                )
+            ]
     onward = {
         "North": (0, 1, "South"),
         "South": (0, -1, "North"),
@@ -825,8 +859,8 @@ def crossed_ports(routed: str) -> str | None:
         "West": (-1, 0, "East"),
     }
     held: dict[tuple[tuple[int, int], str], list[int]] = {}
-    for pkt, (_, column, channel) in fills.items():
-        reach, seen = [((column, 0), sent[(column, channel)])], set()
+    for k, (_, start, entry, pkt, _) in enumerate(flows):
+        reach, seen = [(start, entry)], set()
         while reach:
             at, slave = reach.pop()
             if (at, slave) in seen:
@@ -836,33 +870,38 @@ def crossed_ports(routed: str) -> str | None:
                 if into != slave or pkt & mask != rule & mask:
                     continue
                 for port in ports:
-                    held.setdefault((at, port), []).append(pkt)
+                    held.setdefault((at, port), []).append(k)
                     bundle, number = port.split(" : ")
                     if bundle in onward:
                         dx, dy, back = onward[bundle]
                         reach.append(((at[0] + dx, at[1] + dy), f"{back} : {number}"))
-    # A chained lane's receiving S2MM takes its flow alone: another packet
-    # flow into it (an uncoupled fill, a memtile's out-of-order forward, a
-    # restage's pieces) is one no trace here follows.
-    for (at, port), pkts in sorted(held.items()):
+    # A receiving S2MM fed by a rule no flow followed here reaches.
+    for (at, port), ks in sorted(held.items()):
         if not port.startswith("DMA"):
             continue
-        feeds = {
-            (mask, rule) for _, mask, rule, ports in rules.get(at, []) if port in ports
-        }
-        if any(feed not in {(31, pkt) for pkt in pkts} for feed in feeds):
-            return (
-                f"coupled fill {fills[pkts[0]][0]}'s receiving S2MM on tile "
-                f"{at}, {port}, takes another packet flow too, {UNTRACED}"
-            )
-    for (at, port), pkts in sorted(held.items()):
-        for first, then in itertools.combinations(sorted(pkts), 2):
-            (one, *off_one), (other, *off_other) = fills[first], fills[then]
-            if of[one] != of[other] and off_one != off_other:
+        arriving = {flows[k][3] for k in ks}
+        for _, mask, rule, ports in rules.get(at, []):
+            if port in ports and not (
+                mask == 31 and rule in arriving or mask == 0 and rule == 0
+            ):
                 return (
-                    f"the router carries coupled fills {one} and {other}, {CROSSED}, "
-                    f"on tile {at}'s {port}: a later component's packet stalled "
-                    f"there holds an earlier one's way, so chains sharing shim "
+                    f"{flows[ks[0]][4]}'s receiving S2MM on tile {at}, {port}, "
+                    f"takes a packet flow from no sending channel the module "
+                    f"names, {UNTRACED}"
+                )
+    for (at, port), ks in sorted(held.items()):
+        for first, then in itertools.combinations(sorted(set(ks)), 2):
+            (off_one, _, _, _, one), (off_other, _, _, _, other) = (
+                flows[first],
+                flows[then],
+            )
+            if off_one != off_other and of.get(one, ("own", first)) != of.get(
+                other, ("own", then)
+            ):
+                return (
+                    f"the router carries flows {one} and {other}, {CROSSED}, on "
+                    f"tile {at}'s {port}: a later component's packet stalled "
+                    f"there holds an earlier one's way, so chains sharing "
                     f"channels may wait on each other"
                 )
     return None
