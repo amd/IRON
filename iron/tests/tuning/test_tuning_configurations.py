@@ -62,7 +62,7 @@ from iron.operators.gelu import GELU
 from iron.operators.relu import ReLU
 from iron.operators.sigmoid import Sigmoid
 from iron.operators.tanh import Tanh
-from iron.tests.support import sequences, toys_edges, toys_schedule
+from iron.tests.support import llama_model, sequences, toys_edges, toys_schedule
 from iron.tests.support.fusable import gemv_silu_mul, gemv_silu_mul_recording
 from iron.tests.support.llama_model import small
 from iron.tests.support.tools import DEVICES
@@ -2439,3 +2439,26 @@ def test_retiles_come_by_their_member_s_share_of_the_calls_time(device):
         ]
         assert set(order) == {0, 1}
         assert order[: order.count(costly)] == [costly] * order.count(costly)
+
+
+def test_a_region_over_a_kept_configuration_s_steps_is_fitted_at_the_widths_the_build_gives_them(
+    npu2,
+):
+    """SMALL's decode with round 1's kept configuration first, then a region over 15 of its steps naming no tunables.
+
+    The build gives each step the first entry's widths that name it, the
+    configuration's 4 columns, so the region takes 50 cores of npu2's 32:
+    fit refuses it at the counts, as the placer refuses the build. Without
+    the region, the kept profile fits.
+    """
+    model = small(max_seq_len=4096)
+    call = Timed(model.record(**model.shapes()[0]))
+    joined = Profile.load(
+        Path(llama_model.__file__).with_name("llama_small_take_placement.json")
+    )
+    verdict = fit(joined, [call], npu2)
+    assert not verdict.ok and verdict.stage == "counts"
+    assert "take 50 cores" in verdict.why
+    kept = joined.copy()
+    kept.remove_entry(kept.entries()[-1])
+    assert fit(kept, [call], npu2).ok

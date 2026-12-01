@@ -3934,9 +3934,18 @@ def fit(
                 )
         try:
             with set_current_device(device):
-                recording = profile.tuned(image_recording(raw, profile, batched))
+                imaged = image_recording(raw, profile, batched)
+                recording = profile.tuned(imaged)
         except ValueError as e:
             return Fit(False, "counts", f"{single.name} as its image is built: {e}")
+        # Each step's tunables as the build gives them: every composition entry
+        # naming the step, the first naming each tunable winning (``composed``).
+        # Where the composer refuses the profile, fit's own checks say why.
+        try:
+            with set_current_device(device):
+                built_tunables: dict[int, dict[str, Any]] = composed(imaged, profile)[0]
+        except (NotImplementedError, Unschedulable, Unresolvable, ValueError):
+            built_tunables = {}
         # Its states laid out as built: each region composed below walks them
         # so, under its own runtime plan.
         try:
@@ -4214,9 +4223,10 @@ def fit(
             for region, chosen, match in variants:
                 found = (chosen,)
                 ops = []
-                for s, m, given in zip(
-                    found[0], region.steps(), region.step_tunables()
-                ):
+                for s, m, own in zip(found[0], region.steps(), region.step_tunables()):
+                    # An entry before it naming the step's tunables wins, as
+                    # in the build: a kept configuration's widths, say.
+                    given = built_tunables.get(s, own)
                     op = recording.steps[s].op
                     try:
                         with set_current_device(device):
