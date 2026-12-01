@@ -37,6 +37,7 @@ class Rtp(tuple):
     Attributes:
         slots: Each value the buffer holds and its first word there.
         buffer: None when every value is a scratchpad word.
+        barrier: None when read behind another's barrier (``behind``).
 
     Raises:
         ValueError: A value of several words is read from the scratchpad,
@@ -46,7 +47,7 @@ class Rtp(tuple):
     values: tuple[Value, ...]
     slots: dict[Value, int]
     buffer: Buffer | None
-    barrier: WorkerRuntimeBarrier
+    barrier: WorkerRuntimeBarrier | None
 
     def __new__(cls, values: Sequence[Value]) -> Rtp:
         slots, size = {}, 0
@@ -73,12 +74,30 @@ class Rtp(tuple):
         rtp.barrier = barrier
         return rtp
 
+    def behind(self) -> Rtp:
+        """Return these words read without a barrier of their own, behind an earlier body's on the same core.
+
+        Its core passes that barrier first each call, once the sequence has
+        written every word it reads behind it (``compose.share``).
+        """
+        params = [v.param for v in self.values if v.in_scratchpad]
+        rtp = tuple.__new__(
+            Rtp, (*([self.buffer] if self.buffer is not None else []), *params)
+        )
+        rtp.values = self.values
+        rtp.slots = self.slots
+        rtp.buffer = self.buffer
+        rtp.barrier = None
+        return rtp
+
     def read(self) -> dict[Value, Any]:
         """Read each value's word (a list of them for a block), keyed by the value.
 
-        In a core: wait for the sequence, read, re-arm.
+        In a core: wait for the sequence, read, re-arm; behind another's
+        barrier, just read.
         """
-        self.barrier.wait_for_value(1)
+        if self.barrier is not None:
+            self.barrier.wait_for_value(1)
         words: dict[Value, Any] = {}
         for value in self.values:
             if value.in_scratchpad:
@@ -90,7 +109,8 @@ class Rtp(tuple):
             ), "a slot exists, so some value is not scratchpad"
             block = [self.buffer[at + i] for i in range(value.words)]
             words[value] = block if value.words > 1 else block[0]
-        self.barrier.release_with_value(1)
+        if self.barrier is not None:
+            self.barrier.release_with_value(1)
         return words
 
     def write(self, words: Mapping[str, Any]) -> None:

@@ -60,15 +60,17 @@ from iron.common.graph.compiled import (
 from iron.common.graph.fusion import admits, candidates
 from iron.common.graph.record import Recording
 from iron.common.image.compose import (
-    CORE_SHORT,
+    _FIT_PIPELINE,
+    PLACERS,
     SEQUENTIAL,
-    SHIM_SHORT,
     CoResidenceError,
     KeptLane,
     Packing,
     fused_configuration,
     hold,
     packed_arrays,
+    placement,
+    run_placement,
     transports,
     unvalued,
 )
@@ -87,7 +89,13 @@ from .autotune import (
     line,
     settings,
 )
-from .failures import Kind, Ledger, device_timeout, first_error, place
+from .failures import (
+    Kind,
+    Ledger,
+    aie_opt_identity,
+    device_timeout,
+    first_error,
+)
 from .measure import (
     Budget,
     Cache,
@@ -541,7 +549,7 @@ def group_fit_verdict(
     cascades: Sequence[tuple[int, str, int, str]] = (),
     phases: Sequence[int] | None = None,
     packet_fills: bool = True,
-    placer: str = SEQUENTIAL,
+    placers: Sequence[str] = PLACERS,
     slices: Sequence[tuple[int, str, int]] = (),
     filled: Sequence[tuple[int, str, int]] = (),
     inflows: Sequence[tuple[int, str, int, str]] = (),
@@ -550,16 +558,17 @@ def group_fit_verdict(
     held: Sequence[KeptLane] = (),
     streams: bool = False,
 ) -> str | None:
-    """Why ``placer`` refuses ``ops``' resolved designs sharing one device configuration (plain, or as ``kind``'s fusion wires ``edges``).
+    """Why ``placers`` refuse ``ops``' resolved designs sharing one device configuration (plain, or as ``kind``'s fusion wires ``edges``).
 
     Each output ``kept`` drains to the host too (``Fusion.kept``), each
     edge ``depths`` names is built at that depth, and each of ``waits``
     runs its consumer a phase after its producer (``Fusion.waits``); each of
     ``workers`` shares its members' cores (``Fusion.workers``); each of
     ``cascades`` carries an output to an input over the cascade. A fusion whose
-    circuits run the shim's DMA channels short is placed again as its build
-    would take it (``compose.transports``): its host fills as packet flows,
-    its drains joined in memtiles, unless ``packet_fills`` is False: a
+    circuits run the shim's or a core's DMA channels short is placed again
+    as its build would take it (``compose.placement``, under each of
+    ``placers`` in turn): its host fills as packet flows, its drains joined
+    in memtiles, a core's channels shared, unless ``packet_fills`` is False: a
     search pruning on "never faster narrower" holds that of circuits, not of
     fills sharing a channel. ``phases`` are its members' chosen
     phases (``Fusion.phases``), each of ``slices`` reads part of an output
@@ -580,24 +589,14 @@ def group_fit_verdict(
     own text (``_composed_module``) and each design's build (``artifact_hash``, as
     ``autotune.refusal`` keeps a single design's): a change to any code path composing
     takes invalidates it by construction, not only one to ``compose.py``'s own source.
-    The placer runs in a process of its own (``failures.place``): a compiler crash
+    The placer runs in a process of its own (``compose.run_placement``): a compiler crash
     refuses the group, recorded in ``ledger`` where one is given.
 
     Raises:
         NotImplementedError: Composing them is not built yet.
     """
-    refusal = None
-    # A fusion short of shim channels is retried as its build would be
-    # (``compose.transports``), and refused for why the last try is.
-    if kind is not None and packet_fills:
-        tries = transports([OperatorDesign(op.resolved()) for op in ops])
-    elif packet_fills and len(ops) > 1:
-        # A pack short of the shims' channels shares its members' host fills
-        # over packet flows (``compose.packed_arrays``).
-        tries = iter([(False, 1), (True, 1)])
-    else:
-        tries = iter([(False, 1)])
-    for packets, drains in tries:
+
+    def refusal(placer: str, packets: bool, drains: int) -> str | None:
         found = _fit_record(
             ops,
             fit_cache,
@@ -620,22 +619,27 @@ def group_fit_verdict(
         )
         if isinstance(found, str):
             return found  # composing itself refused; no placement pass to cache
-        text, record = found
+        text, record, refused = found
         if placer != SEQUENTIAL:
             record = record.with_name(f"{record.name}-{placer}")
         if streams:
             record = record.with_name(f"{record.name}-streams")
-        if record.exists():
+        if refused.exists():
+            verdict = refused.read_text()
+        elif record.exists():
             verdict = record.read_text()
         else:
-            outcome, diagnostic = place(text, placer, streams=streams)
+            outcome, diagnostic = run_placement(
+                text,
+                _FIT_PIPELINE.format(placer=placer, streams=str(streams).lower()),
+            )
             if outcome in ("crash", "hang"):
                 if ledger is not None:
                     dev = ops[0].dev
                     ledger.record(
                         Kind.CRASH,
                         "?" if dev is None else dev.name,
-                        diagnostic or "",
+                        diagnostic,
                         "placing "
                         + ", ".join(type(op).__name__ for op in ops)
                         + " in one device",
@@ -645,16 +649,31 @@ def group_fit_verdict(
                 diagnostic = (
                     f"the compiler hung: {diagnostic}"
                     if outcome == "hang"
-                    else f"the compiler crashed: {first_error(diagnostic or '')}"
+                    else f"the compiler crashed: {first_error(diagnostic)}"
                 )
+            elif outcome == "killed":
+                diagnostic = f"the compiler was killed: {diagnostic}"
             verdict = "fits" if outcome == "fits" else f"refused: {diagnostic}"
-            write(record, verdict)
-        if verdict == "fits":
-            return None
-        refusal = verdict.removeprefix("refused: ")
-        if SHIM_SHORT not in refusal and CORE_SHORT not in refusal:
-            break
-    return refusal
+            # A hang or a kill may be the host's load rather than the module's:
+            # not kept.
+            if outcome not in ("hang", "killed"):
+                write(record, verdict)
+        return None if verdict == "fits" else verdict.removeprefix("refused: ")
+
+    dev = ops[0].dev
+    assert dev is not None, "a group is fitted with a device bound"
+    # Each placer tries a fusion's transports as its build would
+    # (``compose.placement``), and refuses it for why the first one does.
+    if kind is not None and packet_fills:
+        tries = transports([OperatorDesign(op.resolved()) for op in ops])
+    elif packet_fills and len(ops) > 1:
+        # A pack short of the shims' channels shares its members' host fills
+        # over packet flows (``compose.packed_arrays``).
+        tries = [(False, 1), (True, 1)]
+    else:
+        tries = [(False, 1)]
+    chosen = placement(tries, refusal, dev, placers)
+    return chosen if isinstance(chosen, str) else None
 
 
 def refuse_group(
@@ -666,11 +685,20 @@ def refuse_group(
 ) -> None:
     """Record ``ops`` as refused to share one device for ``reason`` (a build, a run or a comparison that failed past placement).
 
-    So ``group_fit_verdict`` answers it so until the toolchain changes.
+    So ``group_fit_verdict`` answers it so, under every placer and
+    transport, until the toolchain or a design changes: kept apart from the
+    placement verdicts, whose rules (``FIT_RULES``) and pipeline do not judge
+    it.
     """
     found = _fit_record(ops, fit_cache, kind, edges)
     if not isinstance(found, str):
-        write(found[1], f"refused: {reason}")
+        write(found[2], f"refused: {reason}")
+
+
+# The rules a cached placement verdict was reached and read under: bumped
+# when they change, so a verdict cached under older ones misses rather than
+# keep their judgement.
+FIT_RULES = 2
 
 
 def _fit_record(
@@ -692,8 +720,15 @@ def _fit_record(
     bypassed: Sequence[tuple[int, str, int, str]] = (),
     least: Mapping[tuple[int, str, int, str], int] | None = None,
     held: Sequence[KeptLane] = (),
-) -> tuple[str, Path] | str:
-    """``ops`` composed into one module, its text and its verdict's file under ``fit_cache``; or why composing them refused.
+) -> tuple[str, Path, Path] | str:
+    """``ops`` composed into one module, its text and its verdicts' files under ``fit_cache``; or why composing them refused.
+
+    The files are its placement verdict's and a refusal's past placement
+    (``refuse_group``). The placement verdict is keyed on the module's text,
+    the designs' builds, the ``aie-opt`` that places it
+    (``aie_opt_identity``), the fit pipeline and ``FIT_RULES``; a refusal
+    past placement on the designs' builds, the ``aie-opt``, ``kind`` and
+    ``edges`` alone.
 
     A refusal is the module's own (``MLIRError``) or a typed one: a walk no
     descriptor takes, designs that cannot share a configuration, a restage
@@ -736,12 +771,15 @@ def _fit_record(
     if short is not None:
         return short
     text = str(module)
+    builds = sorted(d.compilable().artifact_hash for d in designs.values())
+    opt = aie_opt_identity()
     key = hashlib.sha256(
-        repr(
-            (text, sorted(d.compilable().artifact_hash for d in designs.values()))
-        ).encode()
+        repr((FIT_RULES, _FIT_PIPELINE, opt, text, builds)).encode()
     ).hexdigest()[:24]
-    return text, fit_cache / key
+    refused = hashlib.sha256(
+        repr((opt, kind, tuple(edges), builds)).encode()
+    ).hexdigest()[:24]
+    return text, fit_cache / key, fit_cache / f"refused-{refused}"
 
 
 def _group_key(group: FusionGroup) -> str:

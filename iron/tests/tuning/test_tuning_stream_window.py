@@ -25,7 +25,13 @@ from iron.common.design import OperatorDesign
 from iron.common.graph.record import Recording
 from iron.common.graph.sdf import Derivation
 from iron.common.image import compose
-from iron.common.image.compose import SHIM_SHORT, fits, transported
+from iron.common.image.compose import (
+    ANNEALED,
+    SEQUENTIAL,
+    SHIM_SHORT,
+    fits,
+    placer_and_transport,
+)
 from iron.common.image.step import Edge, EdgeKind, Fusion, FusionKind
 from iron.operators.copy import Copy
 from iron.tests.support import sequences
@@ -266,7 +272,7 @@ def test_a_window_whose_drains_outrun_the_shim_joins_them_in_memtiles(device):
     for packets in (False, True):
         unjoined = dataclasses.replace(fusion, packets=packets, drains=1)
         assert SHIM_SHORT in (fits(members, fusion=unjoined) or "")
-    assert transported(fusion, designs).drains > 1
+    assert placer_and_transport(fusion, designs)[1].drains > 1
     profile = Profile()
     profile.add_entry(Entry(region))
     result = fit(profile, [Timed(recording)], device)
@@ -294,7 +300,8 @@ def test_a_window_draining_more_outputs_than_the_shim_receives_is_refused(device
     assert not result.ok
     assert result.stage == "placer"
     assert "every placer tried refuses it" in (result.why or "")
-    assert "ShimNOCTile" in (result.why or "")
+    sequential = (result.why or "").split(f"{ANNEALED}:")[0]
+    assert f"{SEQUENTIAL}:" in sequential and "ShimNOCTile" in sequential
 
 
 @pytest.mark.supported_devices("npu2")

@@ -25,8 +25,6 @@ import gzip
 import hashlib
 import json
 import re
-import subprocess
-import tempfile
 from collections.abc import Iterator
 from enum import Enum
 from pathlib import Path
@@ -34,7 +32,7 @@ from pathlib import Path
 import aie.utils.config as aie_config
 from aie.utils.compile import NPU_CACHE_HOME
 
-from iron.common.image.compose import _FIT_PIPELINE, SEQUENTIAL
+from iron.common.image.compose import _FIT_PIPELINE, SEQUENTIAL, run_placement
 
 from .measure import write
 
@@ -50,6 +48,13 @@ class Kind(Enum):
     MISMATCH = "not bit-identical"
     HANG = "device hang"
     TIMING = "timing refused"
+
+
+def aie_opt_identity() -> str:
+    """Return the ``aie-opt`` a placement runs as ``path:mtime:size``, cheap enough for every fit verdict's key."""
+    opt = Path(aie_config.aiecc_path()).with_name("aie-opt")
+    found = opt.stat()
+    return f"{opt}:{found.st_mtime_ns}:{found.st_size}"
 
 
 @functools.cache
@@ -95,59 +100,6 @@ def signature(kind: Kind, diagnostic: str) -> str:
         r"0x[0-9a-f]+|\d+|[\w./-]+\.(mlir|py|cpp|h)", "#", first_error(diagnostic)
     )
     return f"{kind.value}: {words.strip()[:200]}"
-
-
-# Placements here take seconds; the sequential placer has run 19 min on one
-# composed module (a pre-norm MLP's configuration).
-PLACE_SECONDS = 300.0
-
-
-def place(
-    module: str,
-    placer: str = SEQUENTIAL,
-    seconds: float = PLACE_SECONDS,
-    streams: bool = False,
-) -> tuple[str, str | None]:
-    """Run the fit pipeline on ``module`` under ``placer`` in an ``aie-opt`` of its own, so a compiler crash or hang ends that process, not the caller.
-
-    Args:
-        module: The composed module's text.
-        placer: The placer the pipeline runs.
-        seconds: How long ``aie-opt`` may run before it counts as hung.
-        streams: Each configuration is loaded as control packets, the
-            overlay placed and routed beside it (``compose.places``).
-
-    Returns:
-        ``("fits", None)``, ``("refused", diagnostic)``, ``("crash", diagnostic)``
-        or ``("hang", diagnostic)``.
-    """
-    with tempfile.NamedTemporaryFile("w", suffix=".mlir") as f:
-        f.write(module)
-        f.flush()
-        try:
-            done = subprocess.run(
-                [
-                    str(Path(aie_config.aiecc_path()).with_name("aie-opt")),
-                    "--pass-pipeline="
-                    + _FIT_PIPELINE.format(placer=placer, streams=str(streams).lower()),
-                    f.name,
-                    "-o",
-                    "/dev/null",
-                ],
-                capture_output=True,
-                text=True,
-                timeout=seconds,
-            )
-        except subprocess.TimeoutExpired:
-            return "hang", f"aie-opt ran past {seconds:g} s placing it under {placer}"
-    if done.returncode == 0:
-        return "fits", None
-    crashed = done.returncode < 0 or "Stack dump" in done.stderr
-    if crashed:
-        return "crash", done.stderr[-4000:]
-    # A refusal's error leads its diagnostic; the op dump after it can run long.
-    start = done.stderr.find(first_error(done.stderr))
-    return "refused", done.stderr[max(start, 0) :][:4000]
 
 
 @dataclasses.dataclass
@@ -214,7 +166,7 @@ class Ledger:
             module: The composed module that reproduces it, kept beside the
                 ledger.
             streams: ``module`` was placed loading its configurations as
-                control packets (``place``), as its recheck replays it: an
+                control packets (``compose.run_placement``), as its recheck replays it: an
                 entry of its own beside one placed plainly.
 
         Returns:
@@ -267,10 +219,14 @@ class Ledger:
                 if entry.kind not in (Kind.CRASH.value, Kind.BUILD.value):
                     continue
                 path = self.directory / entry.repro
-                verdict, _ = place(
-                    gzip.decompress(path.read_bytes()).decode(), streams=entry.streams
+                verdict, _ = run_placement(
+                    gzip.decompress(path.read_bytes()).decode(),
+                    _FIT_PIPELINE.format(
+                        placer=SEQUENTIAL, streams=str(entry.streams).lower()
+                    ),
                 )
-                if verdict not in ("crash", "hang") and entry.kind == Kind.CRASH.value:
+                transient = verdict in ("crash", "hang", "killed")
+                if not transient and entry.kind == Kind.CRASH.value:
                     entry.status, entry.fixed_by = "fixed", toolchain()
                 out.append((entry, verdict))
             self._write(entries)

@@ -15,14 +15,29 @@ import hashlib
 import itertools
 import logging
 import math
-from collections.abc import Collection, Hashable, Iterable, Iterator, Mapping, Sequence
+import re
+import signal
+import subprocess
+import tempfile
+from collections import Counter
+from collections.abc import (
+    Callable,
+    Collection,
+    Hashable,
+    Iterable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
+from pathlib import Path
 from typing import Any
 
+import aie.utils.config as aie_config
 import numpy as np
 from aie import ir
 from aie.dialects import aie as aie_d
 from aie.dialects import memref, vector
-from aie.dialects.aie import AIETileType, get_target_model
+from aie.dialects.aie import AIETileType, WireBundle, get_target_model
 from aie.extras.dialects.arith import constant
 from aie.helpers.npdtypes import np_ndarray_type_get_dtype, np_ndarray_type_get_shape
 from aie.helpers.taplib import TensorAccessPattern
@@ -39,15 +54,15 @@ from aie.iron import (
     Worker,
 )
 from aie.iron.controlflow import range_
-from aie.iron.dataflow.objectfifo import ObjectFifoHandle
+from aie.iron.dataflow.objectfifo import ObjectFifoHandle, ObjectFifoLink
 from aie.iron.device import Device, Tile
-from aie.passmanager import PassManager
 from aie.utils import bfp
 from aie.utils.compile.jit.compilabledesign import compile_context
 
 from ..declare import Operator
 from ..declare.composition import Switch
 from ..declare.operand import Operand, Slicing, in_place, lane_streams
+from ..declare.rtp import Rtp
 from ..design import (
     BuiltArray,
     DissolvedArray,
@@ -79,11 +94,34 @@ _FIT_PIPELINE = (
 
 SEQUENTIAL, ANNEALED = "sequential_placer", "sa_placer"
 
+# Placements here take seconds; the sequential placer has run 19 min on one
+# composed module (a pre-norm MLP's configuration), and the annealing one 26
+# on a pack no placement fits.
+PLACE_SECONDS = 300.0
+# The placers every build tries in turn, whatever its packaging, and fit with
+# it (``placement``): aiecc places with its default, so a device only the
+# annealing placer places is placed before it (an xclbin's module, a full
+# ELF's annealed devices).
+PLACERS = (SEQUENTIAL, ANNEALED)
+
 # The sequential placer's diagnostic where no shim tile has a channel left.
 SHIM_SHORT = "DMA channel(s) free"
 
-# Its diagnostic where the core it chose takes more channels than it has.
-CORE_SHORT = "output DMA channels, but only"
+# A refusal of a design past one packet id space, the device's: no
+# placement changes it.
+PACKET_IDS_PAST = "max number of packet IDs reached"
+
+# The sequential placer's tally where no tile of a type has the channels a
+# logical tile needs left, after its own assignments.
+_CHANNELS_LEFT = re.compile(
+    r"has (\d+) input/(\d+) output DMA channel\(s\) free: all \d+ \w+\(s\) are "
+    r"at (\d+)/(\d+) input, (\d+)/(\d+) output channels used"
+)
+
+# A placement ended for its time or killed by the host: no verdict of the
+# design's, so not kept.
+TRANSIENT = ("the compiler hung", "the compiler was killed")
+
 
 # An xclbin's per-call values are its sequences' scalars; a dissolved step has none.
 DISSOLVED_PER_CALL_ON_XCLBIN = (
@@ -233,39 +271,77 @@ def unvalued(designs: Mapping[str, OperatorDesign]) -> None:
 
 # aie.ir re-exports MLIR's compiled bindings with a wildcard import, which
 # pyright's stub does not see through: every ir.<X> below is suppressed for it.
+def run_placement(
+    module: str, pipeline: str, seconds: float = PLACE_SECONDS
+) -> tuple[str, str]:
+    """Run ``pipeline``, a placer's passes among it, on ``module`` in an ``aie-opt`` of its own, so a crash or hang ends that process, not the caller.
+
+    Every placement a build or fit runs comes here, bounded by ``seconds``.
+
+    Args:
+        module: A module's text.
+        pipeline: The pass pipeline.
+        seconds: How long ``aie-opt`` may run before it counts as hung.
+
+    Returns:
+        ``("fits", the module as the pipeline leaves it)``, or
+        ``("refused", diagnostic)``, ``("crash", diagnostic)``, ``("hang",
+        diagnostic)`` or ``("killed", diagnostic)``: ended by SIGKILL (the
+        out-of-memory killer, or a stuck process cleared on a shared host),
+        as transient as a hang.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        given, left = Path(tmp) / "given.mlir", Path(tmp) / "left.mlir"
+        given.write_text(module)
+        try:
+            done = subprocess.run(
+                [
+                    str(Path(aie_config.aiecc_path()).with_name("aie-opt")),
+                    f"--pass-pipeline={pipeline}",
+                    str(given),
+                    "-o",
+                    str(left),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=seconds,
+            )
+        except subprocess.TimeoutExpired:
+            return "hang", f"aie-opt ran past {seconds:g} s running {pipeline}"
+        if done.returncode == 0:
+            return "fits", left.read_text()
+    if done.returncode == -signal.SIGKILL:
+        return "killed", f"aie-opt was killed running {pipeline}"
+    if done.returncode < 0 or "Stack dump" in done.stderr:
+        return "crash", done.stderr[-4000:]
+    # A refusal's error leads its diagnostic; the op dump after it can run long.
+    lines = done.stderr.splitlines()
+    first = next((i for i, line in enumerate(lines) if "error" in line), 0)
+    return "refused", "\n".join(lines[first:])[:4000]
+
+
 def places(
     module: ir.Module,
     placer: str = SEQUENTIAL,
     streams: bool = False,
+    seconds: float = PLACE_SECONDS,
 ) -> str | None:
-    """Return ``None`` if ``module``'s devices place, allocate and route under ``placer``, else the diagnostic.
+    """Return ``None`` if ``module``'s devices place, allocate and route under ``placer`` within ``seconds``, else why not (``run_placement``).
 
     Where ``streams``, each configuration is loaded as control packets
     beside them (``Composition.streams``).
     """
-    diagnostics: list[str] = []
-
-    def collect(
-        d: ir.Diagnostic,
-    ) -> bool:
-        severity = ir.DiagnosticSeverity
-        if d.severity == severity.ERROR:
-            diagnostics.append(f"{d.location}: {d.message}")
-        return True
-
-    handler = module.context.attach_diagnostic_handler(collect)
-    # MLIR's generated ir.pyi types the handler as object.
-    assert isinstance(handler, ir.DiagnosticHandler)
-    try:
-        PassManager.parse(
-            _FIT_PIPELINE.format(placer=placer, streams=str(streams).lower()),
-            module.context,
-        ).run(module.operation)
-    except ir.MLIRError as e:
-        return "\n".join(diagnostics) or str(e)
-    finally:
-        handler.detach()
-    return "\n".join(diagnostics) if diagnostics else None
+    outcome, found = run_placement(
+        str(module),
+        _FIT_PIPELINE.format(placer=placer, streams=str(streams).lower()),
+        seconds,
+    )
+    if outcome == "fits":
+        return None
+    if outcome == "refused":
+        return found
+    ended = {"crash": "crashed", "hang": "hung", "killed": "was killed"}[outcome]
+    return f"the compiler {ended}: {found}"
 
 
 def transports(
@@ -292,32 +368,135 @@ def transports(
             yield packeted, run
 
 
-def transported(
+def core_short(diagnostic: str, dev: Device) -> bool:
+    """Return whether a placer refused ``diagnostic``'s design for a core tile short of DMA channels, which sharing them may fix.
+
+    The sequential placer names the tile it chose, or a core no tile its
+    compute peers leave has the channels for (constrained to a column or a
+    tile, or not); channel allocation, after the annealing placer, names
+    the tile in its note, in the generic form or the custom ``aie.tile(c,
+    r)``, and where it names none the shortfall is taken as a core's. A
+    memtile or a shim short of channels is not a core's.
+    """
+    if "compute-peer DMA budget" in diagnostic:
+        return True
+    at = re.search(
+        r"tile \((\d+), (\d+)\) requires \d+ input/\d+ output DMA channels",
+        diagnostic,
+    )
+    exceeded = diagnostic.find("DMA channel exceeded")
+    if at is None and exceeded >= 0:
+        at = re.search(
+            r"\"aie\.tile\"\(\) <\{col = (\d+) : i32, row = (\d+) : i32\}>"
+            r"|aie\.tile\((\d+), (\d+)\)",
+            diagnostic[exceeded:],
+        )
+        if at is None:
+            return True
+    if at is None:
+        return False
+    col, row = (int(n) for n in at.groups() if n is not None)
+    return get_target_model(dev.resolve()).is_core_tile(col, row)
+
+
+def past_device_budget(refused: str) -> bool:
+    """Return whether ``refused`` proves no placer places the design: past its one packet id space, or a tile type's channels counted whole.
+
+    The sequential placer's tally of a tile type's channels (``no ... has
+    X input/Y output DMA channel(s) free: all N ... are at a/b input, c/d
+    output``) proves it only where the channels the type's tiles use, with
+    those the tile still needs, exceed the type's whole: short after its own
+    greedy assignments only, another placer may pack the ends otherwise
+    (a shim shared, a logical tile of several ends).
+    """
+    if PACKET_IDS_PAST in refused:
+        return True
+    tally = _CHANNELS_LEFT.search(refused)
+    if tally is None:
+        return False
+    need_in, need_out, used_in, have_in, used_out, have_out = map(int, tally.groups())
+    return used_in + need_in > have_in or used_out + need_out > have_out
+
+
+def placement(
+    tries: Iterable[tuple[bool, int]],
+    refusal: Callable[[str, bool, int], str | None],
+    dev: Device,
+    placers: Sequence[str] = PLACERS,
+) -> tuple[str, bool, int] | str:
+    """Return the first ``(placer, packets, drains)`` a design places under, else why each placer refuses it.
+
+    Under each of ``placers`` in turn, each of ``tries`` (``transports``)
+    in turn, ``refusal`` returning why the placer refuses that transport,
+    or None: the next try is taken only where the refusal is the channels
+    (a shim's, ``SHIM_SHORT``, or a core tile's, ``core_short``); any other
+    moves to the next placer. A transport whose refusal proves no placer
+    places it (``past_device_budget``) is refused so under every later
+    placer, which is not run on it. Fit (``fusions.group_fit_verdict``) and the
+    build (``placer_and_transport``) both choose so, so neither takes a placement the
+    other does not. Refused by several, each placer's refusal is named whole:
+    the sequential placer's names the annealing one as a way out, which was
+    tried too.
+    """
+    tried = list(tries)
+    refusals: list[tuple[str, str]] = []
+    beyond: dict[tuple[bool, int], str] = {}
+    for placer in placers:
+        refused = None
+        for packets, drains in tried:
+            refused = beyond.get((packets, drains)) or refusal(placer, packets, drains)
+            if refused is None:
+                return placer, packets, drains
+            if past_device_budget(refused):
+                beyond[(packets, drains)] = refused
+            if SHIM_SHORT not in refused and not core_short(refused, dev):
+                break
+        assert refused is not None, "every placer tries at least one transport"
+        refusals.append((placer, refused))
+    if len(refusals) == 1:
+        return refusals[0][1]
+    return "every placer tried refuses it:\n" + "".join(
+        f"{placer}: {refused.rstrip()}\n" for placer, refused in refusals
+    )
+
+
+def placer_and_transport(
     fusion: Fusion,
     designs: Sequence[OperatorDesign],
     words: Mapping[str, str] | None = None,
     beside: Mapping[str, OperatorDesign] | None = None,
+    placers: Sequence[str] = PLACERS,
     streams: bool = False,
-) -> Fusion:
-    """Return ``fusion`` under the first of its ``transports`` the sequential placer places, where circuits run the shim's or a core's DMA channels short.
+) -> tuple[str, Fusion, str | None]:
+    """Return the placer the build places ``fusion`` with, ``fusion`` under the transport it takes, and why none places it, or None.
 
-    Decided by the sequential placer (``fits``), with ``beside``'s designs
-    packed in the same configuration, and the control overlay beside them
-    where ``streams``. Where none places, or the first refusal is not the
-    channels, ``fusion`` is returned as given, for the build to report.
+    Chosen as fit chooses (``placement``), over ``fusion``'s ``transports``
+    and with ``beside``'s designs packed in the same configuration, and the
+    control overlay beside them where ``streams``. Where none places,
+    ``fusion`` as given and the sequential placer, for the build to report.
     """
     members = dict(zip((str(j) for j in fusion.steps), designs, strict=True))
     members.update(beside or {})
-    for k, (packets, drains) in enumerate(
-        transports(designs, fusion.packets, fusion.drains)
-    ):
-        tried = dataclasses.replace(fusion, packets=packets, drains=drains)
-        refused = fits(members, words, fusion=tried, streams=streams)
-        if refused is None:
-            return fusion if k == 0 else tried
-        if SHIM_SHORT not in refused and CORE_SHORT not in refused:
-            return fusion
-    return fusion
+    dev = designs[0].op.dev
+    assert dev is not None, "a fusion is built with a device bound"
+    chosen = placement(
+        transports(designs, fusion.packets, fusion.drains),
+        lambda placer, packets, drains: fits(
+            members,
+            words,
+            fusion=dataclasses.replace(fusion, packets=packets, drains=drains),
+            placer=placer,
+            streams=streams,
+        ),
+        dev,
+        placers,
+    )
+    if isinstance(chosen, str):
+        return SEQUENTIAL, fusion, chosen
+    placer, packets, drains = chosen
+    if (packets, drains) == (fusion.packets, fusion.drains):
+        return placer, fusion, None
+    return placer, dataclasses.replace(fusion, packets=packets, drains=drains), None
 
 
 def held_calls(
@@ -370,6 +549,7 @@ def fused_configuration(
     dispatch: Sequence[Mapping[str, object]] | None = None,
     independent: Mapping[str, BuiltArray] | None = None,
     device: Device | None = None,
+    shared: Mapping[int, Collection[str]] | None = None,
 ) -> tuple[DeviceConfiguration, list[BuiltArray]]:
     """Return ``fusion``'s members, ``designs`` in its step order, as one device configuration ``name`` and their arrays.
 
@@ -382,11 +562,14 @@ def fused_configuration(
     each of its arrays takes its own sequence beside the fusion's, in the same
     configuration: a packing group's other members, where one of its members is a
     fusion (``Composition``, ``common.graph.packing``). ``device`` is the one it is
-    built for, as ``configuration`` takes it. A member dissolved into its
-    neighbour's DMA (``Fusion.dissolved``) builds nothing and runs no sequence:
-    its neighbour's operand moves the member's other buffer, its lanes' fifos at
-    the edge's chosen depth. A ``bypassed`` edge's reader moves its member's
-    source so too, the member still building for its other readers.
+    built for, as ``configuration`` takes it. ``shared`` names, by step, the
+    operands whose ends share a channel on their cores (``Operand.shared_depths``);
+    None leaves it to ``short_channels`` where ``fusion.packets`` is set, else none.
+    A member dissolved into its neighbour's DMA (``Fusion.dissolved``) builds
+    nothing and runs no sequence: its neighbour's operand moves the member's
+    other buffer, its lanes' fifos at the edge's chosen depth. A ``bypassed``
+    edge's reader moves its member's source so too, the member still
+    building for its other readers.
 
     Raises:
         NotImplementedError: A dissolved member's buffers another edge or the
@@ -648,15 +831,7 @@ def fused_configuration(
                     or source.join is not None
                 )
             ):
-                if (
-                    (e.producer, e.output) in kept
-                    or not source.lane_fifos
-                    or sum(
-                        (d.producer, d.output) == (e.producer, e.output)
-                        for d in fusion.edges
-                    )
-                    != 1
-                ):
+                if (e.producer, e.output) in kept or not source.lane_fifos:
                     raise NotImplementedError(
                         f"{e}: a restage held in L1 of an output read elsewhere "
                         f"too, or bound without its fifos, is not built yet"
@@ -720,16 +895,22 @@ def fused_configuration(
                     if e in least and e not in chosen
                 },
             },
+            # A fill sharing its core's channel reaches its memtile on a
+            # circuit: on the shim's shared channel too, the router finds a
+            # wait cycle through both.
             packeted=(
                 [
                     b.name
                     for b in design.op.buffers
-                    if not b.drains and (j, b.name) not in on_chip
+                    if not b.drains
+                    and (j, b.name) not in on_chip
+                    and b.name not in (shared or {}).get(j, ())
                 ]
                 + held
                 if fusion.packets
                 else ()
             ),
+            shared=(shared or {}).get(j, ()),
             splices=[e.output for e in [*joined_in, *cascades] if e.producer == j],
             restaged_by={
                 e.output: next(
@@ -819,6 +1000,8 @@ def fused_configuration(
         if j not in grouped_steps
         and any(id(w) in before or id(w) in after for w in arrays[j].workers)
     ]
+    # Each step's own cores, before splices and groups join them.
+    built = {j: list(arrays[j].workers) for j in fusion.steps}
     joined: dict[int, Worker] = {}
     for j, made in spliced.items():
         producer = arrays[spliced_from[j]]
@@ -839,6 +1022,17 @@ def fused_configuration(
                 ) from e
             producer.workers = [core if w is writer else w for w in producer.workers]
             joined |= {id(w): core for w in bodies}
+    # A merge runs each member's sequence whole before the next writes its
+    # words, so its members keep their own barriers.
+    phase_of = (
+        None
+        if fusion.kind is FusionKind.MERGE
+        else (
+            phases(whole, {j: arrays[j].op for j in whole.steps})
+            if fusion.phased
+            else dict.fromkeys(whole.steps, 0)
+        )
+    )
     for group in [*fusion.workers, *alone]:
         if any(j in spliced for j in group):
             if len(group) != 2 or group[1] not in spliced:
@@ -858,6 +1052,7 @@ def fused_configuration(
             arrays,
             before,
             after,
+            phase_of,
         )
     # Each restage held in L1 links on the cores its lanes run on, joined;
     # a lane several cores read stays on its producer's, read in place by
@@ -889,6 +1084,33 @@ def fused_configuration(
                 for fifos in (restage.source_fifos, sink.staged)
             )
         )
+    # The allocate takes a fifo read by one link at most whose pool it owns (a
+    # distribute's or a forward's, its one input): read by more, it moves by DMA.
+    fifos = {id(h.object_fifo): h.object_fifo for w in cores for h in w.fifos}
+    for fifo in fifos.values():
+        owning = [
+            link
+            for link in fifo.links
+            if len(link.srcs) == 1 and link.srcs[0].object_fifo is fifo
+        ]
+        if fifo.delegate_tile is not None and len(owning) > 1:
+            fifo.delegate_tile = None
+    if fusion.packets and shared is None:
+        short = short_channels(
+            {j: arrays[j] for j in fusion.steps},
+            {j: [joined.get(id(w), w) for w in cores] for j, cores in built.items()},
+        )
+        if short:
+            return fused_configuration(
+                name,
+                whole,
+                designs,
+                words,
+                dispatch,
+                independent,
+                device=device,
+                shared=short,
+            )
     for send, receive in relays:
         CascadeFlow(joined[id(send)], joined[id(receive)])
     # The neighbour's operand moves through the dissolved or bypassed step's
@@ -902,7 +1124,9 @@ def fused_configuration(
     running = [j for j in fusion.steps if j not in through.values()]
     grouped: dict[int, list[str]] = {}
     if fusion.phased:
-        for j, p in phases(whole, {j: arrays[j].op for j in whole.steps}).items():
+        for j, p in (
+            phase_of or phases(whole, {j: arrays[j].op for j in whole.steps})
+        ).items():
             if j in running:
                 grouped.setdefault(p, []).append(str(j))
     configured = configuration(
@@ -1204,8 +1428,15 @@ def share(
     arrays: Mapping[int, BuiltArray],
     before: Mapping[int, Sequence[Worker]] | None = None,
     after: Mapping[int, Sequence[Worker]] | None = None,
+    phase: Mapping[int, int] | None = None,
 ) -> dict[int, Worker]:
     """Make ``group``'s members' cores one a lane (``Worker.join``): each lane's core runs the members' bodies in turn, in the group's (firing) order.
+
+    Members of one ``phase`` on a core read their words behind the first's
+    barrier (``Rtp.behind``): one lock a core a phase, which the phase's
+    sequence opens once it has written all their words
+    (``MergedRuntime.fuse``). A member whose sequence writes its own
+    (``own_preamble``) keeps its barrier.
 
     ``edges`` pair a producer's core with its consumer's, lane by lane: the
     one writing a lane's fifo with the one reading it, or for an edge
@@ -1221,6 +1452,9 @@ def share(
             core's ``id``: a cascade's receiving relays.
         after: Workers each core runs just after its own body, by the
             core's ``id``: a cascade's sending relays.
+        phase: Each member's phase, where its fused sequence writes the
+            words of a phase's members before it opens any barrier; else
+            each keeps its own barrier.
 
     Returns:
         Each worker joined, by its ``id``, mapped to the core it joined.
@@ -1300,6 +1534,22 @@ def share(
             cores.append(lead)
             into[id(lead)] = lead
             continue
+        gates: set[int] = set()
+        for j, w in ordered if phase is not None else ():
+            gated = [
+                a
+                for a in w.fn_args
+                if isinstance(a, Rtp)
+                and a.barrier is not None
+                and not arrays[j].op.own_preamble
+            ]
+            if gated and phase[j] not in gates:
+                gates.add(phase[j])
+                gated = gated[1:]
+            behind = {id(a): a.behind() for a in gated}
+            w.fn_args = [behind.get(id(a), a) for a in w.fn_args]
+            rtps = arrays[j].built.rtps
+            rtps[:] = [behind.get(id(r), r) for r in rtps]
         try:
             core = Worker.join(bodies)
         except ValueError as e:  # joining what mlir-aie does not join
@@ -1312,6 +1562,253 @@ def share(
     for j in group[1:]:
         arrays[j].workers = []
     return into
+
+
+def call_ends(
+    array: BuiltArray,
+    on_cores: Mapping[int, int],
+    beside: Collection[int],
+    dev: Device,
+    fed: Collection[str] = (),
+) -> Iterator[tuple[Operand, ObjectFifo, str, int]]:
+    """Yield each of ``array``'s lane fifo ends a core's DMA channel may share a call deep: its operand, fifo, side and bytes a call.
+
+    An input its step reads off the host (each lane read on one core),
+    another core or a memtile, or an output its core releases, each lane's
+    call count known (not ``Operator.repeated``) and its lanes built plain
+    (not ``Operand.formed``): each pool may hold a call, so none waits on
+    another sharing its channel. A reader beside its writer, on its core,
+    stays on its edge's own fifo: where the fifo moves by DMA (its output
+    kept) it takes a channel, never shared. ``short_channels``
+    shares a core's channel among them, and fit
+    (``search._bds_past``, ``search._restaged_on_cores``) counts them alike.
+
+    Args:
+        array: A step's array.
+        on_cores: Each fifo's ends on cores, by id.
+        beside: The fifos, by id, ``array``'s step reads on their writer's
+            core: in a step built alone, the lanes of an input an edge feeds
+            from a step on its core.
+        dev: The device whose descriptors take its lanes' transfers.
+        fed: The inputs, by name, an edge feeds from a step on other cores,
+            through a memtile or core to core, where ``array``'s step is
+            built alone: each its own lanes, as the fused build feeds them,
+            whatever cores read them.
+    """
+    for b in array.op.buffers:
+        if b.drains:
+            fifos = (
+                []
+                if b.join is not None or b.drain_join > 1 or b.delivers is not None
+                else b.lane_fifos
+            )
+        elif b.restage is not None and b.restage.held:
+            fifos = []
+        elif b.staged is not None:
+            fifos = b.staged
+        elif isinstance(b.fed_from, Operand):
+            fifos = b.fed_from.lane_fifos
+        elif b.name in fed and b.fed_from is None:
+            # Built alone, an input the fused build feeds: its lanes stand for
+            # its feed's, built plain there however its own were formed.
+            fifos = b.lane_fifos
+        elif b.fills and b.fed_from is None:
+            fifos = [f for f in b.lane_fifos if on_cores[id(f)] == 1]
+        else:
+            fifos = []
+        if not b.drains:
+            fifos = [f for f in fifos if id(f) not in beside]
+        # A walk run a per-call count of times sizes no pool a call deep.
+        formed = b.formed and b.name not in fed
+        if not fifos or b.cascade is not None or formed or array.op.repeated(b):
+            continue
+        try:
+            moved = b.moved_per_lane(dev)
+        except ValueError:  # a count only the sequence knows sizes no pool
+            continue
+        per_object = math.prod(b.obj_shape)
+        for lane, fifo in enumerate(fifos):
+            objects = -(-moved.get(lane, 0) // per_object)
+            yield (
+                b,
+                fifo,
+                "prod" if b.drains else "cons",
+                objects * per_object * bfp.itemsize(b.dtype),
+            )
+
+
+def short_channels(
+    arrays: Mapping[int, BuiltArray], cores_of: Mapping[int, Sequence[Worker]]
+) -> dict[int, set[str]]:
+    """Return, by step, the operands whose ends share a channel on a core their circuits run short of DMA channels.
+
+    Every core is counted, one step's alone included: a restage held in L1
+    adds the links on its source lanes' cores. A core's fifo end takes a
+    channel of its own where another end of its fifo is the host or a link
+    on another tile, a reader beside its writer included. One meeting
+    another core takes none: the two may share a neighbour's memory, as
+    the placer counts it. Ends a link on the core's own tile reaches are
+    counted at the link's far side, and those pinned there to one channel
+    out of order (a held join's pieces, ``Staging.shared``) take that one;
+    a fifo between the core and such a link, not kept in the link's pool,
+    takes a channel each way. On a core past a core tile's input or output
+    channels, its steps' ends a call deep (``call_ends``) and the pieces a
+    restage held in L1 sends off it from a lane written in place share one
+    channel, the pieces first (their pools hold a call already), then the
+    fewest bytes a call, as many as bring the core within its channels
+    (``Operand.shared_depths``, ``Operand.shared_pieces``). A core those
+    cannot bring within them is left to the placer to refuse.
+
+    Args:
+        arrays: Each step's array.
+        cores_of: Each step's cores, joined (``share``).
+
+    Returns:
+        Each step's operands to share, by name; empty where no core runs short.
+    """
+    dev = next(iter(arrays.values())).op.dev
+    assert dev is not None, "arrays are built with a device bound"
+    model = get_target_model(dev.resolve())
+    row = next(r for r in range(model.rows()) if model.is_core_tile(0, r))
+    most = {
+        "cons": model.get_num_dest_switchbox_connections(0, row, WireBundle.DMA),
+        "prod": model.get_num_source_switchbox_connections(0, row, WireBundle.DMA),
+    }
+    joined = {
+        id(core): (
+            core,
+            [j for j, cores in cores_of.items() if any(core is w for w in cores)],
+        )
+        for cores in cores_of.values()
+        for core in cores
+    }
+    on_cores = Counter(
+        id(h.object_fifo)
+        for core, _ in joined.values()
+        for h in core.fifos
+        if isinstance(h, ObjectFifoHandle)
+    )
+    # The fifos each step reads beside their writer, on its writer's core.
+    beside: dict[int, set[int]] = {}
+    for core, steps in joined.values():
+        for h in core.fifos:
+            if not (
+                isinstance(h, ObjectFifoHandle)
+                and h.handle_type == "cons"
+                and isinstance(writer := h.object_fifo.prod().endpoint, Worker)
+                and writer.tile is core.tile
+            ):
+                continue
+            for j in steps:
+                if any(
+                    isinstance(b.fed_from, Operand)
+                    and any(h.object_fifo is f for f in b.fed_from.lane_fifos)
+                    for b in arrays[j].op.buffers
+                ):
+                    beside.setdefault(j, set()).add(id(h.object_fifo))
+    # Each lane fifo's core end that may share, by fifo and side: its step,
+    # operand and bytes a call.
+    hosted: dict[tuple[int, str], list[tuple[int, str, int]]] = {}
+    for j, array in arrays.items():
+        for b, fifo, side, size in call_ends(
+            array, on_cores, beside.get(j, ()), array.op.dev
+        ):
+            hosted.setdefault((id(fifo), side), []).append((j, b.name, size))
+    # Each piece a restage held in L1 sends off its source lane's core: the
+    # step and input whose restage it is. Its pool holds a call already.
+    pieced: dict[int, tuple[int, str, int]] = {}
+    for j, array in arrays.items():
+        for b in array.op.buffers:
+            if b.restage is None or not b.restage.held:
+                continue
+            for kind, lane, pieces, made in b.restage.links:
+                if kind != "distribute":
+                    continue
+                # Pushed by the core filling the lane in place, the pool's only
+                # filler.
+                if b.restage.source.lane_fifos[lane].delegate_tile is None:
+                    continue
+                for piece, fifo in zip(pieces, made):
+                    if (lane, piece[1]) not in b.restage.pairs:
+                        pieced[id(fifo)] = (j, b.name, 0)
+    shared: dict[int, set[str]] = {}
+    for core, steps in joined.values():
+        tile = core.tile
+        ends: dict[str, list[tuple[int, str, int] | None]] = {
+            "cons": [],
+            "prod": [],
+        }
+        pinned = {"cons": False, "prod": False}
+        for h in core.fifos:
+            if not isinstance(h, ObjectFifoHandle):
+                continue
+            side = h.handle_type
+            writer = h.object_fifo.prod().endpoint if side == "cons" else None
+            mine = next(
+                (
+                    end
+                    for end in hosted.get((id(h.object_fifo), side), ())
+                    if end[0] in steps
+                ),
+                None,
+            )
+            # A fifo moving by DMA reaches its ends on this core by DMA too, a
+            # reader beside its writer included.
+            try:
+                others = h.all_of_endpoints()
+            except ValueError:  # the host's end, bound with the sequence
+                ends[side].append(mine)
+                continue
+            others.remove(core)
+            # A fifo between the core and a link on its tile meets the link in
+            # its pool only where it is kept there; else each end moves it.
+            apart = h.object_fifo.delegate_tile is not tile and any(
+                isinstance(e, ObjectFifoLink) and e.tile is tile for e in others
+            )
+            # Short of channels, a core's input from another core is not
+            # taken to meet it in a neighbour's memory.
+            if (
+                apart
+                or any(
+                    not isinstance(e, (Worker, ObjectFifoLink))
+                    or (isinstance(e, ObjectFifoLink) and e.tile is not tile)
+                    for e in others
+                )
+                or (isinstance(writer, Worker) and writer.tile is not tile)
+            ):
+                ends[side].append(mine)
+            if apart:
+                ends["prod" if side == "cons" else "cons"].append(None)
+            for link in others:
+                if not isinstance(link, ObjectFifoLink) or link.tile is not tile:
+                    continue
+                for far in link.srcs if side == "cons" else link.dsts:
+                    try:
+                        beyond = [e for e in far.all_of_endpoints() if e is not link]
+                    except ValueError:
+                        beyond = [None]
+                    if all(isinstance(e, Worker) and e.tile is tile for e in beyond):
+                        continue
+                    if far.port is not None:
+                        pinned[side] = True
+                    else:
+                        # A piece shares only the channel it leaves by.
+                        ends[side].append(
+                            pieced.get(id(far.object_fifo)) if side == "prod" else None
+                        )
+        for side, listed in ends.items():
+            count = len(listed) + pinned[side]
+            if count <= most[side]:
+                continue
+            need = count - most[side] + (not pinned[side])
+            cheapest = sorted(
+                (end for end in listed if end is not None), key=lambda end: end[2]
+            )
+            if len(cheapest) < need:
+                continue
+            for j, name, _ in cheapest[:need]:
+                shared.setdefault(j, set()).add(name)
+    return shared
 
 
 def cascade_relay(end: ObjectFifoHandle, objects: int, send: bool) -> Worker:
@@ -1677,18 +2174,33 @@ class Composition:
                 fusion = None
                 designs = plain
                 key = (*(d.identity for d in plain.values()), self.streams)
-            if key not in _placed:
-                refused = fits(designs, fusion=fusion, streams=self.streams)
-                if refused is None:
-                    _placed[key] = (SEQUENTIAL, None)
-                elif (
-                    fits(designs, fusion=fusion, placer=ANNEALED, streams=self.streams)
-                    is None
-                ):
-                    _placed[key] = (ANNEALED, None)
-                else:
-                    _placed[key] = (SEQUENTIAL, refused)
-            placer, refused = _placed[key]
+            if key in _placed:
+                placer, refused = _placed[key]
+            elif fusion is not None:
+                placer, _, refused = placer_and_transport(
+                    fusion,
+                    member_designs,
+                    self.shared_words,
+                    beside=plain,
+                    streams=self.streams,
+                )
+            else:
+                dev = next(iter(designs.values())).op.dev
+                assert dev is not None, "a packing is placed with a device bound"
+                chosen = placement(
+                    [(False, 1)],
+                    lambda placer, *_: fits(
+                        designs, self.shared_words, placer=placer, streams=self.streams
+                    ),
+                    dev,
+                )
+                placer, refused = (
+                    (SEQUENTIAL, chosen)
+                    if isinstance(chosen, str)
+                    else (chosen[0], None)
+                )
+            if refused is None or not any(mark in refused for mark in TRANSIENT):
+                _placed[key] = (placer, refused)
             if refused is not None and packing.required:
                 raise CoResidenceError(
                     f"packing {', '.join(kept)} does not place: {refused}"
@@ -1714,24 +2226,15 @@ class Composition:
                 fusion.packets,
                 self.streams,
             )
-            if key not in _placed:
-                designs = dict(zip((str(j) for j in fusion.steps), member_designs))
-                refused = fits(designs, fusion=fusion, streams=self.streams)
-                if refused is None:
-                    _placed[key] = (SEQUENTIAL, None)
-                # Short of channels, the transport is the build's to choose
-                # (``transported``); annealing adds none.
-                elif (
-                    SHIM_SHORT not in refused
-                    and fits(
-                        designs, fusion=fusion, placer=ANNEALED, streams=self.streams
-                    )
-                    is None
-                ):
-                    _placed[key] = (ANNEALED, None)
-                else:
-                    _placed[key] = (SEQUENTIAL, refused)
-            if _placed[key][0] == ANNEALED:
+            if key in _placed:
+                placer, _ = _placed[key]
+            else:
+                placer, _, refused = placer_and_transport(
+                    fusion, member_designs, self.shared_words, streams=self.streams
+                )
+                if refused is None or not any(mark in refused for mark in TRANSIENT):
+                    _placed[key] = (placer, refused)
+            if placer == ANNEALED:
                 annealed.add(window)
         return Packing(tuple(groups), tuple(sorted(annealed)))
 
@@ -1833,13 +2336,13 @@ class Composition:
                 plain = [m for m in members if m != window]
                 configured, fused_members = fused_configuration(
                     symbol,
-                    transported(
+                    placer_and_transport(
                         fusion,
                         member_designs,
                         words,
                         beside={m: self.designs[m] for m in plain},
                         streams=self.streams,
-                    ),
+                    )[1],
                     member_designs,
                     words,
                     independent={m: arrays[m] for m in plain},
@@ -1896,7 +2399,7 @@ class Composition:
                 continue
             configured, members = fused_configuration(
                 symbol,
-                transported(fusion, designs, words, streams=self.streams),
+                placer_and_transport(fusion, designs, words, streams=self.streams)[1],
                 designs,
                 words,
                 device=device,
@@ -2140,15 +2643,20 @@ class Composition:
         if annealed:
             with module.context, ir.Location.unknown():
                 apart = ir.Module.create()
-                placed = [
+                for op in annealed:
                     op.operation.clone(ip=ir.InsertionPoint(apart.body))
-                    for op in annealed
-                ]
-                PassManager.parse(
-                    f"builtin.module(aie-place-tiles{{placer={ANNEALED}}})"
-                ).run(apart.operation)
+                outcome, left = run_placement(
+                    str(apart), f"builtin.module(aie-place-tiles{{placer={ANNEALED}}})"
+                )
+                if outcome != "fits":
+                    raise RuntimeError(
+                        f"the annealing placer, which placed these devices before, "
+                        f"does not now ({outcome}): {left}"
+                    )
+                kept = ir.Module.parse(left)
+                placed = list(kept.body.operations)
                 for op, done in zip(annealed, placed, strict=True):
-                    done.move_before(op.operation)
+                    done.operation.move_before(op.operation)
                     op.operation.erase()
         return str(module)
 

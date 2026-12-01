@@ -13,11 +13,12 @@ import pytest
 from aie.utils.hostruntime.hostruntime import HostRuntimeError
 
 from iron.common.design import OperatorDesign
+from iron.common.image.compose import _FIT_PIPELINE, SEQUENTIAL, run_placement
 from iron.operators.relu import ReLU
 from iron.operators.sigmoid import Sigmoid
 from iron.operators.tanh import Tanh
 from iron.tune.autotune import Shape, refused_hang
-from iron.tune.failures import Kind, Ledger, device_timeout, place, signature
+from iron.tune.failures import Kind, Ledger, device_timeout, signature
 from iron.tune.fusions import _composed_module
 
 pytestmark = pytest.mark.usefixtures("npu2")
@@ -28,14 +29,17 @@ def _module(*ops):
     return str(_composed_module(designs))
 
 
+_PLACE = _FIT_PIPELINE.format(placer=SEQUENTIAL, streams="false")
+
+
 def test_place_tells_a_fit_from_a_refusal(npu2):
     small = ReLU(size=2048, num_aie_columns=1).resolved(npu2)
-    assert place(_module(small)) == ("fits", None)
+    assert run_placement(_module(small), _PLACE)[0] == "fits"
     wide = [
         cls(size=8192, num_aie_columns=8, num_channels=2, tile_size=256).resolved(npu2)
         for cls in (ReLU, Tanh, Sigmoid)
     ]
-    verdict, diagnostic = place(_module(*wide))
+    verdict, diagnostic = run_placement(_module(*wide), _PLACE)
     assert verdict == "refused" and "no available compute tiles" in diagnostic
 
 
@@ -52,7 +56,7 @@ def test_a_refusal_keeps_its_error_ahead_of_a_long_op_dump(npu2):
         '%mem = aie.mem(%t) { %d = aie.dma_start("MM2S", 0, ^bd0, ^bd0)\n'
         f"{blocks}}} }}"
     )
-    verdict, diagnostic = place(module)
+    verdict, diagnostic = run_placement(module, _PLACE)
     assert verdict == "refused" and "has more than 16 blocks" in diagnostic
 
 
@@ -62,7 +66,7 @@ def test_a_placement_past_its_time_is_a_hang_not_a_refusal(npu2):
         cls(size=8192, num_aie_columns=8, num_channels=2, tile_size=256).resolved(npu2)
         for cls in (ReLU, Tanh, Sigmoid)
     ]
-    verdict, diagnostic = place(_module(*wide), seconds=0.001)
+    verdict, diagnostic = run_placement(_module(*wide), _PLACE, seconds=0.001)
     assert verdict == "hang" and "ran past" in diagnostic
 
 

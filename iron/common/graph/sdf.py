@@ -2355,6 +2355,38 @@ class Derivation:
             streams.append(stream[: objects * math.prod(fifo.shape)])
         return streams
 
+    def pairs(
+        self, edge: Edge, producer: int, consumer: int
+    ) -> list[tuple[ObjectFifo, ObjectFifo]]:
+        """Return each lane of ``edge``'s producer and the consumer lane whose core joins its writer's, the two steps on one worker.
+
+        Lane for lane where their counts match; else the consumer lane whose
+        first element is the producer lane's first, the rest of the
+        consumer's lanes on cores of their own (as ``Staging`` pairs a
+        restage's lanes held in L1).
+
+        Args:
+            edge: The edge.
+            producer: Its producer's step.
+            consumer: Its consumer's step.
+        """
+        ins = self.lanes[consumer].get(edge.input, [])
+        outs = self.per_core.get(
+            (producer, edge.output), self.lanes[producer].get(edge.output, [])
+        )
+        if len(outs) == len(ins):
+            return list(zip(outs, ins))
+        outs, produced = self._made(producer, edge.output)
+        (sink,) = [
+            b for b in self.recorded[consumer][0].op.buffers if b.name == edge.input
+        ]
+        starts = {int(stream[0]): k for k, stream in enumerate(produced)}
+        return [
+            (outs[starts[int(stream[0])]], ins[j])
+            for j, stream in enumerate(self._streams(sink))
+            if int(stream[0]) in starts
+        ]
+
     def _made(
         self, step: int, name: str, whole: bool = False
     ) -> tuple[list[ObjectFifo], list[np.ndarray]]:
@@ -2709,22 +2741,7 @@ class Derivation:
                         edge,
                         type(self.ops[c]),
                     )
-                pairs = list(zip(outs, ins))
-                if len(outs) != len(ins):
-                    consumed = self._streams(
-                        next(
-                            b
-                            for b in self.recorded[c][0].op.buffers
-                            if b.name == edge.input
-                        )
-                    )
-                    starts = {int(stream[0]): k for k, stream in enumerate(produced)}
-                    pairs = [
-                        (outs[starts[int(stream[0])]], ins[j])
-                        for j, stream in enumerate(consumed)
-                        if int(stream[0]) in starts
-                    ]
-                for out, inp in pairs:
+                for out, inp in self.pairs(edge, p, c):
                     first = writer[out]
                     while first in lead:
                         first = lead[first]
