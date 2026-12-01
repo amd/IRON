@@ -776,7 +776,7 @@ def fused_configuration(
     # A lane's first reader of several objects run a phase after its producer
     # holds the producer's call: at its end, or restaged, in memtile pools (a
     # slice's memtile holds the whole output already).
-    later: set[Edge] = set()
+    later: list[Edge] = []
     phase = dict(
         zip(fusion.steps, fusion.phases or [0] * len(fusion.steps), strict=True)
     )
@@ -804,7 +804,7 @@ def fused_configuration(
             fusion.kind is FusionKind.STAGED
             and sink.mismatch(source, sink.op.dev) is not None
         ):
-            later.add(e)
+            later.append(e)
             continue
         per_object = math.prod(source.obj_shape)
         call = max(
@@ -927,12 +927,12 @@ def fused_configuration(
     )
     # A stream within one worker group whose producer joins its cores' fifos
     # in a memtile: its consumer's kernel is spliced into those cores.
-    joined_in = {
+    joined_in = [
         e
         for e in fusion.edges
         if e.kind is EdgeKind.STREAM
         and any({e.producer, e.consumer} <= set(group) for group in fusion.workers)
-    }
+    ]
     spliced: dict[int, Spliced] = {}
     spliced_from: dict[int, int] = {}
     slice_at = {(c, name): at for c, name, at in fusion.slices}
