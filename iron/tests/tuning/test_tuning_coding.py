@@ -15,6 +15,7 @@ from iron.common.declare import Profile
 from iron.common.declare.composition import (
     Configuration,
     Edge as CompositionEdge,
+    EdgeWaits,
     Entry,
     Member,
     Refinement,
@@ -283,6 +284,25 @@ def test_a_gemv_a_decode_feeds_streams_its_vector_on_its_own(device):
     """Fed on its A, a ``GEMV`` takes its vector on a stream of its own (``feed_b``): unstreamed, B rides A's stream from the host."""
     region = _coded_region(M=128, K=128, rows=1, num_aie_columns=1)
     assert region.step_tunables()[1]["feed_b"] is True
+
+
+def test_a_decode_into_a_gemv_reading_its_weight_once_a_batch_waits_naming_the_reads(
+    device,
+):
+    """A ``Decode`` fed on chip into a batched ``GEMV``, which reads its A once a batch, waits naming how often: its producer would run once a read.
+
+    Nothing rides A's lanes (``feed_b``), so the extra objects are A's own.
+    """
+    weight = small_integer_weight((128, 128), 0)
+    recording = coded_consumer_recording_with_weight(
+        rows=1, num_aie_columns=1, weight=weight, num_batches=4
+    )
+    profile = Profile()
+    profile.add_entry(
+        Entry(root=_coded_region(M=128, K=128, rows=1, num_aie_columns=1, workers=()))
+    )
+    with pytest.raises(EdgeWaits, match="A is read 4 times a call"):
+        fit(profile, [Timed(recording)], device)
 
 
 def test_lossy_coding_is_never_proposed(device):

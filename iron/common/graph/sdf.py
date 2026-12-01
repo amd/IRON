@@ -3037,19 +3037,33 @@ class Derivation:
                     + (f" from its element {at}" if sliced else "")
                     + " are not one buffer"
                 )
-            # More objects than its own buffer holds; a call bounded short of
-            # it moves fewer.
+            # More objects than its own buffer holds (another input riding its
+            # fifos, or the buffer read again); a call bounded short of it
+            # moves fewer.
+            moved = (
+                sum(self.objects[f] for f in ins)
+                if all(f in self.objects for f in ins)
+                else None
+            )
             if (
                 sizes[1] is not None
-                and all(f in self.objects for f in ins)
-                and sum(self.objects[f] for f in ins) > sink.elements // sizes[1]
+                and moved is not None
+                and moved > sink.elements // sizes[1]
             ):
-                raise EdgeWaits(
-                    f"{edge}: {sink.name}'s fifos carry another buffer's objects "
-                    f"too (it rides them); an edge into it is not modelled yet",
-                    edge,
-                    type(self.ops[c]),
+                riders = [
+                    b.name
+                    for b in self.recorded[c][0].op.buffers
+                    if b.fills and not b.streamed
+                ]
+                why = (
+                    f"{sink.name}'s fifos carry {riders[0]}'s objects too (it "
+                    f"rides them); an edge into it is not modelled yet"
+                    if riders
+                    else f"{sink.name} is read {moved * sizes[1] / sink.elements:g} "
+                    f"times a call, each read the whole buffer; an edge into it, "
+                    f"its producer run once a read, is not built yet"
                 )
+                raise EdgeWaits(f"{edge}: {why}", edge, type(self.ops[c]))
             if any(not readers.get(f) for f in ins):
                 raise EdgeWaits(
                     f"{edge}: no core of {type(self.ops[c]).__name__} reads "
