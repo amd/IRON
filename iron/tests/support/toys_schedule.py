@@ -57,21 +57,24 @@ def two_gemv_window_recording(name, norm, gate, up) -> Recording:
     return Recording.of_steps(name, steps, ["x", "Wg", "Wu"], ["g", "u"])
 
 
-def gemv_into_gemv(rows_a_tile=8, first_columns=8) -> tuple[GEMV, GEMV]:
+def gemv_into_gemv(rows_a_tile=8, first_columns=None, columns=8) -> tuple[GEMV, GEMV]:
     """Return two 1024x1024 GEMVs, the second fed the first's output as its vector (``feed_b``): a phase boundary.
 
-    The second reads its weight ``rows_a_tile`` rows an object on eight
-    lanes, each lane's call 128 rows; the first runs ``first_columns`` wide.
+    The second reads its weight ``rows_a_tile`` rows an object on
+    ``columns`` lanes, each lane's call 1024 / ``columns`` rows; the first
+    runs ``first_columns`` wide, else as wide as the second.
     """
-    first = GEMV(M=1024, K=1024, num_aie_columns=first_columns, num_channels=1)
+    first = GEMV(
+        M=1024, K=1024, num_aie_columns=first_columns or columns, num_channels=1
+    )
     second = GEMV(
         M=1024,
         K=1024,
-        num_aie_columns=8,
+        num_aie_columns=columns,
         num_channels=1,
         feed_b=True,
         tile_size_input=rows_a_tile,
-        tile_size_output=128,
+        tile_size_output=1024 // columns,
     )
     return first, second
 

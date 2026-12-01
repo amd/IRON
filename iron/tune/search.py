@@ -653,7 +653,8 @@ def candidates(
     and its knee (``DepthEdge``): one edge an edit, so the search composes
     several; the analysis's own kind and minimum are the region edit's. With
     them, each other value of each field of its runtime plan (``PlanRegion``):
-    its awaits, its overlap, its chunks (powers of two up to
+    its awaits, its overlap (a prefetch only where a fill of it would run a
+    phase early, ``Fusion.hoisted``), its chunks (powers of two up to
     2**SCHEDULE_DOUBLINGS), its tasks in flight (one up to the target model's
     task queue depth) and its chaining. Then, for each call's version, each
     other value of each field of its schedule (``ScheduleVersion``): its calls a
@@ -850,6 +851,31 @@ def candidates(
                     ):
                         continue
                     planned.add(repr((entry, name, value)))
+                    if name == "overlap" and value == "prefetch":
+                        # Only where a fill would run a phase early: else it
+                        # builds what no overlap builds.
+                        trial = Profile()
+                        trial.add_entry(
+                            dataclasses.replace(
+                                entry,
+                                root=dataclasses.replace(
+                                    root,
+                                    runtime=dataclasses.replace(plan, overlap=value),
+                                ),
+                            )
+                        )
+                        try:
+                            with set_current_device(device):
+                                _, fused = composed(built, trial, device)
+                        except (
+                            NotImplementedError,
+                            ValueError,
+                            Unresolvable,
+                            Unschedulable,
+                        ):
+                            fused = ()
+                        if not any(f.hoisted for f in fused):
+                            continue
                     yield PlanRegion(entry, name, value, touches)
             if not looked:
                 ceiling, looked = Ceiling.stored(device.name), True

@@ -52,7 +52,7 @@ from iron.tests.support.toys_settings import kv_rows
 from iron.tests.support.tuning import planned_by_candidates
 from iron.tune.autotune import Timed
 from iron.tune.fusions import Applied
-from iron.tune.search import check, fit, search
+from iron.tune.search import PlanRegion, candidates, check, fit, search
 
 
 def _window_region(
@@ -106,9 +106,17 @@ def test_waits_axis_round_trips_and_is_proposed(tmp_path, device):
 
 
 def test_overlap_axis_round_trips_and_is_proposed(tmp_path, device):
-    """``RuntimePlan.overlap`` (none, prefetch, pipelined) round-trips and is a candidate."""
+    """``RuntimePlan.overlap`` (none, prefetch, pipelined) round-trips and is a candidate.
+
+    A prefetch on the phased GEMV -> GEMV.B, where a fill runs a phase early;
+    on a region of one phase it would hoist nothing (``Fusion.hoisted``).
+    """
     for overlap in ("none", "prefetch", "pipelined"):
-        region, recording = _window_region(overlap=overlap)
+        region, recording = (
+            _prefetch_region(columns=device.cols)
+            if overlap == "prefetch"
+            else _window_region(overlap=overlap)
+        )
         entry = Entry(root=region)
         profile = Profile()
         profile.add_entry(entry)
@@ -393,12 +401,14 @@ def test_tasks_in_flight_are_bit_identical_with_no_hang(device):
             assert result.ok, f"{in_flight} in flight, {chunks} chunks: {result.why}"
 
 
-def _prefetch_region(prefetch=True, phased=True, rows_a_tile=8, first_columns=8):
+def _prefetch_region(
+    prefetch=True, phased=True, rows_a_tile=8, first_columns=None, columns=8
+):
     """Return GEMV -> GEMV.B (the second fed its vector, a phase boundary) as a region, prefetching the second's weight or not, and its recording.
 
-    Eight columns wide: npu2's.
+    Eight columns wide (npu2's) unless ``columns`` says otherwise.
     """
-    first, second = toys_schedule.gemv_into_gemv(rows_a_tile, first_columns)
+    first, second = toys_schedule.gemv_into_gemv(rows_a_tile, first_columns, columns)
     region = Region(
         parts=(member(first), member(second)),
         edges=(CompositionEdge(0, "C", 1, "B", kind=EdgeKind.STAGED),),
@@ -459,13 +469,19 @@ def test_prefetch_fills_the_next_phase_s_weight_in_the_phase_before(device):
 
 @pytest.mark.parametrize("device", ["npu2"], indirect=True)
 def test_prefetch_in_one_phase_fills_nothing_early(device):
-    """A region of one phase has no phase before its members': prefetch hoists nothing, building what no overlap builds."""
+    """A region of one phase has no phase before its members': prefetch hoists nothing, building what no overlap builds, and ``candidates`` does not propose it."""
     region, recording = _prefetch_region(phased=False)
     profile = Profile()
     profile.add_entry(Entry(root=region))
     with aie_utils.set_current_device(device):
         (fusion,) = Applied.of(Timed(recording), profile, device).fused
     assert fusion.hoisted == ()
+    plain = Profile()
+    plain.add_entry(Entry(root=_prefetch_region(prefetch=False, phased=False)[0]))
+    assert not any(
+        isinstance(edit, PlanRegion) and edit.value == "prefetch"
+        for edit in candidates([Timed(recording)], plain, device)
+    )
 
 
 @pytest.mark.parametrize("device", ["npu2"], indirect=True)
