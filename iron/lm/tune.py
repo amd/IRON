@@ -41,7 +41,15 @@ from iron.tune.autotune import Point, Shape, Timed
 from iron.tune.cli import preflight
 from iron.tune.failures import Ledger
 from iron.tune.fusions import NotBitIdentical
-from iron.tune.measure import RESERVE_SHARE, Cache, NpuLock, Timing, pmode
+from iron.tune.measure import (
+    RESERVE_SHARE,
+    Cache,
+    CheckTooLong,
+    CpuWaitRefused,
+    NpuLock,
+    Timing,
+    pmode,
+)
 from iron.tune.plan import seeded
 from iron.tune.search import (
     PRICING,
@@ -611,21 +619,30 @@ def confirmed(
     (``given_up``) one at a time, each that changes how it builds timed
     there again, until it is no slower or none is left. The other versions
     keep them, as the staged tuner confirmed what it took version by
-    version (``confirm_fusions``).
+    version (``confirm_fusions``). A timing the host refuses
+    (``CpuWaitRefused``, ``CheckTooLong``) confirms nothing, as there: the
+    first refused, none of what ``found`` adds is kept; one after a
+    give-up, the version is held slower still.
     """
     every = frozenset().union(*({c.recording.version, *c.versions} for c in calls))
     timing = Timing(rounds=3, calls=10)
-    final = list(
-        measure(
-            partition(found, calls, dev)[0],
-            partition(seed, calls, dev)[0],
-            calls,
-            dev,
-            timing=timing,
-            refinement=Refinement.NO_WORSE,
-            lock=lock,
-        ).calls
-    )
+    try:
+        final = list(
+            measure(
+                partition(found, calls, dev)[0],
+                partition(seed, calls, dev)[0],
+                calls,
+                dev,
+                timing=timing,
+                refinement=Refinement.NO_WORSE,
+                lock=lock,
+            ).calls
+        )
+    except (CpuWaitRefused, CheckTooLong) as e:
+        log(f"not confirmed, its timing refused, so none of what it added: {e}")
+        for addition in reversed(additions(found, seed)):
+            found = given_up(found, seed, addition, frozenset(), every)
+        return found, ()
     for version in dict.fromkeys(c.version for c in final if c.loses):
         at = [k for k, c in enumerate(calls) if c.recording.version == version]
         mine = [calls[k] for k in at]
@@ -639,18 +656,22 @@ def confirmed(
             ):
                 continue
             found = without
-            again = measure(
-                partition(found, mine, dev)[0],
-                partition(seed, mine, dev)[0],
-                mine,
-                dev,
-                timing=timing,
-                refinement=Refinement.NO_WORSE,
-                lock=lock,
-            ).calls
+            log(f"given up where it is slower: {addition}")
+            try:
+                again = measure(
+                    partition(found, mine, dev)[0],
+                    partition(seed, mine, dev)[0],
+                    mine,
+                    dev,
+                    timing=timing,
+                    refinement=Refinement.NO_WORSE,
+                    lock=lock,
+                ).calls
+            except (CpuWaitRefused, CheckTooLong) as e:
+                log(f"its timing refused, held slower still: {e}")
+                continue
             for k, c in zip(at, again, strict=True):
                 final[k] = c
-            log(f"given up where it is slower: {addition}")
             if not any(c.loses for c in again):
                 break
     return found, tuple(final)

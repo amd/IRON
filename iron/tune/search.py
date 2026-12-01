@@ -150,6 +150,8 @@ from .fusions import (
 from .measure import (
     WATCHDOG_HEADROOM,
     Cache,
+    CheckTooLong,
+    CpuWaitRefused,
     NpuLock,
     Spent,
     Timing,
@@ -8316,6 +8318,11 @@ def search(
                         else _retile_slower(edit, calls, device, trials, lock, ledger)
                     )
                 )
+            except (CpuWaitRefused, CheckTooLong) as e:
+                logger.warning(
+                    "search: %s not timed alone, priced in place: %s", edit, e
+                )
+                slower = False
             except RuntimeError as e:
                 if device_timeout(e) and alone is not None:
                     _hung(hung, alone)
@@ -8369,6 +8376,12 @@ def search(
                 continue
             except NotImplementedError as e:
                 logger.info("search: %s waits: %s", edit, e)
+                continue
+            except (CpuWaitRefused, CheckTooLong) as e:
+                # The host's state, not the edit's: no gain, as for any.
+                logger.warning(
+                    "search: not priced, its timing refused: %s: %s", edit, e
+                )
                 continue
             except (ValueError, RuntimeError, ir.MLIRError) as e:
                 logger.warning("search: refused, does not build: %s: %s", edit, e)
@@ -8471,6 +8484,9 @@ def search(
             except NotImplementedError as e:
                 logger.info("search: %s waits on its check: %s", edit, e)
                 continue
+            except (CpuWaitRefused, CheckTooLong) as e:
+                logger.warning("search: %s not taken, its check refused: %s", edit, e)
+                continue
             except RuntimeError as e:
                 if device_timeout(e):
                     _hung(hung, repr(edit))
@@ -8496,6 +8512,9 @@ def search(
                     refinement=edit.refinement,
                     lock=lock,
                 )
+            except (CpuWaitRefused, CheckTooLong) as e:
+                logger.warning("search: %s not taken, its timing refused: %s", edit, e)
+                continue
             except RuntimeError as e:
                 if device_timeout(e):
                     _hung(hung, repr(edit))
