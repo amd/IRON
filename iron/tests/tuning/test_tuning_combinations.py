@@ -20,6 +20,7 @@ from aie.iron.dataflow.objectfifo import ObjectFifoHandle
 
 from iron.common.declare import Profile
 from iron.common.declare.composition import Entry, Refinement, Schedule
+from iron.common.declare.operand import JOIN_PIECES
 from iron.common.design import OperatorDesign
 from iron.common.graph.fusion import composed
 from iron.common.graph.sdf import Derivation, analyze
@@ -557,6 +558,9 @@ def test_a_toy_the_table_holds_below_its_least_depth_is_bit_identical_at_it(
     assert result.ok, result.why
 
 
+_SKIP_JOIN = (HandOff.JOIN, "skip", "later_phase", "more", "different", "recorded")
+
+
 @pytest.mark.parametrize(
     "device", [pytest.param("npu2", id="device_npu2")], indirect=True
 )
@@ -566,13 +570,9 @@ def test_an_output_restages_read_in_l1_and_through_memtiles_delivers_both_its_sl
     """skip_join later_phase more different: Add's ``y``, joined in L1 for RMSNorm and restaged through memtiles for the later Add, delivers each lane's 192-element slot to both.
 
     The region's staged edge stays staged in the fusion: its reader restages
-    through memtiles, taking the slot as ``y``'s object. Fit then waits on
-    the join's seven DMA lanes past its core's channels: over packets each
-    would ride an out-of-order flow, whose one descriptor fills one whole
-    receiving descriptor, not a slot of two objects.
+    through memtiles, taking the slot as ``y``'s object.
     """
-    combo = (HandOff.JOIN, "skip", "later_phase", "more", "different", "recorded")
-    _, recording, region, _ = combination_toy(device, *combo)
+    _, recording, region, _ = combination_toy(device, *_SKIP_JOIN)
     profile = Profile()
     profile.add_entry(Entry(region))
     _, fused = composed(recording, profile)
@@ -589,6 +589,29 @@ def test_an_output_restages_read_in_l1_and_through_memtiles_delivers_both_its_sl
         text,
     )
     assert len(delivered) == 8, delivered
+
+
+@pytest.mark.skipif(
+    JOIN_PIECES,
+    reason="the installed mlir-aie lands an out-of-order join source's slot of "
+    "several objects (aie.objectfifo.segment locksOf), so nothing waits on it",
+)
+@pytest.mark.parametrize(
+    "device", [pytest.param("npu2", id="device_npu2")], indirect=True
+)
+def test_a_lane_delivering_its_slot_out_of_order_waits_on_the_dialect(device):
+    """skip_join's join takes seven DMA lanes past its core's channels, so over packets each rides an out-of-order flow.
+
+    An out-of-order descriptor fills one whole receiving descriptor, not a
+    slot of two objects: the composer and fit both wait on the dialect
+    landing a source's slot an object a descriptor.
+    """
+    _, recording, region, _ = combination_toy(device, *_SKIP_JOIN)
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    _, fused = composed(recording, profile)
+    (fusion,) = [f for f in fused if len(f.steps) > 1]
+    designs = [OperatorDesign(recording.steps[s].op.resolved()) for s in fusion.steps]
     with pytest.raises(NotImplementedError, match="an out-of-order flow does not"):
         fused_configuration(
             "skip_join", dataclasses.replace(fusion, packets=True), designs
@@ -601,6 +624,62 @@ def test_an_output_restages_read_in_l1_and_through_memtiles_delivers_both_its_sl
     )
     with pytest.raises(NotImplementedError, match="an out-of-order flow does not take"):
         fit(profile, [call], device)
+
+
+@pytest.mark.skipif(
+    not JOIN_PIECES,
+    reason="needs mlir-aie landing an out-of-order join source's slot of several "
+    "objects, one segment each (aie.objectfifo.segment locksOf, batch-8)",
+)
+@pytest.mark.parametrize(
+    "device", [pytest.param("npu2", id="device_npu2")], indirect=True
+)
+def test_a_lane_delivering_its_slot_out_of_order_lands_an_object_a_descriptor(device):
+    """skip_join over packets: each of ``y``'s lanes rides an out-of-order flow as its own 96-element objects, two to a 192-element slot of each join.
+
+    A lane is one fifo to both readers' joins, whose out-of-order
+    destinations land as many descriptors: fit counts the deepest pool's, a
+    descriptor an object. With the staged edge one deep, the RMSNorm join's
+    seven DMA lanes take 14 of a core tile's 16; two deep, 28.
+    """
+    _, recording, region, index = combination_toy(device, *_SKIP_JOIN)
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    _, fused = composed(recording, profile)
+    (fusion,) = [f for f in fused if len(f.steps) > 1]
+    designs = [OperatorDesign(recording.steps[s].op.resolved()) for s in fusion.steps]
+    configured, _ = fused_configuration(
+        "skip_join", dataclasses.replace(fusion, packets=True), designs
+    )
+    text = str(
+        Program.compose([configured], entry=configured.runtimes[0]).resolve_program()
+    )
+    pieced = re.findall(
+        r"objectfifo @\w+\(%\w+, \{%\w+, %\w+\}, [^)]*\) \{[^\n]*out_of_order = "
+        r"true[^\n]*\} : !aie\.objectfifo<memref<96xbf16>> *$",
+        text,
+        re.M,
+    )
+    assert len(pieced) == 8, pieced
+    model = get_target_model(device.resolve())
+    counted = {}
+    for depth in (1, 2):
+        derivation = Derivation(
+            with_resolved_depth(region, index, depth),
+            recording,
+            device,
+            Timed(recording).values,
+        )
+        counted[depth] = [
+            _restaged_on_cores(derivation, edge, (p, c), False, model)
+            for edge, p, c in derivation.wired
+            if (edge.producer, edge.output) == (0, "y")
+        ]
+    assert counted[1] == [None, None], counted[1]
+    refused = [
+        why for what, why in filter(None, counted[2]) if what == "buffer descriptors"
+    ]
+    assert len(refused) == 1 and "takes 28 buffer descriptors" in refused[0], counted[2]
 
 
 @pytest.mark.extensive
