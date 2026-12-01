@@ -30,6 +30,7 @@ from aie.iron import (
     Worker,
     sync_parameters,
 )
+from aie.iron.dataflow.objectfifo import ObjectFifoHandle
 from aie.iron.runtime.dmatask import emit_shim_transfer
 
 from ..declare import Built, Operator, Value
@@ -635,7 +636,8 @@ class OperatorRuntime(Runtime):
         common["burst_length"] = self.burst_length
         listening = sized_transfers.get()
         sized = length_parameter is not None or repeat_parameter is not None
-        if listening is not None and sized and not pinned:
+        # A lane routed as a flow of its own (no object fifo) is no fifo's to size.
+        if listening is not None and sized and isinstance(handle, ObjectFifoHandle):
             # The descriptor's iterations, each a run of everything below
             # them; a per-call length patches dimension ``dim`` of that run.
             listening.append(
