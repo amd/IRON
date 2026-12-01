@@ -16,7 +16,12 @@ from iron.common.declare import Profile
 from iron.common.declare.composition import Region
 from iron.operators.elementwise_mul import ElementwiseMul
 from iron.operators.gemv import GEMV
-from iron.tests.support.fusable import gemv_silu_mul, gemv_silu_mul_recording
+from iron.tests.support.fusable import (
+    gemv_silu_mul,
+    gemv_silu_mul_recording,
+    silu_mul,
+    silu_mul_recording,
+)
 from iron.tune.autotune import Timed
 from iron.tune.cli import dry_run
 from iron.tune.measure import Cache, Measurement
@@ -109,11 +114,40 @@ def test_an_edit_saving_less_than_the_noise_floor_in_every_call_is_out_of_reach(
     )
     schedule = next(e for e in edits if isinstance(e, ScheduleVersion))
     version = recording.version
-    assert headroom.out_of_reach(mul, {version: 16.0})
-    assert not headroom.out_of_reach(mul, {version: 15.0})
+    assert headroom.out_of_reach(mul, {version: 16.0}, {version: 135.0})
+    assert not headroom.out_of_reach(mul, {version: 15.0}, {version: 135.0})
     # No pricing has told a change from its noise yet: any edit may gain.
-    assert not headroom.out_of_reach(mul, {})
-    assert not headroom.out_of_reach(schedule, {version: 1e9})
+    assert not headroom.out_of_reach(mul, {}, {})
+    assert not headroom.out_of_reach(schedule, {version: 1e9}, {version: 135.0})
+
+
+def test_a_fusion_saving_mostly_the_gap_between_its_steps_is_never_passed_over(
+    device,
+):
+    """Two steps of 5 us each and a 1 us switch into each, in a call measured at 212 us: 200 us no step owns.
+
+    Fused, they can save that gap, so the pair is in reach of a 50 us floor
+    its steps' own 12 us is under. One step's setting saves no gap and is
+    out of reach, and with no call time measured nothing is.
+    """
+    silu, mul = silu_mul(2048, 1024)
+    recording = silu_mul_recording("gap", silu.resolved(device), mul.resolved(device))
+    edits = list(candidates([Timed(recording)], Profile(), device))
+    headroom = Headroom((recording,), ((5.0, 5.0),), ((1.0, 1.0),), {})
+    version = recording.version
+    pair = next(
+        e
+        for e in edits
+        if isinstance(e, AddEntry)
+        and isinstance(e.entry.root, Region)
+        and e.within(recording) == {0, 1}
+    )
+    setting = next(e for e in edits if isinstance(e, SetTunables))
+    assert headroom.saved_us(pair) == {version: 12.0}
+    assert headroom.saved_us(pair, {version: 212.0}) == {version: 212.0}
+    assert headroom.out_of_reach(pair, {version: 50.0}, {}) is False
+    assert not headroom.out_of_reach(pair, {version: 50.0}, {version: 212.0})
+    assert headroom.out_of_reach(setting, {version: 50.0}, {version: 212.0})
 
 
 def _cached(recording, device, root) -> Cache:
