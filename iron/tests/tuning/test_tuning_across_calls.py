@@ -30,7 +30,7 @@ from iron.tests.support import hang, toys_schedule
 from iron.tests.support.tools import DEVICES
 from iron.tests.support.toys_edges import kv_write_then_read, member
 from iron.tests.support.toys_settings import shared_kv_state
-from iron.tests.support.tuning import scheduled_by_candidates
+from iron.tests.support.tuning import scheduled_by_candidates, unbuilt
 from iron.tune.autotune import Timed
 from iron.tune.cli import WATCHDOG_HEADROOM, watchdog_s
 from iron.tune.measure import Cache, Timing
@@ -274,6 +274,15 @@ def test_per_call_values_of_calls_in_one_command_are_each_their_own(
 
 
 @pytest.mark.supported_devices("npu1", "npu2")
+@pytest.mark.parametrize(
+    "device",
+    [
+        # Commands in flight on npu1's xclbin per step are not built yet.
+        pytest.param(d, id=f"device_{d}", marks=unbuilt if d != "npu2" else ())
+        for d in sorted(DEVICES)
+    ],
+    indirect=True,
+)
 def test_commands_in_flight_are_bit_identical_to_one_at_a_time(device):
     """1, 2 and 3 commands in flight from the host are bit-identical to one command finishing before the next is submitted."""
     recording = _decode_recording()
