@@ -495,10 +495,12 @@ def test_prefetch_in_one_phase_fills_nothing_early(device):
         edit
         for edit in found
         if isinstance(edit, AddEntry)
-        and edit.replaces == plain_entry
+        and edit.replaces == (plain_entry,)
         and edit.entry.root.runtime is not None
     ]
     assert joint.entry.root == _prefetch_region()[0]
+    # It applies in the region's place: the profile holds the phased prefetch alone.
+    assert joint.apply(plain).entries() == [joint.entry]
 
 
 @pytest.mark.parametrize("device", ["npu2"], indirect=True)
