@@ -46,6 +46,7 @@ from iron.tune.fusions import Applied
 from iron.tune.packings import width_tunables
 from iron.tune.search import (
     AddEntry,
+    Screens,
     SetTunables,
     Substitute,
     _alone,
@@ -590,13 +591,13 @@ def test_a_shape_s_setting_scoped_to_a_version_composes_with_a_fusion_there_alon
 def test_a_shape_s_setting_a_kept_fusion_covers_is_priced_in_place(device):
     """A shape whose step a kept fusion takes may gain only fused: its setting is never passed over by its time alone, nor timed alone for it."""
     calls, tunable, fusion = _gemv_tunable_and_fusion(device)
-    trials = {}
+    screens = Screens()
     with aie_utils.set_current_device(device):
         known = shapes(calls, device)
     kept = fusion.apply(Profile())
-    judged = _alone(tunable, kept, calls, known, device, trials, None, None)
+    judged = _alone(tunable, kept, calls, known, device, screens, None, None)
     assert judged.gain_us is None and not judged.later
-    assert not trials
+    assert not screens.trials
 
 
 def test_a_shape_s_setting_a_composition_covers_as_fit_composes_it_is_priced_in_place(
@@ -630,12 +631,12 @@ def test_a_shape_s_setting_a_composition_covers_as_fit_composes_it_is_priced_in_
         for e in candidates(calls, kept, device)
         if isinstance(e, SetTunables) and e.cls is type(mul)
     )
-    trials = {}
+    screens = Screens()
     with aie_utils.set_current_device(device):
         known = shapes(calls, device)
-    judged = _alone(setting, kept, calls, known, device, trials, None, None)
+    judged = _alone(setting, kept, calls, known, device, screens, None, None)
     assert judged.gain_us is None and not judged.later
-    assert not trials
+    assert not screens.trials
 
 
 def test_one_operator_s_call_alone_is_searched_over_its_settings_and_compositions(

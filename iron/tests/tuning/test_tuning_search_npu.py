@@ -60,6 +60,7 @@ from iron.tune.search import (
     AddEntry,
     Alone,
     Retile,
+    Screens,
     SetTunables,
     _alone,
     _retile_alone,
@@ -248,9 +249,11 @@ def test_retiles_are_screened_by_their_standalone_time_at_their_width(device):
     profile.add_entry(Entry(Configuration((narrow, member(silu)))))
     calls = [Timed(recording)]
     retiles = [e for e in candidates(calls, profile, device) if isinstance(e, Retile)]
-    trials = {}
-    decided = [_retile_alone(e, calls, device, trials, None, None) for e in retiles[:8]]
-    assert len(trials) == 1 and len(next(iter(trials.values()))) > 1
+    screens = Screens()
+    decided = [
+        _retile_alone(e, calls, device, screens, None, None) for e in retiles[:8]
+    ]
+    assert len(screens.trials) == 1 and len(next(iter(screens.trials.values()))) > 1
     assert all(isinstance(d, Alone) for d in decided)
 
 
@@ -276,12 +279,12 @@ def test_a_shape_s_settings_fastest_alone_are_priced_first_the_rest_next_round(
     first = [e for e in settings if any(f" for {e!r};" in m for m in lines[: ends[0]])]
     with aie_utils.set_current_device(device):
         known = shapes(calls, device)
-    trials = {}
+    screens = Screens()
     gains = sorted(
         (judged.gain_us, repr(e))
         for e in settings
         if (
-            judged := _alone(e, start, calls, known, device, trials, None, None)
+            judged := _alone(e, start, calls, known, device, screens, None, None)
         ).gain_us
         is not None
         and not judged.slower
@@ -298,9 +301,11 @@ def test_a_search_capped_a_round_keeps_what_one_uncapped_keeps_or_one_within_noi
 ):
     """One SiLU held to half the columns, searched by share with no budget twice: two settings priced a round and one batch screened a round, or every setting at once. The first keeps what the second keeps, or a setting neither faster nor slower than it in place."""
     calls, start = _silu_held_narrow()
-    capped = search(calls, start, device, by_share=True, screen_s=0.0)
+    capped = search(
+        calls, start, device, budget_s=3600, by_share=True, screen_share=1e-9
+    )
     whole = search(
-        calls, start, device, by_share=True, settings_a_round=None, screen_s=None
+        calls, start, device, by_share=True, settings_a_round=None, screen_share=None
     )
     if capped.dumps() != whole.dumps():
         measured = measure(capped, whole, calls, device, timing=PRICING)
@@ -564,3 +569,45 @@ def test_a_pre_flight_a_busy_host_refuses_says_so(tmp_path, device):
         tmp_path,
     )
     assert "host busy" in got["exit"] and "retry when quieter" in got["exit"]
+
+
+def _round_one_on_a_cold_cache(tmp: Path) -> dict:
+    """``in_child``'s, on a cold cache: GEMV -> SiLU -> mul searched by share under a budget, what round 1 priced."""
+    device = aie_utils.get_current_device()
+    priced: queue.SimpleQueue[logging.LogRecord] = queue.SimpleQueue()
+    searching = logging.getLogger("iron.tune.search")
+    searching.setLevel(logging.INFO)
+    searching.addHandler(logging.handlers.QueueHandler(priced))
+    search(
+        [Timed(_gemv_silu_mul(device, "cold"))],
+        Profile(),
+        device,
+        budget_s=150,
+        by_share=True,
+    )
+    lines = [priced.get().getMessage() for _ in range(priced.qsize())]
+    end = next(k for k, m in enumerate(lines) if m.startswith("search: round 1 "))
+    return {
+        "priced": [
+            m.split(" for ", 1)[1].split("(", 1)[0]
+            + (" " + m.split("root=", 1)[1].split("(", 1)[0] if "root=" in m else "")
+            for m in lines[:end]
+            if m.startswith("search: ") and m.split(" ")[1][:1].isdigit()
+        ]
+    }
+
+
+def test_a_round_on_a_cold_cache_prices_a_composition_within_its_budget(
+    tmp_path, device
+):
+    """GEMV -> SiLU -> mul searched by share in a child process on a cold cache (``NPU_CACHE_HOME`` a fresh directory), 150 s budgeted: round 1 times shapes' settings alone for its share of the budget, the shapes it does not reach left to the next round, and prices a region or a configuration."""
+    got = in_child(
+        "iron.tests.tuning.test_tuning_search_npu:_round_one_on_a_cold_cache",
+        tmp_path,
+        env={"NPU_CACHE_HOME": str(tmp_path / "cache")},
+        timeout_s=480,
+    )
+    assert any(
+        p in ("AddEntry Region", "AddEntry Configuration") or p.startswith("AddEntries")
+        for p in got["priced"]
+    ), got
