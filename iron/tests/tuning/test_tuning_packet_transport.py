@@ -200,7 +200,8 @@ def test_coupled_steps_whose_packet_fills_each_land_a_call_build_over_packets(de
 def test_coupled_packet_fills_past_the_device_s_shim_channels_wait_naming_them(device):
     """Two adds chained on chip at the array's width, every fill over packets: their coupled lanes outnumber the shim channels, so the build waits naming both.
 
-    Each coupled lane over packets takes a shim channel of its own.
+    Each coupled lane over packets takes a shim channel of its own. Fit waits
+    at the placer in its own words, the composer's refusal inside.
     """
     kw = dict(size=8192 * device.cols, num_aie_columns=device.cols, tile_size=1024)
     first, second = ElementwiseAdd(**kw), ElementwiseAdd(**kw)
@@ -222,3 +223,7 @@ def test_coupled_packet_fills_past_the_device_s_shim_channels_wait_naming_them(d
         fused_configuration(
             "coupled_adds", dataclasses.replace(fusion, packets=True), designs
         )
+    with pytest.raises(NotImplementedError, match="under every transport") as waited:
+        fit(profile, [Timed(recording)], device)
+    assert waited.type is NotImplementedError
+    assert "shim sending channels" in str(waited.value)
