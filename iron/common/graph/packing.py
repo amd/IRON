@@ -96,7 +96,8 @@ def configured(
     steps' designs are one group, a step inside a fusion of ``fused`` by its
     fusion's symbol, as ``apply`` packs it; groups sharing a design are one.
     One naming designs (``Configuration.by_shape``) groups every run of its
-    steps (``Recording.runs``).
+    steps (``Recording.runs``). The groups are in the order their designs
+    first run, as ``apply`` orders a packing's.
     """
     fusion_of = {i: f for f in fused for i in f.steps}
     groups = [dict.fromkeys(g) for g in packing.groups]
@@ -120,6 +121,17 @@ def configured(
                 groups.remove(other)
                 group = other | group
             groups.append(group)
+    if not any(isinstance(e.root, Configuration) for e in profile.entries()):
+        return packing
+    first: dict[str, int] = {}
+    for i in range(len(recording.steps)):
+        f = fusion_of.get(i)
+        names = [
+            OperatorDesign(recording.steps[j].op.resolved(dev)).name
+            for j in ((i,) if f is None else f.steps)
+        ]
+        first.setdefault(names[0] if f is None else f.name(names), i)
+    groups.sort(key=lambda g: min(first.get(n, len(recording.steps)) for n in g))
     return dataclasses.replace(
         packing, groups=tuple(tuple(g) for g in groups if len(g) > 1)
     )

@@ -1734,11 +1734,14 @@ class Recording:
                 if not found or recording.occurrences(entry):
                     continue
                 moved: list[Entry] = []
+                root = entry.root
+                if isinstance(root, Configuration) and root.by_shape:
+                    root = root.present(self.runs(entry))
                 for match in found:
                     named = dataclasses.replace(
                         entry,
                         root=_rematched(
-                            entry.root, iter(recording.steps[i].op for i in match)
+                            root, iter(recording.steps[i].op for i in match)
                         ),
                     )
                     if named not in moved:
@@ -3025,8 +3028,8 @@ class Recording:
         (``Profile.for_part``).
 
         A configuration that names designs (``Configuration.by_shape``) has
-        one match, each step's first run of its shape, where every step runs;
-        ``runs`` gives the rest.
+        one match, the first run of each step whose shape runs here, its
+        configuration then ``Configuration.present``; ``runs`` gives the rest.
 
         Raises:
             ValueError: A step's dims name one of its class's tunables, or
@@ -3048,7 +3051,7 @@ class Recording:
             return ()
         if isinstance(entry.root, Configuration) and entry.root.by_shape:
             runs = self.runs(entry)
-            return (tuple(r[0] for r in runs),) if runs else ()
+            return (tuple(r[0] for r in runs if r),) if runs else ()
         fits = self._fitting(members)
         wired, fed = entry.root.wiring()
         edges = [(p, e.output, c, e.input) for e, p, c in wired]
@@ -3101,7 +3104,8 @@ class Recording:
         A configuration that names designs (``Configuration.by_shape``)
         loads every run of each step's shape, in any order: every step of
         its class whose dims it names; ``entry.scope``'s runs keep those of
-        each, by index. It matches none where one of its steps runs nowhere.
+        each, by index. A step whose shape runs nowhere here loads none; the
+        configuration matches none where none of its steps runs.
         """
         root = entry.root
         if not (isinstance(root, Configuration) and root.by_shape):
@@ -3124,7 +3128,7 @@ class Recording:
             tuple(f if kept is None else (f[k] for k in kept if k < len(f)))
             for f in self._fitting(root.steps())
         )
-        return runs if all(runs) else ()
+        return runs if any(runs) else ()
 
     @property
     def reads(self) -> set[str]:

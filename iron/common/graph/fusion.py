@@ -762,8 +762,13 @@ def composed(
         if isinstance(root, Configuration):
             for match in recording.occurrences(entry):
                 # One naming designs gives each of its steps' tunables at every run.
-                runs = recording.runs(entry) if root.by_shape else [(s,) for s in match]
-                members = narrowed(root, match, at_entries).steps()
+                runs = (
+                    [r for r in recording.runs(entry) if r]
+                    if root.by_shape
+                    else [(s,) for s in match]
+                )
+                present = root.present(recording.runs(entry)) if root.by_shape else root
+                members = narrowed(present, match, at_entries).steps()
                 for steps, m in zip(runs, members, strict=True):
                     for s in steps:
                         for name, value in m.uncoded_tunables().items():

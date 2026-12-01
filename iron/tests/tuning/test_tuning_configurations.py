@@ -172,6 +172,36 @@ def test_a_configuration_of_steps_gives_each_its_tunables_at_every_run_of_its_sh
     )
 
 
+def test_a_configuration_of_steps_loads_those_a_version_runs_as_a_packing_does(
+    device,
+):
+    """A step whose shape a version does not run loads nothing there; the rest load together, as a packing's members do.
+
+    The small Llama's decode shapes in its prompt chunk, which runs only some
+    of them (its last row's norm and head, say): one match over those, and
+    the same build as the packing of the same members.
+    """
+    recording, members = _decode_shapes(1)
+    model = small(num_hidden_layers=1)
+    model.profile = Profile()
+    prompt = model.record(**model.shapes()[1])
+    entry = Entry(root=Configuration(parts=tuple(members)))
+    runs = prompt.runs(entry)
+    assert 0 < sum(1 for r in runs if r) < len(members)
+    (match,) = prompt.occurrences(entry)
+    assert len(match) == len(entry.root.present(runs).parts)
+    profile = Profile()
+    profile.add_entry(entry)
+    packed = Profile()
+    packed.add_packing([(m.cls, m.dims, m.tunables) for m in members])
+    call = Timed(prompt)
+    applied = Applied.of(call, profile, device)
+    assert [len(g) for g in applied.packing.groups] == [len(match)]
+    assert applied.fingerprint(device) == Applied.of(call, packed, device).fingerprint(
+        device
+    )
+
+
 def test_a_configuration_of_steps_matches_once_however_many_layers_run_its_shapes(
     device,
 ):

@@ -2196,7 +2196,14 @@ def _chosen(
                     try:
                         with set_current_device(device):
                             narrow = narrowed(
-                                dataclasses.replace(root, resident=kept),
+                                dataclasses.replace(
+                                    (
+                                        root.present(recording.runs(entry))
+                                        if root.by_shape
+                                        else root
+                                    ),
+                                    resident=kept,
+                                ),
                                 reading[0],
                                 recording,
                             )
@@ -3448,6 +3455,8 @@ def fit(
                 if not free:
                     continue
                 found = tuple(free)
+            if isinstance(region, Configuration) and region.by_shape:
+                region = region.present(recording.runs(entry))
             match = found[0]
             inside = set(match)
             applied.append(region)
@@ -5462,6 +5471,8 @@ def _resident_lanes(
         together.append(set(root.resident))
         try:
             with set_current_device(device):
+                if root.by_shape:
+                    root = root.present(recording.runs(entry))
                 members = narrowed(root, found[0], recording).steps()
                 for s, m in zip(found[0], members, strict=True):
                     op = recording.steps[s].op

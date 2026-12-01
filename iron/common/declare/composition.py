@@ -698,9 +698,10 @@ class Configuration:
     """Designs loaded together, their parts run in schedule order.
 
     One of steps alone, run in turn (``by_shape``), names designs: each step
-    loads every run of its shape, in any order, as one match. One holding a
-    region, or run at once with others, is built at each run of its steps
-    in recorded order.
+    loads every run of its shape, in any order, as one match, and a step
+    whose shape a version does not run loads nothing there (``present``).
+    One holding a region, or run at once with others, is built at each run
+    of its steps in recorded order.
 
     Attributes:
         parts: Regions or steps.
@@ -725,6 +726,12 @@ class Configuration:
         """Whether it names designs: its parts are steps alone, none run at once with another configuration's."""
         return self.concurrent is None and all(
             isinstance(p, Member) for p in self.parts
+        )
+
+    def present(self, runs: Sequence[Sequence[int]]) -> Configuration:
+        """Return it with only the parts that run: ``runs`` holds each part's steps (``Recording.runs``), none for one that runs nowhere."""
+        return replace(
+            self, parts=tuple(p for p, r in zip(self.parts, runs, strict=True) if r)
         )
 
     def steps(self) -> tuple[Member, ...]:
