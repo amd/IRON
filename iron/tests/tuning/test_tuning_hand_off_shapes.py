@@ -271,31 +271,21 @@ HELD_IN_L1 = {
     "layout_transpose": layout_transpose,
 }
 
-# Each device's L1-held shapes the composer builds bit-identical there.
-_BUILT_IN_L1: dict[str, set[str]] = {
-    "npu1": {"join_rows_into_one", "ratio_two_into_three_rows", "split_into_rows"},
-    "npu2": {
-        "halves_in_one_object",
-        "join_rows_into_one",
-        "ratio_two_into_three_rows",
-        "split_into_rows",
-    },
+# The L1-held shapes the composer builds bit-identical on each device.
+_BUILT_IN_L1 = {
+    "halves_in_one_object",
+    "join_rows_into_one",
+    "ratio_two_into_three_rows",
+    "split_into_rows",
 }
 
 
 @pytest.mark.parametrize(
-    ("device", "shape"),
+    "shape",
     [
-        pytest.param(
-            name,
-            s,
-            id=f"device_{name}-shape_{s}",
-            marks=() if s in _BUILT_IN_L1[name] else unbuilt,
-        )
-        for name in sorted(DEVICES)
+        pytest.param(s, marks=() if s in _BUILT_IN_L1 else unbuilt)
         for s in sorted(HELD_IN_L1)
     ],
-    indirect=["device"],
 )
 @pytest.mark.supported_devices("npu1", "npu2")
 def test_a_hand_off_shape_held_in_l1_is_bit_identical_to_the_steps_run_apart(
