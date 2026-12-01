@@ -26,6 +26,7 @@ from iron.common.declare.composition import (
 from iron.common.declare.operand import DescriptorRefused
 from iron.common.declare.operator import coding_tunables
 from iron.common.design import OperatorDesign
+from iron.common.graph.compiled import image_recording
 from iron.common.graph.record import Recording
 from iron.common.image.step import BufferRef, EdgeKind, SequenceStep
 from iron.operators.elementwise_add import ElementwiseAdd
@@ -596,6 +597,44 @@ def test_a_shape_s_setting_a_kept_fusion_covers_is_priced_in_place(device):
         known = shapes(calls, device)
     kept = fusion.apply(Profile())
     assert not _slower_alone(tunable, kept, calls, known, device, trials, None, None)
+    assert not trials
+
+
+def test_a_shape_s_setting_a_composition_covers_as_fit_composes_it_is_priced_in_place(
+    device,
+):
+    """A kept fold, then a staged region over the GEMV it folds into and the multiply: the region matches only the folded recording fit composes, and there it covers the multiply, whose setting is priced in place."""
+    calls, _, _ = _gemv_tunable_and_fusion(device)
+    recording = calls[0].recording
+    fold = next(
+        e
+        for e in candidates(calls, Profile(), device)
+        if isinstance(e, AddEntry)
+        and isinstance(e.entry.root, Region)
+        and e.entry.root.workers
+        and e.touches == frozenset({0, 1})
+    )
+    kept = fold.apply(Profile())
+    with aie_utils.set_current_device(device):
+        gemv, mul = (s.op for s in image_recording(recording, kept).steps)
+    region = Entry(
+        Region(
+            (member(gemv), member(mul)),
+            (Edge(0, "C", 1, "a", kind=EdgeKind.STAGED),),
+        )
+    )
+    kept.add_entry(region)
+    assert not recording.runs(region)
+    assert fit(kept, calls, device).ok
+    setting = next(
+        e
+        for e in candidates(calls, kept, device)
+        if isinstance(e, SetTunables) and e.cls is type(mul)
+    )
+    trials = {}
+    with aie_utils.set_current_device(device):
+        known = shapes(calls, device)
+    assert not _slower_alone(setting, kept, calls, known, device, trials, None, None)
     assert not trials
 
 
