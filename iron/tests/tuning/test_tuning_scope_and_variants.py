@@ -901,7 +901,24 @@ def test_two_sets_of_three_ranges_hold_a_design_per_combination(device):
     assert "its calls hold 9 images at once" in (result.why or "")
 
 
-@pytest.mark.supported_devices("npu1", "npu2")
+def test_a_pack_and_a_split_are_past_npu1_s_memtiles():
+    """On npu1 the pack below the split at 256 reads 25 fifo ends on memtiles, past its four's 24 input channels: fit refuses it at counts."""
+    device = DEVICES["npu1"]()
+    g = RangedPair(K=256, N=256)
+    recording = g.record(x=(2048, 256), w=(256, 256), y=(2048,))
+    tuned = Profile()
+    tuned.add_entry(_packed(recording))
+    tuned.add_variants(_split_at_256())
+    points = (Point(0.5, {"rows": 128}), Point(0.5, {"rows": 1024}))
+    call = Timed(recording, values={"rows": 128, "valid": 256}, points=points)
+    result = fit(tuned, [call], device)
+    assert not result.ok
+    assert result.stage == "counts"
+    assert "memtile DMA channels, past the" in (result.why or "")
+
+
+# npu1's memtiles hold no placement of the pack below 256 (above).
+@pytest.mark.supported_devices("npu2")
 def test_a_pack_and_a_split_are_bit_identical_on_each_design(device):
     """The pack beside the split at 256, a call at 128 and at 1024: each point on its design, the pack named at that design's capacity."""
     g = RangedPair(K=256, N=256)
