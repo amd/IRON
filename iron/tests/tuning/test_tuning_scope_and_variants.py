@@ -1036,6 +1036,22 @@ def _packed(recording) -> Entry:
     return Entry(Region(parts=tuple(member(s.op) for s in recording.steps)))
 
 
+def test_a_value_compiled_in_another_version_is_read_at_run_time_by_a_pack(device):
+    """``rows`` bound at compile time for another version alone: ``RangedPair``'s pack on an xclbin per step still reads it at run time, a dispatch parameter a pack does not carry."""
+    ranged = RangedPair(K=256, N=256).record(x=(2048, 256), w=(256, 256), y=(2048,))
+    whole = _PairWhole().record(x=(256, 256), w=(256, 256), y=(2048,))
+    profile = Profile()
+    profile.add_entry(_packed(ranged))
+    profile.add_binding(
+        Binding(value="rows", how="compile", versions=frozenset({whole.version}))
+    )
+    profile.add_schedule(Schedule(version=ranged.version, packaging="xclbin"))
+    calls = [Timed(ranged, values={"rows": 256, "valid": 256}), Timed(whole)]
+    result = fit(profile, calls, device)
+    assert not result.ok
+    assert "reads per-call value 'rows' at run time" in (result.why or "")
+
+
 def test_a_design_per_range_keeps_what_the_profile_composes_at_its_capacity(device):
     """A pack naming the 2048-row GEMM is named again at 256 rows in the design below the boundary, so the range keeps it."""
     g = RangedPair(K=256, N=256)
@@ -1623,6 +1639,24 @@ def test_a_tune_of_one_graph_leaves_another_s_choices_as_the_seed_gave_them(
         assert Applied.of(c, out, device).fingerprint(device) == Applied.of(
             c, found, device
         ).fingerprint(device)
+
+
+def test_a_layout_scoped_to_one_graph_is_held_to_that_graph_s_state_shape(device):
+    """``kv`` of four positions of 64 in one graph and of 256 in another, a layout scoped to the first graph's call: fit holds it to that call's shape alone, rather than refusing it for the other's."""
+    graph = shared_kv_state(tile=32, positions=4)
+    other = shared_kv_state(size=1024, tile=32, positions=4)
+    calls = [Timed(graph.record(x=(256,))), Timed(other.record(x=(1024,)))]
+    profile = Profile()
+    profile.add_state_layout(
+        StateLayout(
+            buffer="kv",
+            order=("position", "element"),
+            tile=(32,),
+            versions=frozenset({calls[0].recording.version}),
+        )
+    )
+    verdict = fit(profile, calls, device)
+    assert verdict.ok, verdict.why
 
 
 def test_a_substitution_variants_binding_and_layout_round_trip_their_versions(
