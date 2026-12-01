@@ -481,9 +481,7 @@ def named(
 
     The first of ``ordered`` wins; a stream or staged candidate is matched as it is or, failing
     that, phased (``Fusion.phased``), so a profile naming the phased form of an admissible
-    window is honoured without ``candidates`` itself doubling every stream and staged run (which
-    would otherwise reach IRON's own fusion search, ``tune.fusions.fusion_groups``, whose
-    ``FusionGroup`` key does not carry ``phased`` and would double-count one occurrence).
+    window is honoured without ``candidates`` itself doubling every stream and staged run.
     """
     found: list[Fusion] = []
     taken: set[int] = set()

@@ -18,13 +18,7 @@ profile. Nothing in the graph core imports it.
 
 ::: iron.tune.fusions
 
-::: iron.tune.fold
-
-::: iron.tune.packings
-
 ::: iron.tune.costmodel
-
-::: iron.tune.verify
 
 ::: iron.tune.failures
 

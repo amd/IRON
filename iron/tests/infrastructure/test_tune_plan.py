@@ -21,8 +21,7 @@ from iron.operators.elementwise_mul import ElementwiseMul
 from iron.operators.gemv import GEMV
 from iron.operators.silu import SiLU
 from iron.tune.autotune import Timed, shapes
-from iron.tune.plan import coded_seed, searches
-from iron.tune.survey import Design, Estimate, Survey
+from iron.tune.plan import coded_seed
 
 pytestmark = pytest.mark.usefixtures("npu2")
 
@@ -193,34 +192,6 @@ def test_the_seed_codes_a_shape_in_the_packings_and_fusions_naming_it():
         {"tile_size_input": 4, "coded_a": True},
     ]
     assert [t for _, _, t in steps] == [{"coded_a": True}, None]
-
-
-def surveyed(
-    steps_us: float, switch_us: float, fold_us: float, fusion_us: float = 0.0
-) -> Survey:
-    design = Design("GEMV M=2048 K=2048", "gemv", 1, steps_us, 0, None, "other")
-    estimates = {
-        "packing": Estimate(switch_us, "switches"),
-        "folds": Estimate(fold_us, "steps"),
-        "fusions": Estimate(fusion_us, "edges"),
-        "coded": Estimate(0.0, "none"),
-    }
-    return Survey("v", (design,), 10, switch_us, estimates)
-
-
-def test_each_search_runs_where_what_it_could_remove_weighs():
-    plan = {s.name: s.runs for s in searches([surveyed(1000, 100, 1)])}
-    assert plan == {"packing": True, "folds": False, "fusions": False}
-    plan = {s.name: s.runs for s in searches([surveyed(1000, 10, 20)])}
-    assert plan == {"packing": False, "folds": True, "fusions": False}
-    plan = {s.name: s.runs for s in searches([surveyed(10**7, 10, 2000)])}
-    assert plan == {"packing": False, "folds": True, "fusions": False}
-
-
-def test_packing_is_no_reason_to_skip_fusions():
-    """Fusions are judged on the packed version, so both run where both could pay."""
-    plan = {s.name: s.runs for s in searches([surveyed(1000, 100, 1, 50)])}
-    assert plan == {"packing": True, "folds": False, "fusions": True}
 
 
 def test_a_decoder_is_timed_small_medium_and_large_up_to_its_context():

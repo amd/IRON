@@ -35,14 +35,16 @@ from iron.common.declare.composition import Refinement
 from iron.common.declare.profile import Version
 from iron.common.graph.coded import CodedWeight
 from iron.common.graph.compiled import CompiledGraph
+from iron.common.graph.fold import chosen_folds
+from iron.common.graph.fusion import fusions as graph_fusions
 from iron.common.graph.record import Recording
 from iron.common.image.link import FullELF, PerStep
 from iron.common.image.packaging import require_device
+from iron.common.image.step import FusionKind
 from iron.tune.autotune import Timed
 from iron.tune.fusions import Applied, NotBitIdentical, compare_graphs
 from iron.tune.measure import Timing
 from iron.tune.search import check, partition
-from iron.tune.verify import touches
 
 from .causal import CausalLM
 from .cli import application_model, config_argument
@@ -249,6 +251,39 @@ def speed(
             "tps_median": statistics.median(candidate_tps),
         },
     }
+
+
+def touches(kind: str, entry: Any, recording: Recording) -> bool:
+    """Whether a profile entry applies to a step of ``recording``.
+
+    ``kind`` ``"tunable"`` (``(cls, dims, tunables, scope)``), ``"fusion"``
+    (``Profile.fusions``'s) or ``"packing"`` (a ``PackingEntry``).
+    """
+    version = recording.version
+    if kind == "tunable":
+        cls, dims, _, scope = entry
+        if not scope.applies(version):
+            return False
+        return any(
+            isinstance(s.op, cls)
+            and Profile.matches(dims, Profile.dims(type(s.op), vars(s.op)))
+            for s in recording.steps
+        )
+    probe = Profile()
+    if kind == "fusion":
+        if entry.versions is not None and version not in entry.versions:
+            return False
+        probe.add_fusion(entry.kind, entry.steps, entry.edges, phased=entry.phased)
+        found = (
+            chosen_folds(recording, probe)
+            if entry.kind is FusionKind.FOLD
+            else graph_fusions(recording, probe)
+        )
+        return bool(found)
+    if entry.versions is not None and version not in entry.versions:
+        return False
+    probe.add_packing(entry.members)
+    return any(probe.packings_of(s.op.resolved(), version) for s in recording.steps)
 
 
 def classify_entries(

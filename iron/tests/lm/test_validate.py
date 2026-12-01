@@ -14,12 +14,12 @@ from iron.common.graph.coded import CodedWeight
 from iron.common.graph.fusion import candidates
 from iron.common.image.step import FusionKind
 from iron.lm import validate
+from iron.lm.validate import touches
 from iron.operators.elementwise_mul import ElementwiseMul
 from iron.operators.gemv import GEMV
 from iron.operators.mha import MHA
 from iron.operators.silu import SiLU
 from iron.tests.support.llama_model import small
-from iron.tune.verify import touches
 
 pytestmark = pytest.mark.usefixtures("npu2")
 

@@ -4,13 +4,11 @@
 """What a tune decides before it searches.
 
 The planner's seed, the transforms whose legality is a fact of the graph and its weights
-rather than a timing, checked end to end before the search starts from them; and which
-searches the survey says pay.
+rather than a timing, checked end to end before the search starts from them.
 """
 
 from __future__ import annotations
 
-import dataclasses
 from collections.abc import Callable, Hashable, Sequence
 from typing import Any
 
@@ -24,14 +22,7 @@ from .autotune import Shape, Timed, merged, replacing
 from .failures import Kind, Ledger
 from .fusions import Applied, Compared, NotBitIdentical, compare_graphs
 from .measure import CheckTooLong, CpuWaitRefused, NpuLock, Timing
-from .packings import MIN_SWITCH_SHARE
 from .search import CallTime
-from .survey import Survey
-
-# A fold or fusion search runs where what it could remove is this share of a
-# version, or this long: an untuned version's share understates it.
-ESTIMATE_SHARE = 0.01
-ESTIMATE_US = 1000.0
 
 
 def _coded_member(
@@ -291,57 +282,3 @@ def seeded(
             return start
         taken = shrunk
     return start
-
-
-@dataclasses.dataclass(frozen=True)
-class Search:
-    """One search a tune may run, whether the plan runs it, and why."""
-
-    name: str
-    runs: bool
-    why: str
-
-
-def searches(surveys: Sequence[Survey]) -> list[Search]:
-    """Return which searches pay for their device time, from each version's survey.
-
-    Packing where a version's switches cost ``MIN_SWITCH_SHARE`` of its steps; folds
-    and fusions where what they could remove (the survey's estimate) is
-    ``ESTIMATE_SHARE`` of a version, or ``ESTIMATE_US``. Fusions are judged on the
-    packed version (``confirm_fusions``), so one that splits what a packing groups
-    is dropped there.
-    """
-    packing = [
-        s.name
-        for s in surveys
-        if s.estimates["packing"].us >= MIN_SWITCH_SHARE * s.steps_us
-    ]
-    worth = {
-        kind: [
-            s.name
-            for s in surveys
-            if s.estimates[kind].us
-            >= min(ESTIMATE_US, ESTIMATE_SHARE * (s.steps_us + s.switch_us))
-        ]
-        for kind in ("folds", "fusions")
-    }
-    floor = f"{ESTIMATE_SHARE:.0%} or {ESTIMATE_US / 1000:.0f} ms"
-    return [
-        Search(
-            "packing",
-            bool(packing),
-            f"switches cost at least {MIN_SWITCH_SHARE:.0%} of the steps "
-            f"in {packing or 'no version'}",
-        ),
-        Search(
-            "folds",
-            bool(worth["folds"]),
-            f"removable steps are {floor} of {worth['folds'] or 'no version'}",
-        ),
-        Search(
-            "fusions",
-            bool(worth["fusions"]),
-            f"what fusions could remove is {floor} of "
-            f"{worth['fusions'] or 'no version'}",
-        ),
-    ]

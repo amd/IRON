@@ -269,26 +269,16 @@ values, weights, state and profiles are named. The rules:
   pays in one can cost in the other. A switch between configurations costs
   about 40 us plus 7 us per column on npu2, and a dispatch per step about
   120 us, the costs a packing removes (`iron.common.graph.packing`).
-  `iron.tune.packings.price_packings` groups a graph's arrays and narrows
-  their widths, keeping a grouping only where its version is
-  bit-identical and faster end to end, and applying it in another version
-  only where that version is faster with it too. Its estimate of what a grouping
-  costs beyond its steps' own times is a per-device model
-  every end-to-end check refits, seeded from `iron/tune/costs/<device>.json`
+  The search (`iron.tune.search.search`) prices groupings as
+  configurations. Its estimate of what a grouping costs beyond its steps'
+  own times is a per-device model each priced change of configurations
+  refits, seeded from `iron/tune/costs/<device>.json`
   and written back to `$NPU_CACHE_HOME/iron/costs/<device>.json`, so one
   device's tunes start from the last. With a ledger
   (`iron.tune.failures.Ledger`) a search keeps each compiler crash, build failure,
   hang or mismatch it hits in this machine's ledger with a repro;
   `python -m iron.tune.failures --recheck` tries them again with the
   current toolchain.
-  The search runs on the folds the tuner proposes first (a fold only where
-  every step on the producer's array takes it, so no shared array splits),
-  scoped to the versions they were found in; a version whose folds do not
-  gain keeps no folds and takes the packings searched without them. A
-  search leaves another graph's packings (an entry naming a shape these
-  graphs never run) as they are, so one profile holds several models'.
-- `iron.tune.fusions.price_fusions` prices a graph's fusion candidates
-  against its profile and writes the ones that gain.
 - Coded weights: a GEMV with `"coded_a": true` in its profile entry reads
   its weight as mlir-aie's lossless coded rows (`aie.utils.coded`, about
   0.76x the bytes, bit-identical output), so a decode step bound by weight
@@ -354,11 +344,11 @@ Check the code before relying on a line here; it is the authority.
   attention grows with the context, and a tower's with its image. The
   driver's command timeout must cover the longest, as the
   [installation](docs/installation.md) sets it.
-- Tuning times each operator's settings alone. A fusion is priced against
-  its steps apart, at the widths its members co-reside at, and kept only
-  where its whole version still gains and stays bit-identical. Kernel cycle
-  counts skip only GEMM settings, only on npu2, and never with a
-  column-major B.
+- Tuning screens each operator's settings alone and prices the ones that
+  pass in place; a composition (a region, a configuration) is priced in
+  place against the profile it joins, and kept only where no version is
+  slower and every check holds it to its refinement. Kernel cycle counts
+  skip only GEMM settings, only on npu2, and never with a column-major B.
 - Fusion: a staged edge under a per-call bound needs both sides to move
   the same whole rounds every call; a staged lane must visit each element
   once, so `flm.ProjectionGEMM`'s A, re-read once per column block, is not

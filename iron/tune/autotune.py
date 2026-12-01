@@ -1,12 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Choosing each operator's tunables by timing them, written as a profile.
+"""Each operator shape's settings, timed alone.
 
-``autotune`` takes the calls a model runs (``Timed``), finds each operator
-shape in them, times every setting of its tunables
-(``Operator.domains``) the placer takes against the setting it was recorded
-at, and returns a ``Profile`` naming the fastest for each shape.
+The calls a model runs (``Timed``), the operator shapes in them
+(``shapes``), and every setting of a shape's tunables
+(``Operator.domains``) the placer takes (``settings``), timed against the
+setting it was recorded at (``time_shape``), as the search screens them.
 """
 
 from __future__ import annotations
@@ -57,9 +57,6 @@ logger = logging.getLogger(__name__)
 # Standard errors a setting's step must beat the recorded one's by to be taken.
 CONFIDENCE = 2.0
 
-# A shape is searched where a search could remove this share of a version
-# (``Survey.shares``).
-SHAPE_SHARE = 0.02
 
 FIT_CACHE = Path(NPU_CACHE_HOME) / "iron" / "fits"
 
@@ -290,22 +287,6 @@ def refusal(op: Operator) -> str | None:
         verdict = "fits" if diagnostic is None else f"refused: {diagnostic}"
         write(record, verdict)
     return None if verdict == "fits" else verdict.removeprefix("refused: ")
-
-
-def line(found: Sequence[dict[str, Any]], through: dict[str, Any], name: str):
-    """Return the settings of ``found`` a coordinate descent tries for tunable ``name``.
-
-    From ``through``: at each of its values, the setting that differs from
-    ``through`` in the fewest other tunables, the first in ``found`` on a
-    tie. Where tunables are coupled, a value is reached by moving the
-    others with it.
-    """
-    at: dict[Hashable, list[dict[str, Any]]] = {}
-    for s in found:
-        at.setdefault(s[name], []).append(s)
-    return [
-        min(ss, key=lambda s: sum(s[n] != through[n] for n in s)) for ss in at.values()
-    ]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -809,91 +790,3 @@ def merged(
     for cls, dims, tunables in new:
         out.add(cls, **dims, **tunables)
     return out
-
-
-def autotune(
-    calls: Sequence[Timed],
-    dev: Device,
-    profile: Profile | None = None,
-    *,
-    full_elf: bool,
-    timing: Timing = Timing(),
-    repeats: int = 9,
-    cache: Cache | None = None,
-    remeasure: bool = False,
-    cycles: Mapping[str, int] | None = None,
-    core_mhz: float | None = None,
-    shares: Mapping[Hashable, float] | None = None,
-    log: Callable[[str], None] = print,
-    lock: NpuLock | None = None,
-    ledger: Ledger | None = None,
-) -> Profile:
-    """Return ``profile`` with an entry for each shape of ``calls`` (``shapes``) naming the fastest setting taken (``time_shape``).
-
-    The recorded one where none gains, named without the dimensions a host sizes
-    (``Timed.varying``) wherever that still names only its own shape (``Shape.entry``),
-    merged into its other entries (``merged``). With ``shares``, only the shapes a
-    search could remove ``SHAPE_SHARE`` of a version from are searched, the costliest
-    first.
-
-    Args:
-        dev: The device the calls' operators are timed on.
-        profile: The profile the calls were recorded under, whose other entries are
-            kept.
-        timing: How each setting's steps are timed.
-        repeats: Steps in each long run a step's time is taken from.
-        log: Where progress and the gains found are logged.
-        calls: The calls whose graphs were recorded under ``profile``.
-        full_elf: How the calls' graphs are packaged.
-        cache: Where each time is kept across runs (``Cache.here()``).
-        remeasure: Time again what ``cache`` holds.
-        cycles: Kernel cycles per call by recipe key (``kernel_cycles``).
-        core_mhz: The cores' clock the runtime reads (``core_mhz``), which
-            ``cycles`` are timed at; None times every setting.
-        shares: Each shape's largest share of a version's time, by
-            ``Shape.key`` (``Survey.shares``).
-        lock: Held around each measurement; none taken where None.
-        ledger: Where a batch that hangs the device is recorded, or None.
-    """
-    found = shapes(calls, dev)
-    if shares is not None:
-        weighed = [s for s in found if shares.get(s.key, 0.0) >= SHAPE_SHARE]
-        log(
-            f"{len(found) - len(weighed)} of {len(found)} shapes could remove "
-            f"under {SHAPE_SHARE:.0%} of every version: not searched"
-        )
-        found = sorted(weighed, key=lambda s: -shares[s.key])
-    covering, held = replacing(profile, found)
-    new: list[tuple[type, dict[str, Any], dict[str, Any]]] = []
-    varying: dict[Hashable, frozenset[str]] = {}
-    for call in calls:
-        for key, names in call.varying.items():
-            varying[key] = varying.get(key, frozenset()) | names
-    resolved = [s.op.resolved(dev) for call in calls for s in call.recording.steps]
-    for i, shape in enumerate(found):
-        log(f"[{i + 1}/{len(found)}] {shape}")
-        tried = time_shape(
-            shape,
-            dev,
-            full_elf=full_elf,
-            timing=timing,
-            repeats=repeats,
-            cache=cache,
-            remeasure=remeasure,
-            cycles=cycles,
-            core_mhz=core_mhz,
-            log=log,
-            lock=lock,
-            ledger=ledger,
-        )
-        if not tried:
-            continue
-        gains = [t for t in tried if t.gains]
-        best = min(gains, key=lambda t: t.delta_us, default=tried[0])
-        if gains:
-            log(f"    {best.tunables}: {best.delta_us:+.1f} ± {best.noise_us:.1f} us")
-        kept = shape.entry(
-            covering[shape.key], varying.get(shape.key, frozenset()), resolved
-        )
-        new.append((shape.cls, kept, {**held[shape.key], **best.tunables}))
-    return merged(profile, new)

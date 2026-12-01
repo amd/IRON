@@ -7713,8 +7713,7 @@ def measure(
             change no smaller than its noise: the change, with its time
             beyond what its steps' standalone times move
             (``survey.step_times``, at the points it was timed at; none
-            where the host refuses that timing), as the staged packer
-            refitted it; None gives none.
+            where the host refuses that timing); None gives none.
 
     Raises:
         ValueError: ``profile`` does not fit.
@@ -8273,7 +8272,7 @@ def search(
             ``screen_share`` of the budget left a round, its first shape
             timed whatever, a shape it has not reached or finished screened
             next round) is passed over before it is built
-            in place, as the staged tuner's survey and autotune chose; a
+            in place; a
             member a kept configuration narrows, retiled, is ordered by its
             share and passed over so at its width (``_retile_alone``); of
             what one shape's screen passes, ``settings_a_round`` are priced
@@ -8707,8 +8706,7 @@ def joined(
     each names the operator the fold makes (configurations are matched on
     the folded recording). A fold saves a switch only where that operator
     loads with its neighbours, so priced alone it can lose what their
-    configuration saves; the staged tuner priced folds packed for that
-    reason (``price_folds_before_packing``).
+    configuration saves.
     """
     out = []
     edits = candidates(
@@ -8942,8 +8940,7 @@ def _alone(
 def switch_features(applied: Applied, device: Device) -> dict[str, float]:
     """Return what a call built as ``applied`` pays beyond its steps' own times depends on (``costmodel.FEATURES``).
 
-    As the staged packer counted them over its units (``Packer.features``),
-    here over the built steps, each in its configuration: a fusion's steps
+    Counted over the built steps, each in its configuration: a fusion's steps
     one, a packing group's designs one, any other design its own. The
     switches into a configuration, the cores of those switched into, the
     steps run in one of several designs, and on an xclbin per step the
