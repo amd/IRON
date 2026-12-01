@@ -605,6 +605,101 @@ def coupled_fills(
     return "; ".join(why), found
 
 
+def coupled_chains(
+    arrays: Mapping[int, BuiltArray], fills: Sequence[tuple[int, str, int]]
+) -> list[list[tuple[int, str, int]]]:
+    """Return ``fills``' lanes in chains a shim channel may carry one after another, each chain its operand's lanes in lane order.
+
+    A lane's component is what its core's fifos, and the links between
+    fifos, join it to across ``arrays``: one advances only as a whole. The
+    sequence issues an operand's fills in lane order, steps in their order,
+    so a channel carrying a chain sends each lane's call whole after the
+    one before. A chain holds no two lanes of one component, and every
+    chain takes the components in one order, so the first of them has each
+    of its lanes ahead on its channel: none waits behind a lane whose steps
+    wait on it. Where the chains take the components in no one order, each
+    lane is a chain of its own.
+
+    Args:
+        arrays: Each step's array, built.
+        fills: The coupled fills over packets: step, operand and lanes.
+
+    Returns:
+        The chains, each of ``(step, operand, lane)``.
+    """
+    neighbours: dict[int, set[int]] = {}
+    fifos = []
+    for array in arrays.values():
+        for w in array.workers:
+            for h in w.fifos:
+                if isinstance(h, ObjectFifoHandle):
+                    neighbours.setdefault(id(w), set()).add(id(h.object_fifo))
+                    neighbours.setdefault(id(h.object_fifo), set()).add(id(w))
+                    fifos.append(h.object_fifo)
+    seen = {id(f) for f in fifos}
+    while fifos:
+        fifo = fifos.pop()
+        for link in fifo.links:
+            for end in (*link.srcs, *link.dsts):
+                other = end.object_fifo
+                neighbours.setdefault(id(fifo), set()).add(id(other))
+                neighbours.setdefault(id(other), set()).add(id(fifo))
+                if id(other) not in seen:
+                    seen.add(id(other))
+                    fifos.append(other)
+    starts = {
+        (j, operand, lane): id(fifo)
+        for j, operand, _ in fills
+        for b in arrays[j].op.buffers
+        if b.name == operand
+        for lane, fifo in enumerate(b.lane_fifos)
+    }
+    lanes = list(starts)
+    component: dict[int, int] = {}
+    for start in starts.values():
+        if start in component:
+            continue
+        label, reach = len(set(component.values())), [start]
+        component[start] = label
+        while reach:
+            for other in neighbours.get(reach.pop(), ()):
+                if other not in component:
+                    component[other] = label
+                    reach.append(other)
+    of = {lane: component[start] for lane, start in starts.items()}
+    chains: list[list[tuple[int, str, int]]] = []
+    for j, operand, n in fills:
+        chain: list[tuple[int, str, int]] = []
+        for lane in range(n):
+            if chain and of[(j, operand, lane)] in {of[k] for k in chain}:
+                chains.append(chain)
+                chain = []
+            chain.append((j, operand, lane))
+        if chain:
+            chains.append(chain)
+    # Each chain's components in its order: none may come before another in
+    # one chain and after it in another.
+    after = {c: set() for c in of.values()}
+    for chain in chains:
+        for first, then in itertools.pairwise(chain):
+            after[of[first]].add(of[then])
+    order = [c for c in after if not any(c in later for later in after.values())]
+    placed: set[int] = set()
+    while order:
+        c = order.pop()
+        placed.add(c)
+        order += [
+            d
+            for d in after[c]
+            if d not in placed
+            and d not in order
+            and all(d not in after[e] for e in after if e not in placed)
+        ]
+    if len(placed) < len(after):
+        return [[lane] for lane in lanes]
+    return chains
+
+
 def held_calls(
     edges: Sequence[Edge],
     order: Sequence[int],
@@ -1115,34 +1210,44 @@ def fused_configuration(
         else None
     )
     if coupled is not None:
-        # A shim channel sends each fill's call whole before the next: each
-        # coupled lane over packets takes a channel of its own, across the
-        # shims' columns first. Interleaving their calls object by object on
-        # one channel would be the sequence's to do.
+        # A shim channel sends each fill's call whole before the next: the
+        # coupled lanes over packets share channels only in chains
+        # (``coupled_chains``), across the shims' columns first, each cut to
+        # spare channels and to the tasks a channel's queue takes, so every
+        # task is issued before any is awaited.
         why, fills = coupled
         dev = designs[0].op.dev
         assert dev is not None, "a fusion is built with a device bound"
+        model = get_target_model(dev.resolve())
         channels = [
             (column, channel)
             for channel in range(
-                get_target_model(dev.resolve()).get_num_source_shim_mux_connections(
-                    0, 0, WireBundle.DMA
-                )
+                model.get_num_source_shim_mux_connections(0, 0, WireBundle.DMA)
             )
             for column in range(dev.cols)
         ]
-        lanes = [(j, operand) for j, operand, n in fills for _ in range(n)]
-        if len(lanes) > len(channels):
+        queue = model.get_dma_task_queue_depth()
+        pieces = coupled_chains(arrays, fills)
+        while len(pieces) < len(channels) and any(len(p) > 1 for p in pieces):
+            longest = max(range(len(pieces)), key=lambda k: len(pieces[k]))
+            cut = pieces.pop(longest)
+            pieces += [cut[: len(cut) // 2], cut[len(cut) // 2 :]]
+        if len(pieces) > len(channels) or any(len(p) > queue for p in pieces):
             raise CoupledPacketFills(
-                f"{why}: their {len(lanes)} lanes over packet flows take a shim "
-                f"channel each, sent a whole call after another's on a shared "
-                f"one, past the device's {len(channels)} shim sending channels; "
-                f"sharing one in an order where no lane waits behind a lane its "
-                f"steps wait on is not built yet"
+                f"{why}: their {sum(n for _, _, n in fills)} lanes over packet "
+                f"flows share a shim channel only in chains no lane waits behind "
+                f"a lane its steps wait on, at most {queue} a channel, and take "
+                f"{len(pieces)} such, past the device's {len(channels)} shim "
+                f"sending channels"
             )
+        at_lane: dict[tuple[int, str, int], tuple[int, int]] = {
+            lane: at for piece, at in zip(pieces, channels) for lane in piece
+        }
         spread_of: dict[int, dict[str, list[tuple[int, int]]]] = {}
-        for (j, operand), at in zip(lanes, channels):
-            spread_of.setdefault(j, {}).setdefault(operand, []).append(at)
+        for j, operand, n in fills:
+            spread_of.setdefault(j, {})[operand] = [
+                at_lane[(j, operand, lane)] for lane in range(n)
+            ]
         return fused_configuration(
             name,
             whole,
