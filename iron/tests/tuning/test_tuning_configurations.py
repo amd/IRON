@@ -2299,6 +2299,7 @@ def test_a_fold_is_priced_again_with_each_configuration_loading_what_it_folds_in
         first, then = edit.entries
         assert first == fold.entry and isinstance(then.root, Configuration)
         assert fold.touches <= edit.touches
+        assert edit.refinement is Refinement.EXACT
     assert fit(edits[0].apply(Profile()), calls, device).ok
 
 
