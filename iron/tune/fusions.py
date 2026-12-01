@@ -363,6 +363,7 @@ def _composed_module(
     bypassed: Sequence[tuple[int, str, int, str]] = (),
     least: Mapping[tuple[int, str, int, str], int] | None = None,
     held: Sequence[KeptLane] = (),
+    hoisted: Sequence[tuple[int, str]] = (),
 ) -> ir.Module:
     """Return the one module ``fits`` places ``designs`` as, built the same way it does.
 
@@ -374,7 +375,9 @@ def _composed_module(
     each of ``inflows`` reading another member's host fill (``Fusion.inflows``),
     each of ``bypassed`` (among ``edges``) read through its producer's walk
     (``Fusion.bypassed``), each edge ``least`` names read at least that deep
-    (``Fusion.least``), its host fills packet flows given ``packets`` and its
+    (``Fusion.least``), each of ``hoisted`` filled a phase early into a
+    memtile pool a call deep (``Fusion.hoisted``), its host fills packet
+    flows given ``packets`` and its
     drains joined in runs of ``drains`` (``fused_configuration``,
     which also tells a pack's or a stream's own array per member, fuse=True, from a
     merge's shared one), and a placeholder of each lane of ``held`` its
@@ -419,6 +422,7 @@ def _composed_module(
                 if least
                 else ()
             ),
+            hoisted=tuple(hoisted),
         )
         configured, _ = fused_configuration("fused", fusion, list(designs.values()))
     read = {symbol for d in designs.values() for _, symbol, _, _ in d.op.resident}
@@ -561,6 +565,7 @@ def group_fit_verdict(
     least: Mapping[tuple[int, str, int, str], int] | None = None,
     held: Sequence[KeptLane] = (),
     streams: bool = False,
+    hoisted: Sequence[tuple[int, str]] = (),
 ) -> str | None:
     """Why ``placers`` refuse ``ops``' resolved designs sharing one device configuration (plain, or as ``kind``'s fusion wires ``edges``).
 
@@ -581,7 +586,8 @@ def group_fit_verdict(
     reads another member's host fill (``Fusion.inflows``), each of
     ``bypassed`` is read through its producer's walk (``Fusion.bypassed``),
     and each edge ``least`` names is read at least that deep
-    (``Fusion.least``). The configuration holds a placeholder of each lane
+    (``Fusion.least``), each of ``hoisted`` filled a phase early into a
+    memtile pool a call deep (``Fusion.hoisted``). The configuration holds a placeholder of each lane
     of ``held`` its steps do not read, on its pinned memtile, as every
     configuration of its image
     does (``compose.hold``). Where ``streams``, its image loads each
@@ -625,6 +631,7 @@ def group_fit_verdict(
                 bypassed,
                 least,
                 held,
+                hoisted,
             )
         except SharedChannelDeadlock as e:
             # The build's ``compose.fits`` refuses this transport and tries the
@@ -736,6 +743,7 @@ def _fit_record(
     bypassed: Sequence[tuple[int, str, int, str]] = (),
     least: Mapping[tuple[int, str, int, str], int] | None = None,
     held: Sequence[KeptLane] = (),
+    hoisted: Sequence[tuple[int, str]] = (),
 ) -> tuple[str, Path, Path] | str:
     """``ops`` composed into one module, its text and its verdicts' files under ``fit_cache``; or why composing them refused.
 
@@ -774,6 +782,7 @@ def _fit_record(
             bypassed,
             least,
             held,
+            hoisted,
         )
     except (
         ir.MLIRError,

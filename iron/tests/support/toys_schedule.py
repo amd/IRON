@@ -57,6 +57,30 @@ def two_gemv_window_recording(name, norm, gate, up) -> Recording:
     return Recording.of_steps(name, steps, ["x", "Wg", "Wu"], ["g", "u"])
 
 
+def gemv_into_gemv(rows_a_tile=8, first_columns=8) -> tuple[GEMV, GEMV]:
+    """Return two 1024x1024 GEMVs, the second fed the first's output as its vector (``feed_b``): a phase boundary.
+
+    The second reads its weight ``rows_a_tile`` rows an object on eight
+    lanes, each lane's call 128 rows; the first runs ``first_columns`` wide.
+    """
+    first = GEMV(M=1024, K=1024, num_aie_columns=first_columns, num_channels=1)
+    second = GEMV(
+        M=1024,
+        K=1024,
+        num_aie_columns=8,
+        num_channels=1,
+        feed_b=True,
+        tile_size_input=rows_a_tile,
+        tile_size_output=128,
+    )
+    return first, second
+
+
+def gemv_into_gemv_recording(name, first, second) -> Recording:
+    steps = sequences.steps((first, "W1", "x", "y"), (second, "W2", "y", "out"))
+    return Recording.of_steps(name, steps, ["W1", "x", "W2"], ["out"])
+
+
 class Alternating(iron.Graph):
     """ReLU and Tanh in turn, eight steps at ``columns`` columns: every step a switch apart (ported from ``test_tune_packings.py``).
 

@@ -28,6 +28,7 @@ from ..declare.composition import (
 from ..declare.operand import Slicing, Undescribed
 from ..declare.profile import Profile
 from ..design import BuiltArray, OperatorDesign
+from ..image.compose import hoistable
 from ..image.step import Edge, EdgeKind, Fusion, FusionKind, dissolved
 from .record import Recording
 
@@ -812,7 +813,9 @@ def composed(
                     "per-channel awaits between phases",
                     plan.waits == "per_channel" and phased,
                 ),
-                (f"{plan.overlap} overlap", plan.overlap != "none"),
+                # Prefetch hoists fills a phase early; a pipelined loop runs
+                # chunks across phases.
+                ("pipelined overlap", plan.overlap == "pipelined"),
                 # In one phase a chunk's transfers are its tasks; across
                 # phases each phase would run again a chunk at a time.
                 (f"{plan.chunks} chunks across phases", plan.chunks != 1 and phased),
@@ -1059,77 +1062,82 @@ def composed(
                     least = least_depths(region, at_entries, device, match)
                     leasts[key] = tuple(least.get(e) for e in on_chip)
             if len(match) > 1:
-                fused.append(
-                    Fusion(
-                        (
-                            FusionKind.STAGED
-                            if staged
-                            else (
-                                FusionKind.STREAM
-                                if kinds or ordered
-                                else FusionKind.PACK
-                            )
-                        ),
-                        running,
-                        tuple(
-                            Edge(
-                                match[e.producer],
-                                e.output,
-                                match[e.consumer],
-                                e.input,
-                                kind=(
-                                    EdgeKind.CASCADE
-                                    if e.kind is EdgeKind.CASCADE
-                                    else EdgeKind.STREAM
-                                ),
-                                depth=e.depth,
-                            )
-                            for e in on_chip
-                        ),
-                        phased=phased or bool(ordered),
-                        kept=tuple(kept),
-                        bypassed=tuple(
-                            Edge(
-                                match[e.producer],
-                                e.output,
-                                match[e.consumer],
-                                e.input,
-                                depth=e.depth,
-                            )
-                            for e in bypass
-                        ),
-                        waits=(
-                            *(
-                                (match[e.producer], match[e.consumer])
-                                for e in through_memory
+                fusion = Fusion(
+                    (
+                        FusionKind.STAGED
+                        if staged
+                        else (
+                            FusionKind.STREAM if kinds or ordered else FusionKind.PACK
+                        )
+                    ),
+                    running,
+                    tuple(
+                        Edge(
+                            match[e.producer],
+                            e.output,
+                            match[e.consumer],
+                            e.input,
+                            kind=(
+                                EdgeKind.CASCADE
+                                if e.kind is EdgeKind.CASCADE
+                                else EdgeKind.STREAM
                             ),
-                            *ordered,
-                        ),
-                        # A step alone on a worker is a step on its own cores.
-                        workers=tuple(
-                            tuple(match[i] for i in group)
-                            for group in region.workers
-                            if len(group) > 1
-                        ),
-                        phases=(
-                            None
-                            if chosen is None
-                            else tuple(chosen[match.index(s)] for s in running)
-                        ),
-                        slices=tuple(slices),
-                        filled=tuple(
-                            (match[e.consumer], e.input, e.depth)
+                            depth=e.depth,
+                        )
+                        for e in on_chip
+                    ),
+                    phased=phased or bool(ordered),
+                    kept=tuple(kept),
+                    bypassed=tuple(
+                        Edge(
+                            match[e.producer],
+                            e.output,
+                            match[e.consumer],
+                            e.input,
+                            depth=e.depth,
+                        )
+                        for e in bypass
+                    ),
+                    waits=(
+                        *(
+                            (match[e.producer], match[e.consumer])
                             for e in through_memory
-                            if e.depth is not None
                         ),
-                        inflows=inflows,
-                        burst=plan.burst,
-                        least=leasts[key],
-                        transfer_bytes=plan.transfer_bytes,
-                        chunks=plan.chunks,
-                        in_flight=plan.in_flight,
-                    )
+                        *ordered,
+                    ),
+                    # A step alone on a worker is a step on its own cores.
+                    workers=tuple(
+                        tuple(match[i] for i in group)
+                        for group in region.workers
+                        if len(group) > 1
+                    ),
+                    phases=(
+                        None
+                        if chosen is None
+                        else tuple(chosen[match.index(s)] for s in running)
+                    ),
+                    slices=tuple(slices),
+                    filled=tuple(
+                        (match[e.consumer], e.input, e.depth)
+                        for e in through_memory
+                        if e.depth is not None
+                    ),
+                    inflows=inflows,
+                    burst=plan.burst,
+                    least=leasts[key],
+                    transfer_bytes=plan.transfer_bytes,
+                    chunks=plan.chunks,
+                    in_flight=plan.in_flight,
                 )
+                if plan.overlap == "prefetch" and fusion.phased:
+                    fusion = dataclasses.replace(
+                        fusion,
+                        hoisted=hoistable(
+                            fusion,
+                            {s: tuned[match.index(s)].resolved() for s in fusion.steps},
+                        ),
+                    )
+                fused.append(fusion)
                 taken.update(match)
     for group, together in at_once.items():
         steps = tuple(sorted(together))

@@ -258,7 +258,10 @@ class Operand:
     by, each lane's elements a call and the column of the memtile each lane
     is pinned to (none: the placer's choice): each lane is a memtile sending
     what an earlier configuration left there, again each call, rather than
-    a host fill.
+    a host fill. An input ``pooled`` takes each lane's call into a memtile
+    pool that many objects deep (a call's), which forwards it to the lane's
+    core: its fill completes without the core reading, so a phase before its
+    reader's may issue it (``Fusion.hoisted``).
     """
 
     def __init__(self, member: Any, op: Operator) -> None:
@@ -302,6 +305,7 @@ class Operand:
         self.walked: Any = None
         self.pass_objects: int | None = None
         self.resident: tuple[str, tuple[int, ...], tuple[int, ...]] | None = None
+        self.pooled: list[int] | None = None
         self._decl = member.of(op)
 
     def __getattr__(self, name: str) -> Any:
@@ -769,6 +773,19 @@ class Operand:
             )
         else:
             self.bind([f.prod(tile=t, port=port) for f, t in zip(made, lane_tiles)])
+        if self.pooled is not None:
+            if readers is not None or tiles is not None or self.packeted:
+                raise NotImplementedError(
+                    f"{self.name}: a lane pooled a call deep in a memtile, read by "
+                    f"several readers, on given tiles or over packets, is not "
+                    f"built yet"
+                )
+            # The host lane lands in a memtile pool holding its whole call,
+            # which forwards it to the core at the lane's own depth.
+            return [
+                f.cons(pool).forward(depth=depth).cons()
+                for f, pool in zip(made, self.pooled, strict=True)
+            ]
         if readers is None:
             return [f.cons() for f in made]
         return [[f.cons() for _ in range(readers)] for f in made]

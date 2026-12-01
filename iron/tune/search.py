@@ -4170,6 +4170,7 @@ def fit(
                 chosen = region.step_phases()
                 phases = None if chosen is None else tuple(chosen[k] for k in running)
                 filled: tuple[tuple[int, str, int], ...] = ()
+                hoisted: tuple[tuple[int, str], ...] = ()
                 # Each edge with no chosen depth at the least the build reads it at.
                 least: dict[tuple[int, str, int, str], int] = {}
                 if not unplaceable:
@@ -4202,6 +4203,7 @@ def fit(
                             if set(f.steps) == set(found[0]):
                                 placed.append(f)
                                 phases, filled = f.phases, f.filled
+                                hoisted = f.hoisted
                                 least = {
                                     (
                                         to[position[e.producer]],
@@ -4221,6 +4223,33 @@ def fit(
                 if unplaceable:
                     waiting += unplaceable
                     continue
+                # A fill hoisted a phase early lands each lane's call in a
+                # memtile pool, which forwards it to the lane's core.
+                for s, name in hoisted:
+                    op = derivation.ops[position[s]]
+                    (buffer,) = [b for b in op.buffers if b.name == name]
+                    per_object = math.prod(buffer.obj_shape)
+                    item = buffer.nbytes // buffer.elements
+                    for lane, moved in buffer.moved_per_lane(device).items():
+                        pool = -(-moved // per_object)
+                        pooled = pool * per_object * item
+                        # Each end of the pool walks it a descriptor an object
+                        # on a channel of its own.
+                        if (
+                            pooled > model.get_mem_tile_size()
+                            or pool > model.get_num_bds(0, mem_row)
+                        ):
+                            return Fit(
+                                False,
+                                "counts",
+                                f"step {s} ({type(op).__name__}) fills {name} a phase "
+                                f"early, its lane {lane}'s call into a memtile pool of "
+                                f"{pool} objects, {pooled} bytes, a buffer descriptor "
+                                f"each at either end; a memtile holds "
+                                f"{model.get_mem_tile_size()} bytes, and each of its "
+                                f"channels walks {model.get_num_bds(0, mem_row)} "
+                                f"descriptors at most",
+                            )
                 ordered = [
                     (position[a], position[b])
                     for a, b in recording.memory_waits(found[0], region.edges)
@@ -4312,6 +4341,7 @@ def fit(
                             least=least,
                             held=kept_lanes,
                             streams=streams,
+                            hoisted=[(to[position[s]], name) for s, name in hoisted],
                         )
                     except NotImplementedError as e:
                         waiting.append(e)

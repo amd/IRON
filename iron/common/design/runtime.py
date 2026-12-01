@@ -204,6 +204,10 @@ class OperatorRuntime(Runtime):
         # in flight on a channel (0: its queue's depth), likewise.
         self.transfer_chunks = op.transfer_chunks
         self.transfers_in_flight = op.transfers_in_flight
+        # A phase's sequence issuing only these operands' fills for a member
+        # of the next phase, which skips them (``Fusion.hoisted``).
+        self.only: frozenset[str] | None = None
+        self.skipped: frozenset[str] = frozenset()
         # Transfers' tasks past their channels' queues, issued last: the
         # channel's symbol, the operand's name, then how to issue the rest.
         self.held: list[tuple[str, str, Callable[..., Task], Any, list, dict]] = []
@@ -459,6 +463,10 @@ class OperatorRuntime(Runtime):
             if operand.lanes != 1:
                 raise ValueError(f"{operand.name} is per-{operand.lanes}; name a lane")
             lane = 0
+        if operand.name in self.skipped or (
+            self.only is not None and operand.name not in self.only
+        ):
+            return None  # issued in the phase before (``Fusion.hoisted``)
         buffer = operand if source is None else source
         tap = buffer.tap if tap is None else tap
         # Its data, ``source``'s too, moved through a dissolved step's walk of
@@ -592,12 +600,18 @@ class OperatorRuntime(Runtime):
                 )
         data = self._tensors[buffer.name]
         # Invariant: every host drain is awaited and each input is consumed before the last output leaves, so that await proves the fills done.
+        # A hoisted fill's phase holds none of its member's drains to prove it.
         settled = (
-            self.await_fills
-            and not managed
+            not managed
             and verb == "fill"
             and not wait
-            and not any(b.drains and not b.on_chip for b in self.op.buffers)
+            and (
+                self.only is not None
+                or (
+                    self.await_fills
+                    and not any(b.drains and not b.on_chip for b in self.op.buffers)
+                )
+            )
         )
         common: dict[str, Any]
         if pinned and managed:
@@ -968,12 +982,13 @@ class MergedRuntime(Runtime):
                 runtime.take(*args)
                 token = active_runtime.set(runtime)
                 try:
-                    if not runtime.op.own_preamble:
+                    # A member's hoisted fills alone write none of its words.
+                    if not runtime.op.own_preamble and runtime.only is None:
                         runtime.preamble(opened=False)
                 finally:
                     active_runtime.reset(token)
             for runtime, _ in calls:
-                if not runtime.op.own_preamble:
+                if not runtime.op.own_preamble and runtime.only is None:
                     runtime.open_barriers()
             tg = TaskGroup()
             for runtime, _ in sorted(
@@ -1010,7 +1025,8 @@ class MergedRuntime(Runtime):
         return cls.merge(runtimes, name, run)
 
     def resolve(self, loc=None, ip=None, *, device=None, **options) -> None:
-        # Steps of one design share its array: one runtime declares it.
-        for runtime in {id(r.op): r for r in self.runtimes}.values():
+        # Steps of one design share its array: one runtime declares it, in
+        # the phase that runs the step, not one only hoisting its fills.
+        for runtime in {id(r.op): r for r in self.runtimes if r.only is None}.values():
             runtime.declare(device)
         super().resolve(loc, ip, device=device, **options)

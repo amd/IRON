@@ -1115,6 +1115,7 @@ def fused_configuration(
                 if e.producer == j and e.depth is not None
             },
             passes={o: n for (p, o), n in passes.items() if p == j},
+            pooled=[name for s, name in fusion.hoisted if s == j],
         )
         # Joined, an output's cores deliver their own slots (``Staging``'s
         # cores), so a slot offered its lanes is not its reader's.
@@ -1377,6 +1378,11 @@ def fused_configuration(
         device=device,
         chunks=fusion.chunks,
         in_flight=fusion.in_flight,
+        hoisted={
+            str(j): [name for s, name in fusion.hoisted if s == j]
+            for j in {s for s, _ in fusion.hoisted}
+            if j in running
+        },
         tenants={
             tenant: {str(j): own[str(j)] for j in running}
             for tenant, own in hosted.items()
@@ -2228,6 +2234,48 @@ def phases(fusion: Fusion, ops: Mapping[int, Operator]) -> dict[int, int]:
         for p in set(order)
     }
     return {j: merged[phase[j]] for j in fusion.steps}
+
+
+def hoistable(
+    fusion: Fusion, ops: Mapping[int, Operator]
+) -> tuple[tuple[int, str], ...]:
+    """Return each ``(step, input)`` of ``fusion`` whose host fill may run in the phase before its member's (``Fusion.hoisted``), given each member's resolved operator.
+
+    A member past the first phase (``phases``) on cores of its own, whose
+    words its own phase writes (not ``own_preamble``), with no input riding
+    another's lanes, and reading no host memory a member writes (no
+    ``Fusion.waits`` of its): each
+    input it streams from the host, read by no on-chip edge or inflow and
+    kept on no memtile across configurations. Its lanes then pool a call
+    deep in memtiles, so the fill completes in the earlier phase without
+    the member reading, and touches no buffer that phase writes.
+    """
+    phase = phases(fusion, ops)
+    first = min(phase.values())
+    on_chip = {(e.consumer, e.input) for e in fusion.edges} | {
+        (reader, name) for _, _, reader, name, _ in fusion.inflows
+    }
+    waiting = {consumer for _, consumer in fusion.waits}
+    found: list[tuple[int, str]] = []
+    for j in fusion.steps:
+        op = ops[j]
+        if (
+            phase[j] == first
+            or j in waiting
+            or any(j in group for group in fusion.workers)
+            or op.own_preamble
+            or any(b.fills and not b.streamed for b in op.buffers)
+        ):
+            continue
+        found += [
+            (j, b.name)
+            for b in op.buffers
+            if b.fills
+            and (j, b.name) not in on_chip
+            and b.resident is None
+            and not b.on_chip
+        ]
+    return tuple(found)
 
 
 def packed_arrays(

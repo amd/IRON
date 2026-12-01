@@ -33,7 +33,7 @@ from iron.common.graph.compiled import apply_profile, unbuilt_image
 from iron.common.graph.fusion import composed
 from iron.common.graph.record import Recording
 from iron.common.image.compose import Composition, fused_configuration
-from iron.common.image.packaging import Plan
+from iron.common.image.packaging import Plan, plan
 from iron.common.image.step import EdgeKind
 from iron.operators.elementwise_add import ElementwiseAdd
 from iron.operators.elementwise_mul import ElementwiseMul
@@ -391,6 +391,97 @@ def test_tasks_in_flight_are_bit_identical_with_no_hang(device):
             )
             result = check(profile, base, [Timed(recording)], device, Refinement.EXACT)
             assert result.ok, f"{in_flight} in flight, {chunks} chunks: {result.why}"
+
+
+def _prefetch_region(prefetch=True, phased=True, rows_a_tile=8, first_columns=8):
+    """Return GEMV -> GEMV.B (the second fed its vector, a phase boundary) as a region, prefetching the second's weight or not, and its recording.
+
+    Eight columns wide: npu2's.
+    """
+    first, second = toys_schedule.gemv_into_gemv(rows_a_tile, first_columns)
+    region = Region(
+        parts=(member(first), member(second)),
+        edges=(CompositionEdge(0, "C", 1, "B", kind=EdgeKind.STAGED),),
+        phases=(1,) if phased else None,
+        runtime=RuntimePlan(overlap="prefetch") if prefetch else None,
+    )
+    return region, toys_schedule.gemv_into_gemv_recording(
+        "prefetch_window", first, second
+    )
+
+
+def _sequences(region, recording, device) -> list[set[str]]:
+    """Return the fifos each runtime sequence of the region's composed full ELF transfers, its main one last."""
+    profile = Profile()
+    profile.add_entry(Entry(root=region))
+    with aie_utils.set_current_device(device):
+        applied = Applied.of(Timed(recording), profile, device)
+        text = Composition(
+            unbuilt_image(
+                applied.recording,
+                plan(device, applied.recording, fusions=applied.fused),
+                fusions=applied.fused,
+                packing=applied.packing,
+            )
+        ).text()
+    return [
+        set(re.findall(r"dma_configure_task_for @(\w+)", body))
+        for body in text.split("aie.runtime_sequence")[1:]
+    ]
+
+
+@pytest.mark.parametrize("device", ["npu2"], indirect=True)
+def test_prefetch_fills_the_next_phase_s_weight_in_the_phase_before(device):
+    """Prefetching, the first phase also fills the second GEMV's weight, into memtile pools a call deep; the second phase fills none of it.
+
+    Its eight lanes take 16 objects each, so the pools hold a call apiece.
+    """
+    region, recording = _prefetch_region()
+    profile = Profile()
+    profile.add_entry(Entry(root=region))
+    assert fit(profile, [Timed(recording)], device).ok
+    with aie_utils.set_current_device(device):
+        (fusion,) = Applied.of(Timed(recording), profile, device).fused
+    assert fusion.hoisted == ((1, "A"),)
+    hoisted, later, _ = _sequences(region, recording, device)
+    plain, plain_later, _ = _sequences(
+        _prefetch_region(prefetch=False)[0], recording, device
+    )
+    assert len(hoisted) == len(plain) + 8 and len(later) == len(plain_later) - 8
+    assert hoisted - plain == plain_later - later
+
+
+@pytest.mark.parametrize("device", ["npu2"], indirect=True)
+def test_prefetch_in_one_phase_fills_nothing_early(device):
+    """A region of one phase has no phase before its members': prefetch hoists nothing, building what no overlap builds."""
+    region, recording = _prefetch_region(phased=False)
+    profile = Profile()
+    profile.add_entry(Entry(root=region))
+    with aie_utils.set_current_device(device):
+        (fusion,) = Applied.of(Timed(recording), profile, device).fused
+    assert fusion.hoisted == ()
+
+
+@pytest.mark.parametrize("device", ["npu2"], indirect=True)
+def test_a_prefetch_pool_past_a_channel_s_descriptors_is_refused(device):
+    """A weight read two rows an object pools 64 objects a lane, past a memtile channel's descriptors: refused at the counts, naming the pool."""
+    region, recording = _prefetch_region(rows_a_tile=2)
+    profile = Profile()
+    profile.add_entry(Entry(root=region))
+    verdict = fit(profile, [Timed(recording)], device)
+    assert not verdict.ok and verdict.stage == "counts"
+    assert "into a memtile pool of 64 objects" in (verdict.why or "")
+
+
+@pytest.mark.supported_devices("npu2")
+@pytest.mark.parametrize("device", ["npu2"], indirect=True)
+def test_prefetch_is_bit_identical_with_no_hang(device):
+    """The prefetching region is bit-identical to the GEMVs run apart, and does not hang."""
+    region, recording = _prefetch_region()
+    profile = Profile()
+    profile.add_entry(Entry(root=region))
+    result = check(profile, Profile(), [Timed(recording)], device, Refinement.EXACT)
+    assert result.ok, result.why
 
 
 def test_chunks_across_phases_wait(device):
