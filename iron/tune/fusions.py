@@ -1307,6 +1307,7 @@ def compare_graphs(
     known: Compared | None = None,
     cap_s: float = math.inf,
     exact: bool = True,
+    curtail: bool = False,
 ) -> tuple[float, float | None]:
     """How much longer ``after`` takes than ``before``, two builds of ``call``'s recording.
 
@@ -1315,6 +1316,10 @@ def compare_graphs(
     released after. A point ``known`` holds is checked bit-identical but not timed
     again; one timed is added to it. Its timing takes at most ``cap_s``, each point
     not yet timed an equal share of what is left (``sized``).
+
+    With ``curtail``, a point whose first round finds ``after`` past
+    ``timing.first_cutoff`` times ``before`` (``Timing.first_round_stops``) is
+    timed no further, its difference that round's and its error unknown.
 
     Raises:
         NotBitIdentical: ``exact``, and ``after``'s outputs, each within its
@@ -1418,10 +1423,45 @@ def compare_graphs(
                 # Half the rounds each way round: the second run of a round
                 # finds the device warmer, which would favour one side.
                 ahead = -(-fitted.rounds // 2)
-                times = time_interleaved(
-                    runs, dataclasses.replace(fitted, rounds=ahead), log=log, lock=lock
-                )
-                samples = [list(times[0].samples_us), list(times[1].samples_us)]
+                samples: list[list[float]] = [[], []]
+                forward = ahead
+                # A first round where after is clearly the slower ends it there.
+                if curtail and fitted.rounds > 1:
+                    first = time_interleaved(
+                        runs, dataclasses.replace(fitted, rounds=1), log=log, lock=lock
+                    )
+                    samples = [list(first[0].samples_us), list(first[1].samples_us)]
+                    stops = timing.first_round_stops(
+                        [statistics.median(samples[0]), statistics.median(samples[1])]
+                    )
+                    if stops:
+                        known.points[point] = (
+                            statistics.median(samples[1])
+                            - statistics.median(samples[0]),
+                            None,
+                        )
+                        known.medians[point] = (
+                            statistics.median(samples[0]),
+                            statistics.median(samples[1]),
+                        )
+                        known.ratios[point] = known.medians[point][1] / (
+                            known.medians[point][0]
+                        )
+                        log(
+                            f"{recording.name}: after is past {timing.first_cutoff:g}x "
+                            f"before in a first round at {values}: timed no further"
+                        )
+                        continue
+                    forward -= 1
+                if forward:
+                    times = time_interleaved(
+                        runs,
+                        dataclasses.replace(fitted, rounds=forward),
+                        log=log,
+                        lock=lock,
+                    )
+                    samples[0] += times[0].samples_us
+                    samples[1] += times[1].samples_us
                 if fitted.rounds > ahead:
                     back = time_interleaved(
                         runs[::-1],

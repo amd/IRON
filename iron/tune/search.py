@@ -6813,6 +6813,7 @@ def measure(
     timing: Timing = Timing(),
     refinement: Refinement = Refinement.EXACT,
     lock: NpuLock | None = None,
+    curtail: bool = False,
 ) -> Measured:
     """Time ``calls`` built under ``profile`` against them built under ``base``, in pairs.
 
@@ -6831,7 +6832,9 @@ def measure(
     (``Switches``: along the calls' order where its recording carries the
     varied values, else as independent draws of its points) adds what each
     switch costs on the device (``measure.switch_cost``, measured, into the
-    cores of the design's first array, ``design_cores``).
+    cores of the design's first array, ``design_cores``). A call built
+    alike both ways (``Applied.fingerprint``) is not timed: its change is
+    none, and ``ratio`` and the seconds are over the calls timed.
 
     Args:
         profile: The profile timed.
@@ -6843,6 +6846,11 @@ def measure(
             timed without holding it bit-identical (``check`` holds it).
         lock: Held from each pair's first run until its builds are released
             (``NpuLock``); none taken where None.
+        curtail: Price it cheaply, as search does each edit before taking
+            one: a call whose changed steps none follow its points (a
+            context) is timed at its shortest point alone, its change a fixed
+            cost, and a point whose first round finds ``profile`` clearly the
+            slower is timed no further (``compare_graphs``).
 
     Raises:
         ValueError: ``profile`` does not fit.
@@ -6872,12 +6880,45 @@ def measure(
                     first = Applied.of(into, profile, device).recording.steps[0].op
                     cores = design_cores(first.resolved(device))
                 switch_us += rate * (fixed_us + per_core_us * cores)
-        for part in parts:
-            with set_current_device(device):
-                applied = (
-                    Applied.of(part, base, device),
-                    Applied.of(part, profile, device),
+        with set_current_device(device):
+            pairs = [
+                (
+                    part,
+                    (Applied.of(part, base, device), Applied.of(part, profile, device)),
                 )
+                for part in parts
+            ]
+            prints = [
+                (a.fingerprint(device), b.fingerprint(device)) for _, (a, b) in pairs
+            ]
+        if not switch_us and all(a == b for a, b in prints):
+            # It builds this call as the base does: no change to time.
+            timed.append(CallTime(call.recording.version, 0.0, 0.0, 0.0))
+            continue
+        if curtail and len(pairs) == 1 and not switch_us:
+            # Where no step it changes follows the call's points (a context),
+            # its change is a fixed cost, which the shortest point shows.
+            varying = {
+                i
+                for i, step in enumerate(call.recording.steps)
+                if len(call.op_points(step.op)) > 1
+            }
+            with set_current_device(device):
+                was, now = (
+                    [
+                        OperatorDesign(s.op.resolved(device)).identity
+                        for s in a.recording.steps
+                    ]
+                    for a in pairs[0][1]
+                )
+            if (
+                len(was) == len(now) == len(call.recording.steps)
+                and not {i for i, (a, b) in enumerate(zip(was, now)) if a != b}
+                & varying
+            ):
+                call = call.shortest()
+                pairs = [(call, pairs[0][1])]
+        for part, applied in pairs:
             if any(a.recording.calls > 1 or a.commands_in_flight > 1 for a in applied):
                 _time_batched(
                     part,
@@ -6899,6 +6940,7 @@ def measure(
                         log=logger.info,
                         lock=lock,
                         exact=refinement is Refinement.EXACT,
+                        curtail=curtail,
                     )
         base_us = 0.0
         for weight, values in call.timed_points():
@@ -6916,7 +6958,12 @@ def measure(
         timed.append(
             CallTime(call.recording.version, base_us, delta_us + switch_us, noise_us)
         )
-    return Measured(weighted / base_seconds, seconds, base_seconds, tuple(timed))
+    return Measured(
+        weighted / base_seconds if base_seconds else 1.0,
+        seconds,
+        base_seconds,
+        tuple(timed),
+    )
 
 
 def _per_call(measured: Measured) -> str:
@@ -7271,7 +7318,8 @@ def search(
     an edit fitted and priced next, as one, where a hold may change the
     refusal (``Fit.held``) and, a wait naming its edge (``EdgeWaits``), only
     at that edge's role) and measured in place against it
-    (``measure``). One gains where some call runs faster beyond the paired
+    (``measure``, cheaply: a fixed cost at each call's shortest point, a
+    clearly slower edit after one round). One gains where some call runs faster beyond the paired
     timing's noise and none slower (``Measured.gains``), however the calls'
     times weigh; an added entry faster in some versions and slower in others
     is priced again, next, scoped to the versions it gains in, and a shape's
@@ -7391,6 +7439,7 @@ def search(
                     timing=timing,
                     refinement=edit.refinement,
                     lock=lock,
+                    curtail=True,
                 )
             except NotBitIdentical as e:
                 logger.warning("search: refused, built wrong: %s: %s", edit, e)

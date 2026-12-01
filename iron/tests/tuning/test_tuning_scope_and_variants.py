@@ -271,6 +271,16 @@ def test_a_version_slower_beyond_its_noise_keeps_a_gain_elsewhere_from_counting(
     assert measured.gaining == {_DECODE}
 
 
+def test_a_call_built_alike_both_ways_is_not_timed(device):
+    """``measure`` of a profile against itself: every call builds alike, so none is timed (no device runs) and none changes."""
+    calls = [Timed(_gemv_decode(device))]
+    measured = measure(Profile(), Profile(), calls, device)
+    (call,) = measured.calls
+    assert (call.delta_us, call.noise_us, call.base_us) == (0.0, 0.0, 0.0)
+    assert not call.gains and not call.loses and not measured.gains
+    assert measured.ratio == 1.0 and measured.seconds == 0.0
+
+
 def test_a_call_timed_once_neither_gains_nor_hides_a_loss():
     """With no noise to judge (one round), a faster call does not gain and a slower one loses."""
     faster = CallTime(_DECODE, base_us=100.0, delta_us=-50.0, noise_us=None)
