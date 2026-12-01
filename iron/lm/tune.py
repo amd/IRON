@@ -339,23 +339,66 @@ def given_up(
     """Return ``found`` with ``addition`` (one of ``additions``) applying in ``kept`` alone of where it applied.
 
     Where it applied is its scope's versions, ``every`` where it names
-    none; none left removes it. A shape entry ``seed`` holds at the same
-    dims and scope keeps its own tunables as they were, and those the
-    addition changes apply in what is left.
+    none; none left removes it. Each entry of ``seed``'s that ``found``
+    lacks (one the addition replaced or displaced) naming a step the
+    addition names applies again where the addition does not, as ``seed``
+    gave it. A shape entry ``seed`` holds at the same dims and scope keeps
+    its own tunables as they were, and those the addition changes apply in
+    what is left.
     """
     out = found.copy()
     if isinstance(addition, Entry):
         scope = addition.scope
         left = (scope.versions or every) & kept
-        if left == scope.versions:
-            return out
-        if not left:
-            out.remove_entry(addition)
-        else:
+        if left != scope.versions:
+            if not left:
+                out.remove_entry(addition)
+            else:
+                out.replace_entry(
+                    addition,
+                    dataclasses.replace(
+                        addition, scope=dataclasses.replace(scope, versions=left)
+                    ),
+                )
+        away = every - left
+        for held in seed.entries():
+            if held in found.entries() or not any(
+                m.cls is n.cls
+                and (Profile.matches(m.dims, n.dims) or Profile.matches(n.dims, m.dims))
+                for m in addition.root.steps()
+                for n in held.root.steps()
+            ):
+                continue
+            back = (held.scope.versions or every) & away
+            # Already back for another addition, or the addition itself where
+            # it differs from it in its versions alone.
+            restored = next(
+                (
+                    e
+                    for e in out.entries()
+                    if e.root == held.root
+                    and dataclasses.replace(e.scope, versions=None)
+                    == dataclasses.replace(held.scope, versions=None)
+                ),
+                None,
+            )
+            if restored is None:
+                if back:
+                    out.add_entry(
+                        dataclasses.replace(
+                            held, scope=dataclasses.replace(held.scope, versions=back)
+                        )
+                    )
+                continue
+            widened = (restored.scope.versions or every) | back
             out.replace_entry(
-                addition,
+                restored,
                 dataclasses.replace(
-                    addition, scope=dataclasses.replace(scope, versions=left)
+                    restored,
+                    scope=dataclasses.replace(
+                        restored.scope,
+                        versions=None if widened >= every else widened,
+                    ),
                 ),
             )
         return out
@@ -383,15 +426,22 @@ def given_up(
     return out
 
 
-def scoped_to(found: Profile, seed: Profile, versions: frozenset[Version]) -> Profile:
-    """Return ``found`` with what it adds to ``seed`` applying in ``versions`` alone (``given_up``, each of its ``additions``).
+def scoped_to(
+    found: Profile,
+    seed: Profile,
+    versions: frozenset[Version],
+    every: frozenset[Version],
+) -> Profile:
+    """Return ``found`` with what it adds to ``seed`` applying in ``versions`` alone of ``every`` version (``given_up``, each of its ``additions``).
 
-    A shape entry ``seed`` holds at the same dims keeps its own tunables in
-    every version, and those ``found`` changes apply in ``versions``.
+    What ``seed`` holds that an addition replaced or displaced applies in
+    the rest as ``seed`` gave it; a shape entry ``seed`` holds at the same
+    dims keeps its own tunables in every version, and those ``found``
+    changes apply in ``versions``.
     """
     out = found
     for addition in additions(found, seed):
-        out = given_up(out, seed, addition, versions, versions)
+        out = given_up(out, seed, addition, versions, every)
     return out
 
 
@@ -585,8 +635,9 @@ def main(name: str, model: Any, argv: Sequence[str] | None = None) -> None:
     if found is not seed:
         # A version left out (--versions) keeps what it ran.
         searched = frozenset(c.recording.version for c in calls)
-        if searched != frozenset().union(searched, *(c.versions for c in calls)):
-            found = scoped_to(found, seed, searched)
+        every = frozenset().union(searched, *(c.versions for c in calls))
+        if searched != every:
+            found = scoped_to(found, seed, searched, every)
         found, final = confirmed(found, seed, calls, dev, lock=lock, log=log)
         for c in final:
             log(f"against the seed: {c}")

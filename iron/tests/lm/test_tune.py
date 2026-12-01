@@ -20,7 +20,14 @@ from safetensors.numpy import save_file
 
 from iron import Profile
 from iron.applications.llama.model import Llama
-from iron.common.declare.composition import Entry, Member, Region, Schedule, Scope
+from iron.common.declare.composition import (
+    Configuration,
+    Entry,
+    Member,
+    Region,
+    Schedule,
+    Scope,
+)
 from iron.lm.tune import additions, given_up, lines, scoped_to, starts, tune_parser
 from iron.operators.gemv import GEMV
 from iron.operators.silu import SiLU
@@ -74,7 +81,8 @@ def test_a_report_lists_each_choice_a_profile_holds_once():
 
 def test_what_a_tune_adds_applies_in_the_versions_it_searched_alone():
     """Tuning some versions (``--versions``), a shape setting and an entry the search added apply in those alone; what the seed gave at the same dims stays in every version."""
-    decode = (("ids", (1,), "int32"),)
+    decode, prompt = (("ids", (1,), "int32"),), (("ids", (64,), "int32"),)
+    every = frozenset({decode, prompt})
     seed = Profile()
     seed.add(GEMV, M=2048, K=2048, tile_size_input=4)
     found = seed.copy()
@@ -83,14 +91,50 @@ def test_what_a_tune_adds_applies_in_the_versions_it_searched_alone():
     region = Entry(Region((Member(GEMV, {"M": 2048, "K": 2048}),)))
     found.add_entry(region)
     only = Scope(versions=frozenset({decode}))
-    out = scoped_to(found, seed, frozenset({decode}))
+    out = scoped_to(found, seed, frozenset({decode}), every)
     assert list(out) == [
         (GEMV, {"M": 2048, "K": 2048}, {"tile_size_input": 4}, Scope()),
         (GEMV, {"M": 2048, "K": 2048}, {"tile_size_input": 8, "feed_b": True}, only),
         (SiLU, {"size": 8192}, {"tile_size": 1024}, only),
     ]
     assert out.entries() == [dataclasses.replace(region, scope=only)]
-    assert list(scoped_to(seed, seed, frozenset({decode}))) == list(seed)
+    assert list(scoped_to(seed, seed, frozenset({decode}), every)) == list(seed)
+
+
+def test_what_a_tune_replaced_applies_again_where_its_replacement_does_not():
+    """Two seed configurations merged into one, and one scoped to the searched version: in the version left out, the seed's own configurations apply as it gave them, and in a version that gives the merge up, there too."""
+    decode, prompt = (("ids", (1,), "int32"),), (("ids", (64,), "int32"),)
+    every = frozenset({decode, prompt})
+    gemv = Member(GEMV, {"M": 2048, "K": 2048})
+    silu = Member(SiLU, {"size": 8192})
+    first, second = Entry(Configuration((gemv,))), Entry(Configuration((silu,)))
+    seed = Profile()
+    seed.add_entry(first)
+    seed.add_entry(second)
+    merged = Entry(Configuration((gemv, silu)))
+    found = seed.copy()
+    found.replace_entry(first, merged)
+    found.remove_entry(second)
+    only = frozenset({prompt})
+    restored = [
+        dataclasses.replace(e, scope=Scope(versions=only)) for e in (first, second)
+    ]
+    out = scoped_to(found, seed, frozenset({decode}), every)
+    assert out.entries() == [
+        dataclasses.replace(merged, scope=Scope(versions=frozenset({decode}))),
+        *restored,
+    ]
+    (addition,) = additions(found, seed)
+    gave = given_up(found, seed, addition, frozenset({decode}), every)
+    assert gave.entries()[1:] == restored
+    revised = seed.copy()
+    revised.replace_entry(
+        first, dataclasses.replace(first, scope=Scope(versions=frozenset({decode})))
+    )
+    assert scoped_to(revised, seed, frozenset({decode}), every).entries() == [
+        first,
+        second,
+    ]
 
 
 def test_what_a_version_gives_up_applies_in_the_others_alone():
