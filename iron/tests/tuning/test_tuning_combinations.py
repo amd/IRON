@@ -161,6 +161,13 @@ _REFUSED_COMBOS = {
 }
 
 
+# Of those, the ones whose restage's pieces take more locks on a core than it
+# has: fit names that count first, a refusal whatever its channels share.
+_PAST_A_CORE_S_LOCKS = {
+    (HandOff.SPLIT, "chain", "later_phase", "more", "same", "recorded"),
+}
+
+
 # Combos fit refuses at the analysis whatever their depth, on every device,
 # and what the refusal names: a tail bounded at 0 that reads none of what its
 # producer writes it through a memtile.
@@ -364,7 +371,8 @@ def test_each_toy_is_bit_identical_or_refused_below_the_minimum_depth(
         verdict = fit(profile, [call], device)
         assert not verdict.ok
         assert verdict.stage == "counts"
-        assert "input channels" in (verdict.why or "")
+        past = "locks" if combo in _PAST_A_CORE_S_LOCKS else "input channels"
+        assert past in (verdict.why or "")
         return
     if edge not in analysis.min_depth:
         # No depth the region runs at: refused at every one.
