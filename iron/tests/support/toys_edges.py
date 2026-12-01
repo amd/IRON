@@ -829,6 +829,26 @@ def split_in_two(dev: Device, size=2048):
     return recording, region
 
 
+def strided_state_written_then_read(positions=64, row=128, run=32, tile=1024):
+    """Return a write of each position's first ``run`` elements of a state in objects of ``run``, read back in objects of ``tile``, and the region over both.
+
+    The staged edge carries part of the state's elements, restaged as slices.
+    """
+    kv = iron.state((positions, row), name="kv")
+
+    class StridedWriteRead(iron.Graph):
+        def body(self, x):
+            Copy.step(x, kv[:, :run], tile_size=run, num_channels=1)
+            return Copy.step(kv[:, :run], tile_size=tile, num_channels=1)
+
+    recording = StridedWriteRead().record(x=(positions, run))
+    write, read = (s.op for s in recording.steps)
+    region = Region(
+        (member(write), member(read)), (Edge(0, "y", 1, "x", kind=EdgeKind.STAGED),)
+    )
+    return recording, region
+
+
 def broadcast_weight_to_columns(dev: Device, size=2048):
     """One vector read by every column of a GEMV at half of ``dev``'s columns: realizes ``HandOff.BROADCAST``."""
     add = ElementwiseAdd(size=size, num_aie_columns=1, tile_size=size)
