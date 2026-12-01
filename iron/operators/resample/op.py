@@ -17,6 +17,7 @@ import math
 from typing import Any
 
 import numpy as np
+from aie.extras.dialects import arith
 from aie.helpers.taplib import TensorAccessPattern
 from aie.iron import Buffer, ExternalFunction, In, ObjectFifo, Out, Worker
 from aie.iron.controlflow import range_
@@ -31,6 +32,8 @@ from iron.common.testing import Case, Testing
 
 HEADER = 4
 SIDE = 16  # a patch's pixels on each axis, and the outputs of a taps chunk
+# Words of Resample's band codes, 2 bits a band, sixteen bands a word.
+CODE_WORDS = 4
 
 # vision.resample_peak's and vision.resample_quantize's entry points in one
 # object: the two factory objects each carry the float64 taps code, and
@@ -470,7 +473,9 @@ class Resample(Operator):
     each band of 16 rows down them. Patch `(py, px)` is row `py * pad + px`
     of `patches`, `pad` the patch columns padded past the cores with zeros:
     row `pad - 1` is the zero patch padding gathers. The resized sizes are
-    whole patches; a call's sizes that are not write zeros.
+    whole patches: a call's that are not raise on the host before dispatch
+    (`band_rows`), so the kernel's zeros for counts it does not expect are
+    its defence only.
     """
 
     test = Testing(
@@ -567,6 +572,17 @@ class Resample(Operator):
     patch_count = per_call(
         derive=lambda op: op.out_rows // SIDE * (op.out_columns // SIDE // op.cores + 1)
     )
+    # Each band's image rows, as a core decodes them (`band_rows`), and the
+    # image chunks past the last band's.
+    band_first = per_call(derive=lambda op: op.band_rows()["band_first"])
+    band_penult = per_call(derive=lambda op: op.band_rows()["band_penult"])
+    band_last = per_call(derive=lambda op: op.band_rows()["band_last"])
+    band_base = per_call(derive=lambda op: op.band_rows()["band_base"])
+    band_codes_0 = per_call(derive=lambda op: op.band_rows()["band_codes_0"])
+    band_codes_1 = per_call(derive=lambda op: op.band_rows()["band_codes_1"])
+    band_codes_2 = per_call(derive=lambda op: op.band_rows()["band_codes_2"])
+    band_codes_3 = per_call(derive=lambda op: op.band_rows()["band_codes_3"])
+    image_tail = per_call(derive=lambda op: op.band_rows()["image_tail"])
 
     @property
     def cores(self) -> int:
@@ -588,6 +604,73 @@ class Resample(Operator):
         cores = cols * self.num_channels
         return self.out_height // SIDE * self.default_patch_columns() * cores
 
+    def band_rows(self) -> dict[str, int]:
+        """Return the words a core decodes each band's image rows from, and the image chunks past them, at this call's sizes.
+
+        `vision.resize_counts`' rows each of the call's whole bands reads
+        (its chunks over a row's): the first, the last two, and every other
+        as `band_base` plus a 2-bit code, band `b`'s bits `2 * (b % 16)` on
+        of `band_codes_<b // 16>`.
+
+        The middle bands are within 2 of the least. A band reads up to its
+        last output row `y`'s reach, `floor(s * (y + 0.5) + S + 0.5)` (`s =
+        rows / out_rows`, the support `S` `2 * s` down, else 2), clamped to
+        the image. Unclamped, 16 rows on it reaches `floor(16 * s)` or one
+        more. A middle band's `y` is at most `out_rows - 33`, so its reach
+        is clamped only where `S + 0.5 >= 32.5 * s`: never down, and up
+        past 13 times only, where `16 * s < 1.25` and every middle band
+        reads at most 2 rows. A table no chunk holds (`resize_counts`' first
+        band reads every row) reads 0 a middle band. In float64, a floor at
+        an exact integer can flip, one row more: within 3, the codes' reach.
+
+        Raises:
+            ValueError: The call's resized size is not whole patches: no
+                band of rows or strip of columns is partial.
+            RuntimeError: A middle band reads more than 3 rows past the least
+                of them, which the above rules out.
+        """
+        if self.out_rows % SIDE or self.out_columns % SIDE:
+            raise ValueError(
+                f"Resample: a call resized to {self.out_rows}x{self.out_columns} "
+                f"is not whole {SIDE}x{SIDE} patches: each band is {SIDE} rows "
+                f"and each strip {SIDE} columns"
+            )
+        rows, columns = self.rows, self.columns
+        per_row = -(-3 * columns // self.chunk) if columns > 0 else 0
+        counts = vision.resize_counts(
+            rows,
+            columns,
+            self.out_rows,
+            self.out_columns,
+            words=self.words,
+            chunk=self.chunk,
+            cores=self.cores,
+        )
+        # The bands a call's core runs: its whole ones (`height_count`).
+        needs = counts.needs[: max(self.out_rows, 0) // SIDE]
+        read = [need // per_row if per_row else 0 for need in needs]
+        base = min(read[1:-2], default=0)
+        codes = [0] * CODE_WORDS
+        for b in range(1, len(read) - 2):
+            if read[b] - base > 3:
+                raise RuntimeError(
+                    f"Resample: band {b} of {rows} -> {self.out_rows} rows reads "
+                    f"{read[b]} rows, past {base} + 3"
+                )
+            codes[b // 16] |= (read[b] - base) << 2 * (b % 16)
+        return {
+            "band_first": read[0] if read else 0,
+            "band_penult": read[-2] if len(read) > 1 else 0,
+            "band_last": read[-1] if read else 0,
+            "band_base": base,
+            # Each a signed int32's bits, as the core reads them.
+            **{
+                f"band_codes_{w}": code - (1 << 32) if code >= 1 << 31 else code
+                for w, code in enumerate(codes)
+            },
+            "image_tail": max(rows, 0) * per_row - sum(needs),
+        }
+
     @property
     def window_cap(self) -> int:
         """The widest filter window a chunk of `words` holds 16 of."""
@@ -596,12 +679,13 @@ class Resample(Operator):
     def largest(self) -> dict[str, int]:
         """Return the most of each size a call may give this array: what its checks admit of that size, each other at its least.
 
-        A resized side up to the patches its chunks and cores hold; an image
-        side up to the scale a chunk's widest window reaches from that, and
-        up to what ``image_chunks`` holds, a line of one chunk.
+        A resized side up to the patches its chunks and cores hold, its bands
+        up to those its cores decode; an image side up to the scale a chunk's
+        widest window reaches from that, and up to what ``image_chunks``
+        holds, a line of one chunk.
         """
         strips = min(self.width_chunks, self.patch_columns * self.cores - 1)
-        bands = min(self.height_chunks, self.patch_rows // self.cores)
+        bands = min(self.height_chunks, self.patch_rows // self.cores, 16 * CODE_WORDS)
         # A window reads ceil(2 * scale) * 2 + 1 samples.
         scale = (self.window_cap - 1) // 2
         return dict(
@@ -630,7 +714,6 @@ class Resample(Operator):
             2 * self.chunk  # image, depth 2
             + 2 * self.words * 4  # taps, depth 2
             + 2 * SIDE * SIDE * 3 * 2  # patches, depth 2
-            + 5 * 4  # counts
         )
         return kernel + buffers + dev.default_core_stack_bytes
 
@@ -676,6 +759,11 @@ class Resample(Operator):
                     f"{taps_window}-tap window; {self.words}-word chunks hold {cap}"
                 )
         strips, bands = self.out_width // SIDE, self.out_height // SIDE
+        if bands > 16 * CODE_WORDS:
+            raise Unresolvable(
+                f"Resample: {bands} bands; its cores decode at most "
+                f"{16 * CODE_WORDS} bands' rows"
+            )
         nmax = strips // self.cores + 1
         if nmax > self.patch_columns:
             raise Unresolvable(
@@ -780,7 +868,6 @@ class Resample(Operator):
         resize = vision.resize(
             self.words, chunk=self.chunk, patch_columns=self.patch_columns, cores=cores
         )
-        counts_ty = np.ndarray[(5,), np.dtype[np.int32]]
         # image and taps are each one lane broadcast to every core: a fresh
         # cons() per core.
         (image_ends,) = self.image.fifos(self.image.depth, readers=cores)
@@ -788,43 +875,78 @@ class Resample(Operator):
         patches = self.patches.fifos(self.patches.depth)
 
         sizes = [self.src_rows, self.src_columns, self.dst_rows, self.dst_columns]
-        rtps = [Rtp(sizes) for _ in range(cores)]
+        codes = [
+            self.band_codes_0,
+            self.band_codes_1,
+            self.band_codes_2,
+            self.band_codes_3,
+        ]
+        read = [
+            self.width_count,
+            self.height_count,
+            self.band_first,
+            self.band_penult,
+            self.band_last,
+            self.band_base,
+            self.image_tail,
+        ]
+        rtps = [Rtp([*sizes, *read, *codes]) for _ in range(cores)]
+        chunk_bytes = self.chunk
 
         def core_fn(
             core,
             image,
             taps,
             patches,
-            counts,
             setup_fn,
             take_fn,
             band_fn,
             consume_fn,
             emit_fn,
-            finish_fn,
             rtp,
         ):
             words = rtp.read()
             h, w, ho, wo = (words[v] for v in sizes)
-            setup_fn(counts, h, w, ho, wo, core)
-            for k in range_(counts[0]):
+            strips, bands, first, penult, last, base, tail = (words[v] for v in read)
+            coded = [words[v] for v in codes]
+            # The counts every core loops by, the same whatever the input.
+            nmax = strips // cores + 1
+            per_row = (w * 3 + (chunk_bytes - 1)) // chunk_bytes
+            setup_fn(h, w, ho, wo, core, strips, bands, nmax)
+            for k in range_(strips):
                 chunk = taps.acquire(1)
                 take_fn(chunk, k)
                 taps.release(1)
-            for _ in range_(counts[1]):
+            for band in range_(bands):
+                b = arith.index_cast(band, to=strips.type)
+                # Band b's rows: the first and the last two as given, every
+                # other the base plus its code (`band_rows`).
+                word = coded[-1]
+                for k in reversed(range(CODE_WORDS - 1)):
+                    word = arith.select(b < 16 * (k + 1), coded[k], word)
+                code = arith.shrsi(word, (b % 16) * 2) & 3
+                rows = arith.select(
+                    b == 0,
+                    first,
+                    arith.select(
+                        b == bands - 1,
+                        last,
+                        arith.select(b == bands - 2, penult, base + code),
+                    ),
+                )
+                need = rows * per_row
                 vt = taps.acquire(1)
-                band_fn(vt, counts)
-                for _ in range_(counts[2]):
+                band_fn(vt, need)
+                for _ in range_(need):
                     chunk = image.acquire(1)
                     consume_fn(chunk, vt)
                     image.release(1)
-                for i in range_(counts[3]):
+                for i in range_(nmax):
                     out = patches.acquire(1)
                     emit_fn(out, i)
                     patches.release(1)
                 taps.release(1)
-            finish_fn(counts)
-            for _ in range_(counts[4]):
+            for _ in range_(tail):
                 image.acquire(1)
                 image.release(1)
 
@@ -836,13 +958,11 @@ class Resample(Operator):
                     image_ends[k],
                     taps_ends[k],
                     patches[k],
-                    Buffer(counts_ty),
                     resize.resize_setup,
                     resize.resize_take,
                     resize.resize_band,
                     resize,
                     resize.resize_emit,
-                    resize.resize_finish,
                     rtps[k],
                 ],
             )

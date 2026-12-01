@@ -44,6 +44,7 @@ from iron.operators.softmax import Softmax
 from iron.tests.support import sequences, toys_composition, toys_schedule
 from iron.tests.support.fusable import gemv_silu_mul, gemv_silu_mul_recording
 from iron.tests.support.llama_model import SMALL, shapes
+from iron.tests.support.tools import DEVICES
 from iron.tests.support.toys_edges import member
 from iron.tests.support.toys_settings import (
     BoundRows,
@@ -51,7 +52,6 @@ from iron.tests.support.toys_settings import (
     coded_consumer_recording_with_weight,
     small_integer_weight,
 )
-from iron.tests.support.tuning import unbuilt
 from iron.tune.autotune import Point, Timed
 from iron.tune.fusions import Applied
 from iron.tune.search import (
@@ -632,16 +632,13 @@ def test_a_variant_is_bit_identical_to_the_untuned_build_on_both_sides_of_its_bo
 
 
 @pytest.mark.supported_devices("npu1", "npu2")
-def test_a_derived_chunk_size_is_checked_against_its_base(device, request):
+def test_a_derived_chunk_size_is_checked_against_its_base(device):
     """``Schedule.size`` naming a smaller derived chunk is bit-identical against the chunk's own base, run at the full length.
 
     Running fewer rows of a prompt chunk is a shorter call, not a reordered reduction, so
     this is held to bit identity. The half chunk is the graph re-recorded at four of the
     chunk's eight rows, run twice over them.
     """
-    if not device.can_dispatch_full_elf:
-        # fit waits on a derived version on an xclbin per step.
-        request.applymarker(unbuilt)
     chunk = _Projection(2048, 2048).record(x=(8, 2048))
     base = Profile()
     derived = Profile()
@@ -1067,6 +1064,84 @@ def test_pruning_keeps_a_pack_only_a_combination_of_two_sets_ranges_composes(
     assert pack in kept.entries()
     middle = Timed(recording, values={"rows": 800, "cols": second_rows - 112})
     assert built_alike(kept, profile, [middle], device)
+
+
+def _two_bounds_variants() -> list[Variants]:
+    """Return ``_TwoBounds``' rows split at 256 and 1024 and its cols at 256 and 512, each range's projection named at its top."""
+    return [
+        Variants(
+            values=(value,),
+            ranges=tuple(
+                (((lo, hi),), Entry(Member(cls=GEMM, dims={"M": hi, "K": k, "N": 256})))
+                for lo, hi in spans
+            ),
+        )
+        for value, k, spans in (
+            ("rows", 256, ((0, 256), (257, 1024), (1025, 2048))),
+            ("cols", 512, ((0, 256), (257, 512), (513, 1024))),
+        )
+    ]
+
+
+@pytest.mark.parametrize(
+    ("device", "wider"),
+    [
+        # npu1's 16 cores hold no pack of the two at their widths: refused there.
+        pytest.param("npu2", False, id="device_npu2-fits"),
+        *(pytest.param(d, True, id=f"device_{d}-too_wide") for d in sorted(DEVICES)),
+    ],
+    indirect=["device"],
+)
+def test_a_pack_only_a_combination_of_two_sets_ranges_composes_is_fitted_there(
+    wider, device
+):
+    """Rows split at 256 and 1024, cols at 256 and 512: a pack of both projections named in their middle ranges is fitted at the design where both middle ranges meet, as its build picks them.
+
+    No one set's ranges reach that design with the other value at its top.
+    It fits on npu2; its first projection wider than the device, fit
+    refuses it there, naming both ranges.
+    """
+    recording = _TwoBounds().record(
+        x=(2048, 256), w=(256, 256), z=(1024, 512), v=(256, 512)
+    )
+    columns = get_target_model(device.resolve()).columns()
+    pack = Entry(
+        Region(
+            parts=(
+                Member(
+                    cls=GEMM,
+                    dims={"M": 1024, "K": 256, "N": 256},
+                    tunables={"num_aie_columns": 2 * columns} if wider else None,
+                ),
+                Member(cls=GEMM, dims={"M": 512, "K": 512, "N": 256}),
+            )
+        )
+    )
+    profile = Profile()
+    profile.add_entry(pack)
+    for variants in _two_bounds_variants():
+        profile.add_variants(variants)
+    result = fit(profile, [Timed(recording, values={"rows": 128, "cols": 128})], device)
+    if not wider:
+        assert result.ok, result.why
+        return
+    assert not result.ok
+    assert "its ranges ((257, 1024),) and ((257, 512),)" in (result.why or "")
+
+
+def test_two_sets_of_three_ranges_hold_a_design_per_combination(device):
+    """Two sets of three ranges, one over each value: the build holds a design per combination, nine, so a host holding eight images refuses them."""
+    recording = _TwoBounds().record(
+        x=(2048, 256), w=(256, 256), z=(1024, 512), v=(256, 512)
+    )
+    profile = Profile()
+    for variants in _two_bounds_variants():
+        profile.add_variants(variants)
+    calls = [Timed(recording, values={"rows": 128, "cols": 128})]
+    assert fit(profile, calls, device, max_images=9).ok
+    result = fit(profile, calls, device, max_images=8)
+    assert not result.ok
+    assert "its calls hold 9 images at once" in (result.why or "")
 
 
 @pytest.mark.supported_devices("npu1", "npu2")

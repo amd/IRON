@@ -27,12 +27,14 @@ from ..design import OperatorDesign
 from .artifacts import Design
 from .callable import FullELFCallable, PerStepCallable
 from .compose import (
+    ANNEALED,
     DISSOLVED_PER_CALL_ON_XCLBIN,
     Composition,
     Packing,
     fused_configuration,
     phases,
-    transported,
+    placer_and_transport,
+    run_placement,
 )
 from .packaging import require_device
 from .step import Fusion
@@ -236,9 +238,14 @@ class FusedDesign:
         configuration and sequence (``fused_configuration``).
 
         """
+        # Placed as fit and ``packing.merges`` place it, by its arrays and shim
+        # ends: an xclbin's dispatch parameters do not compose there.
+        placer, fusion, _ = placer_and_transport(
+            self.fusion, [OperatorDesign(d.op) for d in self.designs]
+        )
         configured, _ = fused_configuration(
             self.name,
-            transported(self.fusion, self.designs),
+            fusion,
             self.designs,
             dispatch=[
                 {v.symbol: dispatch[f"{v.symbol}_{pos}"] for v in design.op.values}
@@ -246,9 +253,21 @@ class FusedDesign:
             ],
         )
         # A phase each, which the host dispatches in turn.
-        return Program.compose(
+        module = Program.compose(
             [configured], entry=list(configured.runtimes)
         ).resolve_program()
+        # aiecc places with its default placer, which keeps a placed tile.
+        if placer == ANNEALED:
+            outcome, left = run_placement(
+                str(module), f"builtin.module(aie-place-tiles{{placer={ANNEALED}}})"
+            )
+            if outcome != "fits":
+                raise RuntimeError(
+                    f"{self.name}: the annealing placer, which placed it before, "
+                    f"does not now ({outcome}): {left}"
+                )
+            module = ir.Module.parse(left, module.context)
+        return module
 
     @functools.cached_property
     def identity(self) -> str:

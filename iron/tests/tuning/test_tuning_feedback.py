@@ -220,7 +220,13 @@ def test_a_carry_through_host_memory_with_no_initial_value_is_refused(device):
 
 @pytest.mark.parametrize(
     "hold, calls_per_command",
-    [(Hold.L1, 1), (Hold.MEMTILE, 1), (Hold.MEMTILE, 2), (Hold.MEMTILE, 3)],
+    [
+        (Hold.L1, 1),
+        (Hold.L1, 2),
+        (Hold.MEMTILE, 1),
+        (Hold.MEMTILE, 2),
+        (Hold.MEMTILE, 3),
+    ],
 )
 @pytest.mark.supported_devices("npu2")
 def test_a_carry_held_on_chip_is_bit_identical_to_the_calls_run_apart(
@@ -229,7 +235,9 @@ def test_a_carry_held_on_chip_is_bit_identical_to_the_calls_run_apart(
     """A carry held on chip, its multiply on chip too, is bit-identical to the calls run apart one after another.
 
     It is filled on a command's first call and drained after its last; in
-    between, each call's carry stays on chip into the next.
+    between, each call's carry stays on chip into the next. Kept in one
+    core's memory across two calls, both calls' adds run on that core, two
+    of its three inputs sharing one channel by packets.
     """
     recording, region = _accumulator_into_mul()
     profile = Profile()
@@ -270,18 +278,12 @@ def test_a_malformed_entry_carrying_across_calls_raises(device):
         fit(profile, [Timed(recording)], device)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="the composer shares a core's channel by packets on packets-ir "
-    "(148f0410..8b9d9f56); on this branch alone the placer refuses the circuits",
-)
 def test_a_carry_kept_in_one_core_across_calls_takes_each_call_s_inputs_there(device):
     """Two calls a command, the carry kept in one core's memory, put both calls' adds on that core, which fits.
 
     Each call's add brings its own input stream to the one core: three
     streams into a core tile's two input channels, two of them sharing one
-    by packets, each fifo holding a call, which is not built yet.
+    by packets, each fifo holding a call.
     """
     recording, region = _accumulator_into_mul()
     profile = Profile()
@@ -291,19 +293,34 @@ def test_a_carry_kept_in_one_core_across_calls_takes_each_call_s_inputs_there(de
     assert verdict.ok, verdict.why
 
 
-def test_a_carry_on_a_step_sharing_its_core_gets_a_verdict(device):
-    """The accumulator and its multiply on one core, the carry a self-loop: fit gives the placer's verdict, before any build.
-
-    The analysis joins the two steps' actors within the call and leaves the
-    carry across calls to its initial objects; it neither splices the carry
-    into its own step nor joins that step to itself.
-    """
+def _carry_on_its_core() -> tuple[Recording, Profile]:
+    """Return the accumulator and its multiply on one core, the carry a self-loop, and its profile."""
     recording, region = _accumulator_into_mul()
     profile = Profile()
     profile.add_entry(Entry(dataclasses.replace(region, workers=((0, 1),))))
+    return recording, profile
+
+
+def test_a_carry_on_a_step_sharing_its_core_gets_a_verdict(device):
+    """The accumulator and its multiply on one core, the carry a self-loop: fit places it before any build.
+
+    The analysis joins the two steps' actors within the call and leaves the
+    carry across calls to its initial objects; it neither splices the carry
+    into its own step nor joins that step to itself. The core's three host
+    fills share one of its two input channels by packets; the other brings
+    back the add's output, which the host drains too.
+    """
+    recording, profile = _carry_on_its_core()
     verdict = fit(profile, [Timed(recording)], device, placements=tuple(BUILT_PLACERS))
-    assert not verdict.ok and verdict.stage == "placer"
-    assert "DMA channels" in (verdict.why or "")
+    assert verdict.ok, verdict.why
+
+
+@pytest.mark.supported_devices("npu2")
+def test_a_carry_on_a_step_sharing_its_core_is_bit_identical(device):
+    """The accumulator and its multiply on one core, its fills sharing a channel by packets, is bit-identical to the steps run apart."""
+    recording, profile = _carry_on_its_core()
+    result = check(profile, Profile(), [Timed(recording)], device, Refinement.EXACT)
+    assert result.ok, result.why
 
 
 @pytest.mark.parametrize("hold", [Hold.L1, Hold.MEMTILE])

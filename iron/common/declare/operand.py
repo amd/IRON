@@ -229,22 +229,34 @@ class Operand:
     on-chip reader takes other objects than its own, either a whole number
     of the other, ``delivers`` that reader's object type: each lane's fifo
     sends its own objects and its reader receives its own (the dialect's
-    asymmetric fifo). An output whose on-chip readers walk its stream into
-    their objects (a stage joined at a ``Join``'s ``from_streams``) is
-    ``walked`` that way. A spliced output's ``pass_objects`` are the objects a
-    lane moves in a call, which each core fifo holds its share of.
-    asymmetric fifo). An input ``resident`` on chip (``Operator.resident``)
-    holds the symbol its lanes' data is kept by, each lane's elements a
-    call and the column of the memtile each lane is pinned to (none: the
-    placer's choice): each lane is a memtile sending what an earlier
-    configuration left there, again each call, rather than a host fill. An
-    operand of a step that passes through, held in L1 beside a neighbour
-    that computes, is ``dissolved``: the neighbour's DMA moves its buffer,
-    and it moves nothing itself (``Fusion.dissolved``); the neighbour's
-    operand moves ``through`` the walk of that buffer the step took and the
-    per-call value offsetting it (``Operator.moved_through``); an output the
-    host drains at a dissolved edge's chosen depth builds its lanes' fifos
-    ``drain_depth`` deep.
+    asymmetric fifo). An operand whose ends share their core's channel with
+    other fifos' holds each lane's ``shared_depths`` in its pool, a call's
+    objects at least, so no packet on the channel waits on a full pool while
+    its core waits on another fifo: an input, filled by the host or fed by
+    another core or a memtile, arrives through a memtile that forwards it
+    out of order onto the core's input channel 0 (``arrive_out_of_order``),
+    and an output leaves the core's output
+    channel 0 as a packet flow, each object pushed as the core releases it,
+    its readers' pools a call deep too.
+    An input restaged in L1 with ``shared_pieces`` sends the pieces leaving
+    each source lane's core on that core's one output channel
+    (``Staging.sent``).
+    An operand of a step that passes through, held in L1
+    beside a neighbour that computes, is ``dissolved``: the neighbour's DMA
+    moves its buffer, and it moves nothing itself (``Fusion.dissolved``); the
+    neighbour's operand moves ``through`` the walk of that buffer the step
+    took and the per-call value offsetting it (``Operator.moved_through``);
+    an output the host drains at a dissolved edge's chosen depth builds its
+    lanes' fifos ``drain_depth`` deep.
+    An output whose on-chip readers walk its stream into their objects (a
+    stage joined at a ``Join``'s ``from_streams``) is ``walked`` that way. A
+    spliced output's ``pass_objects`` are the objects a lane moves in a
+    call, which each core fifo holds its share of. An input ``resident`` on
+    chip (``Operator.resident``) holds the symbol its lanes' data is kept
+    by, each lane's elements a call and the column of the memtile each lane
+    is pinned to (none: the placer's choice): each lane is a memtile sending
+    what an earlier configuration left there, again each call, rather than
+    a host fill.
     """
 
     def __init__(self, member: Any, op: Operator) -> None:
@@ -259,6 +271,12 @@ class Operand:
         # Its host transfers ride packet flows, sharing the shim's channels; a
         # held restage's pieces into a join share the joining core's.
         self.packeted = False
+        self.shared_depths: list[int] | None = None
+        self.shared_pieces = False
+        # Its lanes built, by any call, with several readers, on given tiles
+        # or joined at a memtile (``fifos``): none shares its core's channel a
+        # call deep.
+        self.formed = False
         self.chosen_depth: int | None = None
         self.dissolved = False
         self.through: tuple[TensorAccessPattern, Value | None] | None = None
@@ -469,6 +487,9 @@ class Operand:
         Raises:
             ValueError: ``readers`` is asked of an output, ``tiles`` does not
                 name one tile a lane, or ``join`` is asked of an input.
+            NotImplementedError: A lane of an operand neither fed nor staged
+                shares its core's channel (``shared_depths``) and is asked
+                with ``readers``, ``tiles`` or ``join``.
         """
         if join is not None and not self.drains:
             raise ValueError(f"{self.name} is an input: join= joins an output's lanes")
@@ -503,6 +524,14 @@ class Operand:
                 )
                 for lane in range(self.lanes)
             ]
+            if self.shared_depths is not None:
+                ends = [
+                    [
+                        self.arrive_out_of_order(end, max(reading or self.l1_depth, d))
+                        for end in lane
+                    ]
+                    for lane, d in zip(ends, self.shared_depths, strict=True)
+                ]
             return [lane[0] for lane in ends] if readers is None else ends
         if readers is not None and self.drains:
             raise ValueError(
@@ -556,9 +585,55 @@ class Operand:
                 f"{self.name} has {self.lanes} lanes; tiles has {len(lane_tiles)}"
             )
         # Packet flows share a shim's sending channel only where they pin it.
-        port = Port.dma(0) if self.packeted else None
+        # A channel sends one whole call after another, so each of an op's
+        # fills pins its own: two of one core's sharing one would deadlock.
+        port = None
+        if self.packeted:
+            fills = [b.name for b in self.op.buffers if b.packeted and b.fills]
+            sends = get_target_model(
+                self.op.dev.resolve()
+            ).get_num_source_shim_mux_connections(0, 0, WireBundle.DMA)
+            if len(fills) > sends:
+                raise PacketFillsPastShim(
+                    f"{type(self.op).__name__}'s {len(fills)} host fills over "
+                    f"packet flows, past a shim's {sends} sending channels: two of "
+                    f"one core's would share one, each sent a whole call after the "
+                    f"other, which deadlocks; spreading them is not built yet"
+                )
+            port = Port.dma(fills.index(self.name) if self.name in fills else 0)
         if self.packeted:
             objectfifo_kwargs.setdefault("transport", Transport.dma(packet=Packet()))
+        shared = self.shared_depths
+        self.formed |= not (readers is None and tiles is None and join is None)
+        if shared is not None and self.formed:
+            raise NotImplementedError(
+                f"{self.name}: a lane sharing its core's channel a call deep is not "
+                f"built yet read by several readers, on given tiles, or joined at a "
+                f"memtile"
+            )
+        if shared is not None:
+            held = [max(depth, d) for d in shared]
+            if self.drains:
+                made = [
+                    ObjectFifo(
+                        obj_type,
+                        depth=d,
+                        transport=Transport.dma(packet=Packet()),
+                        **objectfifo_kwargs,
+                    )
+                    for d in held
+                ]
+                self.lane_fifos = made
+                self.bind(
+                    [f.cons(max(d, self.chosen_depth or 0)) for f, d in zip(made, held)]
+                )
+                return [f.prod(port=Port.dma(0)) for f in made]
+            hops = [ObjectFifo(obj_type, depth=d, **objectfifo_kwargs) for d in held]
+            self.lane_fifos = hops
+            self.bind([hop.prod(port=port) for hop in hops])
+            return [
+                self.arrive_out_of_order(hop.cons(), d) for hop, d in zip(hops, held)
+            ]
         if self.drains and self.drain_join > 1 and join is None and tiles is None:
             # Each run of lanes a memtile joins, an object of each a round, into
             # one host lane; the cores write the runs' own fifos.
@@ -668,6 +743,24 @@ class Operand:
         if readers is None:
             return [f.cons() for f in made]
         return [[f.cons() for _ in range(readers)] for f in made]
+
+    def arrive_out_of_order(self, end: Any, depth: int) -> Any:
+        """Return this core's end of a fifo a memtile forwards ``end``'s objects into, out of order onto the core's input channel 0, ``depth`` deep.
+
+        The pool is ``depth`` deep at both ends. ``end`` is the memtile's
+        end of the fifo the host, another core or a memtile sends the lane
+        on: neither names the core's receiving slot in each object's header,
+        which the memtile's sending descriptors do.
+        """
+        # The memtile's pool is as deep as ``end``, and each object sent out
+        # of order names a slot of the core's, as deep.
+        fifo = ObjectFifo(
+            end.object_fifo.consumer_obj_type,
+            depth=max(depth, end.depth),
+            transport=Transport.dma(packet=Packet(), out_of_order=True),
+        )
+        ObjectFifoLink(end, fifo.prod(), AnyMemTile, [], [])
+        return fifo.cons(port=Port.dma(0))
 
     def join_from(self, lane: int, stages: Sequence[Operand]) -> None:
         """Join lane ``lane`` in its memtile from ``stages``, one output a core, at the ``join``'s offsets.
@@ -950,7 +1043,10 @@ class Operand:
         moved = self.moved_per_lane(self.op.dev).get(lane, 0)
         whole = -(-moved // math.prod(self.obj_shape))
         if exact:
-            return fifo.cons(depth)
+            # A lane its core pushes onto a shared channel lands a call deep.
+            return fifo.cons(
+                depth if self.shared_depths is None else max(depth or 1, whole)
+            )
         own = fifo.depth if depth is None else depth
         if least is not None:
             return fifo.cons(max(least, own or 1))
@@ -1221,6 +1317,9 @@ class Operand:
                 that axis.
             DescriptorRefused: The split, or a drain join's run, fits no
                 one descriptor.
+            Undescribed: Its operator writes its own sequence, a bound sizes
+                it that no per-call word counts the tiles of, and
+                ``lane_transfers`` does not describe it.
         """
         name = f"{type(self.op).__name__}.{self.name}"
         along = self.along
@@ -1377,11 +1476,20 @@ class Operand:
                 derived here.
             DescriptorRefused: A bounded tile, a lane's round-robin walk, or
                 the dimensions bounding its axis needs, fits no one descriptor.
+            Undescribed: Its operator writes its own sequence, a bound sizes
+                it that no per-call word counts the tiles of, and
+                ``lane_transfers`` does not describe it.
         """
         name = f"{type(self.op).__name__}.{self.name}"
         described = self.op.lane_transfers(self, dev)
         if described is not None:
             return described
+        if self.unworded is not None and type(self.op).has_sequence_override():
+            raise Undescribed(
+                f"{name}: {self.unworded} bounds it, but no per-call word counts "
+                f"its tiles: its own sequence moves it; describe it with "
+                f"lane_transfers"
+            )
         view = self.view
         if view is not None:
             # Derived over the tensor the view is, each walk then its buffer's.
@@ -1490,6 +1598,14 @@ class Operand:
 
     def __repr__(self) -> str:
         return repr(self._decl)
+
+
+class Undescribed(NotImplementedError):
+    """An operand its operator's own sequence moves, bounded per call with no word counting its tiles, whose lanes ``lane_transfers`` does not describe."""
+
+
+class PacketFillsPastShim(NotImplementedError):
+    """An operator's host fills over packet flows, more than a shim's sending channels: two of one core's would share one, a whole call after the other."""
 
 
 class Unstageable(ValueError):
@@ -1612,10 +1728,12 @@ class Staging:
                     f"its own sequence, whose lanes Staging does not plan"
                 )
             # Lanes an operator writing its own sequence declares (its own, or
-            # an output's it moves along) may be any it moves, which Staging
-            # does not plan; derived ones hold to ``transfers``, so one that
-            # does not is a bug in the derivation.
-            moved = [s for s in (side, side.along) if s is not None]
+            # an output's it moves along, to the chain's end) may be any it
+            # moves, which Staging does not plan; derived ones hold to
+            # ``transfers``, so one that does not is a bug in the derivation.
+            moved = [side]
+            while moved[-1].along is not None:
+                moved.append(moved[-1].along)
             own = any(
                 type(s.op).has_sequence_override()
                 or s.op.lane_transfers(s, s.op.dev) is not None
@@ -1730,6 +1848,17 @@ class Staging:
         row = next(r for r in range(tm.rows()) if tm.is_mem_tile(0, r))
         self.fan_in = tm.get_num_dest_switchbox_connections(0, row, WireBundle.DMA)
         self.fan_out = tm.get_num_source_switchbox_connections(0, row, WireBundle.DMA)
+        # Each memtile channel's descriptor ids, by direction (``unplaced``).
+        self.reach = {
+            "in": [
+                tuple(tm.get_bd_id_range_for_channel(0, row, c))
+                for c in range(self.fan_in)
+            ],
+            "out": [
+                tuple(tm.get_bd_id_range_for_channel(0, row, c))
+                for c in range(self.fan_out)
+            ],
+        }
         self.capacity = tm.get_mem_tile_size()
         self.holder = "a memtile"
         if held:
@@ -1825,35 +1954,14 @@ class Staging:
                 if walk is None:
                     continue
                 # The memtile moves a round by the chain of descriptors its
-                # walk takes, one where it holds it. A dimension past its
-                # field is split, outermost first, for the chain to peel.
-                sizes, strides = list(walk.sizes), list(walk.strides)
-                splits = [(sizes, strides)] + [
-                    (
-                        [*sizes[:d], n // q, q, *sizes[d + 1 :]],
-                        [*strides[:d], strides[d] * q, strides[d], *strides[d + 1 :]],
+                # walk takes, one where it holds it.
+                try:
+                    bds = dev.objectfifo_walk_bds(
+                        0, row, walk, sink.dtype, length=joined.shape[1]
                     )
-                    for d, n in enumerate(sizes)
-                    for q in range(n - 1, 1, -1)
-                    if n % q == 0
-                ]
-                chained = None
-                for split_sizes, split_strides in splits:
-                    tried = TensorAccessPattern(
-                        (joined.shape[1],), 0, split_sizes, split_strides
-                    )
-                    try:
-                        bds = dev.objectfifo_walk_bds(
-                            0, row, tried, sink.dtype, length=joined.shape[1]
-                        )
-                    except ValueError as e:
-                        unwalked = unwalked or f"{walk}: {e}"
-                        continue
-                    chained = tried
-                    break
-                if chained is None:
+                except ValueError as e:
+                    unwalked = unwalked or f"{walk}: {e}"
                     continue
-                walk = chained
                 break
             else:
                 if unwalked is not None:
@@ -1988,7 +2096,9 @@ class Staging:
     def descriptors(self, pools: Sequence[int]) -> int:
         """Return the buffer descriptors the memtile pool taking most takes, each group's last ``pools`` rounds deep (``levels``)."""
         return max(
-            rounds * bds for group in self.levels(pools) for bds, _, rounds in group
+            rounds * (sum(ins) + sum(outs))
+            for group in self.levels(pools)
+            for ins, outs, _, rounds in group
         )
 
     def memory(self, pools: Sequence[int]) -> int:
@@ -1996,24 +2106,84 @@ class Staging:
         return self.item * max(
             rounds * elements
             for group in self.levels(pools)
-            for _, elements, rounds in group
+            for _, _, elements, rounds in group
         )
 
-    def levels(self, pools: Sequence[int]) -> list[list[tuple[int, int, int]]]:
-        """Return each group's memtile pools as ``build`` lays them out: each pool's descriptors a round, elements a round and rounds.
+    def unplaced(self, pools: Sequence[int]) -> str | None:
+        """Return why a memtile pool's ends take more descriptors than their channels submit, its last pools ``pools`` rounds deep; else None.
+
+        Each end of a pool is a DMA channel of the memtile, its direction's,
+        and takes its descriptors a round, ``rounds`` times, from the ids that
+        channel submits (``get_bd_id_range_for_channel``). Channels whose ids
+        are one range share them, in either direction: on a memtile, the even
+        channels the low half and the odd ones the high. Held to that, as the
+        dialect allocates them, the pool's ends must fit some choice of
+        channels.
+        """
+        reach = self.reach
+        ranges = sorted(set(reach["in"]) | set(reach["out"]))
+        for group in self.levels(pools):
+            for ins, outs, _, rounds in group:
+                ends = sorted(
+                    [("in", rounds * n) for n in ins]
+                    + [("out", rounds * n) for n in outs],
+                    key=lambda end: -end[1],
+                )
+                used = {r: 0 for r in ranges}
+                taken = {(r, d): 0 for r in ranges for d in reach}
+                if not self._channels(ends, reach, used, taken):
+                    return (
+                        f"a memtile pool's ends take "
+                        f"{[n for d, n in ends if d == 'in']} descriptors in and "
+                        f"{[n for d, n in ends if d == 'out']} out, more than "
+                        f"their channels' descriptor ids hold "
+                        f"({', '.join(f'{last - first} ids at {first}' for first, last in ranges)})"
+                    )
+        return None
+
+    def _channels(
+        self,
+        ends: list[tuple[str, int]],
+        reach: Mapping[str, list[tuple[int, int]]],
+        used: dict[tuple[int, int], int],
+        taken: dict[tuple[tuple[int, int], str], int],
+    ) -> bool:
+        """Return whether ``ends`` each take a channel of their direction in ``reach``, beside the ids ``used`` and channels ``taken``."""
+        if not ends:
+            return True
+        (direction, need), rest = ends[0], ends[1:]
+        for first, last in set(reach[direction]):
+            ids = (first, last)
+            if used[ids] + need > last - first or taken[(ids, direction)] >= reach[
+                direction
+            ].count(ids):
+                continue
+            used[ids] += need
+            taken[(ids, direction)] += 1
+            if self._channels(rest, reach, used, taken):
+                return True
+            used[ids] -= need
+            taken[(ids, direction)] -= 1
+        return False
+
+    def levels(
+        self, pools: Sequence[int]
+    ) -> list[list[tuple[tuple[int, ...], tuple[int, ...], int, int]]]:
+        """Return each group's memtile pools as ``build`` lays them out: each pool's ends in and out, by their descriptors a round, elements a round and rounds.
 
         Each pool is one link's, on a memtile of its own as placed, or more on
         one, which the placer counts. A join of several ends takes a
-        descriptor a round for each end in and each slot it sends on; a
-        forward, one in and its walk's chain out (``round_bds``); a split, one
-        for each slot in and each end out. A round read by a walk across
-        several ends is joined on one memtile and walked out of another. A
-        join of more ends than a memtile takes, or a split to more than it
-        sends, joins or splits in parts first (``parts``). The inner joins
-        hold their own least rounds (``least``); the last join, and the
-        splits after it, the group's ``pools`` rounds, a round's two at least.
-        A split of a source lane's own objects (``direct``) holds its
-        ``pools`` rounds as they are, the lane's end.
+        descriptor a round for each end in, and its end out one for each slot
+        it sends on; a forward, one in and its walk's chain out
+        (``round_bds``); a split, one for each slot in, on its end in, and one
+        for each end out. A round read by a walk across several ends is
+        joined on one memtile and walked out of another. A join of more ends
+        than a memtile takes, or a split to more than it sends, joins or
+        splits in parts first (``parts``). The inner joins hold their own
+        least rounds (``least``); the last join, and the splits after it, the
+        group's ``pools`` rounds, a round's two at least. A split of a source
+        lane's own objects (``direct``) holds its ``pools`` rounds as they
+        are, the lane's end.
         """
         found = []
         for group, (pool, (_, taken, outs, given), walk, bds) in enumerate(
@@ -2045,12 +2215,12 @@ class Staging:
 
     def _joins(
         self, slots: list[int], walk: TensorAccessPattern | None, bds: int, rounds: int
-    ) -> list[tuple[int, int, int]]:
+    ) -> list[tuple[tuple[int, ...], tuple[int, ...], int, int]]:
         """Return the pools ``joined`` makes joining ends of ``slots``, the last ``rounds`` deep, read out by ``walk`` in ``bds`` descriptors."""
         if walk is not None and len(slots) > 1:
             return [
                 *self._joins(slots, None, 1, self.least(sum(slots))),
-                (1 + bds, sum(slots), rounds),
+                ((1,), (bds,), sum(slots), rounds),
             ]
         if len(slots) > self.fan_in:
             parts = [
@@ -2065,15 +2235,19 @@ class Staging:
                 ),
                 *self._joins([sum(part) for part in parts], walk, bds, rounds),
             ]
-        return [(2 * len(slots) if len(slots) > 1 else 1 + bds, sum(slots), rounds)]
+        if len(slots) > 1:
+            return [((1,) * len(slots), (len(slots),), sum(slots), rounds)]
+        return [((1,), (bds,), sum(slots), rounds)]
 
-    def _splits(self, given: list[int], rounds: int) -> list[tuple[int, int, int]]:
+    def _splits(
+        self, given: list[int], rounds: int
+    ) -> list[tuple[tuple[int, ...], tuple[int, ...], int, int]]:
         """Return the pools ``split`` makes sending slots of ``given``, each ``rounds`` deep."""
         if len(given) <= self.fan_out:
-            return [(2 * len(given), sum(given), rounds)]
+            return [((len(given),), (1,) * len(given), sum(given), rounds)]
         runs = self.parts(len(given), self.fan_out)
         return [
-            (2 * len(runs), sum(given), rounds),
+            ((len(runs),), (1,) * len(runs), sum(given), rounds),
             *(
                 pool
                 for run in runs
@@ -2111,8 +2285,11 @@ class Staging:
         producer's whole call before its consumer's.
         A ``packeted`` sink's distributed pieces into a join ride packet
         flows out of order, sharing the joining core's one input channel
-        (``shared`` names those sink lanes): as each pool holds a call, no
-        packet waits on a full pool and stalls the others.
+        (``shared`` names those sink lanes), and a ``shared_pieces`` sink's
+        pieces leaving their source lane's core ride packet flows from its
+        one output channel, each pushed as the core releases the lane's
+        object (``sent`` names those source lanes): as each pool holds a
+        call, no packet waits on a full pool and stalls the others.
 
         Returns:
             Per lane of ``sink``, the fifo it reads, of ``sink``'s
@@ -2152,6 +2329,13 @@ class Staging:
             and len(pieces) > 1
             and all(len(cut[k]) > 1 or to == 0 for k, _, _, to, _ in pieces)
         }
+        # A piece leaves its source lane's core unless its sink lane runs
+        # there (``pairs``).
+        self.sent = {
+            k
+            for k, pieces in cut.items()
+            if sink.shared_pieces and any((k, p[1]) not in self.pairs for p in pieces)
+        }
         packets = Transport.dma(packet=Packet(), out_of_order=True)
         for k, pieces in cut.items():
             if len(pieces) == 1:
@@ -2164,7 +2348,15 @@ class Staging:
                         self.placed.get((k, j)) if len(taking[j]) == 1 else None
                     ),
                     consumer_obj_type=read_as[j] if len(taking[j]) == 1 else None,
-                    transport=packets if j in self.shared else None,
+                    transport=(
+                        packets
+                        if j in self.shared
+                        else (
+                            Transport.dma(packet=Packet())
+                            if k in self.sent and (k, j) not in self.pairs
+                            else None
+                        )
+                    ),
                 )
                 for _, j, _, _, size in pieces
             ]
@@ -2265,7 +2457,7 @@ class Staging:
                     if self.cores is not None
                     else self.source.reader(lane)
                 )
-                self._shares(end, tile)
+                self._shares(end, tile, distributes=True)
                 for piece, fifo in zip(pieces, made):
                     # The leading piece a sink lane reads alone, of a rank-1
                     # pool; a joined one moves between two links' pools, by DMA.
@@ -2277,8 +2469,24 @@ class Staging:
                         and (len(self.sink.obj_shape) > 1 or in_place(fifo))
                     ):
                         fifo.delegate_tile = tile
+                # Pieces sharing the output channel pin it, as push_queue takes,
+                # the core writing their pool in place.
+                pushed = lane in self.sent and end.object_fifo.delegate_tile is tile
                 ObjectFifoLink(
-                    end, [f.prod() for f in made], tile, [], [p[2] for p in pieces]
+                    end,
+                    [
+                        f.prod(
+                            port=(
+                                Port.dma(0)
+                                if pushed and (lane, piece[1]) not in self.pairs
+                                else None
+                            )
+                        )
+                        for piece, f in zip(pieces, made)
+                    ],
+                    tile,
+                    [],
+                    [p[2] for p in pieces],
                 )
                 continue
             tile = sink_tiles[lane]
@@ -2298,7 +2506,7 @@ class Staging:
                     else self.source.reader(k)
                 )
                 if at == 0:
-                    self._shares(end, tile)
+                    self._shares(end, tile, distributes=False)
                 ends.append(end)
             # A link's pool holds one object type: a lone end delivered in
             # objects of its own moves into it by DMA.
@@ -2315,10 +2523,21 @@ class Staging:
                 [],
             )
 
-    def _shares(self, end: Any, tile: Any) -> None:
-        """Keep ``end``'s fifo's objects in ``tile``'s memory where it can share a link's pool: rank 1, read as written (``in_place``)."""
+    def _shares(self, end: Any, tile: Any, distributes: bool) -> None:
+        """Keep ``end``'s fifo's objects in ``tile``'s memory where it can share a link's pool: rank 1, read as written (``in_place``).
+
+        A lane read elsewhere too shares only a distribute's pool, each other
+        reader draining a whole-object segment of it there (mlir-aie's
+        ``linkedInPlace``).
+        """
         fifo = end.object_fifo
-        if len(fifo.shape) == 1 and end.from_stream is None and in_place(fifo):
+        if (
+            len(fifo.shape) == 1
+            and end.from_stream is None
+            and in_place(fifo)
+            and (distributes or len(self.source.feeds) == 1)
+            and not self.source.keeps_host
+        ):
             fifo.delegate_tile = tile
 
     def split(self, end: Any, given: list[int]) -> list[ObjectFifo]:
@@ -2480,6 +2699,8 @@ class Slicing(Staging):
     ) -> None:
         edge = f"{type(source.op).__name__}.{source.name}'s slices"
         self.source, self.held = source, held
+        # It slices its source's lanes (``source_fifos``), never a join's cores.
+        self.cores = None
         self.pairs = [(0, 0)]
         self.links: list[tuple[Any, ...]] = []
         self.sinks = sorted(sinks, key=lambda s: s[1])
@@ -2615,7 +2836,7 @@ class Slicing(Staging):
         self.links = []
         tile = source_tiles[lane]
         end = self.source.reader(lane)
-        self._shares(end, tile)
+        self._shares(end, tile, distributes=False)
         for fifo in fifos:
             fifo.delegate_tile = tile
         ObjectFifoLink(

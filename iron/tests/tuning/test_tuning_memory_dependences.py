@@ -137,14 +137,20 @@ def test_two_interleaved_writers_round_trip_with_element_disjointness_named(devi
 
 
 @pytest.mark.parametrize(
-    "device",
+    ("position", "device"),
     [
-        pytest.param(name, id=f"device_{name}", marks=() if name == "npu2" else unbuilt)
+        pytest.param(
+            position,
+            name,
+            id=f"position_{position}-device_{name}",
+            # On npu1 the last row's view starts off a coherence line.
+            marks=unbuilt if position == "last" and name != "npu2" else (),
+        )
+        for position in sorted(POSITIONS)
         for name in sorted(DEVICES)
     ],
-    indirect=True,
+    indirect=["device"],
 )
-@pytest.mark.parametrize("position", sorted(POSITIONS))
 @pytest.mark.supported_devices("npu1", "npu2")
 def test_write_then_read_is_bit_identical_to_the_steps_run_apart(position, device):
     """The write-then-read region is bit-identical to the same steps run apart, at each position."""

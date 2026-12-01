@@ -21,14 +21,12 @@ from iron.common.image.packaging import Plan
 from iron.operators.copy import Copy
 from iron.operators.softmax import Softmax
 from iron.tests.support.build import generated_sequence
-from iron.tests.support.tools import DEVICES
 from iron.tests.support.toys_edges import member
 from iron.tests.support.toys_settings import (
     kv_rows,
     mirrored_cache,
     shared_kv_state,
 )
-from iron.tests.support.tuning import unbuilt
 from iron.tune.autotune import Timed
 from iron.tune.fusions import Applied
 from iron.tune.search import LayOutState, candidates, check, fit, measure, search
@@ -62,14 +60,6 @@ def test_a_state_layout_round_trips_and_applies_to_every_version(tmp_path, devic
     assert any(layout in e.apply(Profile()).state_layouts() for e in found_decode)
 
 
-# npu1's run waits to be checked on an npu1 host.
-_LAYOUT_RUNS = [
-    pytest.param(name, id=f"device_{name}", marks=() if name == "npu2" else unbuilt)
-    for name in sorted(DEVICES)
-]
-
-
-@pytest.mark.parametrize("device", _LAYOUT_RUNS, indirect=True)
 @pytest.mark.supported_devices("npu1", "npu2")
 def test_the_layout_holds_end_to_end_over_prefill_then_decode(device):
     """A layout that reorders the state is bit-identical to the untuned build over one real prefill-then-decode call sequence, state carried between them.
@@ -201,7 +191,6 @@ def test_each_step_walks_the_state_as_laid_out(device):
         assert all(p == place[o] for o, p in moved)
 
 
-@pytest.mark.parametrize("device", _LAYOUT_RUNS, indirect=True)
 @pytest.mark.supported_devices("npu1", "npu2")
 def test_a_row_written_at_a_per_call_position_holds_laid_out(device):
     """A decode step's row written at the call's position into a cache laid out in runs of 32, then read back sized per call: bit-identical.
@@ -221,7 +210,6 @@ def test_a_row_written_at_a_per_call_position_holds_laid_out(device):
         assert result.ok, f"pos = {pos}: {result.why}"
 
 
-@pytest.mark.parametrize("device", _LAYOUT_RUNS, indirect=True)
 @pytest.mark.supported_devices("npu1", "npu2")
 def test_a_host_step_reads_and_writes_states_laid_out(device):
     """A host step reversing a cache's rows into a mirror, both laid out in runs of 32, sees them as recorded: bit-identical to the states as recorded.

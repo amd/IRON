@@ -28,7 +28,6 @@ from iron.operators.decode import Decode
 from iron.operators.gemv import GEMV
 from iron.operators.silu import SiLU
 from iron.tests.support import sequences
-from iron.tests.support.tools import DEVICES
 from iron.tests.support.toys_edges import combination_toy, member
 from iron.tests.support.toys_settings import (
     coded_consumer,
@@ -141,14 +140,6 @@ def test_coding_is_proposed_wherever_capacity_holds_at_that_width(tmp_path, devi
     )
 
 
-@pytest.mark.parametrize(
-    "device",
-    [
-        pytest.param(name, id=f"device_{name}", marks=() if name == "npu2" else unbuilt)
-        for name in sorted(DEVICES)
-    ],
-    indirect=True,
-)
 # On one worker a core holds its call's rows, 32 at four columns; on cores of
 # its own, at one column the decode's lanes meet the GEMV's as they are.
 @pytest.mark.parametrize(

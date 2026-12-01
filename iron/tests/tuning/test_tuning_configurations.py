@@ -526,6 +526,22 @@ def test_concurrency_at_once_of_consecutive_steps_is_bit_identical(device):
     assert result.ok, result.why
 
 
+def test_a_configuration_is_placed_only_by_the_placers_its_fit_may_try(device):
+    """A configuration fits under the sequential placer; asked to try only a placer the build does not take, it waits rather than place under another.
+
+    fit's placements bound the placers a configuration's placement tries,
+    as they bound a region's.
+    """
+    gemv, _, mul = gemv_silu_mul(M=256, cols=2, tile=64)
+    recording = _independent_pair_recording("config_placed_as_asked", gemv, mul)
+    profile = Profile()
+    profile.add_entry(Entry(root=Configuration(parts=(member(gemv), member(mul)))))
+    calls = [Timed(recording)]
+    assert fit(profile, calls, device, placements=("sequential",)).ok
+    with pytest.raises(NotImplementedError, match="placing it under sa:2"):
+        fit(profile, calls, device, placements=("sa:2",))
+
+
 def test_concurrent_configurations_a_region_holds_give_way(device, caplog):
     """A GEMV and the SiLU reading it, concurrent: refused alone, as they depend; after the region of both, their pack gives way to it, logged."""
     recording = independent_regions_recording("config_concurrent_held")
@@ -707,11 +723,7 @@ def test_a_reload_is_offered_where_not_torn_down_and_control_packets_either_way(
             edited = ConfigureEntries(
                 tuple(profile.entries()), "switch", switch, frozenset()
             ).apply(profile)
-            if switch is Switch.CONTROL_PACKETS:
-                with pytest.raises(NotImplementedError, match="53f7a87c"):
-                    fit(edited, calls, device)
-            else:
-                assert fit(edited, calls, device).ok
+            assert fit(edited, calls, device).ok
 
 
 def _two_adds(
@@ -857,12 +869,11 @@ def _program_loads(elf: Path, device) -> Counter[tuple[int, int]]:
     for op in txn_trace.decode(words):
         col = op.addr >> model.get_column_shift()
         row = (op.addr >> model.get_row_shift()) & rows
-        # A core's program memory starts 0x20000 into its tile (aie-codegen's
-        # ProgMemHostOffset); the target model does not say so.
         if (
             op.kind in ("blockwrite", "write32")
             and model.is_core_tile(col, row)
-            and op.addr & ((1 << model.get_row_shift()) - 1) == 0x20000
+            and op.addr & ((1 << model.get_row_shift()) - 1)
+            == model.get_program_memory_address()
         ):
             loads[(col, row)] += 1
     return loads
@@ -902,19 +913,7 @@ def _built_loads(
     )
 
 
-# mlir-aie keeps a core's program across a teardown only where the two ELF
-# files are byte-identical, and an ELF's symbol table lists the buffers of the
-# neighbours it can address, which another width moves.
-_PROGRAMS_BY_THEIR_BYTES = pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="mlir-aie keeps a core's program only where whole ELF files match, "
-    "not its program memory's bytes",
-)
-
-
 @_FULL_ELF
-@_PROGRAMS_BY_THEIR_BYTES
 def test_changed_cores_load_the_program_a_core_shares_once_a_command(device):
     """GELU at one column and two, alternating twice: the program both widths' first core runs loads once a command.
 
@@ -1046,8 +1045,7 @@ def test_fit_streams_loads_only_where_the_image_reconfigures(device):
     recording, two = _two_adds(Switch.CONTROL_PACKETS, None)
     with aie_utils.set_current_device(None):
         assert _reconfigures(Timed(recording), two, device)
-        with pytest.raises(NotImplementedError, match="53f7a87c"):
-            fit(two, [Timed(recording)], device)
+        assert fit(two, [Timed(recording)], device).ok
 
 
 @_FULL_ELF
@@ -1075,40 +1073,18 @@ def test_whether_an_image_streams_is_read_on_the_design_its_build_selects(device
 
 @pytest.mark.parametrize("packaging", [None, "xclbin"])
 def test_a_control_packets_switch_without_a_full_elf_is_refused(packaging, device):
-    """Control packets load a full ELF's configurations: refused before any build where none is built (npu1, or an xclbin per step).
-
-    Where one is, fit waits until the install carries mlir-aie's 53f7a87c.
-    """
+    """Control packets load a full ELF's configurations: refused before any build where none is built (npu1, or an xclbin per step), fitted where one is."""
     recording, profile = _two_adds(Switch.CONTROL_PACKETS, None)
     profile.add_schedule(Schedule(version=recording.version, packaging=packaging))
-    if device.can_dispatch_full_elf and packaging is None:
-        with pytest.raises(NotImplementedError, match="53f7a87c"):
-            fit(profile, [Timed(recording)], device)
-        return
     result = fit(profile, [Timed(recording)], device)
+    if device.can_dispatch_full_elf and packaging is None:
+        assert result.ok, result.why
+        return
     assert not result.ok and result.stage == "analysis"
     assert "which loads none" in (result.why or "")
 
 
-_LOCK_AHEAD_OF_ITS_TILE = pytest.mark.xfail(
-    strict=True,
-    raises=RuntimeError,
-    reason="mlir-aie: aie-materialize-runtime-sequences clones a run's lock ahead "
-    "of the tile the control overlay's import declares in the caller (operand #0 "
-    "does not dominate this use)",
-)
-
-_WAITS_ON_CONTROL_PACKETS = pytest.mark.xfail(
-    strict=True,
-    raises=NotImplementedError,
-    reason="fit's own wait on control-packet loads: once the compile test XPASSes "
-    "(an install carrying mlir-aie 53f7a87c), delete the wait and both markers in "
-    "one commit",
-)
-
-
 @_FULL_ELF
-@_LOCK_AHEAD_OF_ITS_TILE
 def test_a_control_packets_switch_compiles(device):
     """Two configurations entered as control packets compile into one full ELF, without a device."""
     recording, profile = _two_adds(Switch.CONTROL_PACKETS, None)
@@ -1127,27 +1103,16 @@ def test_a_control_packets_switch_compiles(device):
             fusions=fused,
             packing=packing,
         )
-        try:
-            image.compile()
-        except RuntimeError as e:
-            if "does not dominate this use" not in str(e):
-                pytest.fail(str(e))
-            raise
+        image.compile()
 
 
 @_FULL_ELF
-@_WAITS_ON_CONTROL_PACKETS
 @pytest.mark.supported_devices("npu2")
 def test_a_control_packets_switch_is_bit_identical_to_a_reload(device):
     """Two configurations entered as control packets are bit-identical to each reloaded whole."""
     recording, profile = _two_adds(Switch.CONTROL_PACKETS, None)
     _, base = _two_adds(Switch.RELOAD, None)
-    try:
-        result = check(profile, base, [Timed(recording)], device, Refinement.EXACT)
-    except NotImplementedError as e:
-        if "53f7a87c" not in str(e):
-            pytest.fail(str(e))
-        raise
+    result = check(profile, base, [Timed(recording)], device, Refinement.EXACT)
     assert result.ok, result.why
 
 
@@ -1238,12 +1203,7 @@ def test_teardown_true_and_false_are_bit_identical(device):
             for name in sorted(DEVICES)
         ),
         # Control packets load only a full ELF's configurations.
-        pytest.param(
-            "npu2",
-            Switch.CONTROL_PACKETS,
-            id="device_npu2-control_packets",
-            marks=_WAITS_ON_CONTROL_PACKETS,
-        ),
+        pytest.param("npu2", Switch.CONTROL_PACKETS, id="device_npu2-control_packets"),
     ],
     indirect=["device"],
 )
@@ -1281,12 +1241,7 @@ def test_residency_keeps_a_buffer_on_chip_and_is_bit_identical(device, switch):
         )
     )
     recording = gemv_silu_mul_recording("config_resident", gemv, silu, mul)
-    try:
-        result = check(profile, base, [Timed(recording)], device, Refinement.EXACT)
-    except NotImplementedError as e:
-        if switch is Switch.CONTROL_PACKETS and "53f7a87c" not in str(e):
-            pytest.fail(str(e))
-        raise
+    result = check(profile, base, [Timed(recording)], device, Refinement.EXACT)
     assert result.ok, result.why
 
 
@@ -1511,40 +1466,73 @@ def test_residency_across_a_teardown_is_refused(device):
     assert "teardown" in (result.why or "")
 
 
+def _gemv_kept_through_a_teardown(name: str):
+    """Return a GEMV alone, its configuration torn down after use keeping ``A`` on chip, as a recording and a profile."""
+    gemv, _, _ = gemv_silu_mul(M=256, cols=4, tile=64)
+    recording = Recording.of_steps(
+        name, sequences.steps((gemv, "A", "B", "out")), ["A", "B"], ["out"]
+    )
+    profile = Profile()
+    profile.add_entry(
+        Entry(
+            root=Configuration(
+                parts=(Member(type(gemv), {"M": gemv.M, "K": gemv.K}),),
+                teardown=True,
+                resident=("A",),
+            )
+        )
+    )
+    return recording, profile
+
+
 @_FULL_ELF
 def test_residency_across_a_teardown_fits_where_the_reset_keeps_data(device):
-    """npu2's reset keeps data memory (its target model's ``reset_keeps_data_memory``): a buffer kept on chip through a teardown fits."""
+    """npu2's reset keeps data memory (its target model's ``reset_keeps_data_memory``): a buffer kept on chip in a configuration marked torn down fits, its image one configuration that tears none down between."""
+    recording, profile = _gemv_kept_through_a_teardown("config_resident_teardown")
+    result = fit(profile, [Timed(recording)], device)
+    assert result.ok, result.why
+
+
+@_FULL_ELF
+@pytest.mark.parametrize("torn_by", ["its_own", "another"])
+def test_residency_in_an_image_torn_down_between_configurations_waits(torn_by, device):
+    """A buffer kept on chip in an image torn down between its configurations, its own configuration or another asking: fit waits, naming it, as the build runs it wrong.
+
+    The image tears every configuration down where any asks (``packaged``).
+    """
     gemv, silu, mul = gemv_silu_mul(M=256, cols=4, tile=64)
     recording = gemv_silu_mul_recording("config_resident_teardown", gemv, silu, mul)
-    result = fit(_kept_through_a_teardown(gemv, mul), [Timed(recording)], device)
-    assert result.ok, result.why
+    own = torn_by == "its_own"
+    profile = Profile()
+    profile.add_entry(
+        Entry(
+            root=Configuration(
+                parts=(Member(type(gemv), {"M": gemv.M, "K": gemv.K}),),
+                teardown=True if own else None,
+                resident=("A",),
+            )
+        )
+    )
+    profile.add_entry(
+        Entry(
+            root=Configuration(
+                parts=(Member(type(mul), {"size": mul.size}),),
+                teardown=None if own else True,
+            )
+        )
+    )
+    with pytest.raises(
+        NotImplementedError, match="torn down between its configurations"
+    ):
+        fit(profile, [Timed(recording)], device)
 
 
 @_FULL_ELF
 @pytest.mark.supported_devices("npu2")
 def test_residency_through_a_teardown_is_bit_identical(device):
-    """GEMV's ``A`` kept on chip through its configuration's teardown is bit-identical to reloading it."""
-    gemv, silu, mul = gemv_silu_mul(M=256, cols=4, tile=64)
-    base = Profile()
-    base.add_entry(
-        Entry(
-            root=Configuration(
-                parts=(Member(type(gemv), {"M": gemv.M, "K": gemv.K}),),
-                teardown=True,
-            )
-        )
-    )
-    base.add_entry(
-        Entry(root=Configuration(parts=(Member(type(mul), {"size": mul.size}),)))
-    )
-    recording = gemv_silu_mul_recording("config_resident_teardown", gemv, silu, mul)
-    result = check(
-        _kept_through_a_teardown(gemv, mul),
-        base,
-        [Timed(recording)],
-        device,
-        Refinement.EXACT,
-    )
+    """GEMV's ``A`` kept on chip in its configuration marked torn down, its image one configuration, is bit-identical to reloading it."""
+    recording, kept = _gemv_kept_through_a_teardown("config_resident_teardown")
+    result = check(kept, Profile(), [Timed(recording)], device, Refinement.EXACT)
     assert result.ok, result.why
 
 

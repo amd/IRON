@@ -4,16 +4,18 @@
 """The turns fit credits a core's channel, read off the placer's own decision for the core (``core_turn_savings``) on real designs."""
 
 import pytest
+from aie.dialects.aie import get_target_model
 
 from iron.common.declare import Profile
 from iron.common.declare.composition import Edge, Entry, Region
 from iron.common.graph.record import Recording
+from iron.common.graph.sdf import Derivation
 from iron.operators import ElementwiseAdd
 from iron.tests.support import sequences
 from iron.tests.support.declare import Forwarded
 from iron.tests.support.toys_edges import member
 from iron.tune.autotune import Timed
-from iron.tune.search import fit
+from iron.tune.search import _locks_past, fit
 
 
 @pytest.mark.parametrize("burst", [2, 2100], ids=["one_period", "past_a_period"])
@@ -52,3 +54,45 @@ def test_a_core_s_inputs_past_its_channels_take_turns_where_the_placer_gives_the
         fit(profile, [Timed(recording)], device)
     assert "takes 3 input channels" in str(refused.value)
     assert "too many times" in str(refused.value)
+
+
+def test_a_core_within_its_locks_but_for_its_lanes_between_steps_waits_on_its_channels(
+    device,
+):
+    """Forwarded's two memtile forwards past a period the placer reads, and four adds on its core: its channels wait on sharing, and its locks are not refused.
+
+    The channel count waits ("sharing a core's channel with a count only
+    the call knows"). The pools the core's DMAs fill or drain and its
+    barrier hold 15 locks, within a core tile's 16; the four lanes between
+    its steps, filled and drained by the core alone, take 8 more, which the
+    placer homes on a free core tile (COMPILER-FAILURES #24), so they are
+    no refusal.
+    """
+    tile = 16
+    forwarded = Forwarded(tiles=4, burst=2100, tile=tile)
+    adds = [
+        ElementwiseAdd(size=4 * tile, tile_size=tile, num_aie_columns=1)
+        for _ in range(4)
+    ]
+    recording = Recording.of_steps(
+        "forwarded_adds",
+        sequences.steps(
+            (forwarded, "a", "b", "y0"),
+            *((add, f"y{k}", f"r{k}", f"y{k + 1}") for k, add in enumerate(adds)),
+        ),
+        ["a", "b", *(f"r{k}" for k in range(4))],
+        ["y4"],
+    )
+    region = Region(
+        (member(forwarded), *(member(add) for add in adds)),
+        tuple(Edge(k, "y", k + 1, "a") for k in range(4)),
+        workers=(tuple(range(5)),),
+    )
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    with pytest.raises(NotImplementedError, match="input channels by DMA"):
+        fit(profile, [Timed(recording)], device)
+    derivation = Derivation(region, recording, device, Timed(recording).values)
+    model = get_target_model(device.resolve())
+    row = next(r for r in range(model.rows()) if model.is_core_tile(0, r))
+    assert _locks_past(derivation, model.get_num_locks(0, row)) is None

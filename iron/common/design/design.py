@@ -9,6 +9,7 @@ import dataclasses
 import functools
 import hashlib
 import inspect
+import math
 import re
 from collections.abc import Collection, Hashable, Mapping, Sequence
 from typing import Any
@@ -207,6 +208,11 @@ class BuiltArray:
             edge's reading end where none is chosen (``Operand.least_depth``).
         packeted: Operand names whose host fills, or a held restage's
             pieces, ride packet flows (``Operand.packeted``).
+        shared: Operand names whose ends on their cores share a channel
+            there with other fifos': a host fill's or drain's, each lane's
+            pool a call's objects deep (``Operand.shared_depths``); a
+            restage held in L1's, the pieces leaving their source lanes'
+            cores (``Operand.shared_pieces``).
         splices: Output names a composition splices a stage into, where
             their build joins their cores' fifos (``Operand.splices``).
         restaged_by: Output name -> the input whose restage held in L1
@@ -245,6 +251,7 @@ class BuiltArray:
         depths: Mapping[str, int] | None = None,
         leasts: Mapping[str, int] | None = None,
         packeted: Collection[str] = (),
+        shared: Collection[str] = (),
         splices: Collection[str] = (),
         restaged_by: Mapping[str, Operand] | None = None,
         joined_drains: Mapping[str, int] | None = None,
@@ -272,6 +279,7 @@ class BuiltArray:
             operands[name].chosen_depth = (depths or {}).get(name)
             operands[name].least_depth = (leasts or {}).get(name)
             operands[name].packeted = name in packeted
+            operands[name].shared_pieces = name in shared and name in held
             operands[name].feed(
                 source, staged=staged, held=name in held, later=name in later
             )
@@ -279,7 +287,13 @@ class BuiltArray:
             built.fed_from, built.staged = mine.fed_from, mine.staged
             built.chosen_depth = (depths or {}).get(mine.name)
             built.least_depth = (leasts or {}).get(mine.name)
-            built.packeted = mine.name in packeted
+            mine.packeted = built.packeted = mine.name in packeted
+            if mine.name in shared and mine.name not in held:
+                moved = mine.moved_per_lane(op.dev)
+                per_object = math.prod(mine.obj_shape)
+                mine.shared_depths = built.shared_depths = [
+                    -(-moved.get(lane, 0) // per_object) for lane in range(mine.lanes)
+                ]
             built.splices = mine.name in splices
             built.restaged_by = (restaged_by or {}).get(mine.name)
             built.as_host = mine
@@ -337,6 +351,7 @@ class BuiltArray:
             mine.lane_fifos = built.lane_fifos
             mine.splices, mine.join = built.splices, built.join
             mine.core_fifos = built.core_fifos
+            mine.formed = built.formed
         self.design = design
         self.op = op
         self.workers = [w for w in self.built.objects if isinstance(w, Worker)]

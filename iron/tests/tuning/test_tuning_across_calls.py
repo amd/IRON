@@ -413,8 +413,16 @@ def test_a_command_of_many_calls_is_fitted_in_seconds_with_no_step_time_to_hold_
     ), said
 
 
-@unbuilt
 @pytest.mark.supported_devices("npu1", "npu2")
+@pytest.mark.parametrize(
+    "device",
+    [
+        # Passes on npu2; npu1's runs only on host 203.
+        pytest.param(d, id=f"device_{d}", marks=unbuilt if d != "npu2" else ())
+        for d in sorted(DEVICES)
+    ],
+    indirect=True,
+)
 def test_a_command_longer_than_the_watchdog_is_refused(device):
     """A command of more calls than the driver's watchdog allows (IRON's preflight holds 2x the longest) is refused at the counts.
 

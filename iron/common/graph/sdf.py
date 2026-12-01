@@ -41,7 +41,7 @@ from aie.utils import bfp, set_current_device
 
 from ..declare import Operator, Value
 from ..declare.composition import EdgeWaits, Entry, Inflow, Region, Unschedulable
-from ..declare.operand import SizedTransfer, concrete, sized_transfers
+from ..declare.operand import SizedTransfer, Undescribed, concrete, sized_transfers
 from ..declare.profile import Profile
 from ..design import BuiltArray, OperatorDesign, configuration
 from ..elementwise import Elementwise
@@ -743,8 +743,9 @@ class Derivation:
         designs: The member designs built alone so far (``Designs``),
             which a search shares across its derivations; None builds each
             afresh.
-        match: The match analysed (``Recording.occurrences``); None for
-            its first.
+        match: The match analysed, as given (its caller's, e.g. ``fit``'s
+            on the recording its image is composed from); None for its
+            first (``Recording.occurrences``).
 
     Raises:
         NotImplementedError: What the analysis does not model yet: a
@@ -756,8 +757,8 @@ class Derivation:
         Unschedulable: An edge's two ends are not one buffer.
         Unbounded: A per-call value the call does not give is bounded by no
             limit of the recording.
-        ValueError: The region matches none of the recording's steps, or
-            not ``match``: an error in its caller.
+        ValueError: No ``match`` is given and the region matches none of
+            the recording's steps: an error in its caller.
     """
 
     def __init__(
@@ -1167,7 +1168,7 @@ class Derivation:
                     # order, is sized by the words it issues (below), or waits.
                     try:
                         described = b.transfers(device) if per_call else []
-                    except ValueError:
+                    except (Undescribed, ValueError):
                         described = []
                     for lane, tap, length, unit in described:
                         if length is None:
@@ -1244,10 +1245,11 @@ class Derivation:
 
         A region without chosen phases, a DDR edge or a step reading what
         another writes to host memory runs in one. None where the composer
-        does not group the steps.
+        does not build the fusion (a carry or an inflow it refuses, which the
+        analysis names itself, or a match not its own) or group its steps yet.
 
         Raises:
-            ValueError: Its edges' demands contradict, so it runs in no
+            Unschedulable: Its edges' demands contradict, so it runs in no
                 phases (``compose.phases``).
         """
         if (
@@ -1256,15 +1258,29 @@ class Derivation:
             and not self.recording.memory_waits(self.match, self.region.edges)
         ):
             return [0] * len(self.match)
+        # Composed at the match analysed alone, not at every match of its shape.
+        entry = Entry(self.region)
+        matches = self.recording.occurrences(entry)
+        if self.match not in matches:
+            return None
+        at = matches.index(self.match)
         alone = Profile()
-        alone.add_entry(Entry(self.region))
+        alone.add_entry(
+            dataclasses.replace(
+                entry, scope=dataclasses.replace(entry.scope, occurrences=(at,))
+            )
+        )
         ops = {s: array.op for s, (array, _) in zip(self.match, self.recorded)}
         try:
             with set_current_device(self.device):
                 _, fused = composed(self.recording, alone)
         except (NotImplementedError, ValueError):
             return None
-        (fusion,) = [f for f in fused if set(f.steps) == set(self.match)]
+        grouping = [f for f in fused if set(f.steps) == set(self.match)]
+        if not grouping:
+            # One step composes as no fusion: it runs alone, in one phase.
+            return [0] * len(self.match) if len(self.match) == 1 else None
+        (fusion,) = grouping
         try:
             with set_current_device(self.device):
                 step = compose.phases(fusion, ops)
@@ -1409,7 +1425,7 @@ class Derivation:
                     # the words above.
                     try:
                         described = b.transfers(self.device)
-                    except ValueError:
+                    except (Undescribed, ValueError):
                         described = []
                     for _, _, length, unit in described:
                         if length is not None and length.name in words:
@@ -2000,11 +2016,22 @@ class Derivation:
 
         A join's sources, or a split's destinations, each take the share
         from its offset to the next (else its own object); a forward's one
-        side is its larger end, whose object the other's take whole.
+        side is its larger end, whose object the other's take whole. A
+        forward walking the stream of its input's objects (its ``to_stream``'s
+        tensor several of them) sends each walk's outer count of its own
+        objects a tensor of them, whatever part of each it moves.
         """
         srcs = [h.object_fifo for h in link.srcs]
         dsts = [h.object_fifo for h in link.dsts]
         if len(srcs) == len(dsts) == 1:
+            walk, taken = dsts[0].to_stream, math.prod(srcs[0].shape)
+            if walk is not None and math.prod(walk.tensor_dims) > taken:
+                walked = math.prod(walk.tensor_dims) // taken
+                return (
+                    srcs[0],
+                    dsts,
+                    [math.prod(dsts[0].shape) * walk.sizes[0] // walked],
+                )
             one, other = sorted((srcs[0], dsts[0]), key=lambda f: -math.prod(f.shape))
             return one, [other], [math.prod(one.shape)]
         one, many, offsets = (
@@ -2358,6 +2385,38 @@ class Derivation:
                 )
             streams.append(stream[: objects * math.prod(fifo.shape)])
         return streams
+
+    def pairs(
+        self, edge: Edge, producer: int, consumer: int
+    ) -> list[tuple[ObjectFifo, ObjectFifo]]:
+        """Return each lane of ``edge``'s producer and the consumer lane whose core joins its writer's, the two steps on one worker.
+
+        Lane for lane where their counts match; else the consumer lane whose
+        first element is the producer lane's first, the rest of the
+        consumer's lanes on cores of their own (as ``Staging`` pairs a
+        restage's lanes held in L1).
+
+        Args:
+            edge: The edge.
+            producer: Its producer's step.
+            consumer: Its consumer's step.
+        """
+        ins = self.lanes[consumer].get(edge.input, [])
+        outs = self.per_core.get(
+            (producer, edge.output), self.lanes[producer].get(edge.output, [])
+        )
+        if len(outs) == len(ins):
+            return list(zip(outs, ins))
+        outs, produced = self._made(producer, edge.output)
+        (sink,) = [
+            b for b in self.recorded[consumer][0].op.buffers if b.name == edge.input
+        ]
+        starts = {int(stream[0]): k for k, stream in enumerate(produced)}
+        return [
+            (outs[starts[int(stream[0])]], ins[j])
+            for j, stream in enumerate(self._streams(sink))
+            if int(stream[0]) in starts
+        ]
 
     def _made(
         self, step: int, name: str, whole: bool = False
@@ -2713,22 +2772,7 @@ class Derivation:
                         edge,
                         type(self.ops[c]),
                     )
-                pairs = list(zip(outs, ins))
-                if len(outs) != len(ins):
-                    consumed = self._streams(
-                        next(
-                            b
-                            for b in self.recorded[c][0].op.buffers
-                            if b.name == edge.input
-                        )
-                    )
-                    starts = {int(stream[0]): k for k, stream in enumerate(produced)}
-                    pairs = [
-                        (outs[starts[int(stream[0])]], ins[j])
-                        for j, stream in enumerate(consumed)
-                        if int(stream[0]) in starts
-                    ]
-                for out, inp in pairs:
+                for out, inp in self.pairs(edge, p, c):
                     first = writer[out]
                     while first in lead:
                         first = lead[first]

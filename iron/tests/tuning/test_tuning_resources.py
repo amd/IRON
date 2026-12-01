@@ -28,21 +28,12 @@ from iron.operators.silu import SiLU
 from iron.tests.support import sequences
 from iron.tests.support import toys_dataflow as toys
 from iron.tests.support.fusable import gemv_add_recording
-from iron.tests.support.tools import DEVICES
 from iron.tests.support.toys_edges import member
-from iron.tests.support.tuning import unbuilt
 from iron.tune.autotune import Timed
 from iron.tune.fusions import MEMTILE_PAST, memtile_shortfall
 from iron.tune.search import check, fit
 
 pytestmark = pytest.mark.usefixtures("device")
-
-# Where GEMM composes beside another operator on the device: npu1's runs wait to
-# be checked on an npu1 host (they compile and fit here).
-_GEMM_BESIDE = [
-    pytest.param(name, id=f"device_{name}", marks=() if name == "npu2" else unbuilt)
-    for name in sorted(DEVICES)
-]
 
 
 def test_a_deep_buffer_within_the_memtile_budget_is_counted_and_fits(device):
@@ -139,7 +130,6 @@ def test_a_strided_token_pattern_counts_its_buffer_descriptors(device):
     assert f"a core tile has {target.get_num_bds(0, core_row)}" in result.why
 
 
-@pytest.mark.parametrize("device", _GEMM_BESIDE, indirect=True)
 @pytest.mark.supported_devices("npu1", "npu2")
 def test_a_core_using_every_buffer_descriptor_is_bit_identical(device):
     """The strided edge at the deepest its norm's core holds fits, and one object deeper is refused at the counts.
@@ -224,6 +214,43 @@ def test_more_buffer_descriptors_than_a_tile_holds_is_refused_before_any_build(d
     result = fit(profile, [Timed(recording)], device)
     assert not result.ok
     assert result.stage == "counts"
+
+
+@pytest.mark.parametrize("depth,fits", [(32, True), (40, False)])
+def test_a_split_pool_s_ends_fit_their_channels_descriptor_ids(depth, fits, device):
+    """SiLU's one lane into ReLU's eight, split in two parts of four: each part's pool takes its end in four descriptors a round and each end out one.
+
+    A memtile's even channels submit one half of its descriptor ids and its
+    odd ones the other, three channels a direction each. Four rounds deep
+    (depth 32) the end in takes 16 and one end out 4 in one half, the other
+    three ends out 12 in the other: it fits. Five (depth 40) take 20 and 5
+    each: 40 descriptors, under 48, but no choice of channels holds them,
+    so the count refuses what every placer would.
+    """
+    lanes = 8
+    if device.cols < lanes:
+        pytest.skip(f"{device.resolve()} has fewer than {lanes} columns")
+    size = lanes * 4096
+    silu = SiLU(size=size, tile_size=4096, num_aie_columns=1)
+    relu = ReLU(size=size, tile_size=4096, num_aie_columns=lanes)
+    recording = Recording.of_steps(
+        "split_in_parts",
+        sequences.steps((silu, "x", "y"), (relu, "y", "z")),
+        ["x"],
+        ["z"],
+    )
+    region = Region(
+        (member(silu), member(relu)),
+        (Edge(0, "y", 1, "x", kind=EdgeKind.STAGED, depth=depth),),
+    )
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    result = fit(profile, [Timed(recording)], device)
+    if fits:
+        assert result.ok, result.why
+        return
+    assert not result.ok and result.stage == "counts"
+    assert "more than their channels' descriptor ids hold" in (result.why or "")
 
 
 def test_a_join_in_parts_counts_the_pools_it_builds(device):

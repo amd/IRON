@@ -1210,6 +1210,10 @@ class Copy(Operator):
             )
         rt.finish(tg)
 
+    def repeated(self, operand):
+        """Return whether ``operand`` is the source, walked a per-call count of times (``src_repeat``)."""
+        return operand is self.x and self.src_repeat
+
     def lane_transfers(self, operand, dev):
         """Return each channel's share of ``src``/``dst``, as ``sequence`` moves it.
 

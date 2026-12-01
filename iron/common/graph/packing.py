@@ -18,7 +18,7 @@ from typing import Any
 from ..declare import Profile
 from ..declare.composition import Configuration
 from ..design import OperatorDesign
-from ..image.compose import CoResidenceError, Packing, fits
+from ..image.compose import CoResidenceError, Packing, placer_and_transport
 from ..image.step import Fusion, FusionKind
 from .fusion_tunables import rebuild
 from .record import Recording
@@ -152,7 +152,9 @@ def merges(
     design that leaves its configuration unplaced, since one sequence keeps each shim
     end sending into the array in flight to its end (mlir-aie's ``ShimTransferSpans``),
     so its designs cannot take turns on a shim channel as a full ELF's separate
-    sequences do.
+    sequences do. Each run carries the transport it places under
+    (``Fusion.packets``, ``Fusion.drains``), which its xclbin's build keeps
+    (``FusedDesign.module``).
 
     Raises:
         CoResidenceError: ``packing.required``, and a design leaves its group's
@@ -179,11 +181,13 @@ def merges(
         )
     hosted = [sum(not b.on_chip for b in s.op.buffers) for s in recording.steps]
     found: list[Fusion] = []
-    # By the run's designs: each layer repeats the last one's.
-    placed: dict[tuple[str, ...], bool] = {}
+    # By the run's designs: each layer repeats the last one's; the run as it
+    # places, under the transport it takes, or None.
+    placed: dict[tuple[str, ...], Fusion | None] = {}
     lo = 0
     # Each design's first step in the run: a design's steps all run on its one array.
     firsts: dict[str, int] = {designs[0].name: 0} if designs else {}
+    taken: Fusion | None = None
     for hi in range(1, len(groups) + 1):
         if (
             hi < len(groups)
@@ -197,16 +201,15 @@ def merges(
             steps = (*firsts.values(), hi)
             key = tuple(designs[j].name for j in steps)
             if key not in placed:
-                # Placed as a full ELF builds it: the same arrays and shim ends,
-                # without the dispatch scalars an xclbin binds only at its build.
-                placed[key] = (
-                    fits(
-                        {str(j): designs[j] for j in steps},
-                        fusion=Fusion(FusionKind.MERGE, steps),
-                    )
-                    is None
+                # Placed as a full ELF builds it, as fit places it: the same
+                # arrays and shim ends, without the dispatch scalars an xclbin
+                # binds only at its build.
+                _, chosen, refused = placer_and_transport(
+                    Fusion(FusionKind.MERGE, steps), [designs[j] for j in steps]
                 )
-            if placed[key]:
+                placed[key] = chosen if refused is None else None
+            if placed[key] is not None:
+                taken = placed[key]
                 firsts[designs[hi].name] = hi
                 continue
             if packing.required:
@@ -214,7 +217,15 @@ def merges(
                     f"packing {', '.join(key)} does not place as one xclbin's run"
                 )
         if groups[lo] is not None and hi - lo > 1:
-            found.append(Fusion(FusionKind.MERGE, tuple(range(lo, hi))))
+            found.append(
+                Fusion(
+                    FusionKind.MERGE,
+                    tuple(range(lo, hi)),
+                    packets=None if taken is None else taken.packets,
+                    drains=None if taken is None else taken.drains,
+                )
+            )
         lo = hi
         firsts = {designs[hi].name: hi} if hi < len(designs) else {}
+        taken = None
     return tuple(found)

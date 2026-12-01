@@ -26,14 +26,25 @@ from iron.common.graph.compiled import apply_profile
 from iron.common.graph.fusion import candidates
 from iron.common.graph.packing import HOST_BUFFERS, merges
 from iron.common.graph.record import Recording
-from iron.common.image.compose import Composition, fits, places
-from iron.common.image.link import FullELF, PerStep
+from iron.common.image.compose import (
+    ANNEALED,
+    SEQUENTIAL,
+    Composition,
+    fits,
+    past_device_budget,
+    placement,
+    placer_and_transport,
+    places,
+)
+from iron.common.image.link import FullELF, FusedDesign, PerStep
 from iron.common.image.sequence import Image
 from iron.common.image.step import BufferRef, Edge, Fusion, FusionKind
 from iron.common.testing import vectors
 from iron.operators.elementwise_add import ElementwiseAdd
 from iron.operators.gemv import GEMV
+from iron.operators.relu import ReLU
 from iron.operators.rms_norm import RMSNorm
+from iron.operators.tanh import Tanh
 from iron.tests.support import fusable, hang, llama_model, sequences
 from iron.tests.support.llama_model import llama_1b
 from iron.tune.measure import Timing, time_interleaved
@@ -228,6 +239,67 @@ def test_pack_draining_more_outputs_than_the_shim_receives_does_not_place():
 # ---------------------------------------------------------------------------
 
 
+def test_a_pack_past_the_device_s_budget_is_refused_without_annealing():
+    """A ReLU and a Tanh packed at their own width ask the shims for twice their channels: past the device's whole budget, which no placer helps.
+
+    The sequential placer names the budget under each transport the build
+    tries, so the annealing placer, which would search it for many minutes,
+    is not run: its refusal is the sequential placer's.
+    """
+    dev = aie_utils.ensure_current_device()
+    designs = [
+        OperatorDesign(cls(size=2**16, num_aie_columns=8, num_channels=2).resolved(dev))
+        for cls in (ReLU, Tanh)
+    ]
+    _, _, refused = placer_and_transport(Fusion(FusionKind.PACK, (0, 1)), designs)
+    assert refused is not None
+    sequential, annealed = refused.split(f"{ANNEALED}: ")
+    assert past_device_budget(annealed), refused
+    assert annealed.strip() == sequential.split(f"{SEQUENTIAL}: ")[1].strip()
+
+
+def test_shims_short_after_greedy_assignments_are_left_to_the_annealing_placer():
+    """Shims short only after the sequential placer's own assignments leave the annealing placer to try.
+
+    Only a tally of channels used and needed past the shims' whole proves no
+    placer places it.
+    """
+    dev = aie_utils.ensure_current_device()
+    proven = (
+        "error: no ShimNOCTile on the device has 0 input/1 output DMA channel(s) "
+        "free: all 8 ShimNOCTile(s) are at 0/16 input, 16/16 output channels used"
+    )
+    greedy = (
+        "error: no ShimNOCTile on the device has 2 input/0 output DMA channel(s) "
+        "free: all 8 ShimNOCTile(s) are at 14/16 input, 3/16 output channels used"
+    )
+    assert past_device_budget(proven)
+    assert not past_device_budget(greedy)
+    for refused, placed in ((greedy, (ANNEALED, False, 1)), (proven, None)):
+        ran = []
+
+        def refusal(placer: str, *_) -> str | None:
+            ran.append(placer)
+            return refused if placer == SEQUENTIAL else None
+
+        chosen = placement([(False, 1)], refusal, dev)
+        assert chosen == placed or (placed is None and isinstance(chosen, str))
+        assert ran == ([SEQUENTIAL, ANNEALED] if placed else [SEQUENTIAL])
+
+
+def test_a_placement_past_its_bound_is_a_refusal():
+    """A placer still running past its bound is ended and refuses the design, naming the hang: a build waits on no placer unbounded."""
+    recording, _ = _qkv_gate("pack_bound")
+    image = Image(
+        recording, FullELF(), fusions=(Fusion(FusionKind.PACK, (0, 1, 2, 3)),)
+    )
+    image._prepare()
+    text = Composition(image).text()
+    with ir.Context(), ir.Location.unknown():
+        refused = places(ir.Module.parse(text), ANNEALED, seconds=0.001)
+    assert refused is not None and "the compiler hung" in refused, refused
+
+
 def test_pack_of_independent_gemvs_is_one_device_configuration():
     q, k, v = _qkv()
     fused = Image(
@@ -373,7 +445,12 @@ def test_a_packing_runs_as_merges_on_an_xclbin(llama_recordings):
 def test_each_merge_of_llama_s_npu2_packing_places():
     """Llama's decode packing groups more shim ends than one sequence has channels for; a full ELF's separate sequences share them.
 
-    An xclbin's merge is one sequence, so its runs split where a design would not place, or its steps' host buffers would pass what one kernel takes.
+    An xclbin's merge is one sequence, so its runs split where a design would
+    not place under any transport its build may take
+    (``placer_and_transport``), or its steps' host buffers would pass what one
+    kernel takes. Each run's xclbin, its dispatch parameters bound
+    (``FusedDesign.module``), places under the transport ``merges`` chose:
+    some take packets.
     """
     dev = aie_utils.ensure_current_device()
     model = llama_1b(num_hidden_layers=1)
@@ -381,6 +458,7 @@ def test_each_merge_of_llama_s_npu2_packing_places():
     recording, fused, packing = apply_profile(decode, LLAMA_NPU2_PROFILE, dev)
     runs = merges(recording, fused, packing, dev)
     assert any(len(f.steps) > 2 for f in runs)
+    assert any(f.packets for f in runs)
     for f in runs:
         hosted = [b for j in f.steps for b in recording.steps[j].op.buffers]
         assert sum(not b.on_chip for b in hosted) <= HOST_BUFFERS, f.steps
@@ -390,10 +468,12 @@ def test_each_merge_of_llama_s_npu2_packing_places():
                 OperatorDesign(recording.steps[j].op.resolved(dev)).name, j
             )
         steps = tuple(firsts.values())
-        designs = {
-            str(j): OperatorDesign(recording.steps[j].op.resolved(dev)) for j in steps
-        }
-        assert fits(designs, fusion=Fusion(FusionKind.MERGE, steps)) is None, f.steps
+        designs = [OperatorDesign(recording.steps[j].op.resolved(dev)) for j in steps]
+        _, _, refused = placer_and_transport(Fusion(FusionKind.MERGE, steps), designs)
+        assert refused is None, (f.steps, refused)
+        design = FusedDesign(f, [recording.steps[j].op.resolved(dev) for j in f.steps])
+        module = design.module(**dict.fromkeys(design.symbols, 1))
+        assert places(module, SEQUENTIAL) is None, f.steps
 
 
 class _Exported(Operator):

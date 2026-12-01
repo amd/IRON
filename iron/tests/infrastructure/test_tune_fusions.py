@@ -26,7 +26,7 @@ from iron.common.design import OperatorDesign
 from iron.common.graph.compiled import CompiledGraph, _step_words, apply_profile
 from iron.common.graph.fusion import candidates
 from iron.common.graph.record import Recording
-from iron.common.image.compose import SHIM_SHORT, fits
+from iron.common.image.compose import PLACERS, SHIM_SHORT, fits
 from iron.common.image.packaging import plan
 from iron.common.image.step import Edge, Fusion, FusionKind
 from iron.lm.generation import Sampler
@@ -62,6 +62,7 @@ from iron.tune.fusions import (
     narrow_group,
     narrowings,
     price_fusions,
+    refuse_group,
     select_rewrites,
 )
 from iron.tune.measure import (
@@ -444,6 +445,24 @@ def test_group_fit_verdict_caches_a_different_record_for_a_different_kind(tmp_pa
     group_fit_verdict([a, b], tmp_path, kind=FusionKind.PACK)
     group_fit_verdict([a, b], tmp_path, kind=FusionKind.MERGE)
     assert len(list(tmp_path.iterdir())) == 2
+
+
+def test_a_group_refused_past_placement_stays_refused_under_every_placer(tmp_path):
+    """Two SiLUs that place together, then refused by a build that failed: every placer answers the build's refusal.
+
+    The refusal is kept apart from the placement verdicts, so the annealing
+    placer, tried after the sequential one, does not place the group again.
+    """
+    dev = aie_utils.ensure_current_device()
+    ops = [
+        SiLU(size=2048, tile_size=2048, num_aie_columns=1).resolved(dev)
+        for _ in range(2)
+    ]
+    assert group_fit_verdict(ops, tmp_path) is None
+    refuse_group(ops, "build: the group's xclbin did not link", tmp_path)
+    verdict = group_fit_verdict(ops, tmp_path)
+    assert verdict is not None
+    assert verdict.count("the group's xclbin did not link") == len(PLACERS), verdict
 
 
 def test_narrowings_searches_down_from_the_widest_to_what_is_feasible():
@@ -951,7 +970,9 @@ def test_a_narrowed_packing_holds_bit_identical_at_partial_bounds(full_elf):
         versions.append(
             CompiledGraph(recording, chosen, fusions=fused, packing=packing)
         )
-    merged = () if full_elf else (Fusion(FusionKind.MERGE, (0, 1)),)
+    merged = (
+        () if full_elf else (Fusion(FusionKind.MERGE, (0, 1), packets=False, drains=1),)
+    )
     assert versions[1].sequence.fusions == merged
     compare_graphs(call, *versions, timing=Timing(rounds=1, calls=2))
 

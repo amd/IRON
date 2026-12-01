@@ -11,6 +11,8 @@ as the device leaves its activation no core, so the tuner narrows the two.
 from __future__ import annotations
 
 import dataclasses
+import re
+from collections import Counter
 
 import pytest
 
@@ -22,16 +24,21 @@ from iron.common.declare.composition import (
     Hold,
     Refinement,
     Region,
+    Schedule,
 )
+from iron.common.design import OperatorDesign
 from iron.common.graph.sdf import least_depths
+from iron.common.image.compose import fits, placement
 from iron.common.image.step import EdgeKind
 from iron.operators import SiLU
 from iron.operators.flm.gemm.design import compute_rows
 from iron.tests.support.llama_model import small
+from iron.tests.support.tools import DEVICES
 from iron.tests.support.toys_base_operators import (
     beside,
     beside_chain,
     embedded,
+    embedded_after_an_activation,
     pair,
     projected,
     projected_norm,
@@ -66,6 +73,34 @@ def test_a_lookup_held_in_ddr_is_offered_no_hold_on_chip(device):
     recording = embedded()
     profile = Profile()
     profile.add_entry(pair(recording, "y", "a", EdgeKind.DDR))
+    holds = {
+        edit.place
+        for edit in candidates([Timed(recording)], profile, device)
+        if isinstance(edit, HoldEdge)
+    }
+    assert holds <= {Hold.MEMORY}
+
+
+def test_a_lookup_held_in_ddr_after_a_step_run_again_is_offered_no_hold_on_chip(
+    device,
+):
+    """The lookup held in host memory into its add, a SiLU recorded before it run again after: read where the schedule runs it, no hold on chip is offered."""
+    recording = embedded_after_an_activation()
+    gather, add = (recording.steps[s].op for s in (1, 2))
+    profile = Profile()
+    profile.add_schedule(
+        Schedule(
+            version=recording.version,
+            recompute=(recording.steps[0].outputs[0].ref().root,),
+        )
+    )
+    entry = Entry(
+        Region(
+            (member(gather), member(add)), (Edge(0, "y", 1, "a", kind=EdgeKind.DDR),)
+        )
+    )
+    profile.add_entry(entry)
+    assert recording.ordered(profile).occurrences(entry) == ((0, 1),)
     holds = {
         edit.place
         for edit in candidates([Timed(recording)], profile, device)
@@ -266,7 +301,60 @@ def test_an_embedding_lookup_and_its_add_as_one_configuration_fit_and_build(
     calls = [Timed(recording)]
     result = fit(profile, calls, device)
     assert result.ok, result.why
-    Applied.of(calls[0], profile, device).built(device)
+    Applied.of(calls[0], profile, device, required=True).built(device)
+
+
+@pytest.mark.supported_devices("npu2")
+@pytest.mark.parametrize("packaging", ["full_elf", "xclbin"])
+def test_gather_and_an_add_as_one_configuration_over_packet_fills_is_bit_identical(
+    packaging, device
+):
+    """The embedding lookup and its add as one configuration, the add's fills over packet flows: bit-identical to the two steps apart, in a full ELF and as one xclbin's run.
+
+    Gather's pinned sends leave the shims too few output channels for the
+    add's fills as circuits, so the build places the pack as fit does: its
+    host fills over packets (``compose.placement``), a core's two fills on
+    channels of their own, several cores' fills sharing one in the order the
+    sequence issues them.
+    """
+    recording = embedded()
+    designs = {
+        str(i): OperatorDesign(s.op.resolved(device))
+        for i, s in enumerate(recording.steps)
+    }
+    chosen = placement(
+        [(False, 1), (True, 1)],
+        lambda placer, packets, _: fits(designs, placer=placer, packets=packets),
+        device,
+    )
+    assert not isinstance(chosen, str) and chosen[1], chosen
+    schedule = Schedule(version=recording.version, packaging=packaging)
+    profile, base = Profile(), Profile()
+    profile.add_entry(
+        Entry(Configuration(tuple(member(s.op) for s in recording.steps)))
+    )
+    for p in (profile, base):
+        p.add_schedule(schedule)
+    calls = [Timed(recording)]
+    assert fit(profile, calls, device).ok
+    built = Applied.of(calls[0], profile, device, required=True).built(device)
+    # Its built image's fills over packets, by the core output each feeds.
+    entries = [built.artifacts.entry, *(d.entry for d in built.artifacts.designs)]
+    lowered = {e.lowered_mlir for e in entries if e is not None and e.lowered_mlir}
+    by_core: dict[tuple[str, str], list[tuple[str, str]]] = {}
+    for path in lowered:
+        for shim, channel, output in re.findall(
+            r"shim_dma_allocation @\w+\(%(\w+), MM2S, (\d+), <pkt_id = \d+>\) "
+            r"\{consumed_by = \[#aie\.consumed_by<output = @(\w+)",
+            path.read_text(),
+        ):
+            by_core.setdefault((path.name, output), []).append((shim, channel))
+    sends = Counter(c for channels in by_core.values() for c in channels)
+    assert max(len(channels) for channels in by_core.values()) == 2, by_core
+    assert all(len(set(c)) == len(c) for c in by_core.values()), by_core
+    assert max(sends.values()) > 1, sends
+    result = check(profile, base, calls, device, Refinement.EXACT)
+    assert result.ok, result.why
 
 
 @pytest.mark.parametrize(
@@ -341,12 +429,28 @@ def test_prefill_s_lookup_beside_the_rotary_table_s_copy_fits(norm, device):
     assert result.ok, result.why
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="fits and builds device-free; its bit-identity run waits on the NPU, "
-    "unmarked once it passes",
-)
 @pytest.mark.supported_devices("npu1", "npu2")
+@pytest.mark.parametrize(
+    "device",
+    [
+        # Passes on npu2; npu1's runs only on host 203.
+        pytest.param(
+            d,
+            id=f"device_{d}",
+            marks=(
+                pytest.mark.xfail(
+                    strict=True,
+                    reason="fits and builds device-free; its bit-identity run waits "
+                    "on the NPU, unmarked once it passes",
+                )
+                if d != "npu2"
+                else ()
+            ),
+        )
+        for d in sorted(DEVICES)
+    ],
+    indirect=True,
+)
 def test_an_embedding_lookup_held_in_ddr_into_its_add_is_bit_identical(device):
     """The embedding lookup's rows, held in DDR into the residual add (a hold ``candidates`` proposes), run bit-identical to the two steps apart.
 

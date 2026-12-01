@@ -20,7 +20,7 @@ from iron.tune.search import check, fit, search
 pytestmark = pytest.mark.usefixtures("device")
 
 
-# Where N actors on one worker build. npu1's wait on host 203.
+# Where the search over N actors on one worker is checked. npu1's waits on host 203.
 _ONE_WORKER_BUILT = [
     pytest.param(name, id=f"device_{name}", marks=() if name == "npu2" else unbuilt)
     for name in sorted(DEVICES)
@@ -70,7 +70,6 @@ def _attention_on_one_worker(
     return region, recording
 
 
-@pytest.mark.parametrize("device", _ONE_WORKER_BUILT, indirect=True)
 @pytest.mark.supported_devices("npu1", "npu2")
 def test_a_valid_firing_order_runs_bit_identical(device):
     """``add``, ``SiLU``, ``ReLU`` on one worker, in their dependence order: bit-identical to apart."""
@@ -132,7 +131,6 @@ def test_one_actor_split_across_workers_round_trips(device):
     assert result.ok
 
 
-@pytest.mark.parametrize("device", _ONE_WORKER_BUILT, indirect=True)
 @pytest.mark.supported_devices("npu1", "npu2")
 def test_a_qk_softmax_pv_style_pipeline_on_one_core(device):
     """``K q -> Softmax -> V^T p`` on one core, a fixed firing order: bit-identical to apart."""

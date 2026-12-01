@@ -14,6 +14,7 @@ import itertools
 import logging
 import math
 import re
+from collections import Counter
 from collections.abc import (
     Callable,
     Collection,
@@ -559,15 +560,31 @@ def _unsplit(
     )
 
 
+def _match_shape(part: Region | Member) -> tuple:
+    """Return what ``occurrences`` matches ``part`` by: its class and dims per member, in its nesting shape, not its tunables.
+
+    Two parts of this shape have the same candidate recorded steps
+    (``Recording.occurrences``'s ``fits``), so swapping them is only ever
+    ruled out by their wiring, not by a tunable an entry sets rather than
+    matches.
+    """
+    if isinstance(part, Member):
+        return (part.cls, tuple(sorted(part.dims.items())), part.part)
+    return (Region, tuple(_match_shape(p) for p in part.parts))
+
+
 def _in_recorded_order(
-    part: Configuration | Region | Member, first: int = 0
+    part: Configuration | Region | Member,
+    wiring: tuple[Counter, Counter],
+    first: int = 0,
 ) -> list[tuple[int, int]]:
     """Return the pairs of ``part``'s steps, by depth-first index from ``first``, a match runs the first of before the second.
 
-    A configuration's steps all in recorded order. A region's parts in the
-    recorded order of their first steps, and a nested region's own steps in
-    recorded order: its parts run at once, so one sibling's steps may come
-    between another's.
+    A configuration's steps all in recorded order. A region's parts in any
+    order its edges allow, but for two alike parts that swapping maps the
+    root's ``wiring`` onto itself (each edge and inflow by its steps'
+    depth-first indices, its own local ones cleared, counted): the one
+    listed first runs first, so a match and its swap are one match.
     """
     if isinstance(part, Member):
         return []
@@ -578,10 +595,38 @@ def _in_recorded_order(
     starts = []
     at = first
     for sub in part.parts:
-        pairs += _in_recorded_order(sub, at)
+        pairs += _in_recorded_order(sub, wiring, at)
         starts.append(at)
         at += len(sub.steps())
-    return pairs + list(itertools.pairwise(starts))
+    edges, inflows = wiring
+    shapes = [_match_shape(p) for p in part.parts]
+    for (i, a), (j, b) in itertools.combinations(enumerate(part.parts), 2):
+        if shapes[i] != shapes[j]:
+            continue
+        size = len(a.steps())
+        swap = {starts[i] + k: starts[j] + k for k in range(size)}
+        swap |= {v: k for k, v in swap.items()}
+        swapped = Counter(
+            {(e, swap.get(p, p), swap.get(c, c)): n for (e, p, c), n in edges.items()}
+        )
+        fed = Counter({(f, swap.get(c, c)): n for (f, c), n in inflows.items()})
+        if swapped == edges and fed == inflows:
+            pairs.append((starts[i], starts[j]))
+    return pairs
+
+
+def _nested(
+    part: Configuration | Region | Member, match: Sequence[int], first: int = 0
+) -> int | frozenset:
+    """Return the steps ``match`` puts ``part``'s on, from depth-first index ``first``: a member's step, a region's or configuration's parts' as a set."""
+    if isinstance(part, Member):
+        return match[first]
+    nested = []
+    at = first
+    for sub in part.parts:
+        nested.append(_nested(sub, match, at))
+        at += len(sub.steps())
+    return frozenset(nested)
 
 
 @dataclasses.dataclass
@@ -1037,6 +1082,11 @@ class Recording:
     # The graph that recorded it, which records it again at other shapes
     # (``recorded_at``); None for one built of steps. Never part of a key.
     graph: Graph | None = dataclasses.field(default=None, compare=False, repr=False)
+    # ``dependences``' last answer, by the steps it was asked of. A step
+    # ``_read_plain`` rewrites in place keeps it: only its weights' reads move.
+    _dependences: tuple[tuple[Step, ...], frozenset[tuple[int, int]]] | None = (
+        dataclasses.field(default=None, init=False, compare=False, repr=False)
+    )
 
     @property
     def version(self) -> Version:
@@ -2497,7 +2547,7 @@ class Recording:
         order (the composer runs a phase's sequence after the one before),
         unless a dependence among them runs back: so steps move only where a
         region or the schedule needs them to. A match no order gathers stays as it is,
-        for ``fit`` to refuse or the composer to wait on. Each step keeps its
+        its steps run apart (the composer's and ``fit``'s choice too). Each step keeps its
         place in recorded order (``places``), where entries match as they do
         here.
 
@@ -2585,6 +2635,10 @@ class Recording:
             for match in self.occurrences(entry):
                 if taken & set(match):
                     continue
+                # One no order gathers runs apart and takes none of its steps
+                # from a later match, as the composer and fit read it.
+                if len(match) > 1 and not self.gatherable(sorted(match)):
+                    continue
                 taken.update(match)
                 for region, first in root.nested():
                     if len(region.parts) < 2 or all(
@@ -2633,7 +2687,7 @@ class Recording:
                     (index[a], index[b])
                     for a, b in self.memory_waits(by_place, flat.edges)
                 )
-                if len(match) > 1 and self.gatherable(match):
+                if len(match) > 1:
                     regions.append(match)
                 if chosen is None:
                     continue
@@ -3018,10 +3072,11 @@ class Recording:
     def occurrences(self, entry: Entry) -> tuple[tuple[int, ...], ...]:
         """Return each match of ``entry`` in this recording: the step each of its steps is, depth-first.
 
-        A match puts the entry's steps, in recorded order (a region's
-        nested regions each in it, siblings by their first steps; each
-        step's place before ``ordered`` moved it, ``places``), on steps
-        of their classes whose dims they name (their tunables are what the entry sets,
+        A match puts the entry's steps (a configuration's in recorded
+        order, each step's place before ``ordered`` moved it, ``places``; a
+        region's parts in any order its edges allow, whatever order the
+        profile lists them in, alike parts that swap onto each other as
+        listed) on steps of their classes whose dims they name (their tunables are what the entry sets,
         not what it matches); each edge's producer writes, through its output,
         the buffer its consumer reads through its input; and each inflow's
         consumer reads the inflow's buffer. Overlapping matches are each
@@ -3075,14 +3130,36 @@ class Recording:
                     raise ValueError(
                         f"{members[i].cls.__name__} has no operand {name!r}"
                     )
-        found = _Matcher(
+        shape = (
+            Counter(
+                (dataclasses.replace(e, producer=0, consumer=0), p, c)
+                for e, p, c in wired
+            ),
+            Counter((dataclasses.replace(i, consumer=0), c) for i, c in fed),
+        )
+        # One match per steps, nesting and what each edge and inflow joins,
+        # the first in recorded order: a region's parts listed in another
+        # order match the same, and alike ones swapped are no other match.
+        found = []
+        seen = set()
+        for match in _Matcher(
             fits,
             edges,
             inflows,
             names,
-            _in_recorded_order(entry.root),
+            _in_recorded_order(entry.root, shape),
             self.places(range(len(self.steps))),
-        ).matches()
+        ).matches():
+            key = (
+                _nested(entry.root, match),
+                frozenset(
+                    Counter((match[p], o, match[c], i) for p, o, c, i in edges).items()
+                ),
+                frozenset(Counter((b, match[c], i) for b, c, i in inflows).items()),
+            )
+            if key not in seen:
+                seen.add(key)
+                found.append(match)
         if entry.scope.occurrences is None:
             return tuple(found)
         return tuple(found[k] for k in entry.scope.occurrences if k < len(found))
@@ -3357,17 +3434,30 @@ class Recording:
         )
 
     def dependences(self) -> set[tuple[int, int]]:
-        """Index pairs ``(i, j)``, ``i < j``, whose steps are not independent: one writes bytes of a buffer the other reads or writes (``Step.conflicts``)."""
-        uses = [step.roots() for step in self.steps]
-        writes = [set(w) for _, w in uses]
-        touched = [set(r) | set(w) for r, w in uses]
-        return {
-            (i, j)
-            for i in range(len(self.steps))
-            for j in range(i + 1, len(self.steps))
-            if (writes[i] & touched[j] or writes[j] & touched[i])
-            and self.steps[i].conflicts(self.steps[j])
-        }
+        """Index pairs ``(i, j)``, ``i < j``, whose steps are not independent: one writes bytes of a buffer the other reads or writes (``Step.conflicts``).
+
+        Worked out once for the steps it holds: every pair's conflicts, which
+        each ``gatherable`` asks of.
+        """
+        if (
+            self._dependences is None
+            or len(self._dependences[0]) != len(self.steps)
+            or any(a is not b for a, b in zip(self._dependences[0], self.steps))
+        ):
+            uses = [step.roots() for step in self.steps]
+            writes = [set(w) for _, w in uses]
+            touched = [set(r) | set(w) for r, w in uses]
+            self._dependences = (
+                tuple(self.steps),
+                frozenset(
+                    (i, j)
+                    for i in range(len(self.steps))
+                    for j in range(i + 1, len(self.steps))
+                    if (writes[i] & touched[j] or writes[j] & touched[i])
+                    and self.steps[i].conflicts(self.steps[j])
+                ),
+            )
+        return set(self._dependences[1])
 
     def gatherable(self, steps: Sequence[int]) -> bool:
         """Whether an order keeping every dependence (``dependences``) runs ``steps`` together.

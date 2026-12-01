@@ -45,7 +45,8 @@ def filled(
             flat = out[n].reshape(-1)
             for start in range(0, flat.size, _DRAW):
                 x = rng.standard_normal(min(_DRAW, flat.size - start), np.float32)
-                flat[start : start + x.size] = (x / scale).astype(dtype)
+                # Through float32: ml_dtypes 0.7 rounds float64 to bfloat16 directly, 0.6 through it.
+                flat[start : start + x.size] = (x / scale).astype(np.float32)
             continue
         x = rng.standard_normal(shape, dtype=np.float32)
         if bound is not None:

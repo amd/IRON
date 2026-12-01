@@ -9,12 +9,16 @@ import dataclasses
 
 import numpy as np
 import pytest
+from aie.helpers.taplib import PerCall
 from aie.utils import set_current_device
 from ml_dtypes import bfloat16
 
 import iron
+import iron.operators.flm.gemm.op as flm_gemm
+from iron import Precision
 from iron.common.declare import Unresolvable
 from iron.common.declare.composition import (
+    Configuration,
     Edge,
     EdgeWaits,
     Entry,
@@ -28,15 +32,16 @@ from iron.common.declare.composition import (
     Scope,
     Substitution,
 )
-from iron.common.declare.operand import Staging, Unstageable
+from iron.common.declare.operand import Staging, Undescribed, Unstageable
 from iron.common.declare.profile import Profile
 from iron.common.elementwise import BinaryElementwise, FinishStep
 from iron.common.graph.compiled import apply_profile, image_recording
-from iron.common.graph.fusion import composed
+from iron.common.graph.fusion import admits, composed
 from iron.common.graph.record import HostStep, Recording, rows_apart
 from iron.common.graph.sdf import Derivation
+from iron.common.image import compose
 from iron.common.image.link import FullELF
-from iron.common.image.packaging import attached_part
+from iron.common.image.packaging import Kind, attached_part
 from iron.common.image.sequence import Image
 from iron.common.image.step import BufferRef, EdgeKind, SequenceStep
 from iron.operators import (
@@ -67,6 +72,7 @@ from iron.tune.search import (
     HoldEdge,
     PlanRegion,
     ScheduleVersion,
+    _analysed_alike,
     built_alike,
     candidates,
     check,
@@ -884,7 +890,7 @@ def test_search_keeps_the_reordering_that_pays(device):
 
 @pytest.mark.supported_devices("npu1", "npu2")
 def test_a_non_convex_set_is_refused(device):
-    """``{gemv_q, consumer}`` is not convex: ``rope_q``, the only path between them, is outside the set.
+    """``{gemv_q, consumer}``, the entry's first match alone, is not convex: ``rope_q``, the only path between them, is outside the set.
 
     No hold of its edges changes that, so it is no stepping stone (``Fit.held``).
     """
@@ -892,11 +898,34 @@ def test_a_non_convex_set_is_refused(device):
         parts=(Member(GEMV, dict(M=M, K=M)), Member(ElementwiseAdd, dict(size=M)))
     )
     profile = Profile()
-    profile.add_entry(Entry(root=region))
+    profile.add_entry(Entry(root=region, scope=Scope(occurrences=(0,))))
     recording = toys.qkv_among_rope_recording("non_convex")
     verdict = fit(profile, [Timed(recording)], device)
     assert not verdict.ok and verdict.stage == "analysis"
     assert not verdict.held
+
+
+def test_a_match_after_one_run_apart_is_gathered_where_it_overlaps_it(device):
+    """A GEMV and the add, matching ``gemv_q`` (``rope_q`` between), then ``gemv_k`` and ``gemv_v``: the first runs apart, the second is built.
+
+    The match run apart takes none of its steps, so the schedule gathers
+    ``gemv_k`` beside the add, and fit fits the pack the composer builds there.
+    """
+    region = Region(
+        parts=(Member(GEMV, dict(M=M, K=M)), Member(ElementwiseAdd, dict(size=M)))
+    )
+    profile = Profile()
+    profile.add_entry(Entry(root=region))
+    recording = toys.qkv_among_rope_recording("apart_then_gathered")
+    assert recording.occurrences(Entry(region)) == ((0, 5), (2, 5), (4, 5))
+    verdict = fit(profile, [Timed(recording)], device)
+    assert verdict.ok, verdict.why
+    ordered = recording.ordered(profile)
+    _, fused = composed(ordered, profile)
+    assert [f.steps for f in verdict.fused] == [f.steps for f in fused] == [(3, 4)]
+    assert [ordered.steps[s].op for s in (3, 4)] == [
+        recording.steps[s].op for s in (2, 5)
+    ]
 
 
 def test_two_regions_each_depending_on_the_other_are_refused(device):
@@ -1136,25 +1165,6 @@ def test_no_region_is_proposed_over_a_kept_fold_s_steps(device):
         assert image.occurrences(entry), entry
 
 
-def test_a_region_of_steps_a_recompute_moves_apart_gives_way(device):
-    """The SiLU and the Tanh as recorded, the SiLU run again after the Tanh: the region gives way to the schedule, built nowhere.
-
-    It names the call's steps as recorded, so it is no other graph's entry.
-    """
-    recording = _silu_then_a_tanh_apart()
-    profile = Profile()
-    profile.add_schedule(
-        Schedule(
-            version=recording.version,
-            recompute=(recording.steps[0].outputs[0].ref().root,),
-        )
-    )
-    profile.add_entry(Entry(Region(tuple(member(s.op) for s in recording.steps[:2]))))
-    assert fit(profile, [Timed(recording)], device).ok
-    _, fused = composed(recording.ordered(profile), profile)
-    assert not fused
-
-
 def test_a_split_of_steps_another_split_takes_gives_way(device):
     """Each GEMV split in halves of its rows, then in halves of its sum: the second split gives way to the first, as which the steps run.
 
@@ -1209,8 +1219,8 @@ def test_a_region_a_later_split_displaces_is_pruned_and_the_build_is_unchanged(d
     assert built_alike(kept, profile, calls, device)
 
 
-def test_a_region_a_recompute_moves_apart_is_pruned_and_the_build_is_unchanged(device):
-    """The SiLU and the Tanh as recorded, then the SiLU run again after the Tanh: the region composes nowhere; pruning drops it and keeps the schedule."""
+def test_a_region_a_recompute_moves_out_of_order_is_kept_by_pruning(device):
+    """The SiLU and the Tanh as recorded, the SiLU run again after the Tanh: a region's parts match in any order, so pruning keeps it and the schedule."""
     recording = _silu_then_a_tanh_apart()
     profile = Profile()
     profile.add_entry(Entry(Region(tuple(member(s.op) for s in recording.steps[:2]))))
@@ -1220,8 +1230,7 @@ def test_a_region_a_recompute_moves_apart_is_pruned_and_the_build_is_unchanged(d
     profile.add_schedule(schedule)
     calls = [Timed(recording)]
     kept = pruned(profile, calls, device)
-    assert kept.entries() == [] and kept.schedules() == [schedule]
-    assert built_alike(kept, profile, calls, device)
+    assert kept.entries() == profile.entries() and kept.schedules() == [schedule]
 
 
 def test_a_width_a_fold_displaces_is_pruned_and_the_fold_kept(device):
@@ -1595,6 +1604,35 @@ def test_a_half_that_does_not_resolve_on_the_device_is_neither_proposed_nor_fitt
     assert "a core holds" in (verdict.why or "")
 
 
+@pytest.mark.parametrize(
+    "device", [pytest.param("npu1", id="device_npu1")], indirect=True
+)
+def test_a_projection_s_halves_of_m_are_proposed_only_where_a_half_tiles(device):
+    """flm.ProjectionGEMM at 256 rows: a half of 128 is no whole tile of its four rows' 64, so no split of M is proposed; at 512 rows one is.
+
+    On npu1, whose B is unpacked bf16, so the reference splits its rows.
+    """
+    proposed = []
+    for rows in (256, 512):
+        gemm = flm_gemm.ProjectionGEMM(
+            M=rows, K=512, N=1024, precision=Precision.MEDIUM, bfp16_b=False
+        )
+        recording = Recording.of_steps(
+            f"projection_{rows}",
+            sequences.steps((gemm, "A", "B", "C")),
+            ["A", "B"],
+            ["C"],
+        )
+        proposed.append(
+            any(
+                p.cls is flm_gemm.ProjectionGEMM and p.part[0] == "M"
+                for e in _fissions(recording, device)
+                for p in e.root.parts
+            )
+        )
+    assert proposed == [False, True]
+
+
 def test_a_half_its_operator_refuses_is_a_refusal_naming_its_steps(device):
     """A hand-written split whose halves take a GEMV's pinned 64-row tile at 32 rows: each half's GEMV refuses it.
 
@@ -1618,7 +1656,7 @@ def test_a_half_its_operator_refuses_is_a_refusal_naming_its_steps(device):
 
 
 def test_a_region_whose_first_match_another_takes_is_fitted_where_it_runs(device):
-    """A GEMV -> SiLU entry whose first match's SiLU an entry before it takes: fitted at its second match, where the composer builds it.
+    """A GEMV -> SiLU entry whose first match's SiLU an entry before it takes: fitted and proposed deeper at its second match, where the composer builds it.
 
     The first GEMV spreads over four lanes, so the entry's whole-M tile
     resolves only at the second.
@@ -1665,6 +1703,54 @@ def test_a_region_whose_first_match_another_takes_is_fitted_where_it_runs(device
     profile.add_entry(window)
     verdict = fit(profile, [Timed(recording)], device)
     assert verdict.ok, verdict.why
+    assert any(
+        isinstance(edit, DepthEdge) and edit.entry == window
+        for edit in candidates([Timed(recording)], profile, device)
+    )
+
+
+def test_a_flat_entry_is_fitted_at_each_match_analysed_otherwise(device):
+    """A GEMV -> SiLU window run twice, its whole-M tile resolving at the first run and not at the second, where the GEMV spreads over four lanes: refused."""
+    narrow, wide = (
+        GEMV(
+            M=M,
+            K=M,
+            tile_size_input=4,
+            tile_size_output=16,
+            num_aie_columns=lanes,
+            num_channels=lanes,
+        )
+        for lanes in (1, 2)
+    )
+    first, second = (SiLU(size=M, tile_size=M) for _ in range(2))
+    recording = Recording.of_steps(
+        "two_runs",
+        sequences.steps(
+            (narrow, "A0", "B0", "mid0"),
+            (first, "mid0", "out0"),
+            (wide, "A1", "B1", "mid1"),
+            (second, "mid1", "out1"),
+        ),
+        ["A0", "B0", "A1", "B1"],
+        ["out0", "out1"],
+    )
+    profile = Profile()
+    profile.add_entry(
+        Entry(
+            Region(
+                (
+                    dataclasses.replace(
+                        member(narrow), tunables={"tile_size_output": M}
+                    ),
+                    member(first),
+                ),
+                (Edge(0, "C", 1, "x"),),
+            )
+        )
+    )
+    verdict = fit(profile, [Timed(recording)], device)
+    assert not verdict.ok
+    assert "exceeds M/lanes" in (verdict.why or "")
 
 
 def test_an_entry_scoped_to_its_second_run_is_proposed_deeper_from_that_run(device):
@@ -1714,10 +1800,13 @@ def test_an_entry_scoped_to_its_second_run_is_proposed_deeper_from_that_run(devi
     )
 
 
-def _two_layers_interleaved(lanes: int) -> tuple[Recording, Entry]:
-    """Return ``a -> d`` beside ``b -> c`` twice, recorded ``a, b, c, d`` then ``a, b, d, c``, and the entry nesting the two pairs, ``a`` at a whole-size tile.
+def _two_layers_interleaved(
+    lanes: int, swapped: bool = True
+) -> tuple[Recording, Entry]:
+    """Return ``a -> d`` beside ``b -> c`` twice, and the entry nesting the two pairs, ``a`` at a whole-size tile.
 
-    The second layer's ``a`` spreads over ``lanes`` columns.
+    Recorded ``a, b, c, d`` then ``a, b, d, c`` (``swapped``) or ``a, b, c,
+    d`` again; the second layer's ``a`` spreads over ``lanes`` columns.
     """
     layers = [
         (
@@ -1732,9 +1821,9 @@ def _two_layers_interleaved(lanes: int) -> tuple[Recording, Entry]:
     for k, (a, b, c, d) in enumerate(layers):
         pair = [(c, f"o_b{k}", f"o_c{k}"), (d, f"o_a{k}", f"o_d{k}")]
         rows += [(a, f"x{k}", f"o_a{k}"), (b, f"y{k}", f"o_b{k}")]
-        rows += pair if k == 0 else pair[::-1]
+        rows += pair[::-1] if k and swapped else pair
     recording = Recording.of_steps(
-        f"two_layers_{lanes}",
+        f"two_layers_{lanes}_{swapped}",
         sequences.steps(*rows),
         ["x0", "y0", "x1", "y1"],
         ["o_c0", "o_d0", "o_c1", "o_d1"],
@@ -1757,15 +1846,18 @@ def _two_layers_interleaved(lanes: int) -> tuple[Recording, Entry]:
     return recording, entry
 
 
+@pytest.mark.parametrize("swapped", [True, False], ids=["swapped", "same_order"])
 @pytest.mark.parametrize("lanes", [1, 2])
-def test_each_order_an_entry_s_matches_take_is_fitted_and_analysed(lanes, device):
-    """One nested entry over two layers, recorded ``a, b, c, d`` and ``a, b, d, c``: each order is fitted, and depths are proposed from both.
+def test_each_match_an_entry_is_built_at_is_fitted_and_analysed(lanes, swapped, device):
+    """One nested entry over two layers: each match analysed otherwise is fitted, and depths are proposed from each.
 
-    On two lanes the second layer's ``a`` takes no whole-size tile: fit
-    refuses it, and no depth is proposed from the first layer alone.
+    Recorded ``a, b, c, d`` and ``a, b, d, c``, or in one order. On two lanes the second layer's ``a`` takes no whole-size tile: fit
+    refuses it, and no depth is proposed from the first layer alone, in
+    either order.
     """
-    recording, entry = _two_layers_interleaved(lanes)
-    assert {(0, 3, 1, 2), (4, 6, 5, 7)} <= set(recording.occurrences(entry))
+    recording, entry = _two_layers_interleaved(lanes, swapped)
+    second = (4, 6, 5, 7) if swapped else (4, 7, 5, 6)
+    assert {(0, 3, 1, 2), second} <= set(recording.occurrences(entry))
     profile = Profile()
     profile.add_entry(entry)
     verdict = fit(profile, [Timed(recording)], device)
@@ -1829,6 +1921,486 @@ def test_a_bound_no_word_counts_is_unstageable_on_an_own_sequence_side(device):
     with set_current_device(device):
         with pytest.raises(Unstageable, match="no per-call word counts its tiles"):
             Staging(source, a)
+
+
+def test_a_region_s_phases_are_read_at_the_match_it_analyses(device):
+    """A GEMV -> SiLU through host memory twice, the second apart around a ReLU: analysed at the first, its phases are the composer's there.
+
+    Composed at every match, the second (steps not consecutive) is not built
+    yet, and the first lost its phases with it.
+    """
+    gemv0, gemv1 = (
+        GEMV(M=M, K=M, tile_size_input=4, tile_size_output=32) for _ in range(2)
+    )
+    silu0, silu1 = (SiLU(size=M, tile_size=32) for _ in range(2))
+    relu = ReLU(size=M, tile_size=32)
+    recording = Recording.of_steps(
+        "phases_at_the_match",
+        sequences.steps(
+            (gemv0, "A0", "B0", "mid0"),
+            (silu0, "mid0", "out0"),
+            (gemv1, "A1", "B1", "mid1"),
+            (relu, "x", "y"),
+            (silu1, "mid1", "out1"),
+        ),
+        ["A0", "B0", "A1", "B1", "x"],
+        ["out0", "out1", "y"],
+    )
+    region = Region(
+        (member(gemv0), member(silu0)), (Edge(0, "C", 1, "x", kind=EdgeKind.DDR),)
+    )
+    assert recording.occurrences(Entry(region)) == ((0, 1), (2, 4))
+    derivation = Derivation(region, recording, device, match=(0, 1))
+    assert derivation._step_phases() == [0, 1]
+
+
+def test_a_derivation_analyses_the_match_it_is_given(device):
+    """Two alike ReLUs packed, the matcher listing them in recorded order alone: given them swapped, each step is analysed where the match puts it."""
+    relu0 = ReLU(size=M, tile_size=32)
+    relu1 = ReLU(size=M, tile_size=64)
+    recording = Recording.of_steps(
+        "two_relus",
+        sequences.steps((relu0, "a", "b"), (relu1, "c", "d")),
+        ["a", "c"],
+        ["b", "d"],
+    )
+    region = Region((member(relu0), member(relu1)))
+    assert recording.occurrences(Entry(region)) == ((0, 1),)
+    derivation = Derivation(region, recording, device, match=(1, 0))
+    assert [op.tile_size for op in derivation.ops] == [64, 32]
+
+
+def test_a_pack_a_recompute_runs_out_of_its_listed_order_is_fitted_where_it_runs(
+    device,
+):
+    """A SiLU and a Tanh packed as recorded, the SiLU run again after the Tanh: fit and candidates analyse the pack in the order it runs, as it is built.
+
+    Its match lists the SiLU's step after the Tanh's: analysed as listed,
+    the region was handed a match out of its own order.
+    """
+    recording = _silu_then_a_tanh_apart()
+    profile = Profile()
+    profile.add_schedule(
+        Schedule(
+            version=recording.version,
+            recompute=(recording.steps[0].outputs[0].ref().root,),
+        )
+    )
+    entry = Entry(Region(tuple(member(s.op) for s in recording.steps[:2])))
+    profile.add_entry(entry)
+    ordered = recording.ordered(profile)
+    assert ordered.occurrences(entry) == ((1, 0),)
+    calls = [Timed(recording)]
+    assert fit(profile, calls, device).ok
+    assert list(candidates(calls, profile, device))
+    _, fused = composed(ordered, profile)
+    assert [f.steps for f in fused] == [(0, 1)]
+
+
+def test_a_match_no_order_gathers_runs_apart(device):
+    """A ReLU -> Add entry matching twice: first around a Tanh on a path between them, then side by side; fitted and built at the second alone.
+
+    No order gathers the first, so its steps run apart.
+    """
+    relu0, relu1 = (ReLU(size=M, tile_size=32) for _ in range(2))
+    add0, add1 = (ElementwiseAdd(size=M, tile_size=32) for _ in range(2))
+    tanh = Tanh(size=M, tile_size=32)
+    recording = Recording.of_steps(
+        "apart_and_together",
+        sequences.steps(
+            (relu0, "x0", "r0"),
+            (tanh, "r0", "t0"),
+            (add0, "r0", "t0", "o0"),
+            (relu1, "x1", "r1"),
+            (add1, "r1", "z1", "o1"),
+        ),
+        ["x0", "x1", "z1"],
+        ["o0", "o1"],
+    )
+    entry = Entry(Region((member(relu0), member(add0)), (Edge(0, "y", 1, "a"),)))
+    assert recording.occurrences(entry) == ((0, 2), (3, 4))
+    assert not recording.gatherable([0, 2])
+    profile = Profile()
+    profile.add_entry(entry)
+    verdict = fit(profile, [Timed(recording)], device)
+    assert verdict.ok, verdict.why
+    assert verdict.apart == (("apart_and_together", (0, 2)),)
+    _, fused = composed(recording.ordered(profile), profile)
+    assert [f.steps for f in fused] == [(3, 4)]
+
+
+def _apart_then_together(together: bool = True) -> tuple[Recording, Region]:
+    """Return a ReLU -> Add matching around a Tanh on a path between them, then (``together``) side by side, and its region."""
+    relu0, relu1 = (ReLU(size=M, tile_size=32) for _ in range(2))
+    add0, add1 = (ElementwiseAdd(size=M, tile_size=32) for _ in range(2))
+    tanh = Tanh(size=M, tile_size=32)
+    rows = [(relu0, "x0", "r0"), (tanh, "r0", "t0"), (add0, "r0", "t0", "o0")]
+    if together:
+        rows += [(relu1, "x1", "r1"), (add1, "r1", "z1", "o1")]
+    recording = Recording.of_steps(
+        f"apart_then_together_{together}",
+        sequences.steps(*rows),
+        ["x0", "x1", "z1"] if together else ["x0"],
+        ["o0", "o1"] if together else ["o0"],
+    )
+    return recording, Region((member(relu0), member(add0)), (Edge(0, "y", 1, "a"),))
+
+
+def test_a_configuration_s_match_no_order_gathers_runs_apart(device):
+    """A configuration holding the ReLU -> Add region, matched around a Tanh first: fitted at the second, as the composer builds it, the first run apart."""
+    recording, region = _apart_then_together()
+    profile = Profile()
+    profile.add_entry(Entry(Configuration((region,))))
+    verdict = fit(profile, [Timed(recording)], device)
+    assert verdict.ok, verdict.why
+    assert verdict.apart == ((recording.name, (0, 2)),)
+
+
+def test_an_entry_no_match_of_which_is_gatherable_is_refused(device):
+    """The ReLU -> Add region over its first pair alone, around the Tanh: built nowhere, refused by name."""
+    recording, region = _apart_then_together(together=False)
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    verdict = fit(profile, [Timed(recording)], device)
+    assert not verdict.ok and verdict.stage == "analysis"
+    assert "no match of it is gatherable" in (verdict.why or "")
+
+
+def test_an_entry_built_in_one_call_is_not_refused_for_running_apart_in_another(
+    device,
+):
+    """The ReLU -> Add region side by side in one call and around the Tanh in another: built in the first, so it fits, the second's match run apart."""
+    apart, region = _apart_then_together(together=False)
+    relu, add = (ReLU(size=M, tile_size=32), ElementwiseAdd(size=M, tile_size=32))
+    together = Recording.of_steps(
+        "side_by_side",
+        sequences.steps((relu, "x1", "r1"), (add, "r1", "z1", "o1")),
+        ["x1", "z1"],
+        ["o1"],
+    )
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    verdict = fit(profile, [Timed(together), Timed(apart)], device)
+    assert verdict.ok, verdict.why
+    assert verdict.apart == ((apart.name, (0, 2)),)
+
+
+def test_an_entry_folded_in_one_call_is_not_refused_for_running_apart_in_another(
+    device,
+):
+    """An RMSNorm -> Mul region on one worker, folded in one call, around a SiLU on the path in another: it fits, the second run apart."""
+    rms, mul = toys.rmsnorm_mul_pair()
+    silu = SiLU(size=64, tile_size=64, num_aie_columns=1)
+    together = toys.rmsnorm_mul_recording("together", rms, mul)
+    apart = Recording.of_steps(
+        "apart",
+        sequences.steps(
+            (rms, "x", "mid"), (silu, "mid", "g"), (mul, "mid", "g", "out")
+        ),
+        ["x"],
+        ["out"],
+    )
+    profile = Profile()
+    profile.add_entry(
+        Entry(
+            Region(
+                (member(rms), member(mul)), (Edge(0, "y", 1, "a"),), workers=((0, 1),)
+            )
+        )
+    )
+    verdict = fit(profile, [Timed(together), Timed(apart)], device)
+    assert verdict.ok, verdict.why
+    assert verdict.apart == ((apart.name, (0, 2)),)
+    with set_current_device(device):
+        folded, fusions, _ = apply_profile(together, profile, device)
+        assert [type(s.op) for s in folded.steps] == [type(rms)] and not fusions
+        unfused, fusions, _ = apply_profile(apart, profile, device)
+        assert len(unfused.steps) == 3 and not fusions
+
+
+def test_a_nested_region_matches_whatever_order_its_parts_are_listed_in(device):
+    """A ReLU read by a Tanh (nested with it) and a SiLU, the SiLU listed first though recorded last: it matches, and fits as the in-order listing does.
+
+    Two alike ReLUs packed still match once, not once and again swapped.
+    """
+    relu, tanh, silu = (cls(size=M, tile_size=32) for cls in (ReLU, Tanh, SiLU))
+    recording = Recording.of_steps(
+        "nested_crossed",
+        sequences.steps((relu, "x", "r"), (tanh, "r", "t"), (silu, "r", "s")),
+        ["x"],
+        ["t", "s"],
+    )
+    inner = Region((member(relu), member(tanh)), (Edge(0, "y", 1, "x"),))
+    crossed = Entry(Region((member(silu), inner), (Edge(1, "y", 0, "x"),)))
+    in_order = Entry(Region((inner, member(silu)), (Edge(0, "y", 2, "x"),)))
+    assert recording.occurrences(crossed) == ((2, 0, 1),)
+    assert recording.occurrences(in_order) == ((0, 1, 2),)
+    verdicts = []
+    for entry in (crossed, in_order):
+        profile = Profile()
+        profile.add_entry(entry)
+        verdicts.append(fit(profile, [Timed(recording)], device))
+    assert verdicts[0].ok and verdicts[1].ok, [v.why for v in verdicts]
+    relu0, relu1 = (ReLU(size=M, tile_size=32) for _ in range(2))
+    pair = Recording.of_steps(
+        "two_relus",
+        sequences.steps((relu0, "a", "b"), (relu1, "c", "d")),
+        ["a", "c"],
+        ["b", "d"],
+    )
+    packed = Entry(Region((member(relu0), member(relu1)), ()))
+    assert pair.occurrences(packed) == ((0, 1),)
+
+
+def test_an_entry_waiting_in_one_call_and_apart_in_another_waits(device):
+    """An accumulator carried into a multiply, waiting in one call and run apart in another: the wait wins.
+
+    Two calls a command of one version, its first match alone scoped, wait;
+    another version's match runs around a Tanh. The entry may yet be built
+    in the first.
+    """
+    size = 64
+    add, mul = (
+        cls(size=size, num_aie_columns=1, tile_size=size)
+        for cls in (ElementwiseAdd, ElementwiseMul)
+    )
+    carried = Recording.of_steps(
+        "carried_into_mul",
+        sequences.steps((add, "acc", "x", "acc"), (mul, "acc", "up", "out")),
+        ["x", "up"],
+        ["out"],
+        feedback=["acc"],
+    )
+    tanh = Tanh(size=size, num_aie_columns=1, tile_size=size)
+    around = Recording.of_steps(
+        "carried_around_a_tanh",
+        sequences.steps(
+            (add, "acc", "x", "acc"), (tanh, "acc", "t"), (mul, "acc", "t", "out")
+        ),
+        ["x"],
+        ["out"],
+        feedback=["acc"],
+    )
+    region = Region(
+        (member(add), member(mul)), (Edge(0, "y", 0, "a"), Edge(0, "y", 1, "a"))
+    )
+    profile = Profile()
+    profile.add_entry(Entry(region, Scope(occurrences=(0,))))
+    profile.add_schedule(Schedule(version=carried.version, calls_per_command=2))
+    with pytest.raises(NotImplementedError, match="some calls of a command only"):
+        fit(profile, [Timed(carried), Timed(around)], device)
+
+
+def _two_windows_of(
+    names: list[str], held: list[str], stacked: int = 2 * M * M * 2
+) -> Recording:
+    """Return GEMV -> SiLU twice, each GEMV's A the given buffer or part of one (of ``W``, ``stacked`` bytes), the outputs ``held``."""
+    steps = []
+    for k, a in enumerate(names):
+        gemv = GEMV(M=M, K=M, tile_size_input=4, tile_size_output=32)
+        silu = SiLU(size=M, tile_size=32)
+        steps += [(gemv, a, f"B{k}", f"mid{k}"), (silu, f"mid{k}", f"out{k}")]
+    return Recording.of_steps(
+        "two_windows_of",
+        sequences.steps(*steps),
+        sorted({a.root if isinstance(a, BufferRef) else a for a in names})
+        + ["B0", "B1"],
+        held,
+        pinned={"W": stacked},
+    )
+
+
+def test_a_window_whose_output_the_host_holds_is_analysed_apart(device):
+    """Two GEMV -> SiLU windows, the second's GEMV output also a graph output: neither match stands for the other.
+
+    The second's build keeps a drain of its GEMV's output the first's does not.
+    """
+    alike = _two_windows_of(["A0", "A1"], ["out0", "out1"])
+    held = _two_windows_of(["A0", "A1"], ["out0", "out1", "mid1"])
+    assert _analysed_alike(alike, (0, 1)) == _analysed_alike(alike, (2, 3))
+    assert _analysed_alike(held, (0, 1)) != _analysed_alike(held, (2, 3))
+
+
+def test_layers_sliced_from_one_stacked_buffer_are_analysed_alike(device):
+    """Two GEMV -> SiLU windows reading their A from halves of one stacked buffer: alike, one analysis for both."""
+    half = M * M * 2
+    recording = _two_windows_of(
+        [BufferRef("W", 0, half), BufferRef("W", half, half)], ["out0", "out1"]
+    )
+    assert _analysed_alike(recording, (0, 1)) == _analysed_alike(recording, (2, 3))
+
+
+def test_a_layer_off_the_address_granule_is_analysed_apart_from_an_aligned_one(device):
+    """Two GEMV -> SiLU windows reading their A from one stacked buffer, the second two bytes past a 4-byte granule: neither stands for the other.
+
+    The build refuses a shim transfer starting off the granule, so the
+    aligned window's analysis says nothing of the other's.
+    """
+    half = M * M * 2
+    recording = _two_windows_of(
+        [BufferRef("W", 0, half), BufferRef("W", half + 2, half)],
+        ["out0", "out1"],
+        stacked=2 * half + 2,
+    )
+    assert _analysed_alike(recording, (0, 1)) != _analysed_alike(recording, (2, 3))
+
+
+def test_an_entry_over_a_recomputed_copy_is_proposed_deeper(device):
+    """A SiLU read by a Tanh and a ReLU, run again before the ReLU: SiLU -> Tanh, then SiLU -> ReLU, which is built over the copy.
+
+    Matched on the recording as recorded, the second's one match shares the
+    first's SiLU and gave way, so no depth was proposed; built, it runs at
+    the copy, as fit fits it.
+    """
+    recording = toys.shared_read_recording("recomputed_depths")
+    silu, tanh, relu = (step.op for step in recording.steps)
+    first = Entry(Region((member(silu), member(tanh)), (Edge(0, "y", 1, "x"),)))
+    second = Entry(Region((member(silu), member(relu)), (Edge(0, "y", 1, "x"),)))
+    profile = Profile()
+    profile.add_entry(first)
+    profile.add_entry(second)
+    profile.add_schedule(
+        Schedule(
+            version=recording.version,
+            recompute=(recording.steps[0].outputs[0].ref().root,),
+        )
+    )
+    assert fit(profile, [Timed(recording)], device).ok
+    assert any(
+        isinstance(edit, DepthEdge) and edit.entry == second
+        for edit in candidates([Timed(recording)], profile, device)
+    )
+
+
+@pytest.mark.parametrize(
+    "device", [pytest.param("npu2", id="device_npu2")], indirect=True
+)
+def test_phases_out_of_step_order_are_fitted_as_the_build_runs_them(device):
+    """A residual add, a multiply into a GEMV through host memory, both into a second add: the add runs in the multiply's next phase, and it fits.
+
+    The phases run in turn whatever the steps' order (``compose.phases``),
+    so fit fits the one fusion the composer builds.
+    """
+    add, add2 = (
+        ElementwiseAdd(size=8192, num_aie_columns=2, tile_size=256) for _ in range(2)
+    )
+    mul = ElementwiseMul(size=2048, num_aie_columns=2, tile_size=1024)
+    proj = GEMV(M=8192, K=2048, feed_b=True, num_aie_columns=2)
+    recording = Recording.of_steps(
+        "residual_add_first",
+        sequences.steps(
+            (add, "a", "b", "h"),
+            (mul, "c", "d", "m"),
+            (proj, "W", "m", "g"),
+            (add2, "g", "h", "out"),
+        ),
+        ["a", "b", "c", "d", "W"],
+        ["out"],
+    )
+    profile = Profile()
+    profile.add_entry(
+        Entry(
+            Region(
+                tuple(member(op) for op in (add, mul, proj, add2)),
+                (
+                    Edge(0, "y", 3, "b", kind=EdgeKind.STAGED),
+                    Edge(1, "y", 2, "B", kind=EdgeKind.DDR),
+                    Edge(2, "C", 3, "a", kind=EdgeKind.STAGED),
+                ),
+            )
+        )
+    )
+    verdict = fit(profile, [Timed(recording)], device)
+    assert verdict.ok, verdict.why
+    (fused,) = verdict.fused
+    with set_current_device(device):
+        ops = {s: step.op.resolved(device) for s, step in enumerate(recording.steps)}
+        phase = compose.phases(fused, ops)
+    assert phase[0] > phase[1]
+
+
+def test_a_recording_s_dependences_follow_its_steps(device):
+    """Worked out once for the steps a recording holds, and again once they change: reversed in place, each pair is the reverse's."""
+    recording = toys.crossed_pairs_recording("dependences", *toys.crossed_pairs())
+    last = len(recording.steps) - 1
+    before = recording.dependences()
+    assert before
+    recording.steps.reverse()
+    assert recording.dependences() == {(last - j, last - i) for i, j in before}
+
+
+def test_an_unworded_own_sequence_operand_s_lanes_are_not_built_yet(device):
+    """The small prompt's projection GEMM's A: bounded per call with no word counting its tiles, its lanes are not built yet.
+
+    Its sequence is its own, which ``lane_transfers`` does not describe.
+    """
+    model = small()
+    model.profile = Profile()
+    _, prompt_shapes = model.shapes()
+    recording = model.record(**prompt_shapes)
+    step = next(
+        step for step in recording.steps if type(step.op).__name__ == "ProjectionGEMM"
+    )
+    (a,) = [b for b in step.op.resolved(device).buffers if b.name == "A"]
+    with set_current_device(device):
+        with pytest.raises(Undescribed, match="describe it with lane_transfers"):
+            a.transfers(device)
+
+
+@pytest.mark.parametrize(
+    "device", [pytest.param("npu2", id="device_npu2")], indirect=True
+)
+def test_readers_of_an_undescribed_operand_are_no_inflow_and_stop_no_search(device):
+    """Two flm.ProjectionGEMMs reading one A under a per-call row bound: its lanes undescribed, no shared read of it is proposed.
+
+    Candidates runs on to its end rather than stopping at the wait.
+    """
+    gemms = []
+    for _ in range(2):
+        gemm = flm_gemm.ProjectionGEMM(
+            M=256, K=512, N=1024, precision=Precision.MEDIUM, bfp16_b=True
+        )
+        gemm.use_value("valid", PerCall("n", Kind.SCRATCHPAD, np.int32).affine())
+        gemms.append(gemm)
+    recording = Recording.of_steps(
+        "shared_bounded",
+        sequences.steps((gemms[0], "A", "B0", "C0"), (gemms[1], "A", "B1", "C1")),
+        ["A", "B0", "B1"],
+        ["C0", "C1"],
+    )
+    edits = list(candidates([Timed(recording)], Profile(), device))
+    assert edits
+    assert not any(
+        i.buffer == "A"
+        for e in edits
+        if isinstance(e, AddEntry) and isinstance(e.entry.root, Region)
+        for i in e.entry.root.inflows
+    )
+
+
+def test_an_undescribed_operand_is_not_admitted(device):
+    """The small prompt's projection GEMM's A, its lanes undescribed (``Undescribed``): fed by its producer neither streamed nor staged."""
+    model = small()
+    model.profile = Profile()
+    _, prompt_shapes = model.shapes()
+    recording = model.record(**prompt_shapes)
+    _, writers = recording.users()
+    step = next(
+        step for step in recording.steps if type(step.op).__name__ == "ProjectionGEMM"
+    )
+    root = dict(zip((b.name for b in step.op.buffers), step.refs()))["A"].root
+    (p,) = writers[root]
+    made = recording.steps[p]
+    output = next(
+        b.name
+        for b, ref in zip(made.op.buffers, made.refs())
+        if b.drains and ref.root == root
+    )
+    with set_current_device(device):
+        assert (
+            admits(made.op.resolved(device), output, step.op.resolved(device), "A")
+            is None
+        )
 
 
 def test_a_region_matching_no_step_raises_out_of_its_derivation(device):
