@@ -3,6 +3,7 @@
 
 """Transformation tests for scope and variants, which design applies where and when."""
 
+import argparse
 import dataclasses
 import itertools
 
@@ -10,9 +11,11 @@ import numpy as np
 import pytest
 from aie.dialects.aie import get_target_model
 from ml_dtypes import bfloat16
+from safetensors.numpy import save_file
 
 import iron
 from iron import Carried, Precision, Scratchpad
+from iron.applications.llama.model import Llama
 from iron.common.declare import Profile
 from iron.common.declare.composition import (
     Binding,
@@ -39,6 +42,7 @@ from iron.operators.relu import ReLU
 from iron.operators.rms_norm import RMSNorm
 from iron.tests.support import sequences, toys_schedule
 from iron.tests.support.fusable import gemv_silu_mul, gemv_silu_mul_recording
+from iron.tests.support.llama_model import SMALL, shapes
 from iron.tests.support.toys_edges import member
 from iron.tests.support.toys_settings import (
     BoundRows,
@@ -63,6 +67,15 @@ from iron.tune.search import (
 )
 
 pytestmark = pytest.mark.usefixtures("device")
+
+# A first round's edits fitted on a decoder's calls: each a placer verdict, about two seconds.
+FIRST_EDITS = 6
+
+
+class _Small(Llama):
+    """Llama at ``SMALL``'s shape: a concrete ``Config``, so no config.json is read."""
+
+    config = SMALL
 
 
 def _split_at_256() -> Variants:
@@ -144,6 +157,43 @@ def test_what_no_call_runs_is_searched_over_by_none_and_kept_as_it_is(device):
     assert rest.bindings() == profile.bindings()
     assert fit(running, calls, device).ok
     assert search(calls, profile, device, budget_s=0.0) is profile
+
+
+def test_a_first_round_s_edits_fit_on_a_decoder_s_tune_calls(tmp_path, device):
+    """Each of the first edits ``candidates`` yields on a decoder's tune calls is fitted, refused or waits, and one fits.
+
+    The small Llama's decode step and prompt chunk as its tune records them
+    (``tune_calls``: drawn weights in a checkpoint of its shape, the draw rows
+    Sample reads, the dimensions its fitted context sizes), from no profile:
+    none raises, as an entry matching none of the calls would.
+    """
+    rng = np.random.default_rng(0)
+    save_file(
+        {
+            name: (rng.standard_normal(shape) * 0.05).astype(bfloat16)
+            for name, shape in shapes(SMALL).items()
+        },
+        tmp_path / "model.safetensors",
+    )
+    parser = argparse.ArgumentParser()
+    _Small.tune_arguments(parser)
+    args = parser.parse_args(
+        ["--checkpoint", str(tmp_path), "--context", str(SMALL.prefill_chunk)]
+    )
+    calls = _Small.tune_calls(parser, args, Profile())
+    assert [c.recording.version for c in calls] == [
+        (),
+        (("ids", (SMALL.prefill_chunk,), "int32"),),
+    ]
+    assert any(c.varying for c in calls)
+    fitted = []
+    for edit in itertools.islice(candidates(calls, Profile(), device), FIRST_EDITS):
+        try:
+            fitted.append(fit(edit.apply(Profile()), calls, device).ok)
+        except NotImplementedError:
+            fitted.append(None)
+    assert len(fitted) == FIRST_EDITS
+    assert any(fitted)
 
 
 @pytest.mark.parametrize("other_k", [None, 256], ids=["alone", "beside_another_k"])
