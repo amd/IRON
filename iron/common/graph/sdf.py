@@ -137,15 +137,24 @@ class Flow:
         self.channels = tuple(channels)
         self.programs = tuple(tuple(p) for p in programs)
         self.phases = None if phases is None else tuple(tuple(q) for q in phases)
+        self._written = [0] * len(self.channels)
+        for a, program in enumerate(self.programs):
+            for e in program:
+                if (
+                    e.producer
+                    and not e.acquire
+                    and self.channels[e.channel].producer == a
+                ):
+                    self._written[e.channel] += e.count
+        # ``runs`` replays each access as (channel, producer, acquire, count).
+        self._steps = tuple(
+            tuple((e.channel, e.producer, e.acquire, e.count) for e in program)
+            for program in self.programs
+        )
 
     def written(self, channel: int) -> int:
         """Return the objects a call writes on ``channel``."""
-        producer = self.channels[channel].producer
-        return sum(
-            e.count
-            for e in self.programs[producer]
-            if e.channel == channel and e.producer and not e.acquire
-        )
+        return self._written[channel]
 
     def read(self, channel: int) -> int:
         """Return the objects a call gives up on ``channel`` once read."""
@@ -169,7 +178,8 @@ class Flow:
     def runs(self, depths: Mapping[int, int]) -> str | None:
         """Return why the call deadlocks with each edge ``depths`` deep, or None where it completes."""
         filled = [c.initial for c in self.channels]
-        totals = [self.written(e) for e in range(len(self.channels))]
+        totals = self._written
+        phase_of = [c.phase for c in self.channels]
         written = [0] * len(self.channels)
         at = [0] * len(self.programs)
         while True:
@@ -182,25 +192,24 @@ class Flow:
                 default=max((c.phase for c in self.channels), default=0),
             )
             ran = False
-            for a, program in enumerate(self.programs):
-                while at[a] < len(program):
-                    event = program[at[a]]
-                    e = event.channel
-                    if event.producer and event.acquire:
-                        if depths[e] - filled[e] < event.count:
+            for a, program in enumerate(self._steps):
+                n, length = at[a], len(program)
+                while n < length:
+                    e, producer, acquire, count = program[n]
+                    if producer and acquire:
+                        if depths[e] - filled[e] < count:
                             break
-                    elif event.producer:
-                        filled[e] += event.count
-                        written[e] += event.count
-                    elif event.acquire:
-                        if (
-                            filled[e] < event.count
-                            or self.channels[e].phase > open_phase
-                        ):
+                    elif producer:
+                        filled[e] += count
+                        written[e] += count
+                    elif acquire:
+                        if filled[e] < count or phase_of[e] > open_phase:
                             break
                     else:
-                        filled[e] -= event.count
-                    at[a] += 1
+                        filled[e] -= count
+                    n += 1
+                if n != at[a]:
+                    at[a] = n
                     ran = True
             if all(n == len(p) for n, p in zip(at, self.programs)):
                 return None
@@ -348,6 +357,11 @@ class Flow:
             if e in fixed:
                 continue
             low, high = holds[e], ceiling[e]
+            # Most edges run at the least they hold: one replay, not a search.
+            if low < high and self.runs({**ceiling, e: low}) is None:
+                high = low
+            elif low < high:
+                low += 1
             while low < high:
                 middle = (low + high) // 2
                 if self.runs({**ceiling, e: middle}) is None:
@@ -2522,11 +2536,19 @@ class Derivation:
                 f"{len(moved) - len(np.unique(moved))} of them again; restaging "
                 f"an element written twice is not modelled yet"
             )
-        lane_of = np.empty(sum(len(s) for s in produced), dtype=np.int64)
+        read = np.concatenate([*consumed, moved])
+        lane_of = np.full(int(read.max(initial=-1)) + 1, -1, dtype=np.int64)
         obj_of = np.empty_like(lane_of)
         for lane, stream in enumerate(produced):
             lane_of[stream] = lane
             obj_of[stream] = np.arange(len(stream)) // produce
+        unwritten = sum(int((lane_of[stream] < 0).sum()) for stream in consumed)
+        if unwritten:
+            raise NotImplementedError(
+                f"{edge}: its consumer's lanes read {unwritten} elements its "
+                f"producer's lanes do not move this call; restaging a read past "
+                f"what its producer writes is not modelled yet"
+            )
         # Per consumer lane, per producer lane, the producer objects it takes, in order.
         taken = [
             {

@@ -812,7 +812,10 @@ def candidates(
     and its knee (``DepthEdge``): one edge an edit, so the search composes
     several; the analysis's own kind and minimum are the region edit's. With
     them, each other value of each field of its runtime plan (``PlanRegion``):
-    its awaits, its overlap, its chunks (powers of two up to
+    its awaits, its overlap (a prefetch only where a fill of it would run a
+    phase early, ``Fusion.hoisted``; where none would as the region is
+    phased, a prefetch with each edge held a phase later where one would,
+    one ``AddEntry`` in its place), its chunks (powers of two up to
     2**SCHEDULE_DOUBLINGS), its tasks in flight (one up to the target model's
     task queue depth) and its chaining. Then, for each call's version, each
     other value of each field of its schedule (``ScheduleVersion``): its calls a
@@ -853,13 +856,15 @@ def candidates(
     capacities changes, as it is at its range's: only where the call's timed
     points lie on both sides of each value's split (a split no point falls
     below serves none), at the JOINT_SPLITS of each nearest halving the
-    call's timed weight, each capacity recorded once.
+    call's timed weight, each capacity recorded once. Then, still before the
+    schedules, each persistent buffer laid out each other way that reorders
+    it (``LayOutState``, as ``_state_layouts`` lists them).
 
     Last, the edits of what ``profile`` holds beyond its regions' edges and
     plans (its entries' scopes, its configurations' teardown, widths,
     concurrency and residency, its regions' member widths, transfer sizes
-    and burst lengths) and of its values' bindings and states' layouts, as
-    ``_chosen`` lists them.
+    and burst lengths) and of its values' bindings, as ``_chosen`` lists
+    them.
 
     Before the schedules, after each call's tunables, its configurations,
     each the designs it loads together (``Configuration``): designs that
@@ -1034,6 +1039,46 @@ def candidates(
                     ):
                         continue
                     planned.add(repr((entry, name, value)))
+                    if name == "overlap" and value == "prefetch":
+                        # Only where a fill would run a phase early: else it
+                        # builds what no overlap builds. Where none does as the
+                        # region is phased, each edge held a phase later with it,
+                        # one edit: the later phase alone does not pay.
+                        tried = [root] + [
+                            r
+                            for r in (
+                                root.held(index, Hold.LATER_PHASE)
+                                for index in range(len(wired))
+                            )
+                            if r != root
+                        ]
+                        for k, held_root in enumerate(tried):
+                            prefetched = dataclasses.replace(
+                                entry,
+                                root=dataclasses.replace(
+                                    held_root,
+                                    runtime=dataclasses.replace(plan, overlap=value),
+                                ),
+                            )
+                            trial = Profile()
+                            trial.add_entry(prefetched)
+                            try:
+                                with set_current_device(device):
+                                    _, fused = composed(built, trial, device)
+                            except (
+                                NotImplementedError,
+                                ValueError,
+                                Unresolvable,
+                                Unschedulable,
+                            ):
+                                fused = ()
+                            if not any(f.hoisted for f in fused):
+                                continue
+                            if k == 0:
+                                yield PlanRegion(entry, name, value, touches)
+                                break
+                            yield AddEntry(prefetched, touches, replaces=entry)
+                        continue
                     yield PlanRegion(entry, name, value, touches)
             if not looked:
                 ceiling, looked = Ceiling.stored(device.name), True
@@ -2101,6 +2146,7 @@ def candidates(
                     frozenset(changed),
                 )
     logger.info("candidates: %d splits of a per-call value", proposed_splits)
+    yield from _state_layouts(calls, profile, device)
     versions = [t.recording.version for t in calls]
     for timed in calls:
         version = timed.recording.version
@@ -2344,6 +2390,60 @@ def _host_lanes(
 _LAID_COMPOSED: dict[Hashable, tuple[bool, str] | None] = {}
 
 
+def _state_layouts(
+    calls: Sequence[Timed], profile: Profile, device: Device
+) -> Iterator[LayOutState]:
+    """Yield each persistent buffer laid out each other way that reorders it, where every step's walk of it builds (``Recording.laid``).
+
+    Positions then elements, or elements then positions, untiled or its
+    inner axis cut in runs of each object size a step reading or writing it
+    moves, where they divide it, and the runs it keeps in order are whole
+    4-byte words. Each layout is yielded once, from the first call whose
+    steps touch the buffer.
+    """
+    offered: set[StateLayout] = set()
+    for timed in calls:
+        recording = profile.tuned(timed.recording)
+        steps = recording.steps
+        readers, writers = recording.users()
+        # The layouts this call's version takes.
+        held_layouts = {
+            layout.buffer: layout
+            for layout in profile.for_version(recording.version).state_layouts()
+        }
+        for _, h in recording.states.values():
+            touching = sorted(
+                {*readers.get(h.name, []), *writers.get(h.name, [])} - {-1}
+            )
+            with set_current_device(device):
+                tokens = {
+                    math.prod(operand.obj_shape)
+                    for s in touching
+                    for ref, operand in zip(
+                        steps[s].refs(), steps[s].op.resolved(device).buffers
+                    )
+                    if ref.root == h.name and operand.streamed
+                }
+            for order in (("position", "element"), ("element", "position")):
+                for tile in (None, *((t,) for t in sorted(tokens))):
+                    layout = StateLayout(h.name, order, tile)
+                    try:
+                        kept = layout.kept(h.shape)
+                    except ValueError:
+                        continue  # the tile does not divide the axis it cuts
+                    if (
+                        kept
+                        or (layout.run(h.shape) * bfp.itemsize(h.dtype)) % 4
+                        or layout == held_layouts.get(h.name)
+                        or layout in offered
+                    ):
+                        continue
+                    if _laid_fit(recording, layout, device) is not None:
+                        continue  # a step walks it as it does not build
+                    offered.add(layout)
+                    yield LayOutState(layout, frozenset(touching))
+
+
 def _laid_fit(
     recording: Recording, layout: StateLayout, device: Device
 ) -> Fit | str | None:
@@ -2418,12 +2518,7 @@ def _chosen(
     range over it; and at compile time where it takes at most
     COMPILE_VALUES values, with a design per value (its variants: each
     value's range named by the first step whose design a value changes, as
-    it is at that value's capacity). And each
-    persistent buffer laid out each other way that reorders it, where every
-    step's walk of it builds (``Recording.laid``) (``LayOutState``): positions then
-    elements, or elements then positions, untiled or its inner axis cut in
-    runs of each object size a step reading or writing it moves, where they
-    divide it, and the runs it keeps in order are whole 4-byte words.
+    it is at that value's capacity).
     """
     if designed is None:
         designed = Designs()
@@ -2946,38 +3041,6 @@ def _chosen(
                     ),
                 ),
             )
-        held_layouts = {layout.buffer: layout for layout in in_version.state_layouts()}
-        for _, h in recording.states.values():
-            touching = sorted(
-                {*readers.get(h.name, []), *writers.get(h.name, [])} - {-1}
-            )
-            with set_current_device(device):
-                tokens = {
-                    math.prod(operand.obj_shape)
-                    for s in touching
-                    for ref, operand in zip(
-                        steps[s].refs(), steps[s].op.resolved(device).buffers
-                    )
-                    if ref.root == h.name and operand.streamed
-                }
-            for order in (("position", "element"), ("element", "position")):
-                for tile in (None, *((t,) for t in sorted(tokens))):
-                    layout = StateLayout(h.name, order, tile)
-                    try:
-                        kept = layout.kept(h.shape)
-                    except ValueError:
-                        continue  # the tile does not divide the axis it cuts
-                    if (
-                        kept
-                        or (layout.run(h.shape) * bfp.itemsize(h.dtype)) % 4
-                        or layout == held_layouts.get(h.name)
-                        or ("layout", layout) in offered
-                    ):
-                        continue
-                    if _laid_fit(recording, layout, device) is not None:
-                        continue  # a step walks it as it does not build
-                    offered.append(("layout", layout))
-                    yield LayOutState(layout, frozenset(touching))
 
 
 def fit(
@@ -4737,6 +4800,7 @@ def fit(
                 chosen = region.step_phases()
                 phases = None if chosen is None else tuple(chosen[k] for k in running)
                 filled: tuple[tuple[int, str, int], ...] = ()
+                hoisted: tuple[tuple[int, str], ...] = ()
                 # Each edge with no chosen depth at the least the build reads it at.
                 least: dict[tuple[int, str, int, str], int] = {}
                 if not unplaceable:
@@ -4769,6 +4833,7 @@ def fit(
                             if set(f.steps) == set(found[0]):
                                 placed.append(f)
                                 phases, filled = f.phases, f.filled
+                                hoisted = f.hoisted
                                 least = {
                                     (
                                         to[position[e.producer]],
@@ -4788,6 +4853,46 @@ def fit(
                 if unplaceable:
                     waiting += unplaceable
                     continue
+                # A fill hoisted a phase early lands each lane's call in a
+                # memtile pool, which forwards it to the lane's core. A pool no
+                # deeper than a lock counts is walked whole, a descriptor id an
+                # end; a deeper one takes an id an object at either end, from
+                # the ids its channel shares. The tile's ends together are the
+                # placer's to count (aie-objectfifo-allocate).
+                walked = model.get_max_lock_value()
+                shared = max(
+                    last - first
+                    for first, last in (
+                        model.get_bd_id_range_for_channel(0, mem_row, c)
+                        for c in range(
+                            model.get_num_dest_switchbox_connections(
+                                0, mem_row, WireBundle.DMA
+                            )
+                        )
+                    )
+                )
+                for s, name in hoisted:
+                    op = derivation.ops[position[s]]
+                    (buffer,) = [b for b in op.buffers if b.name == name]
+                    per_object = math.prod(buffer.obj_shape)
+                    item = buffer.nbytes // buffer.elements
+                    for lane, moved in buffer.moved_per_lane(device).items():
+                        pool = -(-moved // per_object)
+                        pooled = pool * per_object * item
+                        if pooled > model.get_mem_tile_size() or (
+                            pool > walked and pool > shared
+                        ):
+                            return Fit(
+                                False,
+                                "counts",
+                                f"step {s} ({type(op).__name__}) fills {name} a phase "
+                                f"early, its lane {lane}'s call into a memtile pool of "
+                                f"{pool} objects, {pooled} bytes; a memtile holds "
+                                f"{model.get_mem_tile_size()} bytes, and a pool past "
+                                f"{walked} objects is not walked whole, each end "
+                                f"taking a descriptor id an object of the {shared} its "
+                                f"channel shares",
+                            )
                 ordered = [
                     (position[a], position[b])
                     for a, b in recording.memory_waits(found[0], region.edges)
@@ -4879,6 +4984,7 @@ def fit(
                             least=least,
                             held=kept_lanes,
                             streams=streams,
+                            hoisted=[(to[position[s]], name) for s, name in hoisted],
                         )
                     except NotImplementedError as e:
                         waiting.append(e)

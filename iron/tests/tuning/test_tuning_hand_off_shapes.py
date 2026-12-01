@@ -68,6 +68,7 @@ from iron.tests.support.toys_edges import (
     split_into_rows,
     split_into_rows_and_a_memtile_split,
     split_into_rows_read_elsewhere,
+    strided_state_written_then_read,
 )
 from iron.tests.support.tuning import unbuilt
 from iron.tune.autotune import Timed
@@ -1012,3 +1013,32 @@ def test_a_gemms_output_streams_into_anothers_a(device):
     profile.add_entry(Entry(toys_dataflow.gemm_into_gemm_region(producer, consumer)))
     result = check(profile, Profile(), [Timed(recording)], device, Refinement.EXACT)
     assert result.ok, result.why
+
+
+def test_a_strided_part_of_a_state_restaged_into_wider_objects_is_slices(device):
+    """A state's first 32 elements a position, written in objects of 32 and read in objects of 1024, restage as slices.
+
+    The analysis maps them by the state's own elements, past the count moved.
+    """
+    recording, region = strided_state_written_then_read()
+    (edge,) = region.edges
+    assert analyze(region, recording, device).hand_off[edge] is HandOff.SLICES
+
+
+def test_a_reader_of_more_of_a_state_than_its_writer_moves_waits(device):
+    """A state's first 32 elements a position written and its first 64 read: the analysis waits, naming the elements no lane moves.
+
+    It does not map them to no lane.
+    """
+    recording, region = strided_state_written_then_read(read=64)
+    with pytest.raises(NotImplementedError, match="do not move this call"):
+        analyze(region, recording, device)
+
+
+def test_a_strided_part_of_a_state_restaged_waits_where_staging_plans_none(device):
+    """The same edge composed: ``Staging`` plans no restage of lanes writing part of a buffer, so fit waits, naming it, rather than raising."""
+    recording, region = strided_state_written_then_read()
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    with pytest.raises(NotImplementedError, match="visit each element once"):
+        fit(profile, [Timed(recording)], device)

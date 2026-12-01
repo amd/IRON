@@ -258,7 +258,10 @@ class Operand:
     by, each lane's elements a call and the column of the memtile each lane
     is pinned to (none: the placer's choice): each lane is a memtile sending
     what an earlier configuration left there, again each call, rather than
-    a host fill.
+    a host fill. An input ``pooled`` takes each lane's call into a memtile
+    pool that many objects deep (a call's), which forwards it to the lane's
+    core: its fill completes without the core reading, so a phase before its
+    reader's may issue it (``Fusion.hoisted``).
     """
 
     def __init__(self, member: Any, op: Operator) -> None:
@@ -305,6 +308,7 @@ class Operand:
         self.walked: Any = None
         self.pass_objects: int | None = None
         self.resident: tuple[str, tuple[int, ...], tuple[int, ...]] | None = None
+        self.pooled: list[int] | None = None
         self._decl = member.of(op)
 
     def __getattr__(self, name: str) -> Any:
@@ -774,6 +778,19 @@ class Operand:
             )
         else:
             self.bind([f.prod(tile=t, port=port) for f, t in zip(made, lane_tiles)])
+        if self.pooled is not None:
+            if readers is not None or tiles is not None or self.packeted:
+                raise NotImplementedError(
+                    f"{self.name}: a lane pooled a call deep in a memtile, read by "
+                    f"several readers, on given tiles or over packets, is not "
+                    f"built yet"
+                )
+            # The host lane lands in a memtile pool holding its whole call,
+            # which forwards it to the core at the lane's own depth.
+            return [
+                f.cons(pool).forward(depth=depth).cons()
+                for f, pool in zip(made, self.pooled, strict=True)
+            ]
         if readers is None:
             return [f.cons() for f in made]
         return [[f.cons() for _ in range(readers)] for f in made]
@@ -3108,12 +3125,15 @@ def concrete(values, where) -> tuple[int, ...]:
 def viewed(view: TensorAccessPattern, tap: TensorAccessPattern) -> TensorAccessPattern:
     """Return ``tap``, a walk of the contiguous tensor ``view.sizes`` shapes, as a walk of the buffer ``view`` walks.
 
-    Each of ``tap``'s dimensions steps along one axis of that tensor: its
-    stride a whole number of the axis's elements, its walk within it.
+    Each of ``tap``'s dimensions steps along one axis of that tensor, its
+    stride a whole number of the axis's elements; or it runs on past the
+    axis in whole walks of it, and walks a dimension for each axis it
+    crosses.
 
     Raises:
-        ValueError: A dimension of ``tap`` steps across the tensor's axes or
-            past one, or ``tap`` walks another tensor's elements.
+        ValueError: A dimension of ``tap`` steps across the tensor's axes
+            other than in whole walks of one, or past one, or ``tap`` walks
+            another tensor's elements.
     """
     shape = concrete(view.sizes, view)
     units = [math.prod(shape[i + 1 :]) for i in range(len(shape))]
@@ -3131,15 +3151,31 @@ def viewed(view: TensorAccessPattern, tap: TensorAccessPattern) -> TensorAccessP
             sizes.append(size)
             strides.append(0)
             continue
+        walk = (stride, size)
         axis = next((i for i, u in enumerate(units) if stride % u == 0), None)
-        if axis is None or (stride // units[axis]) * (size - 1) >= shape[axis]:
+        pieces = []
+        while axis is not None and (stride // units[axis]) * (size - 1) >= shape[axis]:
+            step = stride // units[axis]
+            inner = shape[axis] // step
+            if (
+                axis == 0
+                or inner * step != shape[axis]
+                or size % inner
+                or index[axis] >= step
+            ):
+                axis = None
+                break
+            pieces.insert(0, (axis, inner, step))
+            size, stride, axis = size // inner, stride * inner, axis - 1
+        if axis is None:
             raise ValueError(
-                f"{tap} steps {stride} elements {size} times, across the axes of "
-                f"the {shape} {view} views"
+                f"{tap} steps {walk[0]} elements {walk[1]} times, across the axes "
+                f"of the {shape} {view} views"
             )
-        reach[axis] += (stride // units[axis]) * (size - 1)
-        sizes.append(size)
-        strides.append(stride // units[axis] * concrete(view.strides, view)[axis])
+        for axis, size, step in [(axis, size, stride // units[axis]), *pieces]:
+            reach[axis] += step * (size - 1)
+            sizes.append(size)
+            strides.append(step * concrete(view.strides, view)[axis])
     if any(r >= n for r, n in zip(reach, shape)):
         raise ValueError(f"{tap} walks past the {shape} {view} views")
     (base,) = concrete((view.offset,), view)

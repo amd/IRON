@@ -40,8 +40,9 @@ from iron.tests.support.tools import DEVICES
 from iron.tests.support.toys_base_operators import alone
 from iron.tests.support.toys_composition import decode_attention_ops
 from iron.tests.support.toys_edges import member
+from iron.tests.support.toys_schedule import StridedGEMVs
 from iron.tests.support.tuning import unbuilt
-from iron.tune.autotune import Shape, Timed, shapes
+from iron.tune.autotune import Shape, Timed, settings, shapes
 from iron.tune.fusions import Applied
 from iron.tune.packings import width_tunables
 from iron.tune.search import (
@@ -716,3 +717,26 @@ def test_a_no_worse_change_upstream_of_a_selection_step_is_refused(device):
     )
     assert not result.ok
     assert "selects" in (result.why or "")
+
+
+def test_a_setting_not_built_yet_is_dropped_from_the_shape_s_settings(device):
+    """A GEMV reading its weight through a view has no coded setting (its build waits): ``settings`` drops it, as one it cannot resolve, rather than raising out of ``candidates``."""
+    recording = StridedGEMVs(columns=device.cols).recording()
+    viewed = recording.steps[1].op
+    found = settings(viewed, device)
+    assert found and not any(s.get("coded_a") for s in found)
+
+
+def test_a_split_of_a_view_of_a_wider_buffer_waits(device):
+    """A GEMV reading its weight through a view, split along K by fission, waits, naming the view, rather than raising."""
+    recording = StridedGEMVs(columns=device.cols).recording()
+    (split,) = [
+        e
+        for e in candidates([Timed(recording)], Profile(), device)
+        if isinstance(e, AddEntry)
+        and isinstance(e.entry.root, Region)
+        and {m.part for m in e.entry.root.parts} >= {("K", 0, 512), ("K", 512, 1024)}
+        and e.touches == frozenset({1})
+    ]
+    with pytest.raises(NotImplementedError, match="a view of a wider buffer"):
+        fit(split.apply(Profile()), [Timed(recording)], device)
