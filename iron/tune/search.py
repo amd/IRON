@@ -7569,6 +7569,7 @@ def measure(
     refinement: Refinement = Refinement.EXACT,
     lock: NpuLock | None = None,
     curtail: bool = False,
+    model: CostModel | None = None,
 ) -> Measured:
     """Time ``calls`` built under ``profile`` against them built under ``base``, in pairs.
 
@@ -7606,6 +7607,11 @@ def measure(
             context) is timed at its shortest point alone, its change a fixed
             cost, and a point whose first round finds ``profile`` clearly the
             slower is timed no further (``compare_graphs``).
+        model: Given a sample by each call of one design timed whose
+            configurations ``profile`` changes (``switch_features``): the
+            change, with its time beyond what its steps' standalone times
+            move (``survey.step_times``, at the points it was timed at), as
+            the staged packer refitted it; None gives none.
 
     Raises:
         ValueError: ``profile`` does not fit.
@@ -7698,6 +7704,28 @@ def measure(
         timed.append(
             CallTime(call.recording.version, base_us, delta_us + switch_us, noise_us)
         )
+        if model is not None and len(pairs) == 1:
+            was, now = (switch_features(a, device) for a in pairs[0][1])
+            change = {f: now[f] - was[f] for f in was}
+            if any(change.values()):
+                with set_current_device(device):
+                    alone = [
+                        sum(
+                            step_times(
+                                call,
+                                held,
+                                device,
+                                full_elf=device.can_dispatch_full_elf,
+                                timing=Timing(),
+                                repeats=9,
+                                cache=Cache.here(),
+                                log=logger.info,
+                                lock=lock,
+                            ).values()
+                        )
+                        for held in (base, profile)
+                    ]
+                model.add(change, delta_us - (alone[1] - alone[0]))
     return Measured(
         weighted / base_seconds if base_seconds else 1.0,
         seconds,
@@ -8117,7 +8145,10 @@ def search(
             (``candidates``' ``shares``), and a setting no faster than the
             profile's own standalone (``autotune.time_shape``, cached) is
             passed over before it is built in place, as the staged tuner's
-            survey and autotune chose; None of it where False.
+            survey and autotune chose; and each priced change of
+            configurations refits the device's cost model
+            (``measure``'s ``model``), saved for the next round's
+            candidates, as its packer refitted it; none of it where False.
         progress: Where the profile kept so far is written after each take,
             what the search returns were it to stop there, so a run that dies
             leaves what it found; none written where None.
@@ -8145,6 +8176,9 @@ def search(
     trials: dict[Hashable, dict[tuple, Trial]] = {}
     with set_current_device(device):
         surveyed = shapes(calls, device) if by_share else []
+    # Refitted by each priced change of configurations and saved, which the
+    # next round's candidates order their configurations by, where by_share.
+    model = (CostModel.load(device.name) or CostModel()) if by_share else None
     while budget_s is None or time.perf_counter() - begun < budget_s:
         base = incumbent
         priced: list[tuple[float, Edit]] = []
@@ -8209,6 +8243,7 @@ def search(
             try:
                 if built_alike(edited, base, calls, device):
                     continue  # it builds what its base builds
+                sampled = 0 if model is None else len(model.samples)
                 measured = measure(
                     edited,
                     base,
@@ -8218,7 +8253,10 @@ def search(
                     refinement=edit.refinement,
                     lock=lock,
                     curtail=True,
+                    model=model,
                 )
+                if model is not None and len(model.samples) > sampled:
+                    model.save(device.name)
             except NotBitIdentical as e:
                 logger.warning("search: refused, built wrong: %s: %s", edit, e)
                 if ledger is not None:
@@ -8532,6 +8570,48 @@ def _slower_alone(
         for g in given
         if g is not None
     )
+
+
+def switch_features(applied: Applied, device: Device) -> dict[str, float]:
+    """Return what a call built as ``applied`` pays beyond its steps' own times depends on (``costmodel.FEATURES``).
+
+    As the staged packer counted them over its units (``Packer.features``),
+    here over the built steps, each in its configuration: a fusion's steps
+    one, a packing group's designs one, any other design its own. The
+    switches into a configuration, the cores of those switched into, the
+    steps run in one of several designs, and on an xclbin per step the
+    dispatches: each step's own but where it follows a step of its
+    configuration of several designs.
+    """
+    fused = {s: ("fusion", f.steps) for f in applied.fused for s in f.steps}
+    with set_current_device(device):
+        ops = [step.op.resolved(device) for step in applied.recording.steps]
+        names = [OperatorDesign(op).name for op in ops]
+        cores = {name: design_cores(op) for name, op in zip(names, ops)}
+    grouped = {name: ("group", g) for g in applied.packing.groups for name in g}
+    keys = [
+        fused.get(s, grouped.get(name, ("alone", name))) for s, name in enumerate(names)
+    ]
+    designs: dict[tuple, set[str]] = {}
+    for key, name in zip(keys, names):
+        designs.setdefault(key, set()).add(name)
+    switches = switch_cores = dispatches = 0
+    for a, b in zip([None, *keys], keys):
+        if a != b:
+            switches += 1
+            switch_cores += sum(cores[n] for n in designs[b])
+            dispatches += 1
+        elif len(designs[b]) == 1:
+            dispatches += 1
+    full_elf = (
+        device.can_dispatch_full_elf if applied.full_elf is None else applied.full_elf
+    )
+    return {
+        "switches": switches,
+        "switch_cores": switch_cores,
+        "packed_steps": sum(len(designs[k]) > 1 for k in keys),
+        "dispatches": 0 if full_elf else dispatches,
+    }
 
 
 def fixed_cost(call: Timed, before: Applied, after: Applied, device: Device) -> bool:

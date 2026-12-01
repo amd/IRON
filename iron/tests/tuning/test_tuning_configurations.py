@@ -83,6 +83,7 @@ from iron.tune.search import (
     fit,
     joined,
     search,
+    switch_features,
 )
 
 # A full ELF's configurations (kept on chip, entered by a reload), which npu1
@@ -2358,3 +2359,20 @@ def test_a_member_a_kept_configuration_narrows_is_offered_its_tiles_at_that_widt
         retiled, kept = e.entry.root.parts
         assert retiled.tunables["num_aie_columns"] == 1 and kept == member(silu)
     assert fit(retiles[0].apply(profile), calls, device).ok
+
+
+def test_a_configuration_of_every_design_is_one_switch_into_them_all(device):
+    """What the cost model is refitted on (``switch_features``): each step on its own, a switch into each design; one configuration of all three, one switch into the same cores, every step packed."""
+    recording = gemv_silu_mul_recording(
+        "features", *(op.resolved(device) for op in gemv_silu_mul(256, 1, 64))
+    )
+    gemv, silu, mul = (s.op for s in recording.steps)
+    call = Timed(recording)
+    alone = switch_features(Applied.of(call, Profile(), device), device)
+    profile = Profile()
+    profile.add_entry(Entry(Configuration((member(gemv), member(silu), member(mul)))))
+    together = switch_features(Applied.of(call, profile, device), device)
+    assert (alone["switches"], alone["packed_steps"]) == (3, 0)
+    assert (together["switches"], together["packed_steps"]) == (1, 3)
+    assert together["switch_cores"] == alone["switch_cores"] > 0
+    assert together["dispatches"] <= alone["dispatches"]
