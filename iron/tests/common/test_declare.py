@@ -643,6 +643,24 @@ def test_a_walk_of_a_window_is_a_walk_of_its_wider_rows():
     buffer = np.arange(8 * 32)
     want = buffer.reshape(8, 32)[2:6, 8:24].reshape(-1)
     assert np.array_equal(buffer[walked.gather(np.arange(buffer.size))], want)
-    across = TensorAccessPattern((8, 16), 0, [1, 32], [0, 1])
+    across = TensorAccessPattern((8, 16), 0, [1, 24], [0, 1])
     with pytest.raises(ValueError, match="across the axes"):
         viewed(window, across)
+
+
+def test_a_run_over_whole_rows_of_a_view_walks_each_row_of_the_buffer():
+    """A walk running on over whole rows of a view, as a row of a weight read in strided runs, walks each run where the view lays it."""
+    window = TensorAccessPattern((8, 32), 8, [8, 16], [32, 1])
+    two = viewed(window, TensorAccessPattern((8, 16), 16, [1, 32], [0, 1]))
+    buffer = np.arange(8 * 32)
+    want = buffer.reshape(8, 32)[1:3, 8:24].reshape(-1)
+    assert np.array_equal(buffer[two.gather(np.arange(buffer.size))], want)
+    runs = TensorAccessPattern((16, 128), 0, [16, 4, 16], [128, 32, 1])
+    rows = TensorAccessPattern((16, 64), 0, [4, 64], [64, 1])
+    walked = viewed(runs, rows)
+    weight = np.arange(16 * 128)
+    want = weight.reshape(16, 4, 32)[:4, :, :16].reshape(-1)
+    assert np.array_equal(weight[walked.gather(np.arange(weight.size))], want)
+    offset = TensorAccessPattern((16, 64), 8, [1, 64], [0, 1])
+    with pytest.raises(ValueError, match="across the axes"):
+        viewed(runs, offset)
