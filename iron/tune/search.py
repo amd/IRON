@@ -18,6 +18,7 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import itertools
+import json
 import logging
 import math
 import subprocess
@@ -8084,6 +8085,7 @@ def search(
     ledger: Ledger | None = None,
     progress: Path | None = None,
     by_share: bool = False,
+    hung: Path | None = None,
 ) -> Profile:
     """Return the fastest profile found from ``start`` that passes every check.
 
@@ -8152,6 +8154,12 @@ def search(
         progress: Where the profile kept so far is written after each take,
             what the search returns were it to stop there, so a run that dies
             leaves what it found; none written where None.
+        hung: Where each edit that timed the device out is kept, by its
+            repr, a JSON string a line: one it holds is never priced, and
+            one that times out is added before the search stops on it (a
+            hung run leaves the device hung until its process ends), so a
+            run resumed from ``progress`` passes it over; none kept where
+            None.
 
     Raises:
         NotImplementedError: ``max_images`` is given (counting the images a
@@ -8171,6 +8179,8 @@ def search(
     # the outputs off it.
     moved = running
     tried: set[str] = set()
+    if hung is not None and hung.exists():
+        tried.update(json.loads(line) for line in hung.read_text().splitlines())
     held = _Held(calls, device)
     # Each shape's settings timed alone, by its key, where by_share.
     trials: dict[Hashable, dict[tuple, Trial]] = {}
@@ -8277,6 +8287,9 @@ def search(
                         f"search: {edit}",
                         edited,
                     )
+                if device_timeout(e):
+                    _hung(hung, edit)
+                    raise
                 continue
             logger.info(
                 "search: %.3f for %s; %s",
@@ -8365,6 +8378,10 @@ def search(
             except NotImplementedError as e:
                 logger.info("search: %s waits on its check: %s", edit, e)
                 continue
+            except RuntimeError as e:
+                if device_timeout(e):
+                    _hung(hung, edit)
+                raise
             if not checked.ok:
                 logger.info("search: %s fails its check: %s", edit, checked.why)
                 if ledger is not None:
@@ -8376,15 +8393,20 @@ def search(
                         edited,
                     )
                 continue
-            measured = measure(
-                edited,
-                incumbent,
-                calls,
-                device,
-                timing=timing,
-                refinement=edit.refinement,
-                lock=lock,
-            )
+            try:
+                measured = measure(
+                    edited,
+                    incumbent,
+                    calls,
+                    device,
+                    timing=timing,
+                    refinement=edit.refinement,
+                    lock=lock,
+                )
+            except RuntimeError as e:
+                if device_timeout(e):
+                    _hung(hung, edit)
+                raise
             logger.info(
                 "search: %.3f on what it joins for %s; %s",
                 measured.ratio,
@@ -8405,6 +8427,15 @@ def search(
     if incumbent is running:
         return start
     return rest.join(incumbent)
+
+
+def _hung(path: Path | None, edit: Edit) -> None:
+    """Add ``edit``, which timed the device out, to the edits ``search`` never prices again (its ``hung``), where ``path`` is given."""
+    if path is None:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a") as f:
+        f.write(json.dumps(repr(edit)) + "\n")
 
 
 def joined(

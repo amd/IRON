@@ -6,6 +6,7 @@
 import argparse
 import dataclasses
 import itertools
+import json
 
 import numpy as np
 import pytest
@@ -339,6 +340,20 @@ def test_a_fusion_of_steps_a_context_sizes_is_priced_at_every_point(device):
     )
     assert [f.steps for f in deeper.fused] == [(0, 1)]
     assert not fixed_cost(call, after, deeper, device)
+
+
+def test_an_edit_that_timed_the_device_out_is_never_priced_again(tmp_path, device):
+    """Every edit ``candidates`` offers, each kept as having timed the device out (``search``'s ``hung``): the search prices none, building nothing, and returns its start."""
+    recording = gemv_silu_mul_recording(
+        "hung", *(op.resolved(device) for op in gemv_silu_mul(256, 1, 64))
+    )
+    calls = [Timed(recording)]
+    start = Profile()
+    hung = tmp_path / "npu.found.hung.json"
+    hung.write_text(
+        "".join(json.dumps(repr(e)) + "\n" for e in candidates(calls, start, device))
+    )
+    assert search(calls, start, device, hung=hung) is start
 
 
 def test_a_call_timed_once_neither_gains_nor_hides_a_loss():

@@ -400,10 +400,12 @@ def main(name: str, model: Any, argv: Sequence[str] | None = None) -> None:
     calls' time, costliest first) until ``--budget`` has
     ``RESERVE_SHARE`` left, writing what it has kept to
     ``<device>.found.json`` after each take, which ``--resume`` starts from
-    should the tune stop; an entry or shape setting it adds applies in the
-    versions it searched (``--versions``, ``scoped_to``). What it keeps is
-    timed against the seed at every point of every call, and given up for
-    the seed where a version is slower. It is written to
+    should the tune stop (an edit that timed the device out is kept in
+    ``<device>.found.hung.json``, never priced again, and stops the tune);
+    an entry or shape setting it adds applies in the versions it searched
+    (``--versions``, ``scoped_to``). What it keeps is timed against the
+    seed at every point of every call, and given up for the seed where a
+    version is slower. It is written to
     ``<device>.found.json``, then replaces ``<device>.json`` once the
     model's battery (``validate``) holds it bit-identical to the profile the
     tune began from (``starts``; a resumed tune's, the one the tune it
@@ -472,6 +474,7 @@ def main(name: str, model: Any, argv: Sequence[str] | None = None) -> None:
         ledger=ledger,
         progress=found_path,
         by_share=True,
+        hung=found_path.with_suffix(".hung.json"),
     )
     final = None
     if found is not seed:
