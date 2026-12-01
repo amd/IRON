@@ -366,7 +366,8 @@ def main(name: str, model: Any, argv: Sequence[str] | None = None) -> None:
         lock=lock,
     )
     begun = time.perf_counter()
-    seed = seeded(record, dev, start, lock=lock, log=log)
+    ledger = Ledger() if args.record_failures else None
+    seed = seeded(record, dev, start, lock=lock, log=log, ledger=ledger)
     calls = record(seed)
     left = (
         None
@@ -381,7 +382,7 @@ def main(name: str, model: Any, argv: Sequence[str] | None = None) -> None:
         timing=Timing(rounds=args.rounds, calls=args.calls),
         hold=frozenset(CATALOG[n] for n in args.hold),
         lock=lock,
-        ledger=Ledger() if args.record_failures else None,
+        ledger=ledger,
         progress=found_path,
     )
     final = None

@@ -17,10 +17,12 @@ from typing import Any
 from aie.iron.device import Device
 
 from iron.common.declare import Profile
+from iron.common.declare.composition import Version
 from iron.common.declare.operator import coding_tunables
 
 from .autotune import Shape, Timed, merged, replacing
-from .fusions import Applied, Compared, compare_graphs
+from .failures import Kind, Ledger
+from .fusions import Applied, Compared, NotBitIdentical, compare_graphs
 from .measure import NpuLock, Timing
 from .packings import MIN_SWITCH_SHARE
 from .search import CallTime
@@ -201,16 +203,19 @@ def seeded(
     timing: Timing = Timing(rounds=3, calls=10),
     lock: NpuLock | None = None,
     log: Callable[[str], None] = print,
+    ledger: Ledger | None = None,
 ) -> Profile:
     """Return the coded seed (``coded_seed``) where it gains end to end, else ``start``.
 
     Each version the seed builds otherwise than ``start`` is timed against
     ``start``'s at its call's shortest point (a weight read costs alike at
     every point), held bit-identical (``compare_graphs``). A version slower
-    beyond its noise (``CallTime.loses``) takes ``start``'s coding back: the
-    shapes it runs read plain again, with every shape sharing an array with
-    one (``Coding.whole``), and the rest is timed again, until no changed
-    version loses. The seed is kept where one then gains.
+    beyond its noise (``CallTime.loses``), or not bit-identical (recorded in
+    ``ledger`` where given), takes ``start``'s coding back: the shapes it
+    runs read plain again, with every shape sharing an array with one
+    (``Coding.whole``), and the rest is timed again, until no changed
+    version loses. The seed is kept where one then gains; ``start`` where
+    taking the coding back leaves the seed as it was.
 
     Args:
         record: The calls, recorded under a profile.
@@ -219,9 +224,8 @@ def seeded(
         timing: How each version is timed end to end.
         lock: Held around each timing on the NPU; none taken where None.
         log: Where each version's time and each shape coded is logged.
-
-    Raises:
-        NotBitIdentical: A version coded is not bit-identical to it plain.
+        ledger: Where a coded version not bit-identical is recorded, with
+            the seed; none kept where None.
     """
     coding = Coding(record(start), dev, start)
     taken = coding.seedable(record, dev, log)
@@ -229,6 +233,7 @@ def seeded(
     while taken:
         seed = coding.profile(taken)
         times: list[CallTime] = []
+        lost: set[Version] = set()
         for call in record(seed):
             version = call.recording.version
             was = Applied.of(old[version], start, dev)
@@ -237,15 +242,24 @@ def seeded(
                 continue
             first = old[version].shortest()
             known = Compared()
-            compare_graphs(
-                first,
-                was.built(dev),
-                now.built(dev),
-                timing=timing,
-                known=known,
-                lock=lock,
-                log=log,
-            )
+            try:
+                compare_graphs(
+                    first,
+                    was.built(dev),
+                    now.built(dev),
+                    timing=timing,
+                    known=known,
+                    lock=lock,
+                    log=log,
+                )
+            except NotBitIdentical as e:
+                log(f"coded seed: {call.recording.name} built wrong coded: {e}")
+                if ledger is not None:
+                    ledger.refused(
+                        Kind.MISMATCH, dev.name, str(e), "the coded seed", seed
+                    )
+                lost.add(version)
+                continue
             found = known.weighted(first)
             assert found is not None, "its one point is timed above"
             base_us = sum(
@@ -254,7 +268,7 @@ def seeded(
             )
             times.append(CallTime(version, base_us, *found))
             log(f"coded seed: {call.recording.name} {times[-1]}")
-        lost = {t.version for t in times if t.loses}
+        lost |= {t.version for t in times if t.loses}
         if not lost:
             return seed if any(t.gains for t in times) else start
         plain = {
@@ -263,7 +277,11 @@ def seeded(
             if call.recording.version in lost
             for step in call.recording.steps
         }
-        taken = coding.whole(taken - plain, log)
+        shrunk = coding.whole(taken - plain, log)
+        if shrunk == taken:
+            # What loses is none of the coded shapes: the seed cannot gain there.
+            return start
+        taken = shrunk
     return start
 
 
