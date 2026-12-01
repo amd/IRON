@@ -385,8 +385,8 @@ def test_a_round_read_by_a_walk_moves_as_the_chain_the_memtile_s_descriptors_tak
 def test_a_round_held_in_l1_is_not_held_to_a_memtile_walk():
     """GEMM's eight cores into RMSNorm's rows held in L1: no memtile walks the round, so a walk no memtile descriptor reads at once refuses nothing.
 
-    The round, in five dimensions, lands piece by piece, waiting only on
-    draining in pieces.
+    The round, in five dimensions, lands piece by piece, waiting only on the
+    pieces no core tile's walk lands.
     """
     recording, _ = toys_edges.layout_transpose(rows=128, columns=2)
     gemm, norm = (s.op.resolved() for s in recording.steps)
@@ -396,15 +396,18 @@ def test_a_round_held_in_l1_is_not_held_to_a_memtile_walk():
     assert sorted(ins) == list(range(8))
     (walk,) = plan.walks
     assert len(walk.sizes) == 5
-    assert "draining it in pieces" in plan.held_gap()
+    assert "landing in a run of its reader's slot by a core tile's walk" in (
+        plan.held_gap() or ""
+    )
 
 
 def test_gemm_cores_held_on_a_norm_core_land_each_core_s_tiles_in_its_rows():
     """GEMM's two cores' 32x32 tiles held in L1 as RMSNorm's rows: each core's four tiles a slot of one round, landing in its band of rows by a walk of its own.
 
     Each core de-blocks its tiles as their join would, in four dimensions,
-    which a core tile's descriptors walk as a chain of four; RMSNorm reads
-    its rows off the round's pool, which waits on draining it in pieces.
+    which a core tile's descriptors walk as a chain of four; RMSNorm drains
+    its rows off the round's pool in place, the join beside its core, as
+    every tile lands by DMA.
     """
     recording, _ = toys_edges.layout_transpose()
     gemm, norm = (s.op.resolved() for s in recording.steps)
@@ -417,7 +420,8 @@ def test_gemm_cores_held_on_a_norm_core_land_each_core_s_tiles_in_its_rows():
         piece: (walk.sizes, walk.strides) for piece, walk in plan.placed.items()
     } == {(0, 0): ((4, 32, 32), (32, 128, 1)), (1, 0): ((4, 32, 32), (32, 128, 1))}
     assert plan.walk_bds == {None: 4, (0, 0): 1, (1, 0): 1}
-    assert "draining it in pieces" in plan.held_gap()
+    assert plan.held_gap() is None
+    assert plan.beside == {0}
 
 
 def test_cores_joined_side_by_side_move_their_columns_whichever_way_the_lane_walks():

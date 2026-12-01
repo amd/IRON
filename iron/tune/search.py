@@ -4867,10 +4867,12 @@ def _restaged_on_cores(
     Counted as ``Staging`` holds it lane by lane: a source lane cut into
     several pieces distributes them from its core, and a sink lane taking
     several joins them on its own core, on its source lane's where its first
-    piece leads that lane's slot (``Staging.pairs``), else alone. Each pool
-    is the edge's chosen depth in rounds, or the objects a source lane moves
-    a call as the composer chooses it (its slots, where it delivers each
-    round's whole, ``Staging.delivers``), and a call's rounds at least. A
+    piece leads that lane's slot (``Staging.pairs``), else alone; there,
+    a join every piece of which lands by DMA sits on a free core tile beside
+    it (``Staging.beside``), which holds its pool, landings and locks. Each
+    pool is the edge's chosen depth in rounds, or the objects a source lane
+    moves a call as the composer chooses it (its slots, where it delivers
+    each round's whole, ``Staging.delivers``), and a call's rounds at least. A
     pair's leading piece (``Staging.pairs``) is a slot of its pool, in
     place; any other piece takes a buffer descriptor a round at each end
     and a channel. A source lane of rank 1 is kept in its link's pool, read
@@ -5158,6 +5160,15 @@ def _restaged_on_cores(
         for k, f in enumerate(lanes[0])
     ]
     released = [(id(f), "prod") in calls for f in lanes[0]]
+    # A join every piece of which lands by DMA sits on a free core tile beside
+    # its lane's core (``Staging.beside``), which holds its pool, landings and
+    # locks.
+    beside = staging.beside if staging is not None and planned else set()
+    for j in sorted(beside):
+        core[j] = len(on_core)
+        on_core.append([])
+        for counted in (inputs, outputs, held, bds, locks, calls_in, calls_out):
+            counted.append(0)
     # The restage's flows per core: into it, those a join takes sharing one
     # channel over packets (``taken``) and the rest a channel each
     # (``alone``); out of it, those it pushes as it releases them sharing one
@@ -5195,8 +5206,14 @@ def _restaged_on_cores(
         held[core[j]] += deep * given_of[j] * item
         # Its pieces arrive by DMA but a whole lane leading it in place, read
         # in place where the sink lane's objects are of rank 1.
-        led = len(sink.obj_shape) == 1 and any(
-            cut[k] == 1 and to == 0 and pooled[k] for k, i, _, to, _ in pieces if i == j
+        led = (
+            len(sink.obj_shape) == 1
+            and j not in beside
+            and any(
+                cut[k] == 1 and to == 0 and pooled[k]
+                for k, i, _, to, _ in pieces
+                if i == j
+            )
         )
         locks[core[j]] += 2 * (taking[j] - led)
     # Pieces moved by DMA take a channel each on circuits. Out of order over

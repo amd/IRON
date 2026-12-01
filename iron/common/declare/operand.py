@@ -17,7 +17,7 @@ from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, get_args
 
 import numpy as np
-from aie.dialects.aie import DMAChannelDir, WireBundle, get_target_model
+from aie.dialects.aie import AIETileType, DMAChannelDir, WireBundle, get_target_model
 from aie.helpers.npdtypes import (
     np_ndarray_type_get_dtype,
     np_ndarray_type_get_shape,
@@ -2280,10 +2280,12 @@ class Staging:
         (``cores``) each deliver their slot of a round whole, their fifos
         taking it as one object (``Operand.fifos``), as do plain lanes whose
         slot is several of their rank-1 objects (``delivers``); a sink lane
-        whose slot is several of its objects reads them off its pool by DMA
-        (the dialect's asymmetric fifo). Every fifo is ``sink``'s
-        ``chosen_depth`` rounds deep, and a call's at least: a core runs its
-        producer's whole call before its consumer's.
+        whose slot is several of its rank-1 objects drains them off its pool
+        in place, a piece at a time (the dialect's asymmetric fifo). A join
+        every piece of which lands by DMA sits on a free core tile beside its
+        lane's core (``beside``). Every fifo is ``sink``'s ``chosen_depth``
+        rounds deep, and a call's at least: a core runs its producer's whole
+        call before its consumer's.
         A ``packeted`` sink's distributed pieces into a join ride packet
         flows out of order, sharing the joining core's one input channel
         (``shared`` names those sink lanes), and a ``shared_pieces`` sink's
@@ -2382,13 +2384,13 @@ class Staging:
 
         A joined output's cores walking their objects by no chain of a core
         tile's descriptors, a sink lane reading several of its objects a
-        round off its pool (draining it in pieces in place), a source lane's
-        slot of a round of several of its objects but where ``delivers``
-        names it (a joined output's cores deliver theirs whole), a round
-        read in another order where a piece lands in its run of the sink
-        lane's slot by no walk of a core tile's descriptors, or a lane's
-        whole slot lands by one, or a packet-shared piece lands by a chain
-        (which an out-of-order end does not take).
+        round off its pool but whole pieces of rank-1 ones (draining it in
+        pieces in place), a source lane's slot of a round of several of its
+        objects but where ``delivers`` names it (a joined output's cores
+        deliver theirs whole), a round read in another order where a piece
+        lands in its run of the sink lane's slot by no walk of a core tile's
+        descriptors, or a lane's whole slot lands by one, or a packet-shared
+        piece lands by a chain (which an out-of-order end does not take).
         """
         if self.unwalked is not None:
             return (
@@ -2405,7 +2407,11 @@ class Staging:
                 f"which an out-of-order end does not take, is not built yet"
             )
         consume = math.prod(self.sink.obj_shape)
-        if any(g != consume for _, _, _, given in self.groups for g in given):
+        if any(
+            g != consume and (len(self.sink.obj_shape) != 1 or g % consume)
+            for _, _, _, given in self.groups
+            for g in given
+        ):
             return (
                 f"{self.source.name} -> {self.sink.name}: a restage held in L1 "
                 f"whose reader takes several of its objects a round off its "
@@ -2433,6 +2439,37 @@ class Staging:
                 f"of its reader's slot by a core tile's walk, is not built yet"
             )
         return None
+
+    @property
+    def beside(self) -> set[int]:
+        """The sink lanes whose join sits on a free core tile beside the lane's core, which reads its rank-1 objects there in place.
+
+        A lane running on a source lane's core (``pairs``) whose every piece
+        lands by DMA, as none is a whole source lane kept in place in its
+        pool: on its own core, the join's pool, channels, descriptors and
+        locks would crowd the source lane's.
+        """
+        if len(self.sink.obj_shape) != 1:
+            return set()
+        cut = Counter(k for k, *_ in self.pieces)
+        taking = Counter(j for _, j, *_ in self.pieces)
+        kept = {
+            j
+            for k, j, _, to, _ in self.pieces
+            if cut[k] == 1
+            and to == 0
+            and (k, j) not in self.placed
+            and self.cores is None
+            and self.delivers is None
+            and len(self.source.obj_shape) == 1
+        }
+        return {
+            j
+            for k, j, *_ in self.pieces
+            if (taking[j] > 1 or cut[k] == 1)
+            and j in {i for _, i in self.pairs}
+            and j not in kept
+        }
 
     @property
     def delivers(self) -> type[np.ndarray] | None:
@@ -2515,7 +2552,13 @@ class Staging:
                     [p[2] for p in pieces],
                 )
                 continue
-            tile = sink_tiles[lane]
+            # A join every piece of which lands by DMA sits beside its lane's
+            # core, on a free core tile the core reads in place.
+            tile = (
+                Tile(tile_type=AIETileType.CoreTile)
+                if lane in self.beside
+                else sink_tiles[lane]
+            )
             ends = []
             # Packets out of order share one channel only where they pin it.
             port = Port.dma(0) if lane in self.shared else None
@@ -2531,14 +2574,18 @@ class Staging:
                     if self.cores is not None
                     else self.source.reader(k)
                 )
-                if at == 0:
+                if at == 0 and lane not in self.beside:
                     self._shares(end, tile, distributes=False)
                 ends.append(end)
             # A link's pool holds one object type: a lone end delivered in
             # objects of its own moves into it by DMA.
-            if made.consumer_obj_type == made.obj_type and (
-                len(ends) > 1
-                or ends[0].object_fifo.consumer_obj_type == ends[0].object_fifo.obj_type
+            if lane in self.beside or (
+                made.consumer_obj_type == made.obj_type
+                and (
+                    len(ends) > 1
+                    or ends[0].object_fifo.consumer_obj_type
+                    == ends[0].object_fifo.obj_type
+                )
             ):
                 made.delegate_tile = tile
             ObjectFifoLink(
