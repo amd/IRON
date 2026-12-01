@@ -79,7 +79,7 @@ def recorder(spread: str):
 
 def coded(profile: Profile) -> dict[tuple[int, int], bool]:
     """Each GEMV entry's (M, K) and its ``coded_a``."""
-    return {(d["M"], d["K"]): t["coded_a"] for c, d, t in profile if c is GEMV}
+    return {(d["M"], d["K"]): t["coded_a"] for c, d, t, _ in profile if c is GEMV}
 
 
 def test_every_array_whose_weights_fit_is_coded_and_the_activation_is_not():

@@ -137,8 +137,19 @@ def test_scope_entries_round_trip_by_version_occurrence_and_device_part(
     )
 
 
+def test_a_shape_entry_s_versions_round_trip(tmp_path):
+    """A shape entry scoped to graph versions keeps them through the profile's JSON, beside an unscoped one naming the same dims."""
+    version = (("x", (8, 256), "bfloat16"),)
+    profile = Profile()
+    profile.add(GEMV, Scope(versions=frozenset({version})), M=256, tile_size_output=16)
+    profile.add(GEMV, M=256, tile_size_output=32)
+    path = tmp_path / "profile.json"
+    profile.save(path)
+    assert list(Profile.load(path)) == list(profile)
+
+
 def test_what_no_call_runs_is_searched_over_by_none_and_kept_as_it_is(device):
-    """Another graph's entry, another version's and a value no call takes are set apart and returned after what the search keeps.
+    """Another graph's entry or shape entry, another version's and a value no call takes are set apart and returned after what the search keeps.
 
     A profile several graphs share (a model's 1B and 3B) holds them; ``fit``
     holds every entry to a call, so the search fits only what the calls run.
@@ -155,16 +166,25 @@ def test_what_no_call_runs_is_searched_over_by_none_and_kept_as_it_is(device):
         fit(profile, calls, device)
     profile.add_schedule(Schedule(other, calls_per_command=2))
     profile.add_binding(Binding("rows", "runtime"))
+    here = Scope(versions=frozenset({calls[0].recording.version}))
     profile.add(GEMV, M=2048, K=2048, tile_size_input=1)
+    profile.add(GEMV, here, M=2048, K=2048, feed_b=True)
     profile.add(GEMV, M=3072, K=3072, tile_size_input=2)
+    profile.add(GEMV, Scope(versions=frozenset({other})), feed_b=True)
     running, rest = partition(profile, calls, device)
     assert running.entries() == [own]
     assert not running.schedules() and not running.bindings()
-    assert list(running) == [(GEMV, {"M": 2048, "K": 2048}, {"tile_size_input": 1})]
+    assert list(running) == [
+        (GEMV, {"M": 2048, "K": 2048}, {"tile_size_input": 1}, Scope()),
+        (GEMV, {"M": 2048, "K": 2048}, {"feed_b": True}, here),
+    ]
     assert rest.entries() == [shape, scoped]
     assert rest.schedules() == profile.schedules()
     assert rest.bindings() == profile.bindings()
-    assert list(rest) == [(GEMV, {"M": 3072, "K": 3072}, {"tile_size_input": 2})]
+    assert list(rest) == [
+        (GEMV, {"M": 3072, "K": 3072}, {"tile_size_input": 2}, Scope()),
+        (GEMV, {}, {"feed_b": True}, Scope(versions=frozenset({other}))),
+    ]
     assert fit(running, calls, device).ok
     assert search(calls, profile, device, budget_s=0.0) is profile
     joined = running.join(rest)

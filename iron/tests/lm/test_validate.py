@@ -119,8 +119,8 @@ def test_verify_live_and_changed_versions_see_a_candidates_live_fusion():
     # sizes, moving the prompt chunk, which the fusion never touches, off
     # stock's build for that reason alone.
     candidate_profile = Profile()
-    for cls, dims, tunables in stock_model.profile:
-        candidate_profile.add(cls, **dims, **tunables)
+    for cls, dims, tunables, scope in stock_model.profile:
+        candidate_profile.add(cls, scope, **dims, **tunables)
     candidate_profile.add_fusion(entry.kind, entry.steps, entry.edges)
     candidate_model = small()
     candidate_model.profile = candidate_profile

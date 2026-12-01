@@ -442,10 +442,16 @@ class Graph:
                 setattr(parent, key, tensors[path + n])
         self._bound = True
 
-    def record(self, **shapes) -> Recording:
+    def record(self, version: Version | None = None, /, **shapes) -> Recording:
         """Run ``body`` on handles of the given shapes.
 
         An optional input given none is None.
+
+        Args:
+            version: The graph version whose profile entries its steps take
+                (``Profile.make``), for a part of that version recorded at
+                other shapes; None for the version ``shapes`` make.
+            **shapes: Each input's shape and dtype, by name.
         """
         shapes = {k: v for k, v in shapes.items() if v is not None}
         params = self._parameters
@@ -469,7 +475,16 @@ class Graph:
             args.append(inputs[-1])
         values = [PerCall(n, kind, dtype) for n, (kind, dtype) in params.values.items()]
         with Recorder(
-            self.name, self._profile(), self.held(), params.inputs, self._coded
+            self.name,
+            self._profile(),
+            self.held(),
+            params.inputs,
+            self._coded,
+            (
+                version_key({h.name: (h.shape, h.dtype) for h in inputs})
+                if version is None
+                else version
+            ),
         ) as recorder:
             given = {v.name: v for v in values}
             # A value's declared range holds every call to it.
@@ -954,7 +969,7 @@ def apply_profile(
     recording = image_recording(recording, profile, batched)
     tunables, regions = composed(recording, profile, dev)
     built = {
-        i: profile.as_built(step.op, tunables.get(i, {}))
+        i: profile.as_built(step.op, tunables.get(i, {}), recording.version)
         for i, step in enumerate(recording.steps)
     }
     recording = rebuild(recording, {i: t for i, t in built.items() if t}, dev)

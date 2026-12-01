@@ -90,7 +90,7 @@ def test_a_reverted_version_takes_the_base_entries_that_touch_it():
 
     out = narrowed(base, candidate, {small_.version}, [large, small_])
 
-    assert sorted((c.__name__, d, t) for c, d, t in out) == [
+    assert sorted((c.__name__, d, t) for c, d, t, _ in out) == [
         ("ReLU", {"size": LARGE}, {"tile_size": 2048}),
         ("Tanh", {}, {"tile_size": 1024}),
     ]

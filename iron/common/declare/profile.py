@@ -41,6 +41,7 @@ from .composition import (
     Entry,
     Member,
     Schedule,
+    Scope,
     StateLayout,
     Substitution,
     Variants,
@@ -303,10 +304,11 @@ def _one_layout_a_buffer(layouts: Sequence[StateLayout]) -> None:
 
 
 class Profile:
-    """Tunable values by operator shape, as ``(cls, dims, tunables)`` entries.
+    """Tunable values by operator shape, as ``(cls, dims, tunables, scope)`` entries.
 
     An open tunable comes from the most specific match (a dimension left out matches
-    any, a subclass its base's); equally specific ones that disagree raise.
+    any, a subclass its base's), an entry scoped to graph versions over one that is
+    not at equal dims; equally specific ones that disagree raise.
 
     ``fusions`` names steps to run fused as one device configuration, matched by class
     and dims; a step may give the tunables it takes fused, where they differ from
@@ -318,7 +320,7 @@ class Profile:
     """
 
     def __init__(self) -> None:
-        self._entries: list[tuple[type, dict[str, Any], dict[str, Any]]] = []
+        self._entries: list[tuple[type, dict[str, Any], dict[str, Any], Scope]] = []
         self._fusions: list[FusionEntry] = []
         self._packings: list[PackingEntry] = []
         self._compositions: list[Entry] = []
@@ -488,60 +490,80 @@ class Profile:
         """
         self._state_layouts.remove(layout)
 
-    def make(self, cls: type[_Op], **kwargs: Any) -> _Op:
+    def make(
+        self, cls: type[_Op], *, version: Version | None = None, **kwargs: Any
+    ) -> _Op:
         """Build ``cls(**kwargs)`` with its open tunables filled from this profile.
 
         Standalone use of what a graph's recorder applies implicitly to every
         step it constructs.
+
+        Args:
+            cls: The operator class.
+            version: The graph version (``Recording.version``) it is made in;
+                None outside one, where only entries scoped to none apply.
+            **kwargs: Its fields.
         """
         given = {name: value for name, value in kwargs.items() if value is not None}
         pinned = frozenset(given.keys() & set(cls.declaration.tunables))
-        return cls(**{**self.tunables_for(cls, given), **given}, pinned=pinned)
+        return cls(**{**self.tunables_for(cls, given, version), **given}, pinned=pinned)
 
-    def add(self, cls: type, **fields: Any) -> None:
+    def add(self, cls: type, scope: Scope = Scope(), **fields: Any) -> None:
         """Add an entry for ``cls``.
 
-        ``param()`` values to match (one left out matches any value) and
-        ``tunable()`` values to give.
+        Args:
+            cls: The operator class.
+            scope: The graph versions it applies in, every one by default.
+            **fields: ``param()`` values to match (one left out matches any
+                value) and ``tunable()`` values to give.
 
         Raises:
             TypeError: A field is none of ``cls``'s, one is derived or fixed
                 by the class, or none is a tunable.
+            ValueError: ``scope`` limits it to occurrences or a device part.
         """
-        self._entries.append((cls, *self._fields(cls, fields)))
+        self._entries.append((cls, *self._fields(cls, fields), self._scoped(scope)))
 
-    def put(self, cls: type, **fields: Any) -> None:
-        """Add an entry for ``cls`` as ``add`` does, in place of the one naming exactly its dimensions, whose tunables it does not give that one keeps.
+    def put(self, cls: type, scope: Scope = Scope(), **fields: Any) -> None:
+        """Add an entry for ``cls`` as ``add`` does, in place of the one naming exactly its dimensions in ``scope``, whose tunables it does not give that one keeps.
 
         Raises:
             TypeError: As ``add``.
+            ValueError: As ``add``.
         """
         dims, tunables = self._fields(cls, fields)
-        for k, (held, matched, given) in enumerate(self._entries):
+        scope = self._scoped(scope)
+        for k, (held, matched, given, at) in enumerate(self._entries):
             if (
                 held is cls
+                and at == scope
                 and matched.keys() == dims.keys()
                 and self.matches(matched, dims)
             ):
-                self._entries[k] = (held, matched, {**given, **tunables})
+                self._entries[k] = (held, matched, {**given, **tunables}, at)
                 return
-        self._entries.append((cls, dims, tunables))
+        self._entries.append((cls, dims, tunables, scope))
 
-    def remove(self, cls: type, dims: Mapping[str, Any]) -> None:
-        """Remove the entry for ``cls`` naming exactly ``dims``.
+    def remove(
+        self, cls: type, dims: Mapping[str, Any], scope: Scope = Scope()
+    ) -> None:
+        """Remove the entry for ``cls`` naming exactly ``dims`` in ``scope``.
 
         Raises:
             ValueError: It holds no such entry.
         """
-        for k, (held, matched, _) in enumerate(self._entries):
+        for k, (held, matched, _, at) in enumerate(self._entries):
             if (
                 held is cls
+                and at == scope
                 and matched.keys() == dims.keys()
                 and self.matches(matched, dims)
             ):
                 del self._entries[k]
                 return
-        raise ValueError(f"no entry for {cls.__name__} names exactly {dict(dims)}")
+        raise ValueError(
+            f"no entry for {cls.__name__} names exactly {dict(dims)} in {scope}"
+        )
 
     def join(self, other: Profile) -> Profile:
         """Return a copy holding this profile's choices, then ``other``'s, each kind after its own."""
@@ -580,6 +602,23 @@ class Profile:
         if not tunables:
             raise TypeError(f"an entry for {cls.__name__} must give a tunable")
         return dims, tunables
+
+    @staticmethod
+    def _scoped(scope: Scope) -> Scope:
+        """Return ``scope`` as a shape entry holds it, its versions a frozenset.
+
+        Raises:
+            ValueError: It limits the entry to occurrences or a device part: a
+                step takes its shape's entries as it is made, before either
+                is known.
+        """
+        if scope.occurrences is not None or scope.device_part is not None:
+            raise ValueError(
+                f"a shape entry scopes to graph versions alone, not {scope}"
+            )
+        if scope.versions is None:
+            return scope
+        return Scope(versions=frozenset(scope.versions))
 
     def add_fusion(
         self,
@@ -780,17 +819,23 @@ class Profile:
         """Each packing entry, in the order added."""
         return list(self._packings)
 
-    def tunables_for(self, cls: type, given: Mapping[str, Any]) -> dict[str, Any]:
-        """Resolve the tunables for the ``cls`` a call with ``given`` keywords makes.
+    def tunables_for(
+        self, cls: type, given: Mapping[str, Any], version: Version | None = None
+    ) -> dict[str, Any]:
+        """Resolve the tunables for the ``cls`` a call with ``given`` keywords makes in graph version ``version``.
 
-        Each comes from the most specific entry naming it.
+        Each comes from the most specific entry naming it that applies in
+        ``version``; None is outside any, where only entries scoped to none
+        apply.
         """
         dims = self.dims(cls, given)
-        chosen: dict[str, tuple[int, Any]] = {}
-        for base, matched, tunables in self._entries:
+        chosen: dict[str, tuple[tuple[int, bool], Any]] = {}
+        for base, matched, tunables, scope in self._entries:
             if not issubclass(cls, base) or not self.matches(matched, dims):
                 continue
-            rank = len(matched)
+            if scope.versions is not None and version not in scope.versions:
+                continue
+            rank = (len(matched), scope.versions is not None)
             for name, value in tunables.items():
                 if name not in chosen or rank > chosen[name][0]:
                     chosen[name] = (rank, value)
@@ -802,8 +847,8 @@ class Profile:
                     )
         return {name: value for name, (_, value) in chosen.items()}
 
-    def moved(self, op: Operator) -> dict[str, Any]:
-        """Return the tunables this profile's entries move ``op`` to: those its shape takes (``tunables_for``) that it neither pins nor already holds.
+    def moved(self, op: Operator, version: Version) -> dict[str, Any]:
+        """Return the tunables this profile's entries move ``op``, a step of graph version ``version``, to: those its shape takes there (``tunables_for``) that it neither pins nor already holds.
 
         A coding tunable (``In(coded=)``) is left at its recorded value
         everywhere, as a build does (``fusion_tunables.rebuild``): coding is
@@ -814,25 +859,28 @@ class Profile:
         coding = coding_tunables(type(op))
         return {
             n: v
-            for n, v in self.tunables_for(type(op), given).items()
+            for n, v in self.tunables_for(type(op), given, version).items()
             if n not in op.pinned and n not in coding and vars(op)[n] != v
         }
 
-    def as_built(self, op: Operator, given: Mapping[str, Any]) -> dict[str, Any]:
-        """Return the tunables a build gives ``op``, a step as recorded: its shape's entries' (``moved``), then ``given`` over them.
+    def as_built(
+        self, op: Operator, given: Mapping[str, Any], version: Version
+    ) -> dict[str, Any]:
+        """Return the tunables a build gives ``op``, a step of graph version ``version`` as recorded: its shape's entries' there (``moved``), then ``given`` over them.
 
         ``given`` is a region's for it. Taken on the recorded operator,
         unresolved, so a tunable resolved at the entries' widths resolves
         again at the region's.
         """
-        return {**self.moved(op), **given}
+        return {**self.moved(op, version), **given}
 
     def tuned(self, recording: Recording) -> Recording:
-        """Return ``recording`` with each step at its shape's entries' tunables (``moved``), unresolved, as a build takes it before a region's own."""
+        """Return ``recording`` with each step at its shape's entries' tunables in its version (``moved``), unresolved, as a build takes it before a region's own."""
         steps = list(recording.steps)
         replaced: dict[int, list[Operator]] = {}
+        version = recording.version
         for i, step in enumerate(steps):
-            moved = self.moved(step.op)
+            moved = self.moved(step.op, version)
             if moved:
                 op = step.op._with_tunables(**moved)
                 replaced.setdefault(id(step.op), []).append(op)
@@ -890,10 +938,15 @@ class Profile:
         for entry in data["entries"]:
             fields = dict(entry)
             name = fields.pop("operator")
+            versions = _load_versions(fields.pop("versions", None))
             if name not in CATALOG:
                 raise ValueError(f"{path}: no operator {name!r} in iron.operators")
             op_cls = CATALOG[name]
-            profile.add(op_cls, **_with_enum_fields(op_cls, fields))
+            profile.add(
+                op_cls,
+                Scope(versions=None if versions is None else frozenset(versions)),
+                **_with_enum_fields(op_cls, fields),
+            )
 
         def members(entries) -> list[tuple[type, dict[str, Any], Any]]:
             out = []
@@ -1015,11 +1068,20 @@ class Profile:
             ]
 
         lines = []
-        for cls, dims, tunables in self._entries:
+        for cls, dims, tunables, scope in self._entries:
             if cls not in names:
                 raise ValueError(f"{cls.__qualname__} is not in iron.operators.CATALOG")
             name = names[cls]
-            lines.append(json.dumps({"operator": name, **dims, **tunables}))
+            lines.append(
+                json.dumps(
+                    {
+                        "operator": name,
+                        **dims,
+                        **tunables,
+                        **_dump_versions(scope.versions),
+                    }
+                )
+            )
         fusion_lines = [
             json.dumps(
                 {
@@ -1065,12 +1127,14 @@ class Profile:
                 body += "\n]"
         return body + "}\n"
 
-    def __iter__(self) -> Iterator[tuple[type, dict[str, Any], dict[str, Any]]]:
+    def __iter__(
+        self,
+    ) -> Iterator[tuple[type, dict[str, Any], dict[str, Any], Scope]]:
         return iter(self._entries)
 
     def __len__(self) -> int:
         return len(self._entries)
 
     def __repr__(self) -> str:
-        names = dict.fromkeys(cls.__name__ for cls, _, _ in self._entries)
+        names = dict.fromkeys(cls.__name__ for cls, _, _, _ in self._entries)
         return f"Profile({', '.join(names)})"

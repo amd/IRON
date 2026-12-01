@@ -372,7 +372,7 @@ def test_fit_s_image_keeps_a_coded_entry_at_its_recorded_value(device):
     profile = Profile()
     profile.add(GEMV, M=2048, K=2048, coded_a=True)
     with aie_utils.set_current_device(device):
-        assert "coded_a" not in profile.moved(gemv)
+        assert "coded_a" not in profile.moved(gemv, recording.version)
         fitted = profile.tuned(image_recording(recording, profile))
         built, _, _ = apply_profile(recording, profile, device)
     assert fitted.steps[0].op.coded_a == gemv.coded_a

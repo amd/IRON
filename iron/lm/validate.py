@@ -270,8 +270,8 @@ def classify_entries(
 def build_variant(stock: Profile, tags) -> Profile:
     """Return ``stock`` plus ``tags`` (``classify_entries``'s tagged entries), a profile ``save`` can write for a bisection trial."""
     profile = Profile()
-    for cls, dims, tunables in stock:
-        profile.add(cls, **dims, **tunables)
+    for cls, dims, tunables, scope in stock:
+        profile.add(cls, scope, **dims, **tunables)
     for f in stock.fusions():
         profile.add_fusion(f.kind, f.steps, f.edges, f.versions, f.phased)
     for packing in stock.packings():

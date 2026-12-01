@@ -26,7 +26,7 @@ from ml_dtypes import bfloat16
 import iron
 import iron.functional as F
 from iron import Carried, Precision, Profile, Range, Scratchpad
-from iron.common.declare.composition import Schedule
+from iron.common.declare.composition import Schedule, Scope
 from iron.common.graph import Handle
 from iron.common.graph.handle import Dense
 from iron.common.graph.record import Recording
@@ -1887,6 +1887,21 @@ def test_a_half_chunk_runs_each_half_of_the_rows_as_a_call_of_its_own():
         halves.split(2)
     with pytest.raises(ValueError, match="do not divide"):
         _TwoProjections().record(x=(3, 256)).split(2)
+
+
+def test_a_shape_entry_scoped_to_a_version_reaches_its_steps_and_its_half_chunks_alone():
+    """A graph's entry scoped to its eight-row version: those steps take it, and so does each half of that version's half chunk, recorded at four rows; the four-row version's own steps do not."""
+    graph = _TwoProjections()
+    version = graph.record(x=(8, 256)).version
+    profile = Profile()
+    profile.add(GEMV, Scope(versions=frozenset({version})), tile_size_output=16)
+    profile.add_schedule(Schedule(version=version, size="half_chunk"))
+    graph.profile = profile
+    eight, four = graph.record(x=(8, 256)), graph.record(x=(4, 256))
+    assert [s.op.tile_size_output for s in eight.steps] == [16, 16]
+    assert [s.op.tile_size_output for s in four.steps] == [None, None]
+    halves = eight.scheduled(profile)
+    assert [s.op.tile_size_output for s in halves.steps] == [16] * 4
 
 
 def test_only_a_graph_s_recording_is_recorded_again_and_its_graph_is_no_part_of_it():

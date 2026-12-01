@@ -101,7 +101,7 @@ def test_a_tuned_entry_names_no_dimension_a_host_sizes(tmp_path):
         cache=Cache(report["Name"], report["Power Mode"], root=tmp_path / "c"),
         log=lambda _: None,
     )
-    named = {cls: dims for cls, dims, _ in profile}
+    named = {cls: dims for cls, dims, _, _ in profile}
     assert "size" not in named[SiLU]
     assert named[ElementwiseAdd]["size"] == SIZE
 
@@ -191,7 +191,7 @@ def test_only_a_shape_that_weighs_in_a_version_is_searched(tmp_path):
         shares={keys[SiLU]: 0.5, keys[ElementwiseAdd]: 0.001},
         log=lambda _: None,
     )
-    assert {cls for cls, _, _ in profile} == {SiLU}
+    assert {cls for cls, _, _, _ in profile} == {SiLU}
 
 
 def test_a_kernel_is_traced_once_per_device(tmp_path):

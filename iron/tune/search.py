@@ -209,7 +209,7 @@ class AddEntry:
 
 @dataclass(frozen=True)
 class SetTunables:
-    """An edit giving one shape's tunables as a shape entry (``Profile.put``), in place of the entry naming exactly its dims.
+    """An edit giving one shape's tunables as a shape entry (``Profile.put``), in place of the entry naming exactly its dims in its scope.
 
     A build applies a shape's entries before any region's own tunables
     (``Profile.as_built``), which win over them, so a region over its steps
@@ -221,8 +221,9 @@ class SetTunables:
         tunables: The setting it gives.
         touches: The steps of that shape, by index in the recording it was
             found in.
-        member: The step as a region names it, at the setting (``scoped``).
+        member: The step as a region names it, at the setting.
         refinement: How the edited build relates to the untuned build.
+        scope: The graph versions the entry applies in.
     """
 
     cls: type
@@ -231,20 +232,13 @@ class SetTunables:
     touches: frozenset[int]
     member: Member
     refinement: Refinement = Refinement.EXACT
+    scope: Scope = field(default_factory=Scope)
 
     def apply(self, profile: Profile) -> Profile:
-        """Return a copy of ``profile`` giving the shape ``tunables``."""
+        """Return a copy of ``profile`` giving the shape ``tunables`` in ``scope``."""
         edited = profile.copy()
-        edited.put(self.cls, **self.dims, **self.tunables)
+        edited.put(self.cls, self.scope, **self.dims, **self.tunables)
         return edited
-
-    def scoped(self, versions: frozenset[Version]) -> AddEntry:
-        """Return the setting applying in ``versions`` alone: a region of its step, scoped to them, since a shape entry applies in every version."""
-        return AddEntry(
-            Entry(Region((self.member,)), Scope(versions=versions)),
-            self.touches,
-            self.refinement,
-        )
 
 
 @dataclass(frozen=True)
@@ -2133,7 +2127,7 @@ def _shape_settings(
         dims = shape.entry(
             [
                 matched
-                for cls, matched, _ in profile
+                for cls, matched, _, _ in profile
                 if issubclass(shape.cls, cls) and Profile.matches(matched, shape.dims)
             ],
             sized.get(
@@ -3416,7 +3410,7 @@ def fit(
         # each, unresolved, as the build takes it before a region's own
         # tunables (``Profile.as_built``).
         for step in recording.steps:
-            tunables = profile.moved(step.op)
+            tunables = profile.moved(step.op, recording.version)
             if not tunables:
                 continue
             try:
@@ -3844,7 +3838,7 @@ def fit(
                         with set_current_device(device):
                             ops.append(
                                 op._with_tunables(
-                                    **profile.as_built(op, given)
+                                    **profile.as_built(op, given, recording.version)
                                 ).resolved(device)
                             )
                     except ValueError as e:  # unresolvable or incompatible here
@@ -7257,9 +7251,10 @@ class _Held:
         except ValueError:  # its regions choose different runtime plans
             return None
         alone = []
+        recording = self.calls[call].recording
         for s, given in zip(at, flat.step_tunables(), strict=True):
-            op = self.calls[call].recording.steps[s].op
-            built = profile.as_built(op, given)
+            op = recording.steps[s].op
+            built = profile.as_built(op, given, recording.version)
             key = (call, s, repr(sorted(built.items())))
             if key not in self.placed:
                 with set_current_device(self.device):
@@ -7295,9 +7290,9 @@ def partition(
     records its shape; a schedule where it schedules none of their versions;
     a set of variants or a binding where it names a value no call takes; a
     state layout where no call holds its buffer as state; a shape entry
-    (``Profile.add``) where it matches no step as a call constructs it
-    (``Profile.tunables_for``). Fusion and packing entries stay with what
-    the calls run: one no step matches gives nothing.
+    (``Profile.add``) where it matches no step as a call of a version it
+    applies in constructs it (``Profile.tunables_for``). Fusion and packing
+    entries stay with what the calls run: one no step matches gives nothing.
 
     Args:
         profile: The profile split.
@@ -7309,7 +7304,7 @@ def partition(
     states = {h.name for timed in calls for _, h in timed.recording.states.values()}
     recorded: list[tuple[type, dict[str, Any]]] = []
     every: list[tuple[type, dict[str, Any]]] = []
-    constructed: list[tuple[type, dict[str, Any]]] = []
+    constructed: list[tuple[Version, type, dict[str, Any]]] = []
     for timed in calls:
         steps = list(timed.recording.steps)
         recorded += [(type(s.op), Profile.dims(type(s.op), vars(s.op))) for s in steps]
@@ -7321,16 +7316,23 @@ def partition(
         ops = [s.op if s.whole is None else s.whole for s in steps]
         every += [(type(op), Profile.dims(type(op), vars(op))) for op in ops]
         constructed += [
-            (type(op), Profile.dims(type(op), {n: vars(op)[n] for n in op.given}))
+            (
+                timed.recording.version,
+                type(op),
+                Profile.dims(type(op), {n: vars(op)[n] for n in op.given}),
+            )
             for op in ops
         ]
     running, rest = profile.copy(), Profile()
-    for cls, dims, tunables in profile:
+    for cls, dims, tunables, scope in profile:
         if not any(
-            issubclass(c, cls) and Profile.matches(dims, d) for c, d in constructed
+            (scope.versions is None or v in scope.versions)
+            and issubclass(c, cls)
+            and Profile.matches(dims, d)
+            for v, c, d in constructed
         ):
-            running.remove(cls, dims)
-            rest.add(cls, **dims, **tunables)
+            running.remove(cls, dims, scope)
+            rest.add(cls, scope, **dims, **tunables)
     for entry in profile.entries():
         scope = entry.scope.versions
         if (scope is None or scope & versions) and all(
@@ -7500,7 +7502,9 @@ def search(
             if (
                 by_share
                 and isinstance(edit, SetTunables)
-                and _slower_alone(edit, base, surveyed, device, trials, lock, ledger)
+                and _slower_alone(
+                    edit, base, calls, surveyed, device, trials, lock, ledger
+                )
             ):
                 logger.info("search: %s is no faster alone: passed over", edit)
                 continue
@@ -7567,12 +7571,11 @@ def search(
             if measured.gains:
                 priced.append((measured.change, edit))
             elif not stone and measured.gaining and isinstance(edit, SetTunables):
-                # A shape entry applies in every version: priced again as a
-                # region of its step in those it gains in alone.
-                stones.append(edit.scoped(measured.gaining))
-            elif not stone and measured.gaining and isinstance(edit, AddEntry):
                 # Faster in some versions, slower in others: priced again
                 # applying in those it gains in alone.
+                versions = measured.gaining & (edit.scope.versions or measured.gaining)
+                stones.append(dataclasses.replace(edit, scope=Scope(versions=versions)))
+            elif not stone and measured.gaining and isinstance(edit, AddEntry):
                 scope = edit.entry.scope
                 versions = measured.gaining & (scope.versions or measured.gaining)
                 stones.append(
@@ -7696,20 +7699,22 @@ def _shares(
 def _slower_alone(
     edit: SetTunables,
     profile: Profile,
+    calls: Sequence[Timed],
     known: Sequence[Shape],
     device: Device,
     trials: dict[Hashable, dict[tuple, Trial]],
     lock: NpuLock | None,
     ledger: Ledger | None,
 ) -> bool:
-    """Return whether ``edit``'s setting is no faster standalone than the one ``profile`` gives its shape, by ``CONFIDENCE`` standard errors.
+    """Return whether ``edit``'s setting is no faster standalone than the one ``profile`` gives its shape in each version of ``calls`` it applies in, by ``CONFIDENCE`` standard errors.
 
     Its shape is the one of ``known`` (``autotune.shapes`` of the calls) its
     member names; each of its settings timed alone once
     (``autotune.time_shape``, cached under ``NPU_CACHE_HOME``), kept in
     ``trials`` by its shape;
-    False where its setting or the profile's was not timed (its shape's
-    operators share no such setting).
+    False where its setting or one the profile gives was not timed (its
+    shape's operators share no such setting), or no call it applies in
+    records its shape.
     """
     with set_current_device(device):
         found = [
@@ -7733,17 +7738,36 @@ def _slower_alone(
                     ledger=ledger,
                 )
             }
-        op = shape.members[0][0]
-        held = op._with_tunables(**profile.moved(op)).resolved(device)
+        # Each version's own step of the shape, as the profile tunes it there.
+        held = [
+            op._with_tunables(**profile.moved(op, version)).resolved(device)
+            for version, op in {
+                c.recording.version: next(
+                    (s.op for s in c.recording.steps if Shape(s.op).key == shape.key),
+                    None,
+                )
+                for c in calls
+                if edit.scope.versions is None
+                or c.recording.version in edit.scope.versions
+            }.items()
+            if op is not None
+        ]
     timed = trials[shape.key]
     own = timed.get(tuple(sorted(edit.tunables.items())))
-    given = timed.get(tuple(sorted((n, vars(held)[n]) for n in edit.tunables)))
-    if own is None or given is None:
+    given = [
+        timed.get(tuple(sorted((n, vars(h)[n]) for n in edit.tunables))) for h in held
+    ]
+    if own is None or not given or None in given:
         return False
     if own.refused is not None:
         return True
-    noise = math.sqrt((own.noise_us or 0.0) ** 2 + (given.noise_us or 0.0) ** 2)
-    return not own.delta_us < given.delta_us - CONFIDENCE * noise
+    return all(
+        not own.delta_us
+        < g.delta_us
+        - CONFIDENCE * math.sqrt((own.noise_us or 0.0) ** 2 + (g.noise_us or 0.0) ** 2)
+        for g in given
+        if g is not None
+    )
 
 
 def built_alike(

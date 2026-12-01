@@ -55,12 +55,14 @@ class Check:
 def touches(kind: str, entry: Any, recording: Recording) -> bool:
     """Whether a profile entry applies to a step of ``recording``.
 
-    ``kind`` ``"tunable"`` (``(cls, dims, tunables)``), ``"fusion"``
+    ``kind`` ``"tunable"`` (``(cls, dims, tunables, scope)``), ``"fusion"``
     (``Profile.fusions``'s) or ``"packing"`` (a ``PackingEntry``).
     """
     version = recording.version
     if kind == "tunable":
-        cls, dims, _ = entry
+        cls, dims, _, scope = entry
+        if scope.versions is not None and version not in scope.versions:
+            return False
         return any(
             isinstance(s.op, cls)
             and Profile.matches(dims, Profile.dims(type(s.op), vars(s.op)))
@@ -98,10 +100,10 @@ def narrowed(
     out = Profile()
     for entry in candidate:
         if not any(touches("tunable", entry, r) for r in lost):
-            out.add(entry[0], **entry[1], **entry[2])
+            out.add(entry[0], entry[3], **entry[1], **entry[2])
     for entry in base:
         if any(touches("tunable", entry, r) for r in lost):
-            out.add(entry[0], **entry[1], **entry[2])
+            out.add(entry[0], entry[3], **entry[1], **entry[2])
     fusions: list[FusionEntry] = []
     for f in candidate.fusions():
         if f.versions is not None:
@@ -419,7 +421,9 @@ def entries(profile: Profile) -> set[str]:
             sorted(", ".join(f"{n}{list(s)}" for n, s, _ in v) for v in versions)
         )
 
-    out = {f"tunables {step(cls, d, t)}" for cls, d, t in profile}
+    out = {
+        f"tunables {step(cls, d, t)}{scope(at.versions)}" for cls, d, t, at in profile
+    }
     out |= {
         f"{f.kind.value}{'/phased' if f.phased else ''} "
         + " + ".join(step(*s) for s in f.steps)

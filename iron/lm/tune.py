@@ -292,7 +292,8 @@ def lines(profile: Profile) -> set[str]:
     out = {
         f"tunables {cls.__name__} {json.dumps(dims, default=str, sort_keys=True)} "
         f"{json.dumps(tunables, default=str, sort_keys=True)}"
-        for cls, dims, tunables in profile
+        + ("" if scope.versions is None else f" in {sorted(scope.versions)}")
+        for cls, dims, tunables, scope in profile
     }
     return out | {
         repr(choice)

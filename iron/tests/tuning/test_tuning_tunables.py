@@ -19,6 +19,7 @@ from iron.common.declare.composition import (
     Entry,
     Refinement,
     Region,
+    Scope,
     Substitution,
     refinement,
 )
@@ -551,18 +552,39 @@ def test_a_shape_s_entry_names_a_default_dimension_where_another_shape_differs_b
     assert tuned == {frozenset({0}): {0}, frozenset({1}): {1}}
 
 
-def test_a_shape_s_setting_scoped_to_a_version_is_a_region_of_its_step(device):
-    """A shape entry applies in every version, so a setting kept in some is a one-step region scoped to them: it builds as the entry does there, and nowhere else."""
-    calls, tunable, _ = _gemv_tunable_and_fusion(device)
-    version = calls[0].recording.version
-    here = tunable.scoped(frozenset({version}))
-    assert calls[0].recording.occurrences(here.entry) == ((0,),)
-    assert fit(here.apply(Profile()), calls, device).ok
-    assert Applied.of(calls[0], here.apply(Profile()), device).fingerprint(
-        device
-    ) == Applied.of(calls[0], tunable.apply(Profile()), device).fingerprint(device)
-    elsewhere = tunable.scoped(frozenset({(("ids", (2048,), "int32"),)}))
-    assert not calls[0].recording.occurrences(elsewhere.entry)
+@pytest.mark.parametrize("scoped", [True, False], ids=["one_version", "every"])
+@pytest.mark.parametrize("tunable_first", [True, False], ids=["tunable", "fusion"])
+def test_a_shape_s_setting_scoped_to_a_version_composes_with_a_fusion_there_alone(
+    scoped, tunable_first, device
+):
+    """A shape entry scoped to one version and a region over its step compose whichever is kept first: the region builds the step at the entry's tunables in that version alone, and in every version unscoped."""
+    calls, tunable, fusion = _gemv_tunable_and_fusion(device)
+    here = calls[0].recording
+    gemv, silu, mul = (step.op for step in here.steps)
+    beside = ElementwiseAdd(size=512, tile_size=64, num_aie_columns=1).resolved(device)
+    other = Recording.of_steps(
+        here.name,
+        sequences.steps(
+            (gemv, "A", "B", "mid1"),
+            (silu, "mid1", "mid2"),
+            (mul, "mid2", "up", "out"),
+            (beside, "e", "g", "f"),
+        ),
+        ["A", "B", "up", "e", "g"],
+        ["out", "f"],
+    )
+    calls = [*calls, Timed(other)]
+    if scoped:
+        tunable = dataclasses.replace(
+            tunable, scope=Scope(versions=frozenset({here.version}))
+        )
+    first, second = (tunable, fusion) if tunable_first else (fusion, tunable)
+    both = second.apply(first.apply(Profile()))
+    assert fit(both, calls, device).ok
+    for call, streamed in zip(calls, (True, not scoped), strict=True):
+        applied = Applied.of(call, both, device)
+        assert [f.steps for f in applied.fused] == [(0, 1)]
+        assert applied.recording.steps[0].op.feed_b is streamed
 
 
 def test_shape_settings_come_first_by_share_where_shares_are_given(device):

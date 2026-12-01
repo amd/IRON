@@ -1550,8 +1550,8 @@ def confirm_fusions(
             # included: a fusion that pays alone can cost the packing it
             # splits, and only the packed version shows it.
             trial_profile = Profile()
-            for cls, dims, tunables in profile:
-                trial_profile.add(cls, **dims, **tunables)
+            for cls, dims, tunables, scope in profile:
+                trial_profile.add(cls, scope, **dims, **tunables)
             for f in profile.fusions():
                 trial_profile.add_fusion(f.kind, f.steps, f.edges, f.versions, f.phased)
             for group in active:
@@ -1630,8 +1630,8 @@ def _checkpoint(
     whoever is waiting on it can see the decisions so far.
     """
     out = Profile()
-    for cls, dims, tunables in profile or ():
-        out.add(cls, **dims, **tunables)
+    for cls, dims, tunables, scope in profile or ():
+        out.add(cls, scope, **dims, **tunables)
     for group in select_rewrites(priced, log=lambda _: None):
         out.add_fusion(
             group.kind, group.dims(combos.get(group)), group.edges, group.versions
@@ -1791,8 +1791,8 @@ def price_fusions(
     priced_dict = dict(priced)
 
     out = Profile()
-    for cls, dims, tunables in profile or ():
-        out.add(cls, **dims, **tunables)
+    for cls, dims, tunables, scope in profile or ():
+        out.add(cls, scope, **dims, **tunables)
     for entry in profile.packings() if profile is not None else ():
         out.add_packing(entry.members, entry.versions)
 

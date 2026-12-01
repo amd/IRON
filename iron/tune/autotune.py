@@ -752,7 +752,7 @@ def replacing(
     """
     covering: dict[Hashable, list[Mapping[str, Any]]] = {s.key: [] for s in found}
     held: dict[Hashable, dict[str, Any]] = {s.key: {} for s in found}
-    for cls, matched, tunables in profile or ():
+    for cls, matched, tunables, _ in profile or ():
         for s in found:
             if issubclass(s.cls, cls) and Profile.matches(matched, s.dims):
                 covering[s.key].append(matched)
@@ -772,12 +772,12 @@ def merged(
     gave.
     """
     out = Profile()
-    for cls, matched, tunables in profile or ():
+    for cls, matched, tunables, scope in profile or ():
         if not any(
             cls is c and matched.keys() == d.keys() and Profile.matches(matched, d)
             for c, d, _ in new
         ):
-            out.add(cls, **matched, **tunables)
+            out.add(cls, scope, **matched, **tunables)
     for cls, dims, tunables in new:
         out.add(cls, **dims, **tunables)
     return out

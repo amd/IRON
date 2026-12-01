@@ -1332,7 +1332,8 @@ class Recording:
 
         The graph must still record this recording at its own shapes: the
         same steps (``design_key``), the same weights (one object, or equal
-        contents for one its body makes) and the same states.
+        contents for one its body makes) and the same states. Its steps take
+        the profile's entries for this version, whose part it records.
 
         Raises:
             Unschedulable: It was built of steps rather than recorded from a
@@ -1383,10 +1384,11 @@ class Recording:
             )
         try:
             return self.graph.record(
+                self.version,
                 **{
                     h.name: (tuple(shapes.get(h.name, h.shape)), h.dtype)
                     for h in self.inputs
-                }
+                },
             )
         except (ValueError, IndexError) as e:
             raise NotLegalAtCapacity(
@@ -3719,7 +3721,11 @@ def _gather_reference(step: Step, ids: np.ndarray, view) -> None:
 
 
 class Recorder:
-    """Records operator calls on handles while a graph's body runs."""
+    """Records operator calls on handles while a graph's body runs.
+
+    Each step it constructs takes ``profile``'s entries for graph version
+    ``version`` (``Profile.make``).
+    """
 
     def __init__(
         self,
@@ -3728,9 +3734,11 @@ class Recorder:
         held: Mapping[int, tuple[str, object]] | None = None,
         inputs: Iterable[str] = (),
         coded: dict[Hashable, CodedWeight] | None = None,
+        version: Version | None = None,
     ) -> None:
         self.name = name
         self.profile = profile
+        self.version = version
         # The graph's coded weights, shared by its versions, so each is
         # encoded once.
         self.coded = {} if coded is None else coded
@@ -3993,7 +4001,7 @@ class Recorder:
         if self.profile is None:
             op = GatherRows(**given)
         else:
-            op = self.profile.make(GatherRows, **given)
+            op = self.profile.make(GatherRows, version=self.version, **given)
         bound = ids.valid.get(0)
         if bound is not None:
             self._bind(op, "valid_rows", bound)
@@ -4069,7 +4077,7 @@ class Recorder:
         )
         given = {**kwargs, **inferred}
         if self.profile is not None:
-            return self.profile.make(cls, **given)
+            return self.profile.make(cls, version=self.version, **given)
         pinned = frozenset(
             name
             for name, value in given.items()
