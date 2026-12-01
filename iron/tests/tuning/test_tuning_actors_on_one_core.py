@@ -296,8 +296,16 @@ def test_a_pair_over_a_core_s_memory_is_refused(device):
     assert not verdict.ok and verdict.stage == "counts"
 
 
-@unbuilt
 @pytest.mark.supported_devices("npu1", "npu2")
+@pytest.mark.parametrize(
+    "device",
+    [
+        # Passes on npu2; npu1's runs only on host 203.
+        pytest.param(d, id=f"device_{d}", marks=unbuilt if d != "npu2" else ())
+        for d in sorted(DEVICES)
+    ],
+    indirect=True,
+)
 def test_mismatched_tile_sizes_are_refused(device):
     """AXPY's kernel takes tiles of a multiple of 64; a GEMV writing 2 at a time cannot carry it onto one worker."""
     recording = toys.mismatched_tile_recording("mismatched")

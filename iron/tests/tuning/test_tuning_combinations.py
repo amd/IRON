@@ -123,6 +123,7 @@ _BUILT_COMBOS = {
         (HandOff.BROADCAST, "fan_out", "l1", "min_minus_one", "same", "recorded"),
         (HandOff.JOIN, "fan_out", "l1", "min_minus_one", "same", "recorded"),
         (HandOff.SLICES, "fan_out", "l1", "more", "same", "recorded"),
+        (HandOff.RATIO, "fan_in", "l1", "more", "same", "recorded"),
         *(
             (shape, role, "l1", "min_minus_one", "same", "recorded")
             for shape, role in (
@@ -157,6 +158,13 @@ _REFUSED_COMBOS = {
         (HandOff.BROADCAST, "skip", "l1", "knee", "same", "recorded"),
         (HandOff.SPLIT, "chain", "later_phase", "more", "same", "recorded"),
     },
+}
+
+
+# Of those, the ones whose restage's pieces take more locks on a core than it
+# has: fit names that count first, a refusal whatever its channels share.
+_PAST_A_CORE_S_LOCKS = {
+    (HandOff.SPLIT, "chain", "later_phase", "more", "same", "recorded"),
 }
 
 
@@ -363,7 +371,8 @@ def test_each_toy_is_bit_identical_or_refused_below_the_minimum_depth(
         verdict = fit(profile, [call], device)
         assert not verdict.ok
         assert verdict.stage == "counts"
-        assert "input channels" in (verdict.why or "")
+        past = "locks" if combo in _PAST_A_CORE_S_LOCKS else "input channels"
+        assert past in (verdict.why or "")
         return
     if edge not in analysis.min_depth:
         # No depth the region runs at: refused at every one.

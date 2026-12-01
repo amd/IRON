@@ -9,8 +9,10 @@ import pytest
 
 from iron.common.declare.composition import Entry, Member, Refinement, Region
 from iron.common.declare.profile import Profile
+from iron.common.design.design import OperatorDesign
+from iron.common.image.compose import packed_arrays
 from iron.common.image.step import Edge, EdgeKind
-from iron.tests.support import toys_schedule
+from iron.tests.support import toys_composition, toys_schedule
 from iron.tune.autotune import Timed
 from iron.tune.search import check, fit
 
@@ -74,3 +76,10 @@ def test_the_window_past_the_shim_does_not_hang(device):
     profile.add_entry(Entry(root=region))
     result = fit(profile, [Timed(recording)], device)
     assert result.ok, result.why
+
+
+def test_more_packet_shared_fills_of_one_operator_than_a_shim_sends_wait(device):
+    """A decode MHA's three host fills over packet flows: each pins a shim sending channel of its own, and a shim has two, so two of one core's would share one, a whole call after the other, and deadlock; its array waits, naming it."""
+    mha = toys_composition.decode_attention_operator(128, 64, 32).resolved(device)
+    with pytest.raises(NotImplementedError, match="sending channels: two of one core"):
+        packed_arrays({"0": OperatorDesign(mha)}, packets=True)

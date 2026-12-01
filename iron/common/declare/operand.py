@@ -556,7 +556,22 @@ class Operand:
                 f"{self.name} has {self.lanes} lanes; tiles has {len(lane_tiles)}"
             )
         # Packet flows share a shim's sending channel only where they pin it.
-        port = Port.dma(0) if self.packeted else None
+        # A channel sends one whole call after another, so each of an op's
+        # fills pins its own: two of one core's sharing one would deadlock.
+        port = None
+        if self.packeted:
+            fills = [b.name for b in self.op.buffers if b.packeted and b.fills]
+            sends = get_target_model(
+                self.op.dev.resolve()
+            ).get_num_source_shim_mux_connections(0, 0, WireBundle.DMA)
+            if len(fills) > sends:
+                raise NotImplementedError(
+                    f"{type(self.op).__name__}'s {len(fills)} host fills over "
+                    f"packet flows, past a shim's {sends} sending channels: two of "
+                    f"one core's would share one, each sent a whole call after the "
+                    f"other, which deadlocks; spreading them is not built yet"
+                )
+            port = Port.dma(fills.index(self.name) if self.name in fills else 0)
         if self.packeted:
             objectfifo_kwargs.setdefault("transport", Transport.dma(packet=Packet()))
         if self.drains and self.drain_join > 1 and join is None and tiles is None:
@@ -2480,6 +2495,8 @@ class Slicing(Staging):
     ) -> None:
         edge = f"{type(source.op).__name__}.{source.name}'s slices"
         self.source, self.held = source, held
+        # It slices its source's lanes (``source_fifos``), never a join's cores.
+        self.cores = None
         self.pairs = [(0, 0)]
         self.links: list[tuple[Any, ...]] = []
         self.sinks = sorted(sinks, key=lambda s: s[1])
