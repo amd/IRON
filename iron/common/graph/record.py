@@ -2360,6 +2360,12 @@ class Recording:
                     # Its share as the operator walks it: in the buffer's own
                     # shape, whatever shape the graph handed it in.
                     whole = dataclasses.replace(h, valid={})
+                    if h.elements != math.prod(b.shape):
+                        raise NotImplementedError(
+                            f"{self.name}: splitting step {s} ({name})'s "
+                            f"{b.name}, a view of a wider buffer, by fission is "
+                            f"not built yet"
+                        )
                     if h.shape != tuple(b.shape):
                         if h.valid:
                             raise NotImplementedError(

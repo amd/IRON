@@ -41,7 +41,15 @@ from iron.tests.support.tuning import unbuilt
 from iron.tune.autotune import Timed, settings
 from iron.tune.fusions import Applied
 from iron.tune.packings import width_tunables
-from iron.tune.search import Substitute, candidates, check, fit, measure, search
+from iron.tune.search import (
+    AddEntry,
+    Substitute,
+    candidates,
+    check,
+    fit,
+    measure,
+    search,
+)
 
 pytestmark = pytest.mark.usefixtures("device")
 
@@ -468,3 +476,18 @@ def test_a_setting_not_built_yet_is_dropped_from_the_shape_s_settings(device):
     viewed = recording.steps[1].op
     found = settings(viewed, device)
     assert found and not any(s.get("coded_a") for s in found)
+
+
+def test_a_split_of_a_view_of_a_wider_buffer_waits(device):
+    """A GEMV reading its weight through a view, split along K by fission, waits, naming the view, rather than raising."""
+    recording = StridedGEMVs(columns=device.cols).recording()
+    (split,) = [
+        e
+        for e in candidates([Timed(recording)], Profile(), device)
+        if isinstance(e, AddEntry)
+        and isinstance(e.entry.root, Region)
+        and {m.part for m in e.entry.root.parts} >= {("K", 0, 512), ("K", 512, 1024)}
+        and e.touches == frozenset({1})
+    ]
+    with pytest.raises(NotImplementedError, match="a view of a wider buffer"):
+        fit(split.apply(Profile()), [Timed(recording)], device)
