@@ -5,7 +5,7 @@
 
 Which fusions and packings are live in each compiled version, then a decoder's own
 battery (bit identity of greedy logits over a prompt that crosses a prefill chunk and
-ends in a partial one, KL against the model's golden, and TTFT / decode tokens per
+ends in a partial one, KL against the model's golden, stock's and candidate's, and TTFT / decode tokens per
 second, stock and candidate interleaved) or, for any other graph model (an encoder among
 them), each changed version compared on its own tune points (``compare_graphs``): bit
 identity within each output's bound, then latency, stock and candidate interleaved.
@@ -513,6 +513,21 @@ def compare_versions(
     return out
 
 
+def no_worse(report: Mapping[str, Any]) -> bool:
+    """Return whether ``report``'s candidate is as accurate against the golden as its stock, on the one battery (``validate``).
+
+    Each KL statistic and the top-1 mismatches at most the stock's, with no
+    slack: both run the same tokens, deterministically. False where accuracy
+    was not judged (a shallow model, or a graph with no golden).
+    """
+    if "accuracy" not in report or "stock_accuracy" not in report:
+        return False
+    return all(
+        report["accuracy"][key] <= report["stock_accuracy"][key]
+        for key in ("Mean", "P90", "Max", "top1_mismatches")
+    )
+
+
 def validate(
     model_class: type[Model],
     checkpoint: Path,
@@ -624,19 +639,24 @@ def validate(
             print("accuracy: not judged, the golden is the full model's")
         else:
             print("accuracy against golden...")
-            stats, mismatches = run_accuracy(
-                candidate_model, stock_model.prompt(1024), accuracy_tokens
-            )
-            report["accuracy"] = {
-                **stats,
-                "top1_mismatches": mismatches,
-                "of": accuracy_tokens,
-            }
-            print(
-                f"accuracy: mean KL {stats['Mean']:.6f}  p90 {stats['P90']:.6f}  "
-                f"max {stats['Max']:.6f}  top-1 mismatches "
-                f"{mismatches}/{accuracy_tokens}"
-            )
+            # Stock too, on the same battery: what a candidate is held no worse than.
+            for key, held in (
+                ("accuracy", candidate_model),
+                ("stock_accuracy", stock_model),
+            ):
+                stats, mismatches = run_accuracy(
+                    held, stock_model.prompt(1024), accuracy_tokens
+                )
+                report[key] = {
+                    **stats,
+                    "top1_mismatches": mismatches,
+                    "of": accuracy_tokens,
+                }
+                print(
+                    f"{key}: mean KL {stats['Mean']:.6f}  p90 {stats['P90']:.6f}  "
+                    f"max {stats['Max']:.6f}  top-1 mismatches "
+                    f"{mismatches}/{accuracy_tokens}"
+                )
 
         print(f"speed: {speed_rounds} interleaved rounds...")
         report["speed"] = speed(

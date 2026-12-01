@@ -252,3 +252,31 @@ def test_a_bisection_reports_the_mismatch_of_the_prefix_it_keeps():
 
     best, mismatch = validate.smallest_failing_prefix(list("abcdefgh"), [9], fourth)
     assert best == list("abcd") and mismatch == [4]
+
+
+# A stock battery's accuracy against its golden, as ``validate`` reports it.
+STOCK = {"Mean": 0.01, "P90": 0.02, "Max": 0.05, "top1_mismatches": 1}
+
+
+@pytest.mark.parametrize(
+    "candidate, verdict",
+    [
+        (STOCK, True),
+        ({**STOCK, "Mean": 0.009, "Max": 0.04, "top1_mismatches": 0}, True),
+        ({**STOCK, "Max": 0.0500001}, False),
+        ({**STOCK, "top1_mismatches": 2}, False),
+    ],
+    ids=["equal", "better", "worse_max", "more_mismatches"],
+)
+def test_a_candidate_is_no_worse_where_no_statistic_exceeds_the_stock_s(
+    candidate, verdict
+):
+    """Each KL statistic and the top-1 mismatches at most the stock's on the one battery, with no slack."""
+    report = {"accuracy": candidate, "stock_accuracy": STOCK}
+    assert validate.no_worse(report) is verdict
+
+
+def test_accuracy_not_judged_is_never_no_worse():
+    """A shallow model's battery judges no accuracy (its golden is the full model's): nothing is no worse."""
+    assert not validate.no_worse({"accuracy": STOCK})
+    assert not validate.no_worse({})

@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from iron.common.declare import Profile
+from iron.common.declare.composition import Refinement
 from iron.common.graph.record import version_key
 from iron.common.image.packaging import require_device
 from iron.operators import CATALOG
@@ -31,12 +32,12 @@ from iron.tune.failures import Ledger
 from iron.tune.fusions import NotBitIdentical
 from iron.tune.measure import RESERVE_SHARE, Cache, NpuLock, Timing, pmode
 from iron.tune.plan import seeded
-from iron.tune.search import PRICING, measure, partition, search
+from iron.tune.search import PRICING, check, measure, partition, search
 
 from .causal import CausalLM
 from .cli import application_model, config_argument, parse_args, sampling_arguments
 from .generation import Sampler
-from .validate import validate
+from .validate import no_worse, validate
 
 VERSIONS = ("decode", "prompt")
 
@@ -319,12 +320,15 @@ def main(name: str, model: Any, argv: Sequence[str] | None = None) -> None:
     point of every call, and given up for the seed where a version is
     slower. It is written to ``<device>.found.json``, then replaces
     ``<device>.json`` once the model's battery (``validate``) holds it
-    bit-identical to the profile there; ``<device>.report.txt`` (and
+    bit-identical to the profile there, or, where it kept a change held no
+    worse (``Refinement.NO_WORSE``), no worse: a decoder's accuracy against
+    its golden at most the profile's (``no_worse``); ``<device>.report.txt`` (and
     ``.json``) says what it added and dropped and each version's time.
 
     Raises:
-        NotBitIdentical: The battery does not hold what the search found
-            bit-identical; ``<device>.json`` stays as it was.
+        NotBitIdentical: The battery holds what the search found neither
+            bit-identical nor, where it is held no worse, no worse;
+            ``<device>.json`` stays as it was.
     """
     command = tune_parser(name, model)
     args = parse_args(command, argv)
@@ -424,10 +428,21 @@ def main(name: str, model: Any, argv: Sequence[str] | None = None) -> None:
         )
         report["validate"] = battery
         if not battery["bit_identical"]:
-            raise NotBitIdentical(
-                f"{name}: the tuned profile is not bit-identical to {path}'s; it "
-                f"stays in {found_path}"
-            )
+            # A change kept as bit-identical stays so; one kept no worse is
+            # held no worse: a decoder's accuracy against the golden.
+            ran = partition(found, calls, dev)[0], partition(seed, calls, dev)[0]
+            exact = check(*ran, calls, dev, Refinement.EXACT, lock=lock).ok
+            if (
+                exact
+                or not check(*ran, calls, dev, Refinement.NO_WORSE, lock=lock).ok
+                or ("prompt_tokens" in battery and not no_worse(battery))
+            ):
+                raise NotBitIdentical(
+                    f"{name}: the tuned profile is not bit-identical to {path}'s"
+                    + ("" if exact else ", nor no worse against its golden")
+                    + f"; it stays in {found_path}"
+                )
+            report["held"] = "no worse"
         saved.save(path)
         log(f"wrote {path}")
     else:
