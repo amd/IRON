@@ -12,8 +12,8 @@ too many to pick by hand, so `python -m iron.lm.tune <application>` does it
 on the attached NPU, searching the compositions its calls admit, and writes
 `profiles/<device>.json` back. This section tunes one operator with
 `python -m iron.tune.cli`, then a whole toy graph with
-`iron.tune.cli.tune`, which times each operator's tunables, then prices the
-packings and fusions the graph admits.
+`iron.tune.cli.tune`, which searches the graph's settings and the
+compositions its steps admit.
 
 ## Tuning one operator
 
@@ -57,10 +57,10 @@ take as
 
 ## Walkthrough of [tune_graph.py](./tune_graph.py)
 
-A model's own tune times a decoder's calls this same way, over every shape
-its graph builds at once, and then prices packings and fusions across all of
-them. `MiniMLP` is Section 9's `SwiGLU` at a width small enough to tune in
-about a minute: two `GEMV`s, `SiLU` and a multiply.
+A model's own tune searches a decoder's calls this same way, over every
+shape its graph builds at once. `MiniMLP` is Section 9's `SwiGLU` at a
+width small enough to tune in about a minute: two `GEMV`s, `SiLU` and a
+multiply.
 
 ```python
 class MiniMLP(iron.Graph):
@@ -75,9 +75,10 @@ class MiniMLP(iron.Graph):
         return SiLU.step(gate) * up
 ```
 
-`record(profile)` is the callable every tune passes around: a model's own
-`tune_calls` builds one of these per version (a decode step, a prompt
-chunk); a toy graph's is just its one recording, wrapped in a `Timed`.
+A tune takes two callables from the graph. `record(profile)` gives its
+calls: a model's own `tune_calls` builds one per version (a decode step,
+a prompt chunk); a toy graph's is just its one recording, wrapped in a
+`Timed`.
 
 ```python
 def record(profile: Profile) -> list[Timed]:
@@ -87,106 +88,120 @@ def record(profile: Profile) -> list[Timed]:
     return [Timed(graph.record(x=(HIDDEN,)))]
 ```
 
-`main` passes it straight to `iron.tune.cli.tune`, which times, prices
-and checks the calls `record` returns:
+`validate(origin, found)` is the graph's battery: the profile the tune
+began from against the one it would write. A decoder's is
+`iron.lm.validate` on real weights; `MiniMLP`'s runs both profiles on the
+device, bit for bit, and holds the found one to `graph.reference()`.
 
 ```python
-parser = tune_cli.parser("Section 10: tuning a toy graph")
-parser.add_argument("--profiles", type=Path, default=None, ...)
-args = parser.parse_args(argv)
-...
-path = tune_cli.tune(args, record, profiles)
+def validate(origin: Profile, found: Profile) -> dict:
+    before, _ = checked(origin)
+    after, verdict = checked(found)
+    return {
+        "bit_identical": np.array_equal(before.view(np.uint16), after.view(np.uint16)),
+        "no_worse": bool(verdict),
+    }
 ```
 
-Run with `--hold GEMV` (so the tunable search spends its time on `SiLU` and
-the multiply, `GEMV` left at what the starting profile gives it, here
-nothing) and a 90 second `--budget`:
+`main` adds the tune's flags (`graph_arguments`: where it starts and
+writes, its budget, how each edit is timed, what it holds) and passes both
+to `iron.tune.cli.tune`:
+
+```python
+parser = argparse.ArgumentParser(description="Section 10: tuning a toy graph")
+tune_cli.graph_arguments(parser, Path(scratch))
+args = parser.parse_args(argv)
+path = tune_cli.tune(args, record, args.profiles, validate)
+```
+
+Run with `--hold GEMV` (so the search leaves `GEMV`'s own tunables at what
+the starting profile gives it, here nothing) and a 90 second `--budget`:
 
 ```bash
 python programming_guide/section-10/tune_graph.py --rounds 2 --calls 10 --budget 90 --hold GEMV
 ```
 
-It logs each phase as it finishes, then writes `<device>.json` and its
-report. One run's `<device>.report.txt`:
+It first tries the profile with each weight it can read coded (see
+"Coded weights" below), then searches: each round prices edits to the
+shapes that take the largest share of the calls' time first, and logs
+the round's shares:
 
 ```
-tune of npu2.json
+search: round 1 by share: GEMV M=256 K=64 a_view=None b_view=None output_dtype=<class 'ml_dtypes.bfloat16'> num_batches=None repeat=1 num_matrices=None finish=() c_dtype=<class 'ml_dtypes.bfloat16'> uses_extra=False rides=False 83.1%, ElementwiseMul finish=() uses_extra=False rides=False size=256 dtype=<class 'ml_dtypes.bfloat16'> y_dtype=<class 'ml_dtypes.bfloat16'> 8.8%, SiLU finish=() uses_extra=False rides=False size=256 8.2%; left to come: none
+```
+
+It then times what it kept against where it started, holds it to
+`validate`, and writes `<device>.json` and its report. One run's
+`<device>.report.txt`:
+
+```
+tune of /tmp/tmptnritdv_/npu2.json, from the shipped profile
 
 added:
-  fold SiLU size=256 + ElementwiseMul size=256 in x[64]
-  packing GEMV M=256 K=64 {"feed_b": true, "num_aie_columns": 1, "num_channels": 4, "tile_size_input": 4, "tile_size_output": 16} + SiLU uses_extra=True size=256 in x[64]
-  tunables ElementwiseMul size=256 {"num_aie_columns": 1, "num_channels": 1, "tile_size": 64}
-  tunables SiLU size=256 {"num_aie_columns": 1, "tile_size": 256}
+  Entry(root=Region(parts=(Member(cls=<class 'iron.operators.gemv.GEMV'>, dims={'M': 256, 'K': 64, 'a_view': None, 'b_view': None, 'output_dtype': <class 'ml_dtypes.bfloat16'>, 'num_batches': None, 'repeat': 1, 'num_matrices': None, 'finish': (), 'c_dtype': <class 'ml_dtypes.bfloat16'>, 'uses_extra': False, 'rides': False}, tunables={'num_aie_columns': 2}, runs_on='npu', part=None), Member(cls=<class 'iron.operators.gemv.GEMV'>, dims={'M': 256, 'K': 64, 'a_view': None, 'b_view': None, 'output_dtype': <class 'ml_dtypes.bfloat16'>, 'num_batches': None, 'repeat': 1, 'num_matrices': None, 'finish': (), 'c_dtype': <class 'ml_dtypes.bfloat16'>, 'uses_extra': False, 'rides': False}, tunables={'num_aie_columns': 2}, runs_on='npu', part=None), Member(cls=<class 'iron.operators.silu.SiLU'>, dims={'finish': (), 'uses_extra': False, 'rides': False, 'size': 256}, tunables={'num_aie_columns': 2}, runs_on='npu', part=None), Member(cls=<class 'iron.operators.elementwise_mul.ElementwiseMul'>, dims={'finish': (), 'uses_extra': False, 'rides': False, 'size': 256, 'dtype': <class 'ml_dtypes.bfloat16'>, 'y_dtype': <class 'ml_dtypes.bfloat16'>}, tunables={'num_aie_columns': 2}, runs_on='npu', part=None)), edges=(Edge(producer=0, output='C', consumer=2, input='x', kind=<EdgeKind.STAGED: 'staged'>, depth=None), Edge(producer=1, output='C', consumer=3, input='b', kind=<EdgeKind.STAGED: 'staged'>, depth=None), Edge(producer=2, output='y', consumer=3, input='a', kind=<EdgeKind.STREAM: 'stream'>, depth=None)), inflows=(), workers=(), phases=None, runtime=None), scope=Scope(versions=frozenset([(('x', (64,), 'bfloat16'),)]), occurrences=None, device_part=None, except_versions=None))
 dropped:
-  nothing
-end to end against the starting profile:
-  MiniMLP (x[64]): -116.6 ± 2.6 us
-phases, each version against the phase before:
-  seed: 1 s (build 1, timing 0), check 0 s; no version changed
-  survey: 0 s (build 0, timing 0), check 0 s; no version changed
-  autotune of 2 shape(s): 5 s (build 4, timing 1), check 1 s; MiniMLP (x[64]) -17.8 ± 11.6 us
-  folds and packing: 13 s (build 7, timing 5), check 0 s; MiniMLP (x[64]) -115.6 ± 8.5 us
-  fusions: 7 s (build 5, timing 1), check 0 s; no version changed
-  verify: 0 s (build 0, timing 0), check 0 s; no version changed
-  validate: 0 s (build 0, timing 0), check 0 s; no version changed
+against the seed, each version:
+  CallTime(version=(('x', (64,), 'bfloat16'),), base_us=356.79999999999995, delta_us=-241.74999999999997, noise_us=15.893200095431697)
+57 s, budget 90.0
 ```
 
-`added` is what changed: `SiLU` and the multiply (`ElementwiseMul`) each got
-a tunable entry at their shape (`size=256`, `INTERMEDIATE`); `SiLU` and the
-multiply folded into one step; and one `GEMV` (`M=256, K=64` is
-`INTERMEDIATE, HIDDEN`) packed with `SiLU` into one shared configuration,
-both scoped to this call's one version (`x[64]`). `phases` is the same tune
-broken into the stages
-[AGENTS.md](../../AGENTS.md)'s "Graphs" section describes: `autotune` found `SiLU` and
-the multiply's own settings, `folds and packing` found the fold and the
-packing (most of the gain), and `fusions` tried streaming a `GEMV` straight
-into `SiLU` on top of that and dropped it: the packing already removes the
-same switch, so streaming on top gains nothing more.
+`added` is what changed: one composition entry, a `Region` over all four
+steps at two columns each. Each `GEMV`'s output is staged into the step
+reading it (`EdgeKind.STAGED`: their lanes rejoined through memory tiles),
+and `SiLU` streams into the multiply. The entry is scoped to this call's
+one version (`x[64]`). `against the seed` is the version's time with it,
+against the profile the search started from: 241.7 us faster, of 356.8 us.
 
 ### Checking the result
 
-`tune` already checks what it saves against the profile it started from
-(the report's `end to end against the starting profile` line) and drops
-anything that doesn't gain; `main` still checks the written profile
-against a numpy reference itself, as any device run must:
+`tune` writes `<device>.json` only once `validate` holds what it found
+bit-identical to the profile it began from or, where it kept a change
+held no worse, no worse than it; otherwise `<device>.json` stays as it
+was and the found profile stays in `<device>.found.json`. `main` still
+checks the written profile against a numpy reference itself, as any
+device run must:
 
 ```python
 tuned = Profile.load(path)
-graph = MiniMLP(w_gate, w_up)
-graph.profile = tuned
-reference = graph.reference(x)
-graph.compile(x=(HIDDEN,))
-result = graph(x)
-verdict = compare(np.asarray(result), reference, op.resolved().tolerance())
+...
+_, verdict = checked(tuned)
+print(f"tuned profile vs. graph.reference(): {verdict.detail}")
 ```
 
-which printed `tuned profile vs. graph.reference(): ok`: the fold and the
-packing changed where `SiLU`'s and the multiply's work runs and how the
-device is configured between steps, not what either computes.
+which printed `tuned profile vs. graph.reference(): ok`: the region
+changed where `MiniMLP`'s intermediates live and how the device is
+configured, not what any step computes.
 
-## Packings scoped to a version
+## Compositions scoped to a version
 
-The packing entry above carries `"versions": [{"x": [[64], "bfloat16"]}]`:
-it names the call's one input shape. A decoder's decode step and its prompt
-chunk run the same arrays at very different extents, so a grouping timed
-on one is scoped to it; `Profile.add_packing(members, versions=...)` takes
-the same scope by hand, and `iron.tune.packings.price_packings` finds and
-scopes it for every version a model's graph builds.
+The entry above carries `scope=Scope(versions=...)` naming the call's one
+input shape; in `npu2.json` it is a `"compositions"` entry with
+`"scope": {"versions": [[["x", [64], "bfloat16"]]]}`. A decoder's decode
+step and its prompt chunk run the same arrays at very different extents,
+so a grouping timed on one is scoped to it: the search scopes what it adds
+to the versions it priced it in (`iron.tune.cli.scoped_to`), and
+`Entry(root, Scope(versions=...))` takes the same scope by hand.
 
 ## Coded weights
 
 A `GEMV` whose profile entry sets `"coded_a": true` reads its weight as
 mlir-aie's coded rows, about 0.76x the bytes, bit-identical output: a
 decode step whose time is mostly its weight reads gets faster for it.
-`tune_graph.py`'s own survey names the same lever, `coded: up to 0 us
-(read-bound GEMVs' time times the bytes coding saves)` - zero here, because
-`MiniMLP`'s weight is a few dozen kilobytes, nowhere near large enough for
-the read to dominate the way a real decoder's does. Checking a checkpoint
-fits and setting it is [AGENTS.md](../../AGENTS.md)'s "Coded weights" walkthrough; from a
-profile with it set, `python -m iron.lm.tune <application>` searches
-around the smaller weight and `python -m iron.lm.validate
-<application> --checkpoint DIR --candidate PROFILE_DIR` checks the result
-bit-identical on real weights.
+`tune_graph.py`'s tune tries it first, before it searches:
+
+```
+coded: GEMV M=256 K=64
+coded seed: MiniMLP CallTime(version=(('x', (64,), 'bfloat16'),), base_us=369.01, delta_us=13.374499999999955, noise_us=11.58286855573971)
+```
+
+Coded, the call ran 13.4 ± 11.6 us slower, so the search started from the
+profile as it was: `MiniMLP`'s weight is a few dozen kilobytes, nowhere
+near large enough for the read to dominate the way a real decoder's does.
+Checking a checkpoint fits and setting it is [AGENTS.md](../../AGENTS.md)'s
+"Coded weights" walkthrough; from a profile with it set, `python -m
+iron.lm.tune <application>` searches around the smaller weight and
+`python -m iron.lm.validate <application> --checkpoint DIR --candidate
+PROFILE_DIR` checks the result bit-identical on real weights.
 
 ## One compile for many runs
 
@@ -205,11 +220,11 @@ search is the same call, on the profile the search just wrote.
    wider search, including settings a shim channel must be spent on.
 2. Run `python3 tune_graph.py` without `--hold GEMV`. `GEMV`'s own
    tunables are searched too: the tune takes longer, and where a setting
-   wins, its report's `added` gains a `tunables GEMV M=256 K=64 ...` line
-   (gate and up share that one shape).
+   wins, its report's `added` gains a `tunables GEMV {"K": 64, "M": 256, ...}`
+   line (gate and up share that one shape).
 3. Pass `--profiles ./my-profile` and re-run. `my-profile/npu2.json` is
-   kept after the run; open it and find the `"packings"` entry this section
-   walks through, by eye this time.
+   kept after the run; open it and find the `"compositions"` entry this
+   section walks through, by eye this time.
 
 -----
 [Prev](../section-9/) &middot; [Top](..)

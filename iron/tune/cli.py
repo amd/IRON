@@ -165,8 +165,7 @@ def graph_arguments(parser: argparse.ArgumentParser, profiles: Path) -> None:
         default=profiles,
         help="the profiles directory whose <device>.json the calls are "
         "recorded under and the tune starts from and rewrites; a copy of the "
-        "model's own tunes from it without touching it (default: the "
-        "model's own)",
+        "graph's own tunes from it without touching it (default: %(default)s)",
     )
     start = parser.add_mutually_exclusive_group()
     start.add_argument(
@@ -647,7 +646,7 @@ def tune(
     args: argparse.Namespace,
     record: Callable[[Profile], Sequence[Timed]],
     profiles: Path,
-    validate: Callable[[Profile, Profile], dict] | None = None,
+    validate: Callable[[Profile, Profile], dict],
 ) -> Path:
     """Tune ``profiles/<device>.json`` for the calls ``record`` gives, and return its path.
 
@@ -666,7 +665,7 @@ def tune(
     against the seed at every point of every call, and in a version slower
     with it, given up there, the last of what it adds first (``confirmed``).
     It is written to ``<device>.found.json``, then replaces
-    ``<device>.json`` once ``validate``, where given, holds it bit-identical
+    ``<device>.json`` once ``validate`` holds it bit-identical
     to the profile the tune began from (``starts``; a resumed tune's, the
     one the tune it resumes began from), or, where it kept a change held no
     worse (``Refinement.NO_WORSE``), no worse than that profile;
@@ -775,10 +774,9 @@ def tune(
         elif found.dumps() == origin.dumps():
             log(f"the tune kept nothing beyond its start; {path} stays as it was")
         else:
-            battery = None if validate is None else validate(origin, found)
-            if battery is not None:
-                report["validate"] = battery
-            if battery is not None and not battery["bit_identical"]:
+            battery = validate(origin, found)
+            report["validate"] = battery
+            if not battery["bit_identical"]:
                 # A change kept as bit-identical stays so; one kept no worse is
                 # held no worse than the start on real weights.
                 ran = partition(found, calls, dev)[0], partition(seed, calls, dev)[0]
