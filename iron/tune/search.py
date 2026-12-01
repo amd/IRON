@@ -1087,7 +1087,7 @@ def candidates(
                             if k == 0:
                                 yield PlanRegion(entry, name, value, touches)
                                 break
-                            yield AddEntry(prefetched, touches, replaces=entry)
+                            yield AddEntry(prefetched, touches, replaces=(entry,))
                         continue
                     yield PlanRegion(entry, name, value, touches)
             if not looked:

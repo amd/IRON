@@ -47,7 +47,12 @@ from iron.operators.layer_norm import LayerNorm
 from iron.operators.relu import ReLU
 from iron.operators.rms_norm import RMSNorm
 from iron.operators.softmax import Softmax
-from iron.tests.support import sequences, toys_composition, toys_schedule
+from iron.tests.support import (
+    sequences,
+    toys_composition,
+    toys_dataflow,
+    toys_schedule,
+)
 from iron.tests.support.fusable import gemv_silu_mul, gemv_silu_mul_recording
 from iron.tests.support.llama_model import SMALL, shapes
 from iron.tests.support.tools import DEVICES
@@ -559,6 +564,36 @@ def test_a_step_bounded_to_nothing_is_not_dispatched_on_an_xclbin_per_step(devic
     profile = Profile()
     profile.add_schedule(Schedule(version=recording.version, packaging="xclbin"))
     calls = [Timed(recording, values={"n": n}) for n in (0, 2)]
+    result = check(profile, Profile(), calls, device, Refinement.EXACT)
+    assert result.ok, result.why
+
+
+@pytest.mark.supported_devices("npu1", "npu2")
+def test_a_fused_dispatch_with_some_members_bounded_to_nothing_runs_on_an_xclbin_per_step(
+    device,
+):
+    """Two bounded ``add -> mul`` chains fused in one region, an xclbin per step, one at 0 elements and one with work: bit-identical to the untuned build.
+
+    It is one dispatch, and it cannot be skipped (84b364ee skips only one whose steps all
+    idle); its transfers sized to nothing are mlir-aie's to skip (#26).
+    """
+    recording = toys_dataflow.TwoBoundedChains().record(
+        a=(1024,), b=(1024,), c=(1024,), d=(1024,), e=(1024,), f=(1024,)
+    )
+    profile = Profile()
+    profile.add_entry(
+        Entry(
+            Region(
+                tuple(member(s.op) for s in recording.steps),
+                (Edge(0, "y", 1, "a"), Edge(2, "y", 3, "a")),
+            )
+        )
+    )
+    profile.add_schedule(Schedule(version=recording.version, packaging="xclbin"))
+    calls = [
+        Timed(recording, values=values)
+        for values in ({"n": 0, "m": 512}, {"n": 384, "m": 0}, {"n": 1024, "m": 128})
+    ]
     result = check(profile, Profile(), calls, device, Refinement.EXACT)
     assert result.ok, result.why
 

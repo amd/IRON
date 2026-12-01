@@ -32,7 +32,6 @@ from iron.common.design import OperatorDesign
 from iron.common.graph.fusion import composed
 from iron.common.graph.record import Recording
 from iron.common.graph.sdf import (
-    BALANCED_POINTS,
     Derivation,
     Unbounded,
     _class_least,
@@ -41,7 +40,7 @@ from iron.common.graph.sdf import (
 )
 from iron.common.image.compose import fused_configuration
 from iron.common.image.step import EdgeKind, FusionKind, HandOff
-from iron.operators import ElementwiseAdd, ElementwiseMul, RMSNorm
+from iron.operators import ElementwiseAdd, ElementwiseMul, RMSNorm, SiLU
 from iron.tests.support import sequences, toys_composition, toys_edges
 from iron.tests.support import toys_dataflow as toys
 from iron.tests.support.tools import DEVICES
@@ -622,20 +621,79 @@ class _TwoChains(iron.Graph):
 
 
 def test_values_of_dataflows_apart_are_held_apart_and_of_one_on_their_grid(device):
-    """Two chains each reading its own value are held at each value's balance points alone; sharing a core, on the grid of theirs.
+    """Two chains each reading its own value are held at each value's runs alone; sharing a core, on the grid of theirs.
 
-    Each value settles at period 128 over ``[0, 1024]``, 384 balance points:
-    apart they take 384 analyses each, their grid more than
-    ``BALANCED_POINTS``, so the chains on one core wait.
+    Each value's words step every 128 elements over ``[0, 1024]``, nine runs
+    of one analysis (``Derivation.segments``): apart nine analyses each, on
+    one core their grid of 81.
     """
     recording = _TwoChains().record(a=(1024,), b=(1024,), c=(1024,), d=(1024,))
     parts = tuple(member(s.op) for s in recording.steps)
     edges = (Edge(0, "y", 1, "a"), Edge(2, "y", 3, "a"))
     apart = least_depths(Region(parts, edges), recording, device)
     assert apart == dict.fromkeys(edges, 1)
-    with pytest.raises(NotImplementedError, match="over the grid of") as raised:
-        least_depths(Region(parts, edges, workers=((1, 2),)), recording, device)
-    assert f"more than {BALANCED_POINTS} analyses" in str(raised.value)
+    shared = Region(parts, edges, workers=((1, 2),))
+    runs = Derivation(shared, recording, device).segments("n", 0, 1024)
+    assert runs == [0, *range(1, 1024, 128)]
+    assert least_depths(shared, recording, device) == dict.fromkeys(edges, 1)
+
+
+class _BoundedStaged(iron.Graph):
+    """SiLU over the first ``n`` of its input, into a multiply staged through a memtile, at the lanes and tiles given."""
+
+    def __init__(self, silu: tuple[int, int], mul: tuple[int, int]) -> None:
+        self.silu, self.mul = silu, mul
+
+    def body(self, x, up, *, n: Scratchpad[np.int32]):
+        tile, columns = self.silu
+        y = SiLU.step(x[:n], tile_size=tile, num_aie_columns=columns)
+        tile, columns = self.mul
+        return ElementwiseMul.step(y, up, tile_size=tile, num_aie_columns=columns)
+
+
+@pytest.mark.parametrize(
+    ("silu", "mul"), [((32, 4), (128, 1)), ((64, 1), (32, 2))], ids=["join", "split"]
+)
+def test_each_run_of_a_value_is_one_analysis_and_its_least_the_scan_s(
+    silu, mul, device
+):
+    """A staged pair over ``n`` in ``[0, 256]``: at every value of each of its runs the analysis replays one flow, and the least depths are the most a scan of every value finds.
+
+    The runs are read off the words the analysis reads (``Derivation.segments``).
+    """
+    recording = _BoundedStaged(silu, mul).record(x=(256,), up=(256,))
+    region = Region(
+        tuple(member(s.op) for s in recording.steps),
+        (Edge(0, "y", 1, "a", kind=EdgeKind.STAGED),),
+    )
+    runs = Derivation(region, recording, device).segments("n", 0, 256)
+    assert runs is not None and len(runs) < 257
+    scanned: dict[Edge, int] = {}
+    for start, end in zip(runs, [*runs[1:], 257]):
+        flows = [
+            Derivation(region, recording, device, {"n": n}).analysis()
+            for n in range(start, end)
+        ]
+        first = flows[0].flow
+        for analysis in flows:
+            assert (analysis.flow.channels, analysis.flow.programs) == (
+                first.channels,
+                first.programs,
+            ), (start, end)
+            for edge, depth in analysis.min_depth.items():
+                scanned[edge] = max(scanned.get(edge, 0), depth)
+    assert least_depths(region, recording, device) == scanned
+
+
+@pytest.mark.parametrize("device", ["npu2"], indirect=True)
+def test_a_staged_pair_over_a_wide_value_is_held_at_its_runs(device):
+    """SiLU's eight lanes of 2048 into the multiply's four of 4096 over ``n`` in ``[0, 131072]``: each lane moves ``ceil(n / 16384)`` objects, nine runs of one analysis, not a period of 16384 values read three times."""
+    recording = _BoundedStaged((2048, 8), (4096, 4)).record(x=(131072,), up=(131072,))
+    edge = Edge(0, "y", 1, "a", kind=EdgeKind.STAGED)
+    region = Region(tuple(member(s.op) for s in recording.steps), (edge,))
+    runs = Derivation(region, recording, device).segments("n", 0, 131072)
+    assert runs == [0, *range(1, 131072, 16384)]
+    assert least_depths(region, recording, device) == {edge: 1}
 
 
 @pytest.mark.parametrize(
