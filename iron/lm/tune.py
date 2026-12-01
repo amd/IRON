@@ -432,16 +432,41 @@ def scoped_to(
     versions: frozenset[Version],
     every: frozenset[Version],
 ) -> Profile:
-    """Return ``found`` with what it adds to ``seed`` applying in ``versions`` alone of ``every`` version (``given_up``, each of its ``additions``).
+    """Return what a tune of one graph found, as a profile other graphs share: what it adds to ``seed`` applying in ``versions`` alone, ahead of ``seed``'s own entries.
 
-    What ``seed`` holds that an addition replaced or displaced applies in
-    the rest as ``seed`` gave it; a shape entry ``seed`` holds at the same
-    dims keeps its own tunables in every version, and those ``found``
-    changes apply in ``versions``.
+    ``every`` is the tuned graph's versions. Each composition entry
+    ``found`` adds is scoped to ``versions`` and put first, so in those
+    versions it builds the steps it names (the first entry naming a step
+    builds it) and elsewhere it is inert. Each of ``seed``'s composition
+    entries is kept, but one scoped to the graph's versions that ``found``
+    replaced or displaced: an unscoped one may be another graph's, and
+    still builds what the additions leave, in any version. A shape setting
+    ``found`` changes applies in ``versions``, outranking ``seed``'s at the
+    same dims there, which keeps its own tunables (``given_up``). Another
+    graph then builds what ``seed`` gave it, and a version giving an
+    addition up builds what ``seed`` gives it.
     """
-    out = found
+    out = found.copy()
     for addition in additions(found, seed):
-        out = given_up(out, seed, addition, versions, every)
+        if not isinstance(addition, Entry):
+            out = given_up(out, seed, addition, versions, every)
+    added = [
+        dataclasses.replace(e, scope=dataclasses.replace(e.scope, versions=left))
+        for e in found.entries()
+        if e not in seed.entries()
+        and (left := (e.scope.versions or versions) & versions)
+    ]
+    kept = [
+        e
+        for e in seed.entries()
+        if e in found.entries()
+        or e.scope.versions is None
+        or not e.scope.versions <= every
+    ]
+    for entry in out.entries():
+        out.remove_entry(entry)
+    for entry in (*added, *kept):
+        out.add_entry(entry)
     return out
 
 
@@ -558,10 +583,11 @@ def main(name: str, model: Any, argv: Sequence[str] | None = None) -> None:
     should the tune stop (an edit that timed the device out is kept in
     ``<device>.found.hung.json``, never priced again, and stops the tune);
     an entry or shape setting it adds applies in the versions it searched
-    (``--versions``, ``scoped_to``). What it keeps is timed against the
-    seed at every point of every call, and in a version slower with it,
-    given up there, the last of what it adds first (``confirmed``). It is written to
-    ``<device>.found.json``, then replaces ``<device>.json`` once the
+    alone (``--versions``), ahead of the profile's own entries, which another
+    graph sharing the profile builds as it was (``scoped_to``). What it keeps
+    is timed against the seed at every point of every call, and in a
+    version slower with it, given up there, the last of what it adds first
+    (``confirmed``). It is written to ``<device>.found.json``, then replaces ``<device>.json`` once the
     model's battery (``validate``) holds it bit-identical to the profile the
     tune began from (``starts``; a resumed tune's, the one the tune it
     resumes began from), or, where it kept a change held no worse
@@ -633,11 +659,11 @@ def main(name: str, model: Any, argv: Sequence[str] | None = None) -> None:
     )
     final: tuple[CallTime, ...] = ()
     if found is not seed:
-        # A version left out (--versions) keeps what it ran.
+        # What it adds applies in the versions it priced alone, ahead of the
+        # seed's entries, which other graphs sharing the profile keep.
         searched = frozenset(c.recording.version for c in calls)
         every = frozenset().union(searched, *(c.versions for c in calls))
-        if searched != every:
-            found = scoped_to(found, seed, searched, every)
+        found = scoped_to(found, seed, searched, every)
         found, final = confirmed(found, seed, calls, dev, lock=lock, log=log)
         for c in final:
             log(f"against the seed: {c}")

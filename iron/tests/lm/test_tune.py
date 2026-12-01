@@ -28,13 +28,17 @@ from iron.common.declare.composition import (
     Schedule,
     Scope,
 )
+from iron.common.graph.record import Recording
 from iron.lm.tune import additions, given_up, lines, scoped_to, starts, tune_parser
 from iron.operators.gemv import GEMV
 from iron.operators.silu import SiLU
+from iron.tests.support import sequences
+from iron.tests.support.fusable import gemv_silu_mul, gemv_silu_mul_recording
 from iron.tests.support.llama_model import PROFILE, SMALL, shapes
+from iron.tests.support.toys_edges import member
 from iron.tune.autotune import Timed
 from iron.tune.fusions import Applied
-from iron.tune.search import candidates, fit
+from iron.tune.search import AddEntry, candidates, fit
 
 pytestmark = pytest.mark.usefixtures("npu2")
 
@@ -101,10 +105,11 @@ def test_what_a_tune_adds_applies_in_the_versions_it_searched_alone():
     assert list(scoped_to(seed, seed, frozenset({decode}), every)) == list(seed)
 
 
-def test_what_a_tune_replaced_applies_again_where_its_replacement_does_not():
-    """Two seed configurations merged into one, and one scoped to the searched version: in the version left out, the seed's own configurations apply as it gave them, and in a version that gives the merge up, there too."""
+def test_what_a_tune_replaced_still_builds_where_its_replacement_does_not():
+    """Two seed configurations merged into one: the merge applies in the searched version, ahead of the seed's two, which stay for every other version (another graph's included); a version giving the merge up builds the seed's; a seed configuration scoped to the graph that the merge replaced comes back only where the merge is given up."""
     decode, prompt = (("ids", (1,), "int32"),), (("ids", (64,), "int32"),)
     every = frozenset({decode, prompt})
+    here = Scope(versions=frozenset({decode}))
     gemv = Member(GEMV, {"M": 2048, "K": 2048})
     silu = Member(SiLU, {"size": 8192})
     first, second = Entry(Configuration((gemv,))), Entry(Configuration((silu,)))
@@ -115,26 +120,73 @@ def test_what_a_tune_replaced_applies_again_where_its_replacement_does_not():
     found = seed.copy()
     found.replace_entry(first, merged)
     found.remove_entry(second)
-    only = frozenset({prompt})
-    restored = [
-        dataclasses.replace(e, scope=Scope(versions=only)) for e in (first, second)
-    ]
     out = scoped_to(found, seed, frozenset({decode}), every)
-    assert out.entries() == [
-        dataclasses.replace(merged, scope=Scope(versions=frozenset({decode}))),
-        *restored,
-    ]
-    (addition,) = additions(found, seed)
-    gave = given_up(found, seed, addition, frozenset({decode}), every)
-    assert gave.entries()[1:] == restored
-    revised = seed.copy()
-    revised.replace_entry(
-        first, dataclasses.replace(first, scope=Scope(versions=frozenset({decode})))
-    )
-    assert scoped_to(revised, seed, frozenset({decode}), every).entries() == [
+    assert out.entries() == [dataclasses.replace(merged, scope=here), first, second]
+    (addition,) = additions(out, seed)
+    assert given_up(out, seed, addition, frozenset(), every).entries() == [
         first,
         second,
     ]
+    mine = dataclasses.replace(second, scope=Scope(versions=every))
+    owned = Profile()
+    owned.add_entry(first)
+    owned.add_entry(mine)
+    found = owned.copy()
+    found.replace_entry(first, merged)
+    found.remove_entry(mine)
+    out = scoped_to(found, owned, frozenset({decode}), every)
+    assert out.entries() == [dataclasses.replace(merged, scope=here), first]
+    (addition,) = additions(out, owned)
+    gave = given_up(out, owned, addition, frozenset(), every)
+    assert gave.entries() == [first, mine]
+
+
+def test_a_tune_of_one_graph_leaves_another_sharing_the_profile_as_it_was(npu2):
+    """Graphs A and B share a profile and its two configurations; A's tune merges them: B builds what the seed gave it, whether A's tune kept the merge in every version of A, in one of them (``--versions``), or then gave it up, and A builds the merge where kept and the seed's where given up."""
+    gemv, silu, mul = (op.resolved(npu2) for op in gemv_silu_mul(256, 1, 64))
+    graph_a = gemv_silu_mul_recording("graph_a", gemv, silu, mul)
+    graph_b = Recording.of_steps(
+        "graph_b",
+        sequences.steps(
+            (gemv, "W", "v", "m1"), (silu, "m1", "m2"), (mul, "m2", "u", "o")
+        ),
+        ["W", "v", "u"],
+        ["o"],
+    )
+    prompt = (("A", (512, 256), "bfloat16"),)
+    every = frozenset({graph_a.version, prompt})
+    first = Entry(Configuration((member(gemv), member(silu))))
+    second = Entry(Configuration((member(mul),)))
+    seed = Profile()
+    seed.add_entry(first)
+    seed.add_entry(second)
+    calls = [Timed(graph_a, versions=every)]
+    merge = next(
+        e
+        for e in candidates(calls, seed, npu2)
+        if isinstance(e, AddEntry) and e.replaces == (first, second)
+    )
+    found = merge.apply(seed)
+    for searched in (every, frozenset({graph_a.version})):
+        out = scoped_to(found, seed, searched, every)
+        (addition,) = additions(out, seed)
+        gave = given_up(out, seed, addition, frozenset(), every)
+        built = {
+            (graph.name, label): Applied.of(Timed(graph), profile, npu2).fingerprint(
+                npu2
+            )
+            for graph in (graph_a, graph_b)
+            for label, profile in (
+                ("seed", seed),
+                ("found", found),
+                ("kept", out),
+                ("given up", gave),
+            )
+        }
+        for label in ("kept", "given up"):
+            assert built["graph_b", label] == built["graph_b", "seed"]
+        assert built["graph_a", "kept"] == built["graph_a", "found"]
+        assert built["graph_a", "given up"] == built["graph_a", "seed"]
 
 
 def test_what_a_version_gives_up_applies_in_the_others_alone():
