@@ -11,6 +11,7 @@ KV group's heads into a block instead.
 
 import dataclasses
 import logging
+import math
 from operator import methodcaller
 from typing import ClassVar
 
@@ -714,7 +715,10 @@ class MHA(Operator):
                     )
         if self.split:
             lanes = self.kv_lanes
-            if self.B_q != 8 or self.split_drain() is None:
+            if (
+                self.B_q != 8
+                or self.split_drain(self.num_heads // self.num_KV_heads) is None
+            ):
                 raise Unresolvable(
                     f"MHA: one query split over keys packs its group into B_q 8 "
                     f"({self.B_q}) rows one walk returns to their heads"
@@ -1136,7 +1140,7 @@ class MHA(Operator):
                 f"MHA: one query split over {lanes} lanes joins {lanes // 2} "
                 f"partials in a memtile, which takes {joined}"
             )
-        if self.B_q not in (None, 8) or self.split_drain() is None:
+        if self.B_q not in (None, 8) or self.split_drain(g) is None:
             raise Unresolvable(
                 f"MHA: one query split over keys packs a group of "
                 f"{self.num_heads // self.num_KV_heads} heads into 8 rows: 1, 2, 3, "
@@ -1153,11 +1157,12 @@ class MHA(Operator):
                 f"MHA: one query split over {lanes} lanes takes {need} bytes of a "
                 f"core's {dev.core_memory_bytes}"
             )
+        drained, _ = self.split_drain(g)
         return dict(
             B_q=8,
             B_kv=B_kv,
             q_shims=1,
-            join_rows=8,
+            join_rows=math.prod(drained[:-1]),
             kv_lanes=lanes,
             column_cores=column_cores,
             split=True,
@@ -1167,23 +1172,49 @@ class MHA(Operator):
             kv_depth=2,
         )
 
-    def split_drain(self) -> tuple[list[int], list[int]] | None:
-        """Return O's walk from a KV group's packed block back to its heads, ``(sizes, strides)`` from the group's first; None where the group has none.
+    def split_drain(self, g: int) -> tuple[list[int], list[int]] | None:
+        """Return O's walk from a KV group's rows as O streams them (``split_rows``) back to its heads, ``(sizes, strides)`` from the group's first; None where the group has none.
 
         mha.cc's take_q packs rows ``i`` and ``i + 4`` from neighbouring heads:
-        in pairs for an even group, sliding by one for an odd one, or, alone
-        in its group, a head twice.
+        in pairs for an even group, each pair's repeats dropped from the
+        stream, or alone in its group, a head once; sliding by one for an odd
+        one, whose repeats it keeps, written again with the same rows.
+
+        Args:
+            g: The heads a KV head serves.
         """
-        g, d = self.num_heads // self.num_KV_heads, self.d
+        d = self.d
         if g == 1:
-            return [8, d], [0, 1]
+            return [1, 1, d], [d, d, 1]
         if g in (2, 4, 8):
-            k = g // 2
-            return [2, 4 // k, k, d], [d, 0, 2 * d, 1]
+            return [2, g // 2, d], [d, 2 * d, 1]
         if g in (3, 5):
             k = g - 1
             return [2, 4 // k, k, d], [d, 0, d, 1]
         return None
+
+    def split_rows(self, o_tiled: TensorAccessPattern) -> TensorAccessPattern:
+        """Split, O's stream off the merging core's two objects: of each, row ``a * 4 + c`` for each run ``a`` and row ``c`` of ``split_drain``'s.
+
+        Args:
+            o_tiled: rescale_O's object as rows, row by row.
+
+        Raises:
+            Unresolvable: No walk returns O's packed rows.
+        """
+        walk = self.split_drain(self.group)
+        if walk is None:
+            raise Unresolvable(f"MHA: no walk returns O's packed rows at {self}")
+        (runs, *rows, _), _ = walk
+        # Its rows are one dimension of eight (AIE2P) or two tiles of four (AIE2).
+        lead = o_tiled.split(0, 4) if o_tiled.sizes[0] == self.B_q else o_tiled
+        part = lead[:runs, : math.prod(rows)]
+        return TensorAccessPattern(
+            [2 * self.B_q, self.d],
+            0,
+            [2, *part.sizes],
+            [self.B_q * self.d, *part.strides],
+        )
 
     def split_core_bytes(self, dev: Device, B_kv: int, lanes: int, heads: int) -> int:
         """Return the larger of split decode's two cores' L1 bytes: a lane's, ``heads`` KV heads a pass, and the merging core's."""
@@ -1990,9 +2021,14 @@ class MHA(Operator):
                 tile=AnyMemTile,
             )
         ]
-        (memO,) = self.O.fifos(2, tiles=[AnyShimTile], to_stream=o_tiled)
-        (outO,) = memO.prod().join(
-            offsets=[0], obj_types=[o_ty], depths=[1], tile=AnyMemTile
+        outO = ObjectFifo(o_ty, depth=1)
+        self.O.bind(
+            outO.cons().forward(
+                obj_type=self.O.obj_type,
+                to_stream=self.split_rows(o_tiled),
+                depth=2,
+                tile=AnyMemTile,
+            )
         )
         # Fed, one fifo every lane reads all of: a reader end each.
         (q_ends,) = self.Q.fifos(1, readers=lanes) if self.feed_q else ([],)
@@ -2333,13 +2369,26 @@ class MHA(Operator):
             self.R.shape, kv_head * 2 * d, [16, 2 * d], [G * 2 * d, 1]
         )
 
-    def split_out(self, kv_head: int) -> TensorAccessPattern:
-        """Split, ``kv_head``'s packed O rows back to their heads."""
-        walk = self.split_drain()
+    def split_out(self) -> list[TensorAccessPattern]:
+        """Split, O's streamed rows back to their heads: one walk over every KV group, or a group's own where it writes rows again (an odd one)."""
+        g = self.num_heads // self.num_KV_heads
+        walk = self.split_drain(g)
         if walk is None:
             raise Unresolvable(f"MHA: no walk returns O's packed rows at {self}")
-        g = self.num_heads // self.num_KV_heads
-        return TensorAccessPattern(self.O.shape, kv_head * g * self.d, *walk)
+        sizes, strides = walk
+        if 0 in strides:
+            return [
+                TensorAccessPattern(self.O.shape, kv_head * g * self.d, sizes, strides)
+                for kv_head in range(self.num_KV_heads)
+            ]
+        return [
+            TensorAccessPattern(
+                self.O.shape,
+                0,
+                [self.num_KV_heads, *sizes],
+                [g * self.d, *strides],
+            )
+        ]
 
     def split_q(self) -> TensorAccessPattern:
         """Split, every query head flat: leading each lane's first object, or fed, Q's own."""
@@ -2389,8 +2438,8 @@ class MHA(Operator):
                     length_parameter=length,
                     length_unit=unit,
                 )
-            for kv_head in range(self.num_KV_heads):
-                self.O.drain(self.split_out(kv_head), group=tg, wait=True)
+            for tap in self.split_out():
+                self.O.drain(tap, group=tg, wait=True)
             rt.finish(tg)
             return
         if self.fused:
@@ -2572,9 +2621,7 @@ class MHA(Operator):
                         (lane, self.split_keys(lane), length, unit),
                     )
                 ]
-            return [
-                (0, self.split_out(h), None, None) for h in range(self.num_KV_heads)
-            ]
+            return [(0, tap, None, None) for tap in self.split_out()]
         if self.fused:
             if operand.name == "KV":
                 # One lane, a pattern a fill in turn: its groups' lengths differ.
