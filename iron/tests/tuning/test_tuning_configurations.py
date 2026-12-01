@@ -1295,25 +1295,27 @@ def _gemv_kept_through_a_teardown(name: str):
 
 @_FULL_ELF
 def test_residency_across_a_teardown_fits_where_the_reset_keeps_data(device):
-    """npu2's reset keeps data memory (its target model's ``reset_keeps_data_memory``): a buffer kept on chip through a teardown fits, its command ending there."""
+    """npu2's reset keeps data memory (its target model's ``reset_keeps_data_memory``): a buffer kept on chip in a configuration marked torn down fits, its image one configuration that tears none down between."""
     recording, profile = _gemv_kept_through_a_teardown("config_resident_teardown")
     result = fit(profile, [Timed(recording)], device)
     assert result.ok, result.why
 
 
 @_FULL_ELF
-def test_residency_through_a_teardown_before_a_later_step_waits(device):
-    """A buffer kept on chip through a teardown, steps of its command after it: fit waits, naming it, as the build runs the later configuration wrong."""
+def test_residency_in_an_image_torn_down_between_configurations_waits(device):
+    """A buffer kept on chip in an image torn down between its configurations: fit waits, naming it, as the build runs it wrong."""
     gemv, silu, mul = gemv_silu_mul(M=256, cols=4, tile=64)
     recording = gemv_silu_mul_recording("config_resident_teardown", gemv, silu, mul)
-    with pytest.raises(NotImplementedError, match="torn down before a later step"):
+    with pytest.raises(
+        NotImplementedError, match="torn down between its configurations"
+    ):
         fit(_kept_through_a_teardown(gemv, mul), [Timed(recording)], device)
 
 
 @_FULL_ELF
 @pytest.mark.supported_devices("npu2")
 def test_residency_through_a_teardown_is_bit_identical(device):
-    """GEMV's ``A`` kept on chip through its configuration's teardown is bit-identical to reloading it."""
+    """GEMV's ``A`` kept on chip in its configuration marked torn down, its image one configuration, is bit-identical to reloading it."""
     recording, kept = _gemv_kept_through_a_teardown("config_resident_teardown")
     result = check(kept, Profile(), [Timed(recording)], device, Refinement.EXACT)
     assert result.ok, result.why
