@@ -70,6 +70,7 @@ from ..common.declare.composition import (
     streamed_flags,
 )
 from ..common.declare.operand import (
+    JOIN_PIECES,
     DescriptorRefused,
     PastMemtile,
     Staging,
@@ -5642,6 +5643,7 @@ def _restaged_on_cores(
         pairs, rounds, pieces, planned = [(0, 0)], [1], [], True
         item = bfp.itemsize(sink.dtype)
         joined, taken_of, given_of, staging = False, {0: produce}, {0: consume}, None
+        restages = []
     else:
         # A joined output's cores are its lanes (Staging's cores).
         joined = (p, edge.output) in derivation.per_core
@@ -5659,6 +5661,8 @@ def _restaged_on_cores(
                 # reading the output, which one through memtiles takes as
                 # the output's object.
                 slot = staging.delivers
+                # The output's other readers' restages, by edge.
+                restages: list[tuple[Edge, Staging]] = []
                 for other, _, c_other in derivation.wired:
                     if slot is None:
                         break
@@ -5681,18 +5685,20 @@ def _restaged_on_cores(
                         continue
                     try:
                         if other.kind is EdgeKind.STAGED:
-                            Staging(source, read, reading=slot)
-                        elif not (
-                            other.kind is EdgeKind.STREAM
-                            and any(
-                                {other.producer, other.consumer} <= set(group)
-                                for group in region.workers
+                            restages.append(
+                                (other, Staging(source, read, reading=slot))
                             )
-                            and Staging(
-                                source, read, held=True, delivered=True
-                            ).delivers
-                            == slot
+                        elif other.kind is EdgeKind.STREAM and any(
+                            {other.producer, other.consumer} <= set(group)
+                            for group in region.workers
                         ):
+                            held_other = Staging(
+                                source, read, held=True, delivered=True
+                            )
+                            if held_other.delivers != slot:
+                                slot = None
+                            restages.append((other, held_other))
+                        else:
                             slot = None
                     except Unstageable:
                         slot = None
@@ -5724,6 +5730,29 @@ def _restaged_on_cores(
             -(-n // whole) for n in source.moved_per_lane(derivation.device).values()
         )
     deep = max([chosen, *rounds])
+    # The output's other readers' pools, where its lanes may land a slot an
+    # object a descriptor (``JOIN_PIECES``): each its edge's chosen depth, a
+    # call's objects where it chooses none, and its rounds at least.
+    pools = (
+        [
+            max(
+                [
+                    (
+                        max(
+                            -(-n // whole)
+                            for n in source.moved_per_lane(derivation.device).values()
+                        )
+                        if other.depth is None
+                        else other.depth
+                    ),
+                    *restage.rounds,
+                ]
+            )
+            for other, restage in restages
+        ]
+        if JOIN_PIECES
+        else []
+    )
     lanes = (
         derivation.per_core.get((p, edge.output), derivation.lanes[p][edge.output]),
         derivation.lanes[c][edge.input],
@@ -6022,6 +6051,30 @@ def _restaged_on_cores(
     col, row = 0, next(r for r in range(model.rows()) if model.is_core_tile(0, r))
     most_in = model.get_num_dest_switchbox_connections(col, row, WireBundle.DMA)
     most_out = model.get_num_source_switchbox_connections(col, row, WireBundle.DMA)
+    # Past circuits, whole lanes delivering slots of several of their objects
+    # ride out-of-order flows into the join, each object landing by a
+    # descriptor of its own on the slot's one lock pair (``JOIN_PIECES``).
+    # One fifo carries a lane to every reader's join, whose out-of-order
+    # destinations land as many descriptors, the deepest pool's: what that
+    # adds past this pool's, by core, descriptors and bytes. A send to each
+    # reader would not add it.
+    matching = [(0, 0)] * len(on_core)
+    if JOIN_PIECES and staging is not None and staging.delivers is not None:
+        per_slot = math.prod(np_ndarray_type_get_shape(staging.delivers)) // math.prod(
+            source.obj_shape
+        )
+        deepest = max([deep, *pools])
+        for k in range(len(on_core)):
+            if inputs[k] + alone[k] + taken[k] + (calls_in[k] > 0) > most_in:
+                bds[k] += deep * (per_slot - 1) * whole_in[k]
+                matching[k] = (
+                    (deepest - deep) * per_slot * whole_in[k],
+                    sum(
+                        (deepest - deep) * given_of[j] * item
+                        for j in joins
+                        if core[j] == k
+                    ),
+                )
     waits = []
     for k in range(len(on_core)):
         # Each count with the restage's flows, and its steps' own fifos'.
@@ -6070,9 +6123,11 @@ def _restaged_on_cores(
             waits.append(f"{taken[k]} pieces joined on core {k} into one input channel")
         # Past circuits, whole lanes ride out-of-order flows into the join: one
         # out-of-order descriptor fills one whole receiving descriptor, so a
-        # lane delivering slots of several of its objects cannot.
+        # lane delivering slots of several of its objects cannot, but where
+        # the dialect lands them one descriptor an object.
         if (
-            staging is not None
+            not JOIN_PIECES
+            and staging is not None
             and staging.delivers is not None
             and whole_in[k]
             and inputs[k] + alone[k] + taken[k] + (calls_in[k] > 0) > most_in
@@ -6081,6 +6136,20 @@ def _restaged_on_cores(
                 f"{whole_in[k]} lanes joined on core {k} out of order, each "
                 f"delivering slots of several of its objects, which an "
                 f"out-of-order flow does not take"
+            )
+        more_bds, more_bytes = matching[k]
+        if (
+            bds[k] + more_bds > model.get_num_bds(col, row)
+            or held[k] + more_bytes > model.get_local_memory_size()
+        ):
+            waits.append(
+                f"{whole_in[k]} lanes joined on core {k} out of order, each one "
+                f"fifo to every reader's join, landing as many descriptors as "
+                f"its deepest pool: {bds[k] + more_bds} buffer descriptors and "
+                f"{held[k] + more_bytes} bytes, past a core tile's "
+                f"{model.get_num_bds(col, row)} and "
+                f"{model.get_local_memory_size()}, where a send to each reader "
+                f"would take {bds[k]} and {held[k]}"
             )
     if waits:
         raise NotImplementedError(

@@ -17,7 +17,13 @@ from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, get_args
 
 import numpy as np
-from aie.dialects.aie import AIETileType, DMAChannelDir, WireBundle, get_target_model
+from aie.dialects.aie import (
+    AIETileType,
+    DMAChannelDir,
+    ObjectFifoSegmentOp,
+    WireBundle,
+    get_target_model,
+)
 from aie.helpers.npdtypes import (
     np_ndarray_type_get_dtype,
     np_ndarray_type_get_shape,
@@ -45,6 +51,10 @@ from .value import ExtentWord, Value
 if TYPE_CHECKING:
     from ..design import OperatorRuntime
     from .operator import Operator
+
+# Whether the dialect fills an out-of-order join source's slot of several of
+# its objects one segment an object, all on the first's lock pair.
+JOIN_PIECES = "locksOf" in vars(ObjectFifoSegmentOp)
 
 # The OperatorRuntime whose sequence body is running, which fill/drain emit through.
 active_runtime: ContextVar[OperatorRuntime | None] = ContextVar(
@@ -673,8 +683,9 @@ class Operand:
         # the analysis and fit do: it deepens the producer's end, and the
         # reader's end keeps the lane's own depth.
         delivered = self.drains and self.delivers is not None
-        if delivered:
-            objectfifo_kwargs.setdefault("consumer_obj_type", self.delivers)
+        # Out of order, a lane gives its slot as its own objects where the
+        # dialect lands them a segment each (``JOIN_PIECES``).
+        pieced = self.out_of_order_lanes if delivered and JOIN_PIECES else frozenset()
         if self.drains and self.walked is not None:
             objectfifo_kwargs.setdefault("from_stream_per_cons", self.walked)
         made = [
@@ -686,10 +697,17 @@ class Operand:
                     else depth
                 ),
                 **(
-                    objectfifo_kwargs
-                    | {"transport": Transport.dma(packet=Packet(), out_of_order=True)}
-                    if lane in self.out_of_order_lanes
-                    else objectfifo_kwargs
+                    (
+                        {"consumer_obj_type": self.delivers}
+                        if delivered and lane not in pieced
+                        else {}
+                    )
+                    | objectfifo_kwargs
+                    | (
+                        {"transport": Transport.dma(packet=Packet(), out_of_order=True)}
+                        if lane in self.out_of_order_lanes
+                        else {}
+                    )
                 ),
             )
             for lane, lane_type in enumerate(types)

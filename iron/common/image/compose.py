@@ -62,6 +62,7 @@ from aie.utils.compile.jit.compilabledesign import compile_context
 from ..declare import Operator
 from ..declare.composition import Switch, Unschedulable
 from ..declare.operand import (
+    JOIN_PIECES,
     CoupledPacketFills,
     Operand,
     OutOfOrderSlots,
@@ -1221,7 +1222,8 @@ def fused_configuration(
         slotted.add(made_by)
     # Over packets, the whole lanes a held restage's join takes by DMA ride
     # out-of-order flows onto its tile's one shared input channel
-    # (``Staging.whole_joined``), as its distributed pieces do.
+    # (``Staging.whole_joined``), as its distributed pieces do: one delivering
+    # a slot of several objects gives them a segment each (``JOIN_PIECES``).
     out_of_order: dict[tuple[int, str], set[int]] = {}
     for e in fusion.edges if fusion.packets else ():
         if (
@@ -1252,7 +1254,7 @@ def fused_configuration(
             ).whole_joined
         except Unstageable:
             continue
-        if lanes and (e.producer, e.output) in slotted:
+        if lanes and (e.producer, e.output) in slotted and not JOIN_PIECES:
             raise OutOfOrderSlots(
                 f"{e}: a held restage's lanes {sorted(lanes)} joined out of order, "
                 f"each delivering slots of several of its objects, which an "
@@ -2133,13 +2135,25 @@ def share(
             ]
         )
         for lane, (fifo, read) in enumerate(pairs):
+            # A reader sharing its core's channel takes the lane through a
+            # memtile forwarding it out of order (``Operand.arrive_out_of_order``).
+            reaching = [
+                {fifo},
+                {read}
+                | {
+                    d.object_fifo
+                    for link in read.links
+                    if any(s.object_fifo is read for s in link.srcs)
+                    for d in link.dsts
+                },
+            ]
             ends = [
                 [
                     w
                     for w in arrays[j].workers
-                    if any(h.object_fifo is f for h in w.fifos)
+                    if any(h.object_fifo in fs for h in w.fifos)
                 ]
-                for j, f in ((e.producer, fifo), (e.consumer, read))
+                for j, fs in zip((e.producer, e.consumer), reaching)
             ]
             if len(ends[0]) != 1 or not ends[1]:
                 raise NotImplementedError(
