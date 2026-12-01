@@ -573,6 +573,7 @@ def configuration(
     burst: int | None = None,
     transfer_bytes: int | None = None,
     device: Device | None = None,
+    tenants: Mapping[str, Mapping[str, BuiltArray]] | None = None,
 ) -> DeviceConfiguration:
     """Build ``arrays`` as one device configuration ``name``.
 
@@ -591,13 +592,16 @@ def configuration(
     identity-shared with another such key the same way as when no ``steps`` are given.
     ``burst`` is the shim DMA burst length, in bytes, the steps' host
     transfers take, fused or merged, and ``transfer_bytes`` the bytes each of
-    their shim tasks moves; None leaves each operator's own.
+    their shim tasks moves; None leaves each operator's own. Each of
+    ``tenants`` (by name, arrays by ``steps``' keys, each its namesake's array)
+    runs its own steps' sequences over these arrays, as ``steps`` do, each
+    named for it (``<name>_sequence``, ``<name>_sequence_<k>``).
 
     Raises:
         ValueError: The arrays are built for different devices, traced with
             different trace sizes, ``fuse`` is given no ``steps``, or ``phases``
             do not split ``steps``, each in step order, or are given without
-            ``fuse``.
+            ``fuse``, or a tenant's array is another than its namesake's.
     """
     if fuse and not steps:
         raise ValueError("fuse needs steps to fuse")
@@ -658,31 +662,37 @@ def configuration(
     # A phase's sequence takes the other phases' steps' buffers too: the phases
     # take one argument list, as an xclbin's entries do.
     runtimes: list[OperatorRuntime | MergedRuntime] = []
-    for p, phase in enumerate(phases or ((steps,) if steps else ())):
-        members = [
-            (
-                owners[of[k]].runtime(arrays[k], None)
-                if k in phase
-                else OtherPhase(arrays[k].op)
-            )
-            for k in steps
-        ]
-        if not fuse:
-            # A merge runs its members' own sequences back to back.
-            for runtime in members:
-                if not isinstance(runtime, OperatorRuntime):
-                    continue
-                if burst is not None:
-                    runtime.burst_length = burst
-                if transfer_bytes is not None:
-                    runtime.transfer_bytes = transfer_bytes
-        runtimes.append(merge(members, phase_sequence(p)))
+    hosted: list[OperatorRuntime | MergedRuntime] = []
+    for tenant, own in [(None, arrays), *(tenants or {}).items()]:
+        for p, phase in enumerate(phases or ((steps,) if steps else ())):
+            members = [
+                (
+                    owners[of[k]].runtime(own[k], None)
+                    if k in phase
+                    else OtherPhase(own[k].op)
+                )
+                for k in steps
+            ]
+            if not fuse:
+                # A merge runs its members' own sequences back to back.
+                for runtime in members:
+                    if not isinstance(runtime, OperatorRuntime):
+                        continue
+                    if burst is not None:
+                        runtime.burst_length = burst
+                    if transfer_bytes is not None:
+                        runtime.transfer_bytes = transfer_bytes
+            if tenant is None:
+                runtimes.append(merge(members, phase_sequence(p)))
+            else:
+                hosted.append(merge(members, f"{tenant}_{phase_sequence(p)}"))
     runtimes += [
         owners[of[key]].runtime(
             arrays[key], "sequence" if not steps and len(arrays) == 1 else key
         )
         for key in independent
     ]
+    runtimes += hosted
     configured = DeviceConfiguration(
         name,
         device,

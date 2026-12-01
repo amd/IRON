@@ -643,6 +643,7 @@ def fused_configuration(
     device: Device | None = None,
     shared: Mapping[int, Collection[str]] | None = None,
     spread: Mapping[int, Mapping[str, Sequence[tuple[int, int]]]] | None = None,
+    tenants: Mapping[str, Sequence[OperatorDesign]] | None = None,
 ) -> tuple[DeviceConfiguration, list[BuiltArray]]:
     """Return ``fusion``'s members, ``designs`` in its step order, as one device configuration ``name`` and their arrays.
 
@@ -665,7 +666,9 @@ def fused_configuration(
     nothing and runs no sequence: its neighbour's operand moves the member's
     other buffer, its lanes' fifos at the edge's chosen depth. A ``bypassed``
     edge's reader moves its member's source so too, the member still
-    building for its other readers.
+    building for its other readers. Each of ``tenants`` (by name, its members'
+    designs in step order, each over its namesake's array) runs its own
+    sequences over this configuration's arrays (``configuration``'s ``tenants``).
 
     Raises:
         NotImplementedError: A dissolved member's buffers another edge or the
@@ -1134,6 +1137,7 @@ def fused_configuration(
             device,
             shared,
             spread_of,
+            tenants,
         )
     before: dict[int, list[Worker]] = {}
     after: dict[int, list[Worker]] = {}
@@ -1292,6 +1296,7 @@ def fused_configuration(
                 independent,
                 device=device,
                 shared=short,
+                tenants=tenants,
             )
     for send, receive in relays:
         CascadeFlow(joined[id(send)], joined[id(receive)])
@@ -1311,6 +1316,18 @@ def fused_configuration(
         ).items():
             if j in running:
                 grouped.setdefault(p, []).append(str(j))
+    hosted = {
+        tenant: dict(
+            zip(
+                [str(j) for j in whole.steps],
+                fused_configuration(
+                    tenant, whole, own, words, None, None, device, shared, spread
+                )[1],
+                strict=True,
+            )
+        )
+        for tenant, own in (tenants or {}).items()
+    }
     configured = configuration(
         name,
         {str(j): arrays[j] for j in running} | dict(independent or {}),
@@ -1322,6 +1339,10 @@ def fused_configuration(
         burst=fusion.burst,
         transfer_bytes=fusion.transfer_bytes,
         device=device,
+        tenants={
+            tenant: {str(j): own[str(j)] for j in running}
+            for tenant, own in hosted.items()
+        },
     )
     return configured, [arrays[j] for j in fusion.steps]
 
@@ -2290,16 +2311,15 @@ class Composition:
         self.steps = steps
         used = {name for name, _ in steps}
         self.designs = {name: design for name, design in named.items() if name in used}
-        # A full ELF configures the array at every call where it runs more
-        # than one design: one design is configured by the first dispatch
+        # A full ELF configures the array at every call where it loads more
+        # than one configuration: one is configured by the first dispatch
         # alone, as the firmware skips an unexpanded load of the PDI it has
         # loaded, unless the build is traced or asks to reconfigure. Its loads
         # expand into writes, or stream as control packets (CONTROL_PACKETS).
-        reconfigures = (
-            len(self.designs) + len(self.fusions) > 1
-            or seq.traced
-            or full_elf.reconfigure
-        )
+        # Only ``text`` knows which designs share a configuration, so
+        # ``expands`` holds wherever more than one design runs; ``text`` narrows it.
+        self.reconfigure = seq.traced or full_elf.reconfigure
+        reconfigures = len(self.designs) + len(self.fusions) > 1 or self.reconfigure
         self.streams = reconfigures and full_elf.switch is Switch.CONTROL_PACKETS
         self.expands = reconfigures and full_elf.switch not in (
             Switch.RELOAD,
@@ -2455,10 +2475,11 @@ class Composition:
         return h.hexdigest()[:24]
 
     def text(self) -> str:
-        """Return the composed module: a device configuration per array or pack, and ``main``.
+        """Return the composed module: a device configuration per array, pack or fusion, and ``main``.
 
         ``main``'s runtime sequence configures each in turn and runs its
-        steps.
+        steps. Fusions alike, wired alike over members building one array
+        each, take one configuration, each running its own sequences.
         """
         words = self.shared_words
         arrays: dict[str, BuiltArray] = {}
@@ -2483,9 +2504,34 @@ class Composition:
                     list(shared.values()),
                 )
 
+        # Fusions wired alike over arrays alike (a batch's calls of one region)
+        # share one device, each running its own sequences over it.
+        alike: dict[Hashable, list[str]] = {}
+        for symbol, (members, fusion) in self.fusions.items():
+            if not fusion.workers and self.packing.group_of(symbol) == (symbol,):
+                # What its symbol does not spell: transport, kinds, slices,
+                # drains and the least depths its fifos are built at.
+                wired = (
+                    fusion.name([repr(d.op.array_key()) for d in members]),
+                    fusion.packets,
+                    tuple(e.kind for e in fusion.edges),
+                    tuple((fusion.steps.index(c), n, at) for c, n, at in fusion.slices),
+                    fusion.drains,
+                    fusion.least,
+                )
+                alike.setdefault(wired, []).append(symbol)
+        hosted = {
+            symbol: (
+                wired,
+                tuple(BuiltArray(d, words).reads for d in self.fusions[symbol][0]),
+            )
+            for wired, symbols in alike.items()
+            if len(symbols) > 1
+            for symbol in symbols
+        }
         packing = self.packing.sharing(
             {n: of[n] if n in arrays else n for n in self.designs}
-            | {n: n for n in self.fusions}
+            | {n: hosted.get(n, n) for n in self.fusions}
         )
         sample = next(iter(self.designs.values()), None)
         if sample is None:
@@ -2590,24 +2636,29 @@ class Composition:
                 runtimes.update(zip(members, configured.runtimes))
 
         for symbol, (designs, fusion) in self.fusions.items():
-            if symbol in packed:
+            group = packing.group_of(symbol)
+            if symbol in packed or group[0] != symbol:
                 continue
+            host = packing.device_of(symbol)
             configured, members = fused_configuration(
-                symbol,
+                host,
                 placer_and_transport(fusion, designs, words, streams=self.streams)[1],
                 designs,
                 words,
                 device=device,
+                tenants={t: self.fusions[t][0] for t in group[1:]},
             )
-            configurations[symbol] = configured
-            runtimes[symbol] = configured.runtimes[0]
-            phased[symbol] = configured.runtimes
-            types[symbol] = [
-                b.flat_type
-                for array in members
-                for b in array.op.buffers
-                if not b.on_chip
-            ]
+            configurations[host] = configured
+            n_phases = len(configured.runtimes) // len(group)
+            for k, name in enumerate(group):
+                runtimes[name] = configured.runtimes[k * n_phases]
+                phased[name] = configured.runtimes[k * n_phases : (k + 1) * n_phases]
+                types[name] = [
+                    b.flat_type
+                    for array in members
+                    for b in array.op.buffers
+                    if not b.on_chip
+                ]
 
         # Each input kept on chip (``Operator.resident``): one configuration
         # writes each lane's memtile, as the reader's own sequence would send
@@ -2817,12 +2868,14 @@ class Composition:
             for k, command in enumerate(commands)
         ]
         main = DeviceConfiguration(self.device, device, runtimes=entries)
+        expands = self.expands and (len(configurations) > 1 or self.reconfigure)
+        teardown = self.teardown and (expands or self.streams)
         module = Program.compose(
             [*configurations.values(), main],
             entry=entries[0],
-            expand_load_pdis=self.expands or None,
+            expand_load_pdis=expands or None,
             # aiecc tears down control-packet loads unless told not to.
-            reconfig_teardown=self.teardown if self.streams else self.teardown or None,
+            reconfig_teardown=teardown if self.streams else teardown or None,
             load_pdi_to_ctrl_pkt=self.streams or None,
         ).resolve_program()
         # aiecc places the rest with its default placer; these route only so.
