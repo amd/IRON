@@ -278,10 +278,13 @@ class Operand:
         self.spread: list[tuple[int, int]] | None = None
         self.shared_depths: list[int] | None = None
         self.shared_pieces = False
-        # Its lanes built, by any call, with several readers, on given tiles
-        # or joined at a memtile (``fifos``): none shares its core's channel a
-        # call deep.
+        # Its lanes built, by any call, on given tiles or joined at a memtile
+        # (``fifos``): none shares its core's channel a call deep.
         self.formed = False
+        # The ends each lane gives the cores reading it, where its lanes are
+        # built with several (``fifos``' ``readers``): a broadcast, whose
+        # readers may each share their channel a call deep.
+        self.readers: int | None = None
         self.chosen_depth: int | None = None
         self.dissolved = False
         self.through: tuple[TensorAccessPattern, Value | None] | None = None
@@ -495,7 +498,7 @@ class Operand:
                 name one tile a lane, or ``join`` is asked of an input.
             NotImplementedError: A lane of an operand neither fed nor staged
                 shares its core's channel (``shared_depths``) and is asked
-                with ``readers``, ``tiles`` or ``join``.
+                with ``tiles`` or ``join``.
         """
         if join is not None and not self.drains:
             raise ValueError(f"{self.name} is an input: join= joins an output's lanes")
@@ -610,12 +613,13 @@ class Operand:
         if self.packeted:
             objectfifo_kwargs.setdefault("transport", Transport.dma(packet=Packet()))
         shared = self.shared_depths
-        self.formed |= not (readers is None and tiles is None and join is None)
+        self.formed |= tiles is not None or join is not None
+        if readers is not None:
+            self.readers = readers
         if shared is not None and self.formed:
             raise NotImplementedError(
                 f"{self.name}: a lane sharing its core's channel a call deep is not "
-                f"built yet read by several readers, on given tiles, or joined at a "
-                f"memtile"
+                f"built yet on given tiles, or joined at a memtile"
             )
         if shared is not None:
             held = [max(depth, d) for d in shared]
@@ -638,7 +642,8 @@ class Operand:
             self.lane_fifos = hops
             self.bind([hop.prod(port=port) for hop in hops])
             return [
-                self.arrive_out_of_order(hop.cons(), d) for hop, d in zip(hops, held)
+                self.arrive_out_of_order(hop.cons(), d, readers)
+                for hop, d in zip(hops, held)
             ]
         if self.drains and self.drain_join > 1 and join is None and tiles is None:
             # Each run of lanes a memtile joins, an object of each a round, into
@@ -773,13 +778,17 @@ class Operand:
             return [f.cons() for f in made]
         return [[f.cons() for _ in range(readers)] for f in made]
 
-    def arrive_out_of_order(self, end: Any, depth: int) -> Any:
+    def arrive_out_of_order(
+        self, end: Any, depth: int, readers: int | None = None
+    ) -> Any:
         """Return this core's end of a fifo a memtile forwards ``end``'s objects into, out of order onto the core's input channel 0, ``depth`` deep.
 
         The pool is ``depth`` deep at both ends. ``end`` is the memtile's
         end of the fifo the host, another core or a memtile sends the lane
         on: neither names the core's receiving slot in each object's header,
-        which the memtile's sending descriptors do.
+        which the memtile's sending descriptors do. Given ``readers``, the
+        memtile broadcasts each object to that many cores, each onto its own
+        input channel 0, and their ends are returned.
         """
         # The memtile's pool is as deep as ``end``, and each object sent out
         # of order names a slot of the core's, as deep.
@@ -789,7 +798,9 @@ class Operand:
             transport=Transport.dma(packet=Packet(), out_of_order=True),
         )
         ObjectFifoLink(end, fifo.prod(), AnyMemTile, [], [])
-        return fifo.cons(port=Port.dma(0))
+        if readers is None:
+            return fifo.cons(port=Port.dma(0))
+        return [fifo.cons(port=Port.dma(0)) for _ in range(readers)]
 
     def join_from(self, lane: int, stages: Sequence[Operand]) -> None:
         """Join lane ``lane`` in its memtile from ``stages``, one output a core, at the ``join``'s offsets.

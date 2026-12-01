@@ -5698,15 +5698,32 @@ def _bds_past(
             waits.append(f"{where}: sharing a core's channel with {gaps[0]}")
             continue
         took = shareable[:need]
-        gaps = sorted({t[4] for t in apart if t[4] is not None})
-        # An end the build does not share yet may take the place of one past
-        # a memtile: a wait on that end, not a bound.
-        if gaps and any(
+        # Whether each end's pool, shared, is past a memtile's bytes or
+        # descriptors where it forwards a fill.
+        past = [
             side == "cons" and (t[2] > memtile[0] or 2 * t[1] > memtile[1])
-            for t in took
-        ):
-            waits.append(f"{where}: sharing a core's channel with {gaps[0]}")
-            continue
+            for t in apart
+        ]
+        if any(past[apart.index(t)] for t in took):
+            # An end the build does not share yet, its pool within a memtile,
+            # may take the place: a wait on that end, not a bound.
+            gaps = sorted(
+                {t[4] for t, beyond in zip(apart, past) if t[4] and not beyond}
+            )
+            if gaps:
+                waits.append(f"{where}: sharing a core's channel with {gaps[0]}")
+                continue
+            # Enough shareable ends a memtile holds, past the fewest bytes a
+            # call the build shares: a wait on that choice, not a bound.
+            if (
+                sum(not beyond for t, beyond in zip(apart, past) if t[4] is None)
+                >= need
+            ):
+                waits.append(
+                    f"{where}: sharing a core's channel among the ends a memtile "
+                    f"holds, not the fewest bytes a call"
+                )
+                continue
         for _, pool, pooled, counted, _, _ in took:
             moved[key] = moved.get(key, 0) + pool - counted
             shared_bytes[key] = shared_bytes.get(key, 0) + pooled
