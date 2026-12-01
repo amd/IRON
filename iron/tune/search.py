@@ -4244,6 +4244,7 @@ def fit(
                         ("transfer_bytes", plan.transfer_bytes),
                         ("burst_length", plan.burst),
                         ("transfer_chunks", None if plan.chunks == 1 else plan.chunks),
+                        ("transfers_in_flight", plan.in_flight),
                     )
                     if value
                 }

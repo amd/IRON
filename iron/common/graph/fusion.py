@@ -816,7 +816,6 @@ def composed(
                 # In one phase a chunk's transfers are its tasks; across
                 # phases each phase would run again a chunk at a time.
                 (f"{plan.chunks} chunks across phases", plan.chunks != 1 and phased),
-                ("a chosen count of tasks in flight", plan.in_flight is not None),
                 ("chained buffer descriptors", plan.chained),
             )
             if kept
@@ -1128,6 +1127,7 @@ def composed(
                         least=leasts[key],
                         transfer_bytes=plan.transfer_bytes,
                         chunks=plan.chunks,
+                        in_flight=plan.in_flight,
                     )
                 )
                 taken.update(match)

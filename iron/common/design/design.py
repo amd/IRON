@@ -575,6 +575,7 @@ def configuration(
     device: Device | None = None,
     tenants: Mapping[str, Mapping[str, BuiltArray]] | None = None,
     chunks: int = 1,
+    in_flight: int | None = None,
 ) -> DeviceConfiguration:
     """Build ``arrays`` as one device configuration ``name``.
 
@@ -593,8 +594,9 @@ def configuration(
     identity-shared with another such key the same way as when no ``steps`` are given.
     ``burst`` is the shim DMA burst length, in bytes, the steps' host
     transfers take, fused or merged, ``transfer_bytes`` the bytes each of
-    their shim tasks moves, and ``chunks`` the tasks each is cut into; None
-    (1 chunk) leaves each operator's own. Each of
+    their shim tasks moves, ``chunks`` the tasks each is cut into, and
+    ``in_flight`` the tasks kept in flight a channel; None (1 chunk) leaves
+    each operator's own. Each of
     ``tenants`` (by name, arrays by ``steps``' keys, each its namesake's array)
     runs its own steps' sequences over these arrays, as ``steps`` do, each
     named for it (``<name>_sequence``, ``<name>_sequence_<k>``).
@@ -658,6 +660,7 @@ def configuration(
             burst_length=0 if burst is None else burst,
             transfer_bytes=0 if transfer_bytes is None else transfer_bytes,
             transfer_chunks=chunks,
+            transfers_in_flight=in_flight or 0,
         )
         if fuse
         else MergedRuntime.merge
@@ -687,6 +690,8 @@ def configuration(
                         runtime.transfer_bytes = transfer_bytes
                     if chunks != 1:
                         runtime.transfer_chunks = chunks
+                    if in_flight is not None:
+                        runtime.transfers_in_flight = in_flight
             if tenant is None:
                 runtimes.append(merge(members, phase_sequence(p)))
             else:

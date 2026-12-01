@@ -117,6 +117,10 @@ class Operator(jit.Operator, library=True):
             cut into, each whole objects of its stream (``transfer_bytes``
             cuts by size instead, and wins); 1 for one task a transfer. Part
             of its design, not its array.
+        transfers_in_flight: The tasks its sequence keeps in flight on a
+            channel, the rest issued once every other transfer is, each after
+            its channel's oldest completes; 0 for the channel's queue depth.
+            Part of its design, not its array.
         relaid: Each operand whose buffer, a state, is laid out otherwise
             (``StateLayout``), with that layout and the buffer's shape: its
             sequence walks the buffer so laid out. Part of its design.
@@ -160,6 +164,7 @@ class Operator(jit.Operator, library=True):
     burst_length: int = 0
     transfer_bytes: int = 0
     transfer_chunks: int = 1
+    transfers_in_flight: int = 0
     relaid: tuple[tuple[str, StateLayout, tuple[int, ...]], ...] = ()
     resident: tuple[tuple[str, str, tuple[int, ...], tuple[int, ...]], ...] = ()
     _image: OperatorImage | None = None
@@ -589,8 +594,8 @@ class Operator(jit.Operator, library=True):
         """Identity for sharing a build: equal keys generate byte-identical MLIR.
 
         A graph's bound per-call values add their names, a chosen burst
-        length, transfer size or chunk count its number, its operands' state
-        layouts, and its inputs kept on chip.
+        length, transfer size, chunk count or tasks in flight its number, its
+        operands' state layouts, and its inputs kept on chip.
         """
         cls, own = super().design_key()
         if self.bound_values:
@@ -604,6 +609,8 @@ class Operator(jit.Operator, library=True):
             own += (("transfer_bytes", self.transfer_bytes),)
         if self.transfer_chunks != 1:
             own += (("transfer_chunks", self.transfer_chunks),)
+        if self.transfers_in_flight:
+            own += (("transfers_in_flight", self.transfers_in_flight),)
         if self.relaid:
             own += (("relaid", self.relaid),)
         if self.resident:
@@ -657,14 +664,17 @@ class Operator(jit.Operator, library=True):
 
         ``changes`` may name any parameter, the ``bound_values``, the
         ``pinned`` tunables, the ``burst_length``, the ``transfer_bytes``,
-        the ``transfer_chunks``, the ``relaid`` operands or the ``resident``
-        inputs.
+        the ``transfer_chunks``, the ``transfers_in_flight``, the ``relaid``
+        operands or the ``resident`` inputs.
         """
         bound_values = changes.pop("bound_values", self.bound_values)
         pinned = changes.pop("pinned", self.pinned)
         burst_length = changes.pop("burst_length", self.burst_length)
         transfer_bytes = changes.pop("transfer_bytes", self.transfer_bytes)
         transfer_chunks = changes.pop("transfer_chunks", self.transfer_chunks)
+        transfers_in_flight = changes.pop(
+            "transfers_in_flight", self.transfers_in_flight
+        )
         relaid = changes.pop("relaid", self.relaid)
         resident = changes.pop("resident", self.resident)
         new = super().replace(**changes)
@@ -674,10 +684,10 @@ class Operator(jit.Operator, library=True):
             pinned,
             self.given - reset,
         )
-        new.burst_length, new.transfer_bytes, new.transfer_chunks = (
-            burst_length,
-            transfer_bytes,
+        new.burst_length, new.transfer_bytes = burst_length, transfer_bytes
+        new.transfer_chunks, new.transfers_in_flight = (
             transfer_chunks,
+            transfers_in_flight,
         )
         new.relaid, new.resident = relaid, resident
         extras = (
@@ -686,6 +696,7 @@ class Operator(jit.Operator, library=True):
             burst_length,
             transfer_bytes,
             transfer_chunks,
+            transfers_in_flight,
             relaid,
             resident,
         )
@@ -697,6 +708,7 @@ class Operator(jit.Operator, library=True):
             twin.burst_length,
             twin.transfer_bytes,
             twin.transfer_chunks,
+            twin.transfers_in_flight,
             twin.relaid,
             twin.resident,
         ):
@@ -706,6 +718,7 @@ class Operator(jit.Operator, library=True):
                 burst_length=burst_length,
                 transfer_bytes=transfer_bytes,
                 transfer_chunks=transfer_chunks,
+                transfers_in_flight=transfers_in_flight,
                 relaid=relaid,
                 resident=resident,
             )

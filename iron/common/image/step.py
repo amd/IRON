@@ -164,6 +164,9 @@ class Fusion:
     ``transfer_bytes`` cuts each host transfer of its members into shim DMA
     tasks of that many bytes; None leaves each one task. ``chunks`` cuts each
     into that many tasks of whole objects instead; 1 leaves each one task.
+    ``in_flight`` keeps that many tasks in flight on a channel, the rest
+    issued in turn once every other transfer is; None leaves the channel's
+    queue depth.
     ``bypassed`` names each of ``edges`` out of a member that passes through
     (a Copy) whose reader reads the member's source through its walk
     (``Operator.moved_through``), the stream between them built as no
@@ -189,6 +192,7 @@ class Fusion:
     transfer_bytes: int | None = None
     bypassed: tuple[Edge, ...] = ()
     chunks: int = 1
+    in_flight: int | None = None
 
     def __post_init__(self) -> None:
         if len(self.steps) < 2:
@@ -419,6 +423,8 @@ class Fusion:
             wiring += f"/{self.transfer_bytes}"
         if self.chunks != 1:
             wiring += f"*{self.chunks}"
+        if self.in_flight is not None:
+            wiring += f"${self.in_flight}"
         wiring += "".join(f"<{self.steps.index(c)}:{i}={d}" for c, i, d in self.filled)
         wiring += "".join(
             f"!{self.steps.index(e.producer)}:{e.output}>{self.steps.index(e.consumer)}"
