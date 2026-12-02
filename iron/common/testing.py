@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Any, Callable, Iterable, Mapping
 import aie.utils as aie_utils
 import numpy as np
 from aie.iron.device import Device
-from aie.utils.benchmark import run_iters
+from aie.utils.benchmark import cpu_wait_us, run_iters
 from aie.utils.verify import Tolerance, Verdict
 from ml_dtypes import bfloat16
 
@@ -223,14 +223,18 @@ def time_call(
         iters: The timed runs the median latency is taken over.
         record: A test's ``record_property``: latency, its median absolute
             deviation over the timed runs, the dispatch's median latency
-            (submit to completion, its fixed overhead included), bandwidth
+            (submit to completion, its fixed overhead included), the CPU
+            wait a run (the timing thread runnable and not running over the
+            runs, ``cpu_wait_us``; where the kernel reports it), bandwidth
             and throughput.
         **kwargs: Passed to ``fn`` on every run.
 
     Raises:
         RuntimeError: ``fn`` did not report NPU execution time.
     """
+    began = cpu_wait_us()
     benchmark = run_iters(fn, *args, warmup=warmup, iters=iters, **kwargs)
+    ended = cpu_wait_us()
     if benchmark.npu is None or benchmark.dispatch is None:
         raise RuntimeError("the callable did not report NPU execution time")
     latency_us = benchmark.npu.median_us
@@ -239,6 +243,8 @@ def time_call(
         record("Latency MAD", benchmark.npu.mad_us)
         # Not less the empty dispatch's median: what a slope over sizes reads.
         record("Dispatch latency", benchmark.dispatch.median_us)
+        if began is not None and ended is not None:
+            record("CPU wait", (ended - began) / (warmup + iters))
         if bytes_moved:
             record("Bandwidth", bytes_moved / (latency_us * 1e-6) / 1e9)
         if ops:

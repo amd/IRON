@@ -38,7 +38,7 @@ from pathlib import Path
 import aie.utils as aie_utils
 import numpy as np
 from aie.utils import bfp
-from aie.utils.benchmark import CPU_WAIT_US, cpu_wait_us
+from aie.utils.benchmark import CPU_WAIT_US
 from ml_dtypes import bfloat16
 
 from iron.common.declare import Operator, Unresolvable
@@ -121,9 +121,10 @@ def _median_us(op: Operator, log: Callable[[str], object]) -> float:
     Each run's dispatch median (``time_call``'s "Dispatch latency", submit
     to completion): its fixed per-dispatch overhead falls in the slope's
     intercept, and no separately timed empty dispatch's median is taken
-    from it, as the "Latency" figure takes one. A run whose thread waited
-    for a CPU more than ``CPU_WAIT_US`` a call (``cpu_wait_us``: another
-    process on the host) is timed again, as a tune's timing refuses one.
+    from it, as the "Latency" figure takes one. A run whose timed
+    dispatches waited for a CPU more than ``CPU_WAIT_US`` a call
+    (``time_call``'s "CPU wait": another process on the host) is timed
+    again, as a tune's timing refuses one.
 
     Raises:
         RuntimeError: An output differs from its operator's reference.
@@ -134,7 +135,6 @@ def _median_us(op: Operator, log: Callable[[str], object]) -> float:
     refused: list[str] = []
     while len(runs) < RUNS:
         timed: dict[str, float] = {}
-        began = cpu_wait_us()
         errors = run_test(
             op,
             vectors(op),
@@ -142,23 +142,21 @@ def _median_us(op: Operator, log: Callable[[str], object]) -> float:
             timed_iters=TIMED_ITERS,
             record=timed.__setitem__,
         )
-        ended = cpu_wait_us()
         if errors:
             raise RuntimeError(
                 f"{op!r}: {', '.join(f'{n}: {v.detail}' for n, v in errors.items())}"
             )
-        if began is not None and ended is not None:
-            waited = (ended - began) / (TIMED_ITERS + 1)
-            if waited > CPU_WAIT_US:
-                refused.append(f"{waited:.0f} us a call")
-                log(f"  waited {waited:.0f} us a call for a CPU: timed again")
-                if len(refused) == CPU_WAIT_TRIES:
-                    raise CpuWaitRefused(
-                        f"{op!r}: the host kept each of {CPU_WAIT_TRIES} runs waiting "
-                        f"for a CPU ({', '.join(refused)}); measure with it otherwise "
-                        f"idle"
-                    )
-                continue
+        waited = timed.get("CPU wait")
+        if waited is not None and waited > CPU_WAIT_US:
+            refused.append(f"{waited:.0f} us a call")
+            log(f"  waited {waited:.0f} us a call for a CPU: timed again")
+            if len(refused) == CPU_WAIT_TRIES:
+                raise CpuWaitRefused(
+                    f"{op!r}: the host kept each of {CPU_WAIT_TRIES} runs waiting "
+                    f"for a CPU ({', '.join(refused)}); measure with it otherwise "
+                    f"idle"
+                )
+            continue
         runs.append(timed["Dispatch latency"])
     return statistics.median(runs)
 
@@ -424,7 +422,7 @@ class Ceiling:
         }
 
     def moved(self, stored: Ceiling) -> list[str]:
-        """Return each figure of ``stored`` this one moves by more than ``MOVED``, or no longer has, one line each.
+        """Return each figure of ``stored`` this one moves by more than ``MOVED``, or no longer has, or that is no rate (zero or less), one line each.
 
         Args:
             stored: The figures kept for the same part and power mode.
@@ -433,7 +431,9 @@ class Ceiling:
         for field in FIELDS:
             now = vars(self)[field]
             for k, was in vars(stored)[field].items():
-                if k not in now:
+                if was <= 0:
+                    out.append(f"{field} {k}: {was:.3f} stored, no rate")
+                elif k not in now:
                     out.append(f"{field} {k}: {was:.3f} stored, not measured now")
                 elif abs(now[k] / was - 1) > MOVED:
                     out.append(

@@ -147,6 +147,12 @@ def test_a_new_curve_that_moves_a_stored_figure_far_is_named_and_one_within_nois
         {1: 7.438, 2: 7.350, 4: 6.067, 8: 3.994, 14: 2.241},
     )
     assert measured.moved(stored) == []
+    # A stored figure of zero or less is no rate, named as such.
+    broken = dataclasses.replace(stored, read={**stored.read, 1: 0.0, 8: -18.449})
+    assert measured.moved(broken) == [
+        "read 1: 0.000 stored, no rate",
+        "read 8: -18.449 stored, no rate",
+    ]
 
 
 @pytest.mark.parametrize("rates", [None, {}], ids=["unmeasured", "empty"])
