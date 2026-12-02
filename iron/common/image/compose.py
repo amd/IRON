@@ -562,10 +562,67 @@ def core_shortfall(module: ir.Module, dev: Device) -> str | None:
     return None
 
 
+# A composition's wait where an out-of-order receiving channel has no core
+# on its tile to replenish its tasks (a memtile, or a core tile beside).
+UNREPLENISHED = "no core of its own to replenish it"
+
+
+def unreplenished(module: ir.Module) -> str | None:
+    """Return why an out-of-order receiving channel of ``module`` has no core of its own to replenish it; None where every one has.
+
+    mlir-aie pushes an unbounded out-of-order receiving channel's tasks
+    again from the release of a core on the channel's own tile; a memtile
+    has none, nor a free core tile a join sits on beside the core reading
+    its pool in place (``Staging.beside``). Bounding each fifo sharing the
+    channel (``iter_count``) would hold the channel to one configuration's
+    passes, which only a reload every call renews.
+    """
+    fifos: list[ir.Operation] = []
+    cored: set[str] = set()
+    stack = [module.operation]
+    while stack:
+        operation = stack.pop()
+        if operation.name == "aie.objectfifo":
+            fifos.append(operation)
+        elif operation.name == "aie.core":
+            cored.add(operation.operands[0].get_name())
+        stack += [
+            inner.operation
+            for region in operation.regions
+            for block in region.blocks
+            for inner in block.operations
+        ]
+    landing: dict[str, list[str]] = {}
+    for fifo in fifos:
+        if (
+            "transport" not in fifo.attributes
+            or "out_of_order = true" not in str(fifo.attributes["transport"])
+            or "iter_count" in fifo.attributes
+        ):
+            continue
+        for value in list(fifo.operands)[1:]:
+            tile = value.owner.opview
+            if tile.is_mem_tile() or value.get_name() not in cored:
+                landing.setdefault(value.get_name(), []).append(
+                    ir.StringAttr(fifo.attributes["sym_name"]).value
+                )
+    if not landing:
+        return None
+    at, names = next(iter(sorted(landing.items())))
+    return (
+        f"{', '.join(sorted(names))} land out of order on {at}, a channel with "
+        f"{UNREPLENISHED} (mlir-aie pushes its tasks again from a local core's "
+        f"release, or bounds every fifo sharing it with iter_count): iter_count "
+        f"with a reload every call, or the per-call control code pushing its "
+        f"tasks, is not built yet"
+    )
+
+
 def past_device_budget(refused: str) -> bool:
     """Return whether ``refused`` proves no placer places the design: past its packet id space, a tile type's channels, or a core tile's own DMA.
 
-    A core tile's own DMA counted on the composed module (``core_shortfall``)
+    A core tile's own DMA counted on the composed module (``core_shortfall``),
+    or an out-of-order channel no core replenishes there (``unreplenished``),
     proves it whatever the placer. The sequential placer's tally of a tile type's channels (``no ... has
     X input/Y output DMA channel(s) free: all N ... are at a/b input, c/d
     output``) proves it only where the channels the type's tiles use, with
@@ -573,7 +630,10 @@ def past_device_budget(refused: str) -> bool:
     greedy assignments only, another placer may pack the ends otherwise
     (a shim shared, a logical tile of several ends).
     """
-    if PACKET_IDS_PAST in refused or CORE_PAST in refused or CORE_NEIGHBOURS in refused:
+    if any(
+        past in refused
+        for past in (PACKET_IDS_PAST, CORE_PAST, CORE_NEIGHBOURS, UNREPLENISHED)
+    ):
         return True
     tally = _CHANNELS_LEFT.search(refused)
     if tally is None:
@@ -593,8 +653,9 @@ def placement(
     Under each of ``placers`` in turn, each of ``tries`` (``transports``)
     in turn, ``refusal`` returning why the placer refuses that transport,
     or None: the next try is taken only where the refusal is the channels
-    (a shim's, ``SHIM_SHORT``, or a core tile's, ``core_short``) or a core
-    tile's own DMA (``core_shortfall``); any other moves to the next placer. A transport whose refusal proves no placer
+    (a shim's, ``SHIM_SHORT``, or a core tile's, ``core_short``), a core
+    tile's own DMA (``core_shortfall``) or an out-of-order channel no core
+    replenishes (``unreplenished``); any other moves to the next placer. A transport whose refusal proves no placer
     places it (``past_device_budget``) is refused so under every later
     placer, which is not run on it. Fit (``fusions.group_fit_verdict``) and the
     build (``placer_and_transport``) both choose so, so neither takes a placement the
@@ -613,12 +674,14 @@ def placement(
                 return placer, packets, drains
             if past_device_budget(refused):
                 beyond[(packets, drains)] = refused
-            # Another transport may move fewer ends by a core tile's own DMA.
+            # Another transport may move fewer ends by a core tile's own DMA,
+            # or land none out of order where no core replenishes it.
             if (
                 SHIM_SHORT not in refused
                 and not core_short(refused, dev)
                 and CORE_PAST not in refused
                 and CORE_NEIGHBOURS not in refused
+                and UNREPLENISHED not in refused
             ):
                 break
         assert refused is not None, "every placer tries at least one transport"
@@ -2975,7 +3038,7 @@ def fits(
         ir.MLIRError,
     ) as e:
         return str(e)
-    return places(module, placer, streams)
+    return unreplenished(module) or places(module, placer, streams)
 
 
 class Composition:

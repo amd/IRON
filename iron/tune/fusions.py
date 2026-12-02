@@ -66,6 +66,7 @@ from iron.common.image.compose import (
     run_placement,
     stamp_chains,
     transports,
+    unreplenished,
     unvalued,
 )
 from iron.common.image.packaging import plan
@@ -533,8 +534,13 @@ def _fit_record(
         raise NotImplementedError(
             f"a restage Staging does not plan is not built yet: {e}"
         ) from e
-    short = memtile_shortfall(module, ops[0].dev) or core_shortfall(module, ops[0].dev)
-    if short is not None:
+    # Both a core's own DMA and an unreplenished channel are named where both hold.
+    short = memtile_shortfall(module, ops[0].dev) or "; and ".join(
+        why
+        for why in (core_shortfall(module, ops[0].dev), unreplenished(module))
+        if why is not None
+    )
+    if short:
         return short
     text = str(module)
     builds = sorted(d.compilable().artifact_hash for d in designs.values())

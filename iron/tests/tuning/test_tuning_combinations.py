@@ -27,6 +27,8 @@ from iron.common.graph.sdf import Derivation, analyze
 from iron.common.image.compose import (
     ANNEALED,
     SEQUENTIAL,
+    UNREPLENISHED,
+    fits,
     fused_configuration,
     placer_and_transport,
     places,
@@ -889,6 +891,42 @@ def test_skip_join_one_deep_waits_on_its_first_core_s_own_dma(device):
         fit(profile, [Timed(recording)], device)
     assert "take 18 locks" in str(e.value), e.value
     assert "4 of those locks are ends between two cores" in str(e.value), e.value
+
+
+@pytest.mark.skipif(
+    not JOIN_PIECES,
+    reason="needs mlir-aie landing an out-of-order join source's slot of several "
+    "objects, one segment each (aie.objectfifo.segment locksOf, batch-8)",
+)
+@pytest.mark.parametrize(
+    "device", [pytest.param("npu2", id="device_npu2")], indirect=True
+)
+def test_skip_join_s_out_of_order_joins_with_no_core_of_their_own_wait_at_compose(
+    device,
+):
+    """skip_join over packets: y's lanes land out of order where no core replenishes the channel; the build refuses that transport before placing, and fit waits.
+
+    RMSNorm's join sits on a free core tile beside its core, and the later
+    Add's joins on memtiles: none has a core of its own to push the
+    channel's tasks again as it releases them. Fit names it with core 0's
+    own DMA, which also waits.
+    """
+    _, recording, region, index = combination_toy(device, *_SKIP_JOIN)
+    region = with_resolved_depth(region, index, 1)
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    _, fused = composed(recording, profile)
+    (fusion,) = [f for f in fused if len(f.steps) > 1]
+    designs = {
+        str(s): OperatorDesign(recording.steps[s].op.resolved()) for s in fusion.steps
+    }
+    refused = fits(
+        designs, fusion=dataclasses.replace(fusion, packets=True), placer=SEQUENTIAL
+    )
+    assert refused is not None and UNREPLENISHED in refused, refused
+    with pytest.raises(NotImplementedError, match=UNREPLENISHED) as e:
+        fit(profile, [Timed(recording)], device)
+    assert "in a neighbour's memory" in str(e.value), e.value
 
 
 @pytest.mark.parametrize(

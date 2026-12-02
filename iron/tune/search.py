@@ -117,6 +117,7 @@ from ..common.image.compose import (
     DISSOLVED_PER_CALL_ON_XCLBIN,
     PLACERS,
     SHIM_ADDRESS_ALIGNMENT,
+    UNREPLENISHED,
     KeptLane,
     call_ends,
     held_calls,
@@ -5081,8 +5082,9 @@ def fit(
                 # its locks or descriptors: no placer places it.
                 if MEMTILE_PAST in refused or CORE_PAST in refused:
                     return Fit(False, "counts", refused)
-                # Past them only with ends between two cores: a wait, naming them.
-                if CORE_NEIGHBOURS in refused:
+                # Past them only with ends between two cores, or an out-of-order
+                # channel no core replenishes: a wait, naming them.
+                if CORE_NEIGHBOURS in refused or UNREPLENISHED in refused:
                     waiting.append(refused)
                     continue
                 untried = [s for s in placements if s not in BUILT_PLACERS]
