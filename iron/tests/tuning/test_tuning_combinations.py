@@ -38,6 +38,7 @@ from iron.tests.support.toys_edges import (
     all_combinations,
     combination_toy,
     depth_from_bounds,
+    join_read_first_outside_its_group,
     racing_skip,
     with_resolved_depth,
 )
@@ -774,6 +775,42 @@ def test_a_core_reading_a_join_beside_it_shares_only_the_inputs_past_its_channel
         text,
     )
     assert weights == [("logical_shim_noc", "logical_core", "2")], weights
+
+
+@pytest.mark.skipif(
+    not JOIN_PIECES,
+    reason="needs mlir-aie landing an out-of-order join source's slot of several "
+    "objects, one segment each (aie.objectfifo.segment locksOf, batch-8)",
+)
+@pytest.mark.parametrize(
+    "device", [pytest.param("npu2", id="device_npu2")], indirect=True
+)
+def test_a_pieced_lane_read_first_outside_its_group_still_sends_from_d_k_buffers(
+    device,
+):
+    """Add's lanes, read first by a step outside the worker group with no chosen depth, send their slots out of order from D * k buffers all the same.
+
+    Each lane lands its 192-element slot as two 96-element objects at both
+    joins, two rounds deep: four buffers.
+    """
+    recording, region = join_read_first_outside_its_group()
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    _, fused = composed(recording, profile)
+    (fusion,) = [f for f in fused if len(f.steps) > 1]
+    designs = [OperatorDesign(recording.steps[s].op.resolved()) for s in fusion.steps]
+    configured, _ = fused_configuration(
+        "first_outside", dataclasses.replace(fusion, packets=True), designs
+    )
+    text = str(
+        Program.compose([configured], entry=configured.runtimes[0]).resolve_program()
+    )
+    senders = re.findall(
+        r"objectfifo @\w+\(%\w+, \{%\w+, %\w+\}, \[(\d+) : i32[^\n]*"
+        r"out_of_order = true[^\n]*memref<96xbf16>",
+        text,
+    )
+    assert senders == ["4"] * 8, senders
 
 
 @pytest.mark.parametrize(

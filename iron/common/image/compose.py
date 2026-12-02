@@ -1576,10 +1576,13 @@ def fused_configuration(
             later=[e.input for e in later if e.consumer == j],
             depths={
                 **{
-                    e.output: pieced.get((p, e.output), chosen[e])
+                    e.output: chosen[e]
                     for (p, _), e in first_reader.items()
                     if p == j and e in chosen and (p, e.output) not in kept
                 },
+                # A pieced lane sends from D * k buffers whatever its first
+                # reader chose, or where it chose none.
+                **{o: d for (p, o), d in pieced.items() if p == j},
                 # A dissolved read's chosen depth is its reader's fill's.
                 **{
                     e.input: e.depth

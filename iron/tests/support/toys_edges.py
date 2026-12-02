@@ -772,6 +772,29 @@ def racing_skip(rounds: int, tile: int = 256) -> tuple[Recording, Region]:
     return recording, region
 
 
+def join_read_first_outside_its_group() -> tuple[Recording, Region]:
+    """Return Add's eight lanes joined in L1 for RMSNorm, in Add's worker group, after a step outside it restages them through memtiles.
+
+    The output's first reader, the second Add, runs before RMSNorm and in no
+    worker group, so its staged edge has no chosen depth.
+    """
+    add = ElementwiseAdd(size=1536, num_aie_columns=8, tile_size=96)
+    add2 = ElementwiseAdd(size=1536, num_aie_columns=2, tile_size=768)
+    norm = RMSNorm(rows=1, tile_size=1536, num_aie_columns=1)
+    steps = sequences.steps(
+        (add, "a", "b", "h"), (add2, "c", "h", "s"), (norm, "h", "n")
+    )
+    recording = Recording.of_steps(
+        "join_read_first_outside", steps, ["a", "b", "c"], ["s", "n"]
+    )
+    region = Region(
+        (member(add), member(add2), member(norm)),
+        (Edge(0, "y", 1, "b", kind=EdgeKind.STAGED), Edge(0, "y", 2, "x")),
+        workers=((0, 2),),
+    )
+    return recording, region
+
+
 def sample_token_cycle(
     size=256, vocab=256, positions=4
 ) -> tuple[Recording, tuple[Member, ...], tuple[Edge, ...]]:
