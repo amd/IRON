@@ -667,9 +667,7 @@ class Graph:
         designs: list[tuple[tuple[tuple[str, tuple[int, int]], ...], Recording, Any]]
         designs = [((), recording, profile)]
         if not check and profile is not None:
-            profile = profile.for_part(attached_part()).for_version(
-                recording.version
-            )
+            profile = profile.for_part(attached_part()).for_version(recording.version)
             names = {v.name for v in recording.values}
             sets = [v for v in profile.variants() if set(v.values) <= names]
             if sets or any(
