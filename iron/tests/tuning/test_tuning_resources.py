@@ -12,7 +12,7 @@ import pytest
 from aie import ir
 from aie.dialects.aie import get_target_model
 from aie.iron import ObjectFifo, Program, Runtime, Worker
-from aie.iron.device import NPU2, NPU2Col1, NPU2Col2
+from aie.iron.device import NPU2, NPU2Col1, NPU2Col2, from_name
 
 from iron.common.declare import Profile
 from iron.common.declare.composition import Entry, Member, Refinement, Region
@@ -563,10 +563,7 @@ def test_a_fill_joined_takes_one_shim_lane_a_memtile_splits(device):
     assert places(module) is None
 
 
-@pytest.mark.parametrize(
-    "device", [pytest.param("npu2", id="device_npu2")], indirect=True
-)
-@pytest.mark.supported_devices("npu2")
+@pytest.mark.supported_devices("npu1", "npu2")
 def test_a_fill_joined_is_bit_identical(device):
     """The add into the ReLU with the add's fills joined two to a host lane is bit-identical to the two steps run apart."""
     recording, region = _add_into_relu()
@@ -579,14 +576,20 @@ def test_a_fill_joined_is_bit_identical(device):
         steps, fused, packing = apply_profile(call.recording, given, device)
         fused = tuple(dataclasses.replace(f, fills=fills) for f in fused)
         joined += [f.fills for f in fused]
-        chosen = plan(device, steps, True, step_words=_step_words(steps), fusions=fused)
+        chosen = plan(
+            device,
+            steps,
+            device.can_dispatch_full_elf,
+            step_words=_step_words(steps),
+            fusions=fused,
+        )
         versions.append(CompiledGraph(steps, chosen, fusions=fused, packing=packing))
     assert joined == [2], joined
     compare_graphs(call, *versions, timing=Timing(rounds=1, calls=1))
 
 
 def _two_adds_on_two_columns() -> tuple[Recording, Region]:
-    """Return two two-lane adds chained on a two-column npu2, held together: three inputs filled from the host, two lanes each."""
+    """Return two two-lane adds chained on two columns, held together: three inputs filled from the host, two lanes each."""
     add = ElementwiseAdd(size=2048, tile_size=256, num_aie_columns=2)
     then = ElementwiseAdd(size=2048, tile_size=256, num_aie_columns=2)
     steps = sequences.steps((add, "a", "b", "y"), (then, "y", "c", "z"))
@@ -595,13 +598,15 @@ def _two_adds_on_two_columns() -> tuple[Recording, Region]:
     return recording, region
 
 
-def test_a_fusion_on_circuits_past_the_shims_sending_channels_places_with_its_fills_joined():
-    """Two two-lane adds chained on a two-column npu2 place with their host fills joined two to a host lane.
+def test_a_fusion_on_circuits_past_the_shims_sending_channels_places_with_its_fills_joined(
+    device,
+):
+    """Two two-lane adds chained on two columns place with their host fills joined two to a host lane.
 
     On circuits their six host lanes are past the shims' four sending
     channels; the three joined fills take three.
     """
-    dev = NPU2Col2()
+    dev = from_name(device.resolve().name, n_cols=2)
     with aie_utils.set_current_device(dev):
         recording, region = _two_adds_on_two_columns()
         profile = Profile()
@@ -621,13 +626,10 @@ def test_a_fusion_on_circuits_past_the_shims_sending_channels_places_with_its_fi
     assert (chosen.packets, chosen.drains, chosen.fills) == (False, 1, 2)
 
 
-@pytest.mark.parametrize(
-    "device", [pytest.param("npu2", id="device_npu2")], indirect=True
-)
-@pytest.mark.supported_devices("npu2")
+@pytest.mark.supported_devices("npu1", "npu2")
 def test_a_fusion_with_its_fills_joined_on_two_columns_is_bit_identical(device):
-    """The two chained adds as the build places them on a two-column npu2, fills joined two to a host lane, are bit-identical to the steps run apart there."""
-    dev = NPU2Col2()
+    """The two chained adds as the build places them on two columns, fills joined two to a host lane, are bit-identical to the steps run apart there."""
+    dev = from_name(device.resolve().name, n_cols=2)
     with aie_utils.set_current_device(dev):
         recording, region = _two_adds_on_two_columns()
         profile = Profile()
@@ -642,7 +644,11 @@ def test_a_fusion_with_its_fills_joined_on_two_columns_is_bit_identical(device):
                     for f in fused
                 )
             chosen = plan(
-                dev, steps, True, step_words=_step_words(steps), fusions=fused
+                dev,
+                steps,
+                dev.can_dispatch_full_elf,
+                step_words=_step_words(steps),
+                fusions=fused,
             )
             versions.append(
                 CompiledGraph(steps, chosen, fusions=fused, packing=packing)
@@ -738,10 +744,7 @@ def test_fills_sharing_their_cores_channel_joined_split_in_a_memtile_out_of_orde
     assert fits(members, fusion=joined) is None
 
 
-@pytest.mark.parametrize(
-    "device", [pytest.param("npu2", id="device_npu2")], indirect=True
-)
-@pytest.mark.supported_devices("npu2")
+@pytest.mark.supported_devices("npu1", "npu2")
 def test_fills_sharing_their_cores_channel_joined_are_bit_identical(device):
     """Two adds on one worker over packets, fills joined two to a host lane, are bit-identical to the steps run apart.
 
@@ -759,6 +762,12 @@ def test_fills_sharing_their_cores_channel_joined_are_bit_identical(device):
             fused = tuple(
                 dataclasses.replace(f, packets=True, drains=1, fills=2) for f in fused
             )
-        chosen = plan(device, steps, True, step_words=_step_words(steps), fusions=fused)
+        chosen = plan(
+            device,
+            steps,
+            device.can_dispatch_full_elf,
+            step_words=_step_words(steps),
+            fusions=fused,
+        )
         versions.append(CompiledGraph(steps, chosen, fusions=fused, packing=packing))
     compare_graphs(call, *versions, timing=Timing(rounds=1, calls=1))
