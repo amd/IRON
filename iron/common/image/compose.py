@@ -1716,7 +1716,11 @@ def fused_configuration(
     # the other runs fewer of the group's steps.
     candidates: dict[tuple[int, str], dict[tuple[str, int], tuple[int, bool]]] = {}
     for e in fusion.edges:
-        if e.kind is not EdgeKind.STREAM or e.across_calls:
+        if (
+            e.kind is not EdgeKind.STREAM
+            or e.across_calls
+            or (e.consumer, e.input) in {(c, name) for c, name, _ in fusion.slices}
+        ):
             continue
         if (e.producer, 0) not in lanes_of or (e.consumer, 0) not in lanes_of:
             continue

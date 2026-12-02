@@ -652,6 +652,21 @@ def _composed_in_l1(recording, region):
     return arrays
 
 
+def test_halves_held_in_l1_compose_their_split_on_the_source_lane_s_core(device):
+    """Two halves of one object held in L1 compose: the slices' split links on the source lane's core, which no homing moves."""
+    recording, region = held_in_l1(*halves_in_one_object())
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    _, (fusion,) = composed(recording, profile)
+    assert fusion.slices
+    designs = [OperatorDesign(recording.steps[s].op.resolved()) for s in fusion.steps]
+    configured, _ = fused_configuration("l1", fusion, designs)
+    text = str(
+        Program.compose([configured], entry=configured.runtimes[0]).resolve_program()
+    )
+    assert re.search(r"aie\.objectfifo\.link \[@\w+\] -> \[@\w+, @\w+\]", text)
+
+
 def test_a_restage_held_in_l1_is_as_deep_as_its_chosen_depth(device):
     """A join held in L1 three deep builds its pool three rounds deep, as fit counts it."""
     recording, region = held_in_l1(*join_rows_into_one(), depth=3)

@@ -3143,7 +3143,12 @@ class Slicing(Staging):
             source.feeds.append(sink)
         return fifos
 
-    def wire(self, source_tiles: Sequence[Any], sink_tiles: Sequence[Any]) -> None:
+    def wire(
+        self,
+        source_tiles: Sequence[Any],
+        sink_tiles: Sequence[Any],
+        homes: Mapping[tuple[str, int], int] | None = None,
+    ) -> None:
         """Link what ``build`` made, held: a split on ``source``'s lane's core, every slice read in place.
 
         Once: each sink's edge asks, and the first links them all.
@@ -3151,7 +3156,9 @@ class Slicing(Staging):
         Args:
             source_tiles: ``source``'s lane's core tile.
             sink_tiles: The sink's core tile, ``source``'s lane's.
+            homes: None or empty: the composer homes no slice's split.
         """
+        assert not homes, "the composer homes no slice's split"
         if not self.links:
             return
         ((_, lane, fifos),) = self.links
