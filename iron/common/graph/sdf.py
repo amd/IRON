@@ -2630,10 +2630,11 @@ class Derivation:
         produced, consumed = streams
         outs, ins = lanes
         moved = np.concatenate(produced)
-        if len(np.unique(moved)) != len(moved):
+        again = len(moved) - np.count_nonzero(np.bincount(moved))
+        if again:
             raise NotImplementedError(
                 f"{edge}: its producer's lanes move {len(moved)} elements, "
-                f"{len(moved) - len(np.unique(moved))} of them again; restaging "
+                f"{again} of them again; restaging "
                 f"an element written twice is not modelled yet"
             )
         read = np.concatenate([*consumed, moved])
@@ -2649,14 +2650,17 @@ class Derivation:
                 f"producer's lanes do not move this call; restaging a read past "
                 f"what its producer writes is not modelled yet"
             )
-        # Per consumer lane, per producer lane, the producer objects it takes, in order.
-        taken = [
-            {
-                lane: np.unique(obj_of[stream][lane_of[stream] == lane])
-                for lane in np.unique(lane_of[stream]).tolist()
-            }
-            for stream in consumed
-        ]
+        # Per consumer lane, per producer lane, the producer objects it takes, in
+        # order: marked, not sorted, as a lane's millions of elements take seconds.
+        taken: list[dict[int, np.ndarray]] = []
+        for stream in consumed:
+            from_lane, objects = lane_of[stream], obj_of[stream]
+            taken.append({})
+            for lane in np.flatnonzero(np.bincount(from_lane)).tolist():
+                objs = objects[from_lane == lane]
+                marked = np.zeros(int(objs.max()) + 1, dtype=bool)
+                marked[objs] = True
+                taken[-1][lane] = np.flatnonzero(marked)
         for lane, out in enumerate(outs):
             ingest = len(programs)
             to = [j for j, t in enumerate(taken) if lane in t]
@@ -2675,25 +2679,24 @@ class Derivation:
         ingests = {lane: len(programs) - len(outs) + lane for lane in range(len(outs))}
         for j, stream in enumerate(consumed):
             emit = len(programs)
-            rank = {
-                lane: {int(k): r for r, k in enumerate(objs)}
-                for lane, objs in taken[j].items()
-            }
             objects = stream.reshape(-1, consume)
-            needs = [
-                {
-                    lane: rank[lane][int(obj_of[o][lane_of[o] == lane].max())]
-                    for lane in np.unique(lane_of[o]).tolist()
-                }
-                for o in objects
-            ]
-            firsts = [
-                {
-                    lane: rank[lane][int(obj_of[o][lane_of[o] == lane].min())]
-                    for lane in np.unique(lane_of[o]).tolist()
-                }
-                for o in objects
-            ]
+            from_lane, objs_at = lane_of[objects], obj_of[objects]
+            # Per object, by producer lane in order, the rank among the lane's
+            # objects taken of the last and of the first that holds its elements.
+            needs: list[dict[int, int]] = [{} for _ in objects]
+            firsts: list[dict[int, int]] = [{} for _ in objects]
+            for lane, objs in taken[j].items():
+                holds = from_lane == lane
+                at = np.flatnonzero(holds.any(axis=1))
+                last = np.where(holds, objs_at, -1).max(axis=1)[at]
+                first = np.where(holds, objs_at, len(lane_of)).min(axis=1)[at]
+                for k, hi, lo in zip(
+                    at.tolist(),
+                    np.searchsorted(objs, last).tolist(),
+                    np.searchsorted(objs, first).tolist(),
+                ):
+                    needs[k][lane] = hi
+                    firsts[k][lane] = lo
             later: list[dict[int, int]] = [{} for _ in needs]
             for k in range(len(needs) - 2, -1, -1):
                 later[k] = dict(later[k + 1])
