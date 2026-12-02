@@ -7,9 +7,11 @@ Each figure is the slope of a call's latency over the bytes each stream
 moves, fitted across four sizes of one design, so a call's fixed cost
 drops out; every timed run is first checked against its operator's
 reference. A size's latency is the median of ``RUNS`` separate timed runs,
-and one above the line the other sizes make (``off_line``: a run that
-came out slow throughout) is measured again, the curve refused with its
-numbers where it stays above. Read and write together are ``Copy``'s memtile
+and one off the line the other sizes make (``off_line``: a run that came
+out slow, or fast, throughout), or no latency at all, is measured again,
+the curve refused with its numbers where it stays off. Latencies are
+dispatch times, submit to completion, whose fixed overhead the slope
+drops. Read and write together are ``Copy``'s memtile
 pass-throughs, each channel a stream in and a stream out; read alone is a
 weight-bound ``GEMV``'s ``A``, a lane a stream, at the widths the bandwidth
 tests request.
@@ -72,21 +74,22 @@ AGAIN = 3
 
 
 def off_line(moved: Sequence[float], latencies: Sequence[float]) -> int | None:
-    """Return the size whose latency lies above the line the other sizes make, a timed run slow throughout; None where none does.
+    """Return the size whose latency is off the line the other sizes make, or is no latency at all; None where every size is on it.
 
-    The line is fitted to every size but one: the one whose leaving out
-    fits the rest best, so one far-off latency does not drag the line
-    toward itself. A size is above it by its distance as a share of the
-    line's rise across the sizes, which the slope is read from; the one
-    furthest above, where more than ``OFF_LINE``, is off. A size below the
-    line is not: a run is slowed, never sped, by what upsets it, so a
-    latency under the line is the curve's own (the largest size's per-byte
-    cost falling, say).
+    A latency of zero or less is no measurement: its size is off. Else the
+    line is fitted to every size but one, the one whose leaving out fits
+    the rest best, so one far-off latency does not drag the line toward
+    itself; a size's distance from it, either side, is a share of the
+    line's rise across the sizes, which the slope is read from, and the
+    one furthest from it, where more than ``OFF_LINE``, is off.
 
     Args:
         moved: The bytes a stream moves at each size; four or more.
         latencies: The latency at each, in any one unit.
     """
+    for k, t in enumerate(latencies):
+        if t <= 0:
+            return k
     span = max(moved) - min(moved)
     best: tuple[float, list[float]] | None = None
     for k in range(len(moved)):
@@ -95,21 +98,26 @@ def off_line(moved: Sequence[float], latencies: Sequence[float]) -> int | None:
             [moved[i] for i in rest], [latencies[i] for i in rest], 1
         )
         rise = slope * span
-        above = [
-            (t - (slope * m + intercept)) / rise if rise > 0 else math.inf
+        off = [
+            abs(t - (slope * m + intercept)) / rise if rise > 0 else math.inf
             for m, t in zip(moved, latencies)
         ]
-        fit = max(abs(above[i]) for i in rest)
+        fit = max(off[i] for i in rest)
         if best is None or fit < best[0]:
-            best = (fit, above)
+            best = (fit, off)
     assert best is not None, "four or more sizes"
-    _, above = best
-    worst = max(range(len(moved)), key=lambda i: above[i])
-    return worst if above[worst] > OFF_LINE else None
+    _, off = best
+    worst = max(range(len(moved)), key=lambda i: off[i])
+    return worst if off[worst] > OFF_LINE else None
 
 
 def _median_us(op: Operator) -> float:
-    """Return ``op``'s latency in microseconds: the median of ``RUNS`` separate timed runs, each checked against its reference first.
+    """Return ``op``'s dispatch latency in microseconds: the median of ``RUNS`` separate timed runs, each checked against its reference first.
+
+    Each run's dispatch median (``time_call``'s "Dispatch latency", submit
+    to completion): its fixed per-dispatch overhead falls in the slope's
+    intercept, and no separately timed empty dispatch's median is taken
+    from it, as the "Latency" figure takes one.
 
     Raises:
         RuntimeError: An output differs from its operator's reference.
@@ -128,7 +136,7 @@ def _median_us(op: Operator) -> float:
             raise RuntimeError(
                 f"{op!r}: {', '.join(f'{n}: {v.detail}' for n, v in errors.items())}"
             )
-        runs.append(timed["Latency"])
+        runs.append(timed["Dispatch latency"])
     return statistics.median(runs)
 
 
@@ -143,7 +151,7 @@ def _per_stream(
 
     Raises:
         RuntimeError: An output differs from its operator's reference, or a
-            size stays off the line.
+            size stays off the line or reads no latency.
     """
     latencies = [_median_us(op) for op in ops]
     for _ in range(AGAIN):

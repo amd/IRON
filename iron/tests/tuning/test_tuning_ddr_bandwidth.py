@@ -82,9 +82,12 @@ def test_a_size_off_the_line_the_others_make_is_found_and_a_clean_curve_passes()
     # The smallest size slow, or a middle one.
     assert off_line(moved, [400.0, 292.3, 563.2, 1130.7]) == 0
     assert off_line(moved, [148.8, 292.3, 900.0, 1130.7]) == 2
-    # npu2's one-stream GEMV read, three times alike: its largest size under
-    # the line is the curve, not a slow run.
-    assert off_line(moved, [25.6, 49.6, 98.0, 167.2]) is None
+    # npu2's "Latency" (each dispatch less the empty dispatch's median) at
+    # 350d9824: a run whose empty dispatches came out slow reads low, even
+    # below zero, so a size under the line is off it too.
+    assert off_line(moved, [25.6, 49.6, 98.0, 167.2]) == 3
+    assert off_line(moved, [26.3, 49.1, 93.3, -21.6]) == 3
+    assert off_line(moved, [65.3, -21.4, 173.3, 318.8]) == 1
 
 
 def test_a_read_width_is_measured_under_the_streams_it_places_and_a_duplicate_is_skipped(
