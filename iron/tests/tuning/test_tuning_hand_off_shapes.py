@@ -559,10 +559,11 @@ def test_a_join_between_two_cores_is_homed_where_the_counts_fit(device, depth):
 
 
 def test_a_join_past_its_cores_memory_alone_is_homed_on_the_other_lanes_core(device):
-    """Two lanes of 2048 joined into one held in L1 six deep: the joining core's locks and descriptors fit, its memory does not, so the join's pool goes to the other lane's core.
+    """Two lanes of 2048 joined in L1 six deep: the joining core's memory alone is past, so the join's pool goes to the other lane's core.
 
-    Kept on the joining core, the pool and that core's own fifos take 74760
-    bytes, past 65536; homed, the other lane's core takes 58372.
+    The joining core's locks and descriptors fit. Kept on it, the pool and
+    that core's own fifos take 74760 bytes, past 65536; homed, the other
+    lane's core takes 58372.
     """
     recording, region = held_in_l1(*join_rows_into_one(size=2048), depth=6)
     profile = Profile()
@@ -599,6 +600,31 @@ def test_core_counts_agree_with_the_split_pools_of_a_join_kept_on_its_core(devic
         [configured], entry=configured.runtimes[0]
     ).resolve_program()
     assert re.search(r"aie\.objectfifo @made_4\([^\n]*\[0 : i32", str(module))
+    assert split_core_counts(str(module)) == sorted(
+        (c.locks, c.bds)
+        for c in core_counts(module, device).values()
+        if c.locks or c.bds
+    )
+
+
+def test_core_counts_take_a_homed_join_s_pool_at_its_deepest_end(device):
+    """Three lanes joined in L1 one deep, homed on the second lane's core: the pool is as deep as the end reading it there.
+
+    The joining core reads it two deep, so the third lane lands two rounds
+    in it by DMA, as the split lays it (``split_core_counts``).
+    """
+    recording, region = held_in_l1(*join_rows_into_one(size=64, rows=3), depth=1)
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    _, (fusion,) = composed(recording, profile)
+    designs = [OperatorDesign(recording.steps[s].op.resolved()) for s in fusion.steps]
+    configured, _ = fused_configuration(
+        "l1", fusion, designs, homed={(1, "x"): {("join", 0): 1}}
+    )
+    module = Program.compose(
+        [configured], entry=configured.runtimes[0]
+    ).resolve_program()
+    assert re.search(r"aie\.objectfifo @fifo\([^\n]*\[1 : i32, 2 : i32\]", str(module))
     assert split_core_counts(str(module)) == sorted(
         (c.locks, c.bds)
         for c in core_counts(module, device).values()

@@ -225,6 +225,8 @@ class BuiltArray:
             takes, either a whole number of the other (``Operand.delivers``).
         out_of_order: Output name -> the lanes riding out-of-order packet
             flows into a held restage's join (``Operand.out_of_order_lanes``).
+        rearmed: Output names whose out-of-order lanes reach only joins with
+            no core of their own, re-armed every call (``Operand.rearmed``).
         drain_depths: Output name -> the depth its lanes' fifos take where
             the host drains them at a dissolved edge's chosen depth
             (``Operand.drain_depth``).
@@ -264,6 +266,7 @@ class BuiltArray:
         joined_drains: Mapping[str, int] | None = None,
         delivers: Mapping[str, Any] | None = None,
         out_of_order: Mapping[str, Collection[int]] | None = None,
+        rearmed: Collection[str] = (),
         drain_depths: Mapping[str, int] | None = None,
         walked: Mapping[str, Any] | None = None,
         passes: Mapping[str, int] | None = None,
@@ -293,7 +296,11 @@ class BuiltArray:
                 source, staged=staged, held=name in held, later=name in later
             )
         for mine, built in zip(op.buffers, view.buffers):
-            built.fed_from, built.staged = mine.fed_from, mine.staged
+            built.fed_from, built.staged, built.restage = (
+                mine.fed_from,
+                mine.staged,
+                mine.restage,
+            )
             built.chosen_depth = (depths or {}).get(mine.name)
             built.least_depth = (leasts or {}).get(mine.name)
             mine.packeted = built.packeted = mine.name in packeted
@@ -320,6 +327,7 @@ class BuiltArray:
             mine.out_of_order_lanes = built.out_of_order_lanes = frozenset(
                 (out_of_order or {}).get(mine.name, ())
             )
+            mine.rearmed = built.rearmed = mine.name in rearmed
             built.drain_depth = (drain_depths or {}).get(mine.name)
             mine.walked = built.walked = (walked or {}).get(mine.name)
             mine.pass_objects = built.pass_objects = (passes or {}).get(mine.name)

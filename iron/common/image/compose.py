@@ -560,10 +560,12 @@ def core_counts(module: ir.Module, dev: Device) -> dict[str, CoreCount]:
         in_links.update(ins, outs)
         pool = outs[0] if len(ins) > 1 else ins[0]
         tile = fifos[outs[0]].operands[0].get_name()
+        # A pool allocated on the link's tile is shared by every end of its
+        # fifo, as deep as its deepest.
         held = max(
             d
             for v, d in zip(fifos[pool].operands, depths[pool], strict=True)
-            if v.get_name() == tile
+            if v.get_name() == tile or allocated.get(pool) == tile
         )
         held_bytes[tile] = held_bytes.get(tile, 0) + held * max(sizes[pool])
         offsets = [
@@ -1828,8 +1830,10 @@ def fused_configuration(
     # (``Staging.whole_joined``), as its distributed pieces do: one delivering
     # a slot of several objects gives them a segment each (``JOIN_PIECES``).
     out_of_order: dict[tuple[int, str], set[int]] = {}
-    # Each such output's joins and their pools' depths, in rounds.
+    # Each such output's joins and their pools' depths, in rounds, and those
+    # with a join on a core, which keeps its reader's depth.
     pools: dict[tuple[int, str], dict[Edge, int]] = {}
+    core_joined: set[tuple[int, str]] = set()
     for e in fusion.edges if fusion.packets else ():
         if (
             e.kind is not EdgeKind.STREAM
@@ -1866,15 +1870,19 @@ def fused_configuration(
             if kind == "join"
         }
         # As the dialect pools it: its rounds, its reader's chosen depth where
-        # the output delivers it none, and the depth its reader's end keeps.
+        # the output delivers it none, and the depth its reader's end keeps,
+        # but for joins all beside their cores, re-armed every call, which
+        # hold the call's rounds (``Staging.joined_beside``).
         if lanes:
             pools.setdefault((e.producer, e.output), {})[e] = max(
                 [
                     0 if (e.producer, e.output) in delivered else chosen.get(e, 0),
                     *staging.rounds,
-                    taken.l1_depth,
+                    *([] if staging.joined_beside else [taken.l1_depth]),
                 ]
             )
+            if not staging.joined_beside:
+                core_joined.add((e.producer, e.output))
         if lanes and (e.producer, e.output) in slotted and not JOIN_PIECES:
             raise OutOfOrderSlots(
                 f"{e}: a held restage's lanes {sorted(lanes)} joined out of order, "
@@ -2113,6 +2121,9 @@ def fused_configuration(
             ),
             delivers={o: t for (p, o), t in delivered.items() if p == j},
             out_of_order={o: k for (p, o), k in out_of_order.items() if p == j},
+            # Its joins re-armed every call, an output's memtile joins of the
+            # same lanes hold the call's rounds too (``Staging.pooled``).
+            rearmed=[o for p, o in set(pools) - core_joined if p == j],
             drain_depths={
                 e.output: e.depth
                 for e in through

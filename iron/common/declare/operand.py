@@ -252,7 +252,8 @@ class Operand:
     each source lane's core on that core's one output channel
     (``Staging.sent``). An output's ``out_of_order_lanes`` each ride an
     out-of-order packet flow, read on one input channel of the tile a held
-    restage joins them on (``Staging.whole_joined``).
+    restage joins them on (``Staging.whole_joined``); ``rearmed``, every join
+    they reach has no core of its own and is re-armed every call.
     An operand of a step that passes through, held in L1
     beside a neighbour that computes, is ``dissolved``: the neighbour's DMA
     moves its buffer, and it moves nothing itself (``Fusion.dissolved``); the
@@ -315,6 +316,7 @@ class Operand:
         self.drain_join = 1
         self.delivers: type[np.ndarray] | None = None
         self.out_of_order_lanes: frozenset[int] = frozenset()
+        self.rearmed = False
         self.walked: Any = None
         self.pass_objects: int | None = None
         self.resident: tuple[str, tuple[int, ...], tuple[int, ...]] | None = None
@@ -550,7 +552,12 @@ class Operand:
                     else [
                         staged[lane].cons(
                             max(
-                                self.l1_depth if depth is None else depth,
+                                (
+                                    staged[lane].depth
+                                    if self.restage is not None
+                                    and self.restage.joined_beside
+                                    else self.l1_depth if depth is None else depth
+                                ),
                                 self.least_depth or 0,
                             )
                         )
@@ -2619,6 +2626,19 @@ class Staging:
         }
 
     @property
+    def joined_beside(self) -> bool:
+        """Whether every join of this restage sits beside its lane's core (``beside``).
+
+        No core of its own replenishes such a join's channel, so it is re-armed
+        every call: its pool holds the call's rounds, and the lane's core
+        reads it in place at that depth.
+        """
+        cut = Counter(k for k, *_ in self.pieces)
+        taking = Counter(j for _, j, *_ in self.pieces)
+        joins = {j for k, j, *_ in self.pieces if taking[j] > 1 or cut[k] == 1}
+        return bool(joins) and joins <= self.beside
+
+    @property
     def led_in_place(self) -> dict[int, int]:
         """Each sink lane whose join a whole source lane leads kept in place in its pool, and that lane.
 
@@ -2860,8 +2880,10 @@ class Staging:
         call's rounds at least, as is a join two or more of whose lanes ride
         out of order (``Operand.out_of_order_lanes``): on their shared
         channel, a lane a round ahead into a full slot stalls the others'
-        packets behind it. A ``direct`` split's lane end holds ``depth`` as
-        it is.
+        packets behind it. Where every join those lanes reach is re-armed
+        every call (``Operand.rearmed``), exactly a call's rounds: a deeper
+        pool holds nothing more. A ``direct`` split's lane end holds
+        ``depth`` as it is.
 
         Raises:
             NotImplementedError: A join two or more lanes ride out of order
@@ -2889,6 +2911,9 @@ class Staging:
                     f"deadlocks their shared channel (COMPILER-FAILURES #30), and "
                     f"a sender-side round barrier is not built yet"
                 )
+            if len(racing) > 1 and self.source.rearmed:
+                pools.append(rounds)
+                continue
             pools.append(max(pool, rounds) if self.later or len(racing) > 1 else pool)
         return pools
 

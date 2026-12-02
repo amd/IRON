@@ -29,6 +29,7 @@ from iron.common.image.compose import (
     SEQUENTIAL,
     UNREPLENISHED,
     core_counts,
+    core_shortfall,
     fits,
     fused_configuration,
     placer_and_transport,
@@ -818,7 +819,8 @@ def test_a_pieced_lane_read_first_outside_its_group_still_sends_from_d_k_buffers
     """Add's lanes, read first by a step outside the worker group with no chosen depth, send their slots out of order from D * k buffers all the same.
 
     Each lane lands its 192-element slot as two 96-element objects at both
-    joins, two rounds deep: four buffers.
+    joins, neither on a core, so re-armed every call: the call's one round
+    deep, two buffers.
     """
     recording, region = join_read_first_outside_its_group()
     profile = Profile()
@@ -837,7 +839,14 @@ def test_a_pieced_lane_read_first_outside_its_group_still_sends_from_d_k_buffers
         r"out_of_order = true[^\n]*memref<96xbf16>",
         text,
     )
-    assert senders == ["4"] * 8, senders
+    (joined,) = re.findall(
+        r"objectfifo\.link \[(?:@\w+, ){7}@\w+\] -> \[@(\w+)\]", text
+    )
+    (pool,) = re.findall(
+        rf"objectfifo @{joined}\(%\w+, \{{%\w+\}}, \[(\d+) : i32, (\d+) : i32\]\)", text
+    )
+    assert pool == ("1", "1"), pool
+    assert senders == ["2"] * 8, senders
 
 
 @pytest.mark.parametrize(
@@ -880,23 +889,42 @@ def test_a_shared_output_s_lanes_joined_out_of_order_ride_out_of_order(device):
 @pytest.mark.parametrize(
     "device", [pytest.param("npu2", id="device_npu2")], indirect=True
 )
-def test_skip_join_one_deep_is_refused_at_counts_on_its_beside_join(device):
-    """skip_join one deep: the free core tile beside RMSNorm's core, joining y's 8 lanes, takes 32 descriptors, past 16, whatever moves between cores.
+def test_skip_join_one_deep_s_beside_join_holds_its_call_s_one_round(device):
+    """skip_join one deep: the beside join of y's 8 lanes pools the call's one round, 16 descriptors, read one deep.
 
-    Fit counts each core tile of the module as composed, whatever steps
-    share it: each lane lands its two-object slot in a pool two rounds deep
-    there, four descriptors a lane. Core 0, running every step's first lane,
-    is past its locks too, but only with ends between two cores, which
-    would wait; a tile past without them refuses first.
+    The join sits on the free core tile beside RMSNorm's core, which reads it
+    there in place. Each lane lands its two-object slot, two descriptors a
+    lane, as in the later Add's memtile joins, also one round. Two
+    rounds deep, as RMSNorm's own end would keep it, the tile took 32, past
+    16; re-armed every call, the join holds only the call's rounds. Every
+    core tile is then within its locks and descriptors.
     """
     _, recording, region, index = combination_toy(device, *_SKIP_JOIN)
     profile = Profile()
     profile.add_entry(Entry(with_resolved_depth(region, index, 1)))
-    verdict = fit(profile, [Timed(recording)], device)
-    assert not verdict.ok and verdict.stage == "counts", verdict
-    assert "32 buffer descriptors for its own DMA, past" in (
-        verdict.why or ""
-    ), verdict.why
+    _, fused = composed(recording, profile)
+    (fusion,) = [f for f in fused if len(f.steps) > 1]
+    designs = [OperatorDesign(recording.steps[s].op.resolved()) for s in fusion.steps]
+    configured, _ = fused_configuration(
+        "skip_join", dataclasses.replace(fusion, packets=True), designs
+    )
+    module = Program.compose(
+        [configured], entry=configured.runtimes[0]
+    ).resolve_program()
+    (join,) = [
+        line
+        for line in re.findall(
+            r"aie\.objectfifo\.link \[[^\]]*\] -> \[@\w+\]", str(module)
+        )
+        if line.count("@") == 9
+    ]
+    (out,) = re.findall(r"-> \[@(\w+)\]", join)
+    assert re.search(
+        rf"aie\.objectfifo @{out}\([^\n]*\[1 : i32, 1 : i32\]", str(module)
+    )
+    counts = core_counts(module, device)
+    assert (16, 16) in {(c.locks, c.bds) for c in counts.values()}
+    assert core_shortfall(module, device) is None
 
 
 @pytest.mark.skipif(
@@ -912,8 +940,8 @@ def test_skip_join_s_links_between_core_0_and_core_3_are_homed_on_core_3(device)
 
     Their pools and segment locks leave the hub: core 0 writes and reads
     them there in place as a neighbour, core 3 its own lanes on its tile, no
-    flow between the two. Core 0 then takes 14 locks and 16 descriptors for
-    its own DMA, core 3 16 locks (8 of them the two pools' segments) and 10.
+    flow between the two. Core 0 then takes 14 locks and 14 descriptors for
+    its own DMA, core 3 16 locks (8 of them the two pools' segments) and 8.
     """
     _, recording, region, index = combination_toy(device, *_SKIP_JOIN)
     profile = Profile()
@@ -942,8 +970,8 @@ def test_skip_join_s_links_between_core_0_and_core_3_are_homed_on_core_3(device)
     assert len(homed) == 6 and len(set(homed.values())) == 1, homed
     (core_3,) = set(homed.values())
     counts = core_counts(module, device)
-    assert (counts["%logical_core"].locks, counts["%logical_core"].bds) == (14, 16)
-    assert (counts[core_3].locks, counts[core_3].bds) == (16, 10)
+    assert (counts["%logical_core"].locks, counts["%logical_core"].bds) == (14, 14)
+    assert (counts[core_3].locks, counts[core_3].bds) == (16, 8)
 
 
 @pytest.mark.extensive
@@ -988,12 +1016,11 @@ def test_fit_s_core_counts_agree_with_the_split_pools_of_skip_join_one_deep(devi
 def test_skip_join_s_out_of_order_joins_with_no_core_of_their_own_wait_at_compose(
     device,
 ):
-    """skip_join over packets: y's lanes land out of order where no core replenishes the channel; build and fit refuse it.
+    """skip_join over packets: y's lanes land out of order where no core replenishes the channel; the build refuses it and fit waits on it.
 
     RMSNorm's join sits on a free core tile beside its core, and the later
     Add's joins on memtiles: none has a core of its own to push the
-    channel's tasks again as it releases them. Fit names it beside the
-    beside join's own DMA, past a core tile's descriptors.
+    channel's tasks again as it releases them.
     """
     _, recording, region, index = combination_toy(device, *_SKIP_JOIN)
     region = with_resolved_depth(region, index, 1)
@@ -1008,8 +1035,8 @@ def test_skip_join_s_out_of_order_joins_with_no_core_of_their_own_wait_at_compos
         designs, fusion=dataclasses.replace(fusion, packets=True), placer=SEQUENTIAL
     )
     assert refused is not None and UNREPLENISHED in refused, refused
-    verdict = fit(profile, [Timed(recording)], device)
-    assert not verdict.ok and UNREPLENISHED in (verdict.why or ""), verdict.why
+    with pytest.raises(NotImplementedError, match=re.escape(UNREPLENISHED)):
+        fit(profile, [Timed(recording)], device)
 
 
 @pytest.mark.parametrize(
