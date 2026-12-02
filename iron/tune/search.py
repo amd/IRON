@@ -8653,10 +8653,10 @@ def search(
             stone; the next round, on what this one kept, prices them
             afresh, so a round that stalled one is not the last. None
             stalls none.
-        pace: Where each edit handled is recorded, with its kind and its
-            seconds, of them those the tune counts on builds and timing
-            (``measure.SPENT``), a take as ``take <kind>``; none kept
-            where None.
+        pace: Where each edit handled is recorded, with its kind, its
+            graph (the calls' recordings' names) and its seconds, of them
+            those the tune counts on builds and timing (``measure.SPENT``),
+            a take as ``take <kind>``; none kept where None.
 
     Raises:
         NotImplementedError: ``max_images`` is given (counting the images a
@@ -8687,6 +8687,7 @@ def search(
     # edit being handled, from when it was taken up.
     spent = SPENT.get() or Spent()
     handling: _Handling | None = None
+    graph = "/".join(sorted({c.recording.name for c in calls}))
     # Each shape's settings timed alone, where by_share.
     screens = Screens()
     with set_current_device(device):
@@ -8804,7 +8805,7 @@ def search(
                 # Not priced: the next round prices it afresh.
                 tried.discard(repr(edit))
                 continue
-            handling = _Handling.of(kind_of(edit), len(edit.touches), spent)
+            handling = _Handling.of(kind_of(edit), len(edit.touches), graph, spent)
             judged = Alone(None)
             if by_share and alone is not None and alone not in tried and not screened:
                 try:
@@ -8987,7 +8988,9 @@ def search(
         for _, edit in sorted(priced, key=lambda pair: pair[0]):
             if handling is not None and pace is not None:
                 pace.add(handling.done(spent))
-            handling = _Handling.of(f"take {kind_of(edit)}", len(edit.touches), spent)
+            handling = _Handling.of(
+                f"take {kind_of(edit)}", len(edit.touches), graph, spent
+            )
             try:
                 edited = edit.apply(incumbent)
             except ValueError as e:
@@ -9170,21 +9173,23 @@ def kind_of(edit: Edit) -> str:
 
 @dataclass(frozen=True)
 class _Handling:
-    """An edit a search has taken up: its kind and steps, when, and what the tune had spent fitting, on builds and timing by then."""
+    """An edit a search has taken up: its kind, steps and graph, when, and what the tune had spent fitting, on builds and timing by then."""
 
     kind: str
     steps: int
+    graph: str
     began: float
     plan_s: float
     build_s: float
     timing_s: float
 
     @classmethod
-    def of(cls, kind: str, steps: int, spent: Spent) -> _Handling:
-        """Return an edit of ``kind`` over ``steps`` steps taken up now, against ``spent`` so far."""
+    def of(cls, kind: str, steps: int, graph: str, spent: Spent) -> _Handling:
+        """Return an edit of ``kind`` over ``steps`` steps of ``graph``'s calls taken up now, against ``spent`` so far."""
         return cls(
             kind,
             steps,
+            graph,
             time.perf_counter(),
             spent.plan_s,
             spent.build_s,
@@ -9200,6 +9205,7 @@ class _Handling:
             spent.plan_s - self.plan_s,
             spent.build_s - self.build_s,
             spent.timing_s - self.timing_s,
+            self.graph,
         )
 
 
@@ -9385,11 +9391,12 @@ class Headroom:
         Args:
             edit: The edit.
             called: Each version's call time as last measured. Given it, an
-                edit over more than one step of a call can also save the
-                call's time no step owns: its time less its steps' runs and
-                switches (the host's gaps between dispatches, say), which
-                fusing the steps can remove; unbounded (``inf``) in a
-                version with no time measured.
+                edit over more than one step of a call saves at most its
+                steps' runs and every microsecond of the call no step runs
+                (the switches, the host's gaps between dispatches), which
+                fusing the steps can remove: the call's time less every
+                step's run; unbounded (``inf``) in a version with no time
+                measured.
         """
         out: dict[Version, float] = {}
         for recording, runs, switches in zip(
@@ -9402,9 +9409,13 @@ class Headroom:
             if math.isnan(saved):
                 return None
             if called is not None and len(steps) > 1:
-                owned = sum(r for r in runs if not math.isnan(r)) + sum(switches)
-                saved += (
-                    max(0.0, called[recording.version] - owned)
+                saved = (
+                    sum(runs[s] for s in steps)
+                    + max(
+                        0.0,
+                        called[recording.version]
+                        - sum(r for r in runs if not math.isnan(r)),
+                    )
                     if recording.version in called
                     else math.inf
                 )
