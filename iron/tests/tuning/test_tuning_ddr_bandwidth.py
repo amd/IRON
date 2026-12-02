@@ -8,6 +8,7 @@ from __future__ import annotations
 import dataclasses
 
 import aie.utils as aie_utils
+import numpy as np
 import pytest
 
 from iron.common.declare.composition import Hold
@@ -90,6 +91,23 @@ def test_a_size_off_the_line_the_others_make_is_found_and_a_clean_curve_passes()
     assert off_line(moved, [65.3, -21.4, 173.3, 318.8]) == 1
 
 
+def test_a_slow_size_behind_a_bend_kept_alike_is_found_past_it():
+    """npu2's two-stream GEMV read (us at 256 KB..2 MB a stream), its 2 MB bend under the line kept alike, the others checked past it."""
+    moved = [2 * n for n in PER_STREAM]
+    for clean in (
+        [85.9, 118.5, 175.5, 235.0],
+        [94.1, 121.6, 172.9, 236.0],
+        [88.2, 119.3, 164.5, 236.8],
+    ):
+        assert off_line(moved, clean) == 3
+        assert off_line(moved, clean, alike={3}) is None
+    # 512 KB slow 1.5x and 1 MB 1.3x: the bend is still the furthest off, and
+    # stopping at it keeps a rate 18% high; past it, 512 KB is named.
+    slowed = [88.2, 119.3 * 1.5, 164.5 * 1.3, 236.8]
+    assert off_line(moved, slowed) == 3
+    assert off_line(moved, slowed, alike={3}) == 1
+
+
 def test_a_read_width_is_measured_under_the_streams_it_places_and_a_duplicate_is_skipped(
     device,
 ):
@@ -153,6 +171,43 @@ def test_a_new_curve_that_moves_a_stored_figure_far_is_named_and_one_within_nois
         "read 1: 0.000 stored, no rate",
         "read 8: -18.449 stored, no rate",
     ]
+
+
+def test_a_first_store_keeps_a_second_measurement_only_where_the_two_agree():
+    """npu2's measures at b86712b5 and 46cba831 agree; a first run slow throughout, or at its largest size alone, is refused."""
+    measured = Ceiling(
+        1800.0,
+        {2: 3.992, 4: 3.975, 6: 4.000, 8: 3.955, 12: 3.601, 16: 2.945},
+        {4096: 4.000, 256: 4.373, 1024: 4.182, 16384: 3.951},
+        {1: 7.438, 2: 7.350, 4: 6.067, 8: 3.994, 14: 2.241},
+    )
+    final = Ceiling(
+        1800.0,
+        {2: 4.018, 4: 3.985, 6: 3.980, 8: 3.973, 12: 3.571, 16: 2.928},
+        {4096: 3.980, 256: 4.362, 1024: 4.112, 16384: 3.886},
+        {1: 6.689, 2: 6.801, 4: 5.845, 8: 4.041, 14: 2.249},
+    )
+    assert measured.confirmed(final) is final
+    moved = [2 * n for n in PER_STREAM]
+    # The two-stream read, slow 1.5x throughout: its shape is the clean run's,
+    # only the bend off the line, and measured slow again it is kept alike.
+    bent = [88.2, 119.3, 164.5, 236.8]
+    assert off_line(moved, [t * 1.5 for t in bent]) == off_line(moved, bent) == 3
+    slow = dataclasses.replace(measured, read={**measured.read, 2: 7.350 / 1.5})
+    with pytest.raises(ValueError, match=r"disagree by more than 15%") as refused:
+        slow.confirmed(measured)
+    assert "read 2: 4.900 stored, 7.350 now (+50%)" in str(refused.value)
+    # The run 7.350 is fitted to, its largest size slow 1.25x: still no size
+    # off the line, and the rate 30% low.
+    row = [92.2, 119.5, 159.5, 233.5]
+    straightened = row[:3] + [row[3] * 1.25]
+    assert off_line(moved, straightened) is None
+    rate = 7.350 * np.polyfit(moved, row, 1)[0] / np.polyfit(moved, straightened, 1)[0]
+    with pytest.raises(ValueError) as refused:
+        dataclasses.replace(measured, read={**measured.read, 2: rate}).confirmed(
+            measured
+        )
+    assert "read 2: 5.120 stored, 7.350 now (+44%)" in str(refused.value)
 
 
 @pytest.mark.parametrize("rates", [None, {}], ids=["unmeasured", "empty"])
