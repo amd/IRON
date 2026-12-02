@@ -642,14 +642,26 @@ class Operand:
                     ObjectFifo(
                         obj_type,
                         depth=d,
-                        transport=Transport.dma(packet=Packet()),
+                        transport=Transport.dma(
+                            packet=Packet(),
+                            out_of_order=lane in self.out_of_order_lanes,
+                        ),
                         **objectfifo_kwargs,
                     )
-                    for d in held
+                    for lane, d in enumerate(held)
                 ]
                 self.lane_fifos = made
+                # A lane its reader joins out of order lands on its channel 0.
                 self.bind(
-                    [f.cons(max(d, self.chosen_depth or 0)) for f, d in zip(made, held)]
+                    [
+                        f.cons(
+                            max(d, self.chosen_depth or 0),
+                            port=(
+                                Port.dma(0) if lane in self.out_of_order_lanes else None
+                            ),
+                        )
+                        for lane, (f, d) in enumerate(zip(made, held))
+                    ]
                 )
                 return [f.prod(port=Port.dma(0)) for f in made]
             hops = [ObjectFifo(obj_type, depth=d, **objectfifo_kwargs) for d in held]

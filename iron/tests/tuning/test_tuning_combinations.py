@@ -759,6 +759,38 @@ def test_a_core_reading_a_join_beside_it_shares_only_the_inputs_past_its_channel
     assert weights == [("logical_shim_noc", "logical_core", "2")], weights
 
 
+@pytest.mark.parametrize(
+    "device", [pytest.param("npu2", id="device_npu2")], indirect=True
+)
+def test_a_shared_output_s_lanes_joined_out_of_order_ride_out_of_order(device):
+    """fan_out join later_phase over packets: GEMV's lanes, sent on its cores' shared output channel, ride out of order wherever they land on a join's channel 0.
+
+    Both of core 0's joins take each lane on channel 0; a lane landing there
+    in order would share it with the out-of-order ones, which the dialect
+    refuses (a channel its fifos reach in turn holds their order).
+    """
+    combo = (HandOff.JOIN, "fan_out", "later_phase", "min", "same", "recorded")
+    _, recording, region, _ = combination_toy(device, *combo)
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    _, fused = composed(recording, profile)
+    (fusion,) = [f for f in fused if len(f.steps) > 1]
+    designs = [OperatorDesign(recording.steps[s].op.resolved()) for s in fusion.steps]
+    configured, _ = fused_configuration(
+        "fan_out_join", dataclasses.replace(fusion, packets=True), designs
+    )
+    text = str(
+        Program.compose([configured], entry=configured.runtimes[0]).resolve_program()
+    )
+    pinned = [
+        line
+        for line in text.splitlines()
+        if re.search(r"objectfifo @\w+\(.*cons_ports = \[[^\]]*DMA : 0", line)
+    ]
+    assert pinned
+    assert all("out_of_order = true" in line for line in pinned), pinned
+
+
 @pytest.mark.skipif(
     not JOIN_PIECES,
     reason="needs mlir-aie landing an out-of-order join source's slot of several "
