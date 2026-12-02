@@ -28,6 +28,7 @@ METRICS = {
     "Latency": Metric("µs", False),
     "Latency MAD": Metric("µs", None),
     "Dispatch latency": Metric("µs", None),
+    "CPU wait": Metric("µs", None),
     "Bandwidth": Metric("GB/s", True),
     "Throughput": Metric("GOP/s", True),
     "TTFT": Metric("s", False),

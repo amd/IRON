@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Any, Callable, Iterable, Mapping
 import aie.utils as aie_utils
 import numpy as np
 from aie.iron.device import Device
-from aie.utils.benchmark import run_iters
+from aie.utils.benchmark import cpu_wait_us, run_iters
 from aie.utils.verify import Tolerance, Verdict
 from ml_dtypes import bfloat16
 
@@ -223,14 +223,26 @@ def time_call(
         iters: The timed runs the median latency is taken over.
         record: A test's ``record_property``: latency, its median absolute
             deviation over the timed runs, the dispatch's median latency
-            (submit to completion, its fixed overhead included), bandwidth
-            and throughput.
+            (submit to completion, its fixed overhead included), the median
+            timed call's CPU wait (the timing thread runnable and not running,
+            ``cpu_wait_us``, as a tune's timing guards a call; where the
+            kernel reports it), bandwidth and throughput.
         **kwargs: Passed to ``fn`` on every run.
 
     Raises:
         RuntimeError: ``fn`` did not report NPU execution time.
     """
-    benchmark = run_iters(fn, *args, warmup=warmup, iters=iters, **kwargs)
+    waits: list[float] = []
+
+    def waited(*call_args: Any, **call_kwargs: Any) -> Any:
+        before = cpu_wait_us()
+        out = fn(*call_args, **call_kwargs)
+        after = cpu_wait_us()
+        if before is not None and after is not None:
+            waits.append(after - before)
+        return out
+
+    benchmark = run_iters(waited, *args, warmup=warmup, iters=iters, **kwargs)
     if benchmark.npu is None or benchmark.dispatch is None:
         raise RuntimeError("the callable did not report NPU execution time")
     latency_us = benchmark.npu.median_us
@@ -239,6 +251,8 @@ def time_call(
         record("Latency MAD", benchmark.npu.mad_us)
         # Not less the empty dispatch's median: what a slope over sizes reads.
         record("Dispatch latency", benchmark.dispatch.median_us)
+        if waits[warmup:]:
+            record("CPU wait", float(np.median(waits[warmup:])))
         if bytes_moved:
             record("Bandwidth", bytes_moved / (latency_us * 1e-6) / 1e9)
         if ops:

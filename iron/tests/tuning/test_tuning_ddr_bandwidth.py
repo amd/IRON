@@ -107,6 +107,54 @@ def test_a_read_width_is_measured_under_the_streams_it_places_and_a_duplicate_is
         assert not skipped
 
 
+def test_a_new_curve_that_moves_a_stored_figure_far_is_named_and_one_within_noise_is_not():
+    """Host 203's npu1 run 2 against its repeat (Copy's slow runs), and npu2's stored curves against its re-measure on dispatch times."""
+    run2 = Ceiling(
+        1600.0,
+        {2: 0.70, 4: 0.45, 6: 1.17, 8: 0.47, 12: 0.47, 16: 1.30},
+        {4096: 1.17, 256: 1.23, 1024: 1.34, 16384: 1.28},
+        {1: 2.47, 2: 2.45, 4: 2.20, 6: 2.32},
+    )
+    repeat = Ceiling(
+        1600.0,
+        {2: 1.13, 4: 1.31, 6: 1.29, 8: 1.27, 12: 1.25, 16: 1.28},
+        {4096: 1.29, 256: 0.81, 1024: 0.45, 16384: 1.03},
+        {1: 2.48, 2: 2.51, 4: 2.20},
+    )
+    moved = repeat.moved(run2)
+    assert [line.split(":")[0] for line in moved] == [
+        "mixed 2",
+        "mixed 4",
+        "mixed 8",
+        "mixed 12",
+        "objects 256",
+        "objects 1024",
+        "objects 16384",
+        "read 6",
+    ]
+    assert "0.450 stored, 1.310 now (+191%)" in moved[1]
+    assert moved[-1] == "read 6: 2.320 stored, not measured now"
+    stored = Ceiling(
+        1800.0,
+        {2: 4.031, 4: 4.041, 6: 4.021, 8: 4.017, 12: 3.635, 16: 2.973},
+        {4096: 4.021, 256: 4.249, 1024: 4.111, 16384: 4.062},
+        {1: 7.346, 2: 7.297, 4: 6.338, 8: 3.814, 14: 2.242},
+    )
+    measured = Ceiling(
+        1800.0,
+        {2: 3.992, 4: 3.975, 6: 4.000, 8: 3.955, 12: 3.601, 16: 2.945},
+        {4096: 4.000, 256: 4.373, 1024: 4.182, 16384: 3.951},
+        {1: 7.438, 2: 7.350, 4: 6.067, 8: 3.994, 14: 2.241},
+    )
+    assert measured.moved(stored) == []
+    # A stored figure of zero or less is no rate, named as such.
+    broken = dataclasses.replace(stored, read={**stored.read, 1: 0.0, 8: -18.449})
+    assert measured.moved(broken) == [
+        "read 1: 0.000 stored, no rate",
+        "read 8: -18.449 stored, no rate",
+    ]
+
+
 @pytest.mark.parametrize("rates", [None, {}], ids=["unmeasured", "empty"])
 def test_a_phased_period_waits_on_the_devices_measured_rates(rates, device):
     """``add -> SiLU -> mul`` with an edge through host memory runs in two phases.

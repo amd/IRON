@@ -38,6 +38,7 @@ from pathlib import Path
 import aie.utils as aie_utils
 import numpy as np
 from aie.utils import bfp
+from aie.utils.benchmark import CPU_WAIT_US
 from ml_dtypes import bfloat16
 
 from iron.common.declare import Operator, Unresolvable
@@ -50,7 +51,7 @@ from iron.operators.gemv import GEMV
 
 from .autotune import Point, Timed
 from .costmodel import REFITS, CostModel
-from .measure import platform
+from .measure import CPU_WAIT_TRIES, CpuWaitRefused, platform
 
 # bf16 elements a stream moves, the sizes its slope is fitted across.
 PER_STREAM = (1 << 17, 1 << 18, 1 << 19, 1 << 20)
@@ -71,6 +72,9 @@ RUNS = 3
 OFF_LINE = 0.1
 # How many times sizes off the line are measured again before the curve is refused.
 AGAIN = 3
+# A stored figure a new curve moves by more than this share is not replaced unless asked:
+# npu2's re-measures moved its figures 5% at most, host 203's slow runs 34-191%.
+MOVED = 0.15
 
 
 def off_line(moved: Sequence[float], latencies: Sequence[float]) -> int | None:
@@ -111,19 +115,25 @@ def off_line(moved: Sequence[float], latencies: Sequence[float]) -> int | None:
     return worst if off[worst] > OFF_LINE else None
 
 
-def _median_us(op: Operator) -> float:
+def _median_us(op: Operator, log: Callable[[str], object]) -> float:
     """Return ``op``'s dispatch latency in microseconds: the median of ``RUNS`` separate timed runs, each checked against its reference first.
 
     Each run's dispatch median (``time_call``'s "Dispatch latency", submit
     to completion): its fixed per-dispatch overhead falls in the slope's
     intercept, and no separately timed empty dispatch's median is taken
-    from it, as the "Latency" figure takes one.
+    from it, as the "Latency" figure takes one. A run whose median timed
+    call waited for a CPU more than ``CPU_WAIT_US`` (``time_call``'s "CPU
+    wait": another process on the host) is timed again, as a tune's timing
+    refuses one.
 
     Raises:
         RuntimeError: An output differs from its operator's reference.
+        CpuWaitRefused: The host kept the run waiting for a CPU
+            ``CPU_WAIT_TRIES`` times.
     """
-    runs = []
-    for _ in range(RUNS):
+    runs: list[float] = []
+    refused: list[str] = []
+    while len(runs) < RUNS:
         timed: dict[str, float] = {}
         errors = run_test(
             op,
@@ -136,6 +146,17 @@ def _median_us(op: Operator) -> float:
             raise RuntimeError(
                 f"{op!r}: {', '.join(f'{n}: {v.detail}' for n, v in errors.items())}"
             )
+        waited = timed.get("CPU wait")
+        if waited is not None and waited > CPU_WAIT_US:
+            refused.append(f"{waited:.0f} us a call")
+            log(f"  waited {waited:.0f} us a call for a CPU: timed again")
+            if len(refused) == CPU_WAIT_TRIES:
+                raise CpuWaitRefused(
+                    f"{op!r}: the host kept each of {CPU_WAIT_TRIES} runs waiting "
+                    f"for a CPU ({', '.join(refused)}); measure with it otherwise "
+                    f"idle"
+                )
+            continue
         runs.append(timed["Dispatch latency"])
     return statistics.median(runs)
 
@@ -152,8 +173,10 @@ def _per_stream(
     Raises:
         RuntimeError: An output differs from its operator's reference, or a
             size stays off the line or reads no latency.
+        CpuWaitRefused: The host kept a run waiting for a CPU, again and
+            again.
     """
-    latencies = [_median_us(op) for op in ops]
+    latencies = [_median_us(op, log) for op in ops]
     for _ in range(AGAIN):
         k = off_line(moved, latencies)
         if k is None:
@@ -162,7 +185,7 @@ def _per_stream(
             f"  latencies (us) {[round(t, 1) for t in latencies]} at {list(moved)} B: "
             f"{moved[k]} B off the line, measured again"
         )
-        latencies[k] = _median_us(ops[k])
+        latencies[k] = _median_us(ops[k], log)
     k = off_line(moved, latencies)
     if k is not None:
         raise RuntimeError(
@@ -398,6 +421,27 @@ class Ceiling:
             **{f: {str(k): v for k, v in vars(self)[f].items()} for f in FIELDS},
         }
 
+    def moved(self, stored: Ceiling) -> list[str]:
+        """Return each figure of ``stored`` this one moves by more than ``MOVED``, or no longer has, or that is no rate (zero or less), one line each.
+
+        Args:
+            stored: The figures kept for the same part and power mode.
+        """
+        out = []
+        for field in FIELDS:
+            now = vars(self)[field]
+            for k, was in vars(stored)[field].items():
+                if was <= 0:
+                    out.append(f"{field} {k}: {was:.3f} stored, no rate")
+                elif k not in now:
+                    out.append(f"{field} {k}: {was:.3f} stored, not measured now")
+                elif abs(now[k] / was - 1) > MOVED:
+                    out.append(
+                        f"{field} {k}: {was:.3f} stored, {now[k]:.3f} now "
+                        f"({100 * (now[k] / was - 1):+.0f}%)"
+                    )
+        return out
+
     def peaks(self) -> tuple[float, float]:
         """Return the most bytes a cycle the device was measured moving in all, reading and reading and writing together.
 
@@ -420,8 +464,18 @@ class Ceiling:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.parse_args()
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        epilog="Run it with the host otherwise idle: nothing else on its CPUs or "
+        "its NPU (a timing refused for a busy CPU raises CpuWaitRefused).",
+    )
+    parser.add_argument(
+        "--replace",
+        action="store_true",
+        help=f"store the curves though they move a stored figure by more than "
+        f"{100 * MOVED:.0f}%% (Ceiling.moved)",
+    )
+    args = parser.parse_args()
     device = require_device()
     name = device.name
     ceiling = Ceiling.measure(device)
@@ -433,6 +487,14 @@ def main() -> None:
             f"{part} ({mode}) {field}, bytes a stream a cycle at {ceiling.core_mhz:.0f} MHz: {curve}"
         )
     model = CostModel.load(name) or CostModel()
+    kept = model.ddr.get(part, {}).get(mode)
+    moved = [] if kept is None else ceiling.moved(Ceiling.from_json(kept))
+    if moved and not args.replace:
+        raise SystemExit(
+            f"not stored: the curves move what {part} ({mode}) keeps:\n  "
+            + "\n  ".join(moved)
+            + "\nmeasure again with the host idle, or pass --replace to store them"
+        )
     model.ddr.setdefault(part, {})[mode] = ceiling.as_json()
     print(f"wrote {model.save(name)}")
 
