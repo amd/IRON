@@ -1565,22 +1565,6 @@ def fused_configuration(
         chained = sorted(
             {(j, operand) for p in pieces if len(p) > 1 for j, operand, _ in p}
         )
-        # Chains in a dispatch any member of which takes a per-call value have
-        # not run on the device: they wait until they have.
-        per_call = False
-        for j, array in arrays.items():
-            per_call = per_call or bool(array.op.values)
-            for b in array.op.buffers:
-                try:
-                    per_call = per_call or b.bounded is not None
-                except ValueError:  # bounded with no word: still per call
-                    per_call = True
-        if chained and per_call:
-            raise CoupledPacketFills(
-                f"{why}: their lanes share shim channels in chains, and a fused "
-                f"dispatch of chains where a member takes a per-call value is not "
-                f"proven on the device"
-            )
         # A chained lane relayed through a memtile has a second leg no route
         # check follows yet.
         for j, operand in chained:
@@ -1753,6 +1737,20 @@ def fused_configuration(
         ]
         if fifo.delegate_tile is not None and len(owning) > 1:
             fifo.delegate_tile = None
+        if fifo.delegate_tile is None or owning:
+            continue
+        # A link's output allocated to a tile of its own shares that pool with
+        # one reader: the dialect's allocate is 1-to-1 off its producer's tile.
+        producer, *readers = next(
+            h for w in cores for h in w.fifos if h.object_fifo is fifo
+        ).all_of_endpoints()
+        if isinstance(producer, ObjectFifoLink) and len(readers) > 1:
+            raise NotImplementedError(
+                f"a link's pool {len(readers)} readers take, allocated to a tile "
+                f"of its own, is not built yet: the dialect "
+                f"allocates a pool to one reader only, off its producer's tile "
+                f"(objectfifo.allocate, 1-to-1)"
+            )
     if fusion.packets and shared is None:
         short = short_channels(
             {j: arrays[j] for j in fusion.steps},

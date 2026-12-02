@@ -8684,6 +8684,8 @@ def search(
     held = _Held(calls, device)
     # Each version's least change a pricing has told from its noise so far.
     floors: dict[Version, float] = {}
+    # Each version's call time as a pricing last measured its base.
+    called: dict[Version, float] = {}
     # What the tune spends on builds and timing, where it counts them; the
     # edit being handled, from when it was taken up.
     spent = SPENT.get() or Spent()
@@ -8744,9 +8746,9 @@ def search(
                 logger.info("search: %s", e)
             ordered = headroom.order(found)
             logger.info(
-                "search: %d edits of round %d ordered by the most each can save",
-                len(ordered),
+                "search: ordered round %d's %d edits by the most each can save",
                 rounds,
+                len(ordered),
             )
             edits = iter(ordered)
         # A region refused or waited on is a stepping stone: its held forms
@@ -8798,7 +8800,7 @@ def search(
                 if repr(edit) in tried:
                     continue
                 tried.add(repr(edit))
-            if headroom is not None and headroom.out_of_reach(edit, floors):
+            if headroom is not None and headroom.out_of_reach(edit, floors, called):
                 out_of_reach += 1
                 continue
             if stalls.passes_over(edit, stone):
@@ -8933,6 +8935,8 @@ def search(
                     floors[c.version] = min(
                         floors.get(c.version, math.inf), CONFIDENCE * c.noise_us
                     )
+                if c.base_us:
+                    called[c.version] = c.base_us
             stalls.priced(edit, measured.gains)
             if (
                 not stone
@@ -9146,10 +9150,10 @@ def search(
             )
         if out_of_reach:
             logger.info(
-                "search: %d edits of round %d passed over, each saving less "
+                "search: passed over round %d's %d edits that each save less "
                 "than a pricing can tell from its noise",
-                out_of_reach,
                 rounds,
+                out_of_reach,
             )
         # Settings left to come are priced next round, even on this base.
         # Edits a stall passed over are priced next round, even on this base.
@@ -9376,8 +9380,20 @@ class Headroom:
                 shares[key] = max(shares.get(key, 0.0), us / total if total else 0.0)
         return cls(tuple(recordings), tuple(runs_us), tuple(switches_us), shares)
 
-    def saved_us(self, edit: Edit) -> dict[Version, float] | None:
-        """Return the most ``edit`` can save in each call, by version; None where it can change any step, or one of no known time."""
+    def saved_us(
+        self, edit: Edit, called: Mapping[Version, float] | None = None
+    ) -> dict[Version, float] | None:
+        """Return the most ``edit`` can save in each call, by version; None where it can change any step, or one of no known time.
+
+        Args:
+            edit: The edit.
+            called: Each version's call time as last measured. Given it, an
+                edit over more than one step of a call can also save the
+                call's time no step owns: its time less its steps' runs and
+                switches (the host's gaps between dispatches, say), which
+                fusing the steps can remove; unbounded (``inf``) in a
+                version with no time measured.
+        """
         out: dict[Version, float] = {}
         for recording, runs, switches in zip(
             self.recordings, self.runs_us, self.switches_us
@@ -9388,6 +9404,13 @@ class Headroom:
             saved = sum(runs[s] + switches[s] for s in steps)
             if math.isnan(saved):
                 return None
+            if called is not None and len(steps) > 1:
+                owned = sum(r for r in runs if not math.isnan(r)) + sum(switches)
+                saved += (
+                    max(0.0, called[recording.version] - owned)
+                    if recording.version in called
+                    else math.inf
+                )
             out[recording.version] = saved
         return out
 
@@ -9418,7 +9441,12 @@ class Headroom:
         ranked.sort(key=lambda item: (item[0], item[1]))
         return [edit for _, _, edit in ranked] + rest
 
-    def out_of_reach(self, edit: Edit, floors: Mapping[Version, float]) -> bool:
+    def out_of_reach(
+        self,
+        edit: Edit,
+        floors: Mapping[Version, float],
+        called: Mapping[Version, float],
+    ) -> bool:
         """Return whether ``edit`` can save less than ``floors`` in every call it can change: no pricing can tell its gain from the noise (``CallTime.gains``).
 
         Args:
@@ -9426,8 +9454,11 @@ class Headroom:
             floors: Each version's least change a pricing has told from its
                 noise so far (``CONFIDENCE`` standard errors); a version
                 with none yet takes any edit.
+            called: Each version's call time as last measured, whose time no
+                step owns an edit over several steps can also save
+                (``saved_us``).
         """
-        saved = self.saved_us(edit)
+        saved = self.saved_us(edit, called)
         if saved is None:
             return False
         return all(

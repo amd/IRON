@@ -13,12 +13,12 @@ from ml_dtypes import bfloat16
 import iron
 from iron import Precision, Scratchpad
 from iron.operators.copy import Copy
-from iron.operators.gemm import GEMM
+from iron.operators.gemm import BASE_TILE_N, GEMM
 
 # What every device's GEMM row block divides (aie2's 16 rows, aie2p's 8).
 GEMM_ROWS = 16
-# GEMM's default tile_n, which a patches GEMM's pixels are padded to.
-GEMM_COLUMNS = GEMM.declaration.params["tile_n"].default
+# GEMM's base tile_n, which a patches GEMM's pixels are padded to.
+GEMM_COLUMNS = BASE_TILE_N
 
 
 class Conv2d(iron.Graph):
