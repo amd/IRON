@@ -814,6 +814,10 @@ class Derivation:
         match: The match analysed, as given (its caller's, e.g. ``fit``'s
             on the recording its image is composed from); None for its
             first (``Recording.occurrences``).
+        walks: Each lane's walk gathered so far (``_streams``), by its
+            operand's elements and its transfers' patterns, which
+            ``least_depths`` shares across its analyses; None gathers each
+            afresh.
 
     Raises:
         NotImplementedError: What the analysis does not model yet: a
@@ -838,9 +842,11 @@ class Derivation:
         rates: Mapping[int, float] | None = None,
         match: tuple[int, ...] | None = None,
         designs: Designs | None = None,
+        walks: dict[tuple, np.ndarray] | None = None,
     ) -> None:
         if designs is None:
             designs = Designs()
+        self.walks = {} if walks is None else walks
         # A given match is checked as it is: enumerating a region of steps
         # alone runs to every ordered choice of their runs.
         if match is not None and not recording.holds(Entry(region), match):
@@ -2509,11 +2515,17 @@ class Derivation:
                 other than its last.
         """
         transfers = operand.transfers(self.device)
-        index = np.arange(operand.elements)
         streams = []
         for lane, handle in enumerate(operand.lane_handles):
             own = [(tap, length) for k, tap, length, _ in transfers if k == lane]
-            stream = np.concatenate([tap.gather(index) for tap, _ in own])
+            key = (operand.elements, tuple(repr(tap) for tap, _ in own))
+            if key not in self.walks:
+                index = np.arange(operand.elements)
+                walk = np.concatenate([tap.gather(index) for tap, _ in own])
+                # Shared by every analysis given the same walks: never written.
+                walk.flags.writeable = False
+                self.walks[key] = walk
+            stream = self.walks[key]
             # A lane pinned to a shim channel or a route moves its walk whole.
             if whole or not isinstance(handle, ObjectFifoHandle):
                 streams.append(stream)
@@ -3609,7 +3621,12 @@ def least_depths(
         )
         if key in _LEASTS:
             return dict(_LEASTS[key])
-    derivation = Derivation(region, recording, device, match=match)
+    # Its members built alone once for every analysis it takes.
+    designs = Designs()
+    walks: dict[tuple, np.ndarray] = {}
+    derivation = Derivation(
+        region, recording, device, match=match, designs=designs, walks=walks
+    )
     tops = dict(derivation.values)
     seen: dict[tuple, dict[Edge, int]] = {}
     # The steps one dataflow joins (edges, shared cores, one host stream read
@@ -3665,7 +3682,14 @@ def least_depths(
         for at in itertools.product(*(points for *_, points in grid)):
             values = {**tops, **{name: v for (name, *_), v in zip(grid, at)}}
             for edge, depth in _least_at(
-                region, recording, device, derivation.match, values, seen
+                region,
+                recording,
+                device,
+                derivation.match,
+                values,
+                seen,
+                designs,
+                walks,
             ).items():
                 least[edge] = max(least.get(edge, 0), depth)
         axes += grid
@@ -3690,6 +3714,8 @@ def least_depths(
                     derivation.match,
                     {**tops, name: first + r + k},
                     seen,
+                    designs,
+                    walks,
                 )
                 for k in (0, period, middle, last)
             ]
@@ -3709,7 +3735,14 @@ def least_depths(
             for v in every:
                 values = {**tops, name: v}
                 for edge, depth in _least_at(
-                    region, recording, device, derivation.match, values, seen
+                    region,
+                    recording,
+                    device,
+                    derivation.match,
+                    values,
+                    seen,
+                    designs,
+                    walks,
                 ).items():
                     least[edge] = max(least.get(edge, 0), depth)
     if key is not None:
@@ -3724,12 +3757,22 @@ def _least_at(
     match: Sequence[int],
     values: Mapping[str, int],
     seen: dict[tuple, dict[Edge, int]],
+    designs: Designs,
+    walks: dict[tuple, np.ndarray],
 ) -> dict[Edge, int]:
-    """Return ``region``'s least depths at ``match`` and ``values``, each analysis once a call of ``least_depths`` (``seen``)."""
+    """Return ``region``'s least depths at ``match`` and ``values``, once a ``least_depths`` (``seen``), builds and walks shared (``designs``, ``walks``)."""
     point = tuple(sorted(values.items()))
     if point not in seen:
         seen[point] = (
-            Derivation(region, recording, device, values, match=match)
+            Derivation(
+                region,
+                recording,
+                device,
+                values,
+                match=match,
+                designs=designs,
+                walks=walks,
+            )
             .analysis()
             .min_depth
         )
