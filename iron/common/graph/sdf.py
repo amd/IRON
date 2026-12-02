@@ -1913,11 +1913,47 @@ class Derivation:
         if None in bounds:
             return False
         index = operation.regions[0].blocks[0].arguments[0]
+        trips = range(*bounds)
+        # Where nothing inside reads its index, each trip notes what the first
+        # does: noted once and repeated.
+        if len(trips) > 1 and not any(Derivation._reads(op, index) for op in inner):
+            first = len(accesses)
+            if not all(
+                self._called(op, written, words, (*env, (index, trips[0])), accesses)
+                for op in inner
+            ):
+                return False
+            accesses += accesses[first:] * (len(trips) - 1)
+            return True
         return all(
             self._called(op, written, words, (*env, (index, trip)), accesses)
-            for trip in range(*bounds)
+            for trip in trips
             for op in inner
         )
+
+    @staticmethod
+    def _reads(operation: ir.Operation, index: ir.Value) -> bool:
+        """Return whether an operand of ``operation`` or of an op nested in it is computed from ``index``, through every operand (more than ``_word`` reads)."""
+        ops = [operation]
+        seen: set[ir.Operation] = set()
+        while ops:
+            op = ops.pop()
+            if op in seen:
+                continue
+            seen.add(op)
+            for value in op.operands:
+                # The values' own identity: an arith value's == builds a comparison.
+                if ir.Value.__eq__(value, index) is True:
+                    return True
+                if isinstance(value.owner, ir.OpView):
+                    ops.append(value.owner.operation)
+            ops += [
+                inner.operation
+                for region in op.regions
+                for block in region.blocks
+                for inner in block.operations
+            ]
+        return False
 
     @staticmethod
     def _written(
