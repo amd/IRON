@@ -8,13 +8,15 @@ took, of them the seconds it waited on builds and spent timing on the
 device (``measure.Spent``), one JSON line each under
 ``NPU_CACHE_HOME/iron/pace/<device>.jsonl``, so one device's tunes size the
 next (``cli.dry_run``); ``pace/<device>.jsonl`` beside this module seeds a
-device without one.
+device without one. Each line carries the records' ``FORMAT``; a line of
+another, or of none, is skipped.
 """
 
 from __future__ import annotations
 
 import dataclasses
 import json
+import logging
 import statistics
 from pathlib import Path
 
@@ -22,6 +24,9 @@ from aie.utils.compile import NPU_CACHE_HOME
 
 SEEDS = Path(__file__).with_name("pace")
 RECORDS = Path(NPU_CACHE_HOME) / "iron" / "pace"
+FORMAT = 1
+
+logger = logging.getLogger(__name__)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -87,17 +92,32 @@ class Pace:
 
     @classmethod
     def load(cls, device: str, root: Path = RECORDS) -> Pace:
-        """Return what ``root`` holds for ``device``, else its seed, else nothing."""
+        """Return what ``root`` holds for ``device``, else its seed, else nothing.
+
+        A line not of ``FORMAT`` is skipped, and the count skipped logged; a
+        file holding none of ``FORMAT`` is as no file.
+        """
         for path, seeded in (
             (root / f"{device}.jsonl", False),
             (SEEDS / f"{device}.jsonl", True),
         ):
-            if path.exists():
-                records = [
-                    Paced(**json.loads(line))
-                    for line in path.read_text().splitlines()
-                    if line
-                ]
+            if not path.exists():
+                continue
+            lines = [json.loads(line) for line in path.read_text().splitlines() if line]
+            records = [
+                Paced(**{k: v for k, v in line.items() if k != "format"})
+                for line in lines
+                if line.get("format") == FORMAT
+            ]
+            if len(records) < len(lines):
+                logger.warning(
+                    "pace: skipped %d of %d records in %s, not of format %d",
+                    len(lines) - len(records),
+                    len(lines),
+                    path,
+                    FORMAT,
+                )
+            if records:
                 return cls(device, records, seeded)
         return cls(device)
 
@@ -106,7 +126,7 @@ class Pace:
         self.records.append(paced)
         root.mkdir(parents=True, exist_ok=True)
         with open(root / f"{self.device}.jsonl", "a") as f:
-            f.write(json.dumps(dataclasses.asdict(paced)) + "\n")
+            f.write(json.dumps({"format": FORMAT, **dataclasses.asdict(paced)}) + "\n")
 
     def expected(self, kind: str, steps: int) -> Expected | None:
         """Return what an edit of ``kind`` over ``steps`` steps takes, from the records most like it; None where there is none.

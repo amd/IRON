@@ -10,6 +10,7 @@ time from (``cli.dry_run``). A kind a round stops pricing (``Stalls``).
 """
 
 import dataclasses
+import json
 from collections import Counter
 
 from iron.common.declare import Profile
@@ -205,6 +206,27 @@ def test_pace_round_trips_and_expects_an_edit_from_the_records_most_like_it(
         8.625, 1.25, 4.5, 1.25, 0.5, "every kind"
     )
     assert Pace("none").expected("SetTunables", 1) is None
+
+
+def test_pace_skips_a_record_of_another_format_and_logs_how_many(tmp_path, caplog):
+    """A line from before records had a format (no ``plan_s``) is skipped and counted, never a TypeError."""
+    older = {
+        "kind": "SetTunables",
+        "steps": 1,
+        "wall_s": 4.0,
+        "build_s": 0.0,
+        "timing_s": 2.0,
+    }
+    (tmp_path / "toy.jsonl").write_text(json.dumps(older) + "\n")
+    with caplog.at_level("WARNING"):
+        assert Pace.load("toy", root=tmp_path).records == []
+    pace = Pace("toy")
+    pace.add(Paced("SetTunables", 1, 4.0, 0.5, 0.0, 2.0), root=tmp_path)
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        assert Pace.load("toy", root=tmp_path).records == pace.records
+    (message,) = [r.getMessage() for r in caplog.records]
+    assert "skipped 1 of 2 records" in message
 
 
 def test_a_dry_run_sizes_the_first_round_from_its_edits_and_pace(device, tmp_path):
