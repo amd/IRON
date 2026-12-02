@@ -698,6 +698,23 @@ def test_a_lane_delivering_its_slot_out_of_order_lands_an_object_a_descriptor(de
         rf"objectfifo @{joined}\(%\w+, \{{%\w+\}}, \[(\d+) : i32, (\d+) : i32\]\)", text
     )
     assert {int(d) for d in pieced} == {2 * max(map(int, pool))}, (pieced, pool)
+    # Every join the lanes reach, the later Add's memtile joins too, lands
+    # as many: its pool's rounds, two descriptors a slot.
+    joins = re.findall(
+        r"objectfifo\.link \[(?:@\w+, ){3,7}@\w+\] -> \[@(\w+)\]\(\[0, 192", text
+    )
+    pools = [
+        int(d)
+        for name in joins
+        for d in re.findall(
+            rf"objectfifo @{name}\(%\w+, \{{%\w+\}}, \[(\d+) : i32", text
+        )
+    ]
+    assert len(pools) == 3 and {2 * d for d in pools} == {int(d) for d in pieced}, (
+        joins,
+        pools,
+        pieced,
+    )
     model = get_target_model(device.resolve())
     joins = {}
     for depth in (1, 2, 3):
