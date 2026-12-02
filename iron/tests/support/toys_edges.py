@@ -1164,18 +1164,19 @@ def split_into_rows_and_a_memtile_split(size=256, rows=2):
     return recording, region
 
 
-def kept_split_beside_a_deep_join(size=256, depth=40):
+def kept_split_beside_a_deep_join(size=128, depth=40):
     """Two restages held in L1 in one region: a split the host drains too, then a join ``depth`` rounds deep.
 
     SiLU's lane splits into RMSNorm's two rows, not built yet (an output read
-    elsewhere too); another RMSNorm's two rows join into a SiLU lane, whose
+    elsewhere too); another RMSNorm's three rows join into a SiLU lane, whose
     pool takes a buffer descriptor a round on its core, past a core tile's at
-    the default ``depth``.
+    the default ``depth``, as on another row's core, where the third lands by
+    DMA too.
     """
     split = SiLU(size=2 * size, num_aie_columns=1, tile_size=2 * size)
     rows = RMSNorm(rows=2, tile_size=size, num_aie_columns=2)
-    norm = RMSNorm(rows=2, tile_size=size, num_aie_columns=2)
-    join = SiLU(size=2 * size, num_aie_columns=1, tile_size=2 * size)
+    norm = RMSNorm(rows=3, tile_size=size, num_aie_columns=3)
+    join = SiLU(size=3 * size, num_aie_columns=1, tile_size=3 * size)
     steps = sequences.steps(
         (split, "x", "mid"), (rows, "mid", "out"), (norm, "u", "v"), (join, "v", "w")
     )

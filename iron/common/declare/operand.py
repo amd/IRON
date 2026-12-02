@@ -2680,8 +2680,20 @@ class Staging:
             return [f for fifos in self.source.core_fifos for f in fifos]
         return self.source.lane_fifos
 
-    def wire(self, source_tiles: Sequence[Any], sink_tiles: Sequence[Any]) -> None:
-        """Link what ``held_fifos`` planned: a distribute on its source lane's core, a join on its sink lane's.
+    def wire(
+        self,
+        source_tiles: Sequence[Any],
+        sink_tiles: Sequence[Any],
+        homes: Mapping[tuple[str, int], int] | None = None,
+    ) -> None:
+        """Link what ``held_fifos`` planned: a distribute on its source lane's core, a join on its sink lane's, unless ``homes`` puts it on the other side's.
+
+        ``homes`` maps ``("distribute", source lane)`` to the sink lane, and
+        ``("join", sink lane)`` to the source lane, whose core's tile takes the
+        link and its pool instead, where the counts put it
+        (``compose.choose_homes``). The link's own side writes or reads it
+        there in place, as a neighbour; the home core's lanes meet it in place
+        on its tile.
 
         The lane leading a link's pool on its tile, its objects that pool's
         or its slot, rank 1 and moved by nothing that forces a DMA, keeps
@@ -2694,10 +2706,13 @@ class Staging:
         Args:
             source_tiles: Each of ``source_fifos``' core tile.
             sink_tiles: Each lane of ``sink``'s core tile.
+            homes: The links homed on the other side's core, as above.
         """
+        homes = homes or {}
         for kind, lane, pieces, made in self.links:
+            homed = (kind, lane) in homes
             if kind == "distribute":
-                tile = source_tiles[lane]
+                tile = sink_tiles[homes[(kind, lane)]] if homed else source_tiles[lane]
                 end = (
                     self.source_fifos[lane].cons(self.depth)
                     if self.cores is not None
@@ -2706,9 +2721,10 @@ class Staging:
                 self._shares(end, tile, distributes=True)
                 for piece, fifo in zip(pieces, made):
                     # The leading piece a sink lane reads alone, of a rank-1
-                    # pool; a joined one moves between two links' pools, by DMA.
+                    # pool, or one its reader reads on a homed link's tile; a
+                    # joined one moves between two links' pools, by DMA.
                     if (
-                        piece[2] == 0
+                        (piece[2] == 0 or (homed and sink_tiles[piece[1]] is tile))
                         and sum(q[1] == piece[1] for q in self.pieces) == 1
                         and len(end.object_fifo.shape) == 1
                         and fifo.from_stream_per_cons is None
@@ -2740,7 +2756,7 @@ class Staging:
             tile = (
                 Tile(tile_type=AIETileType.CoreTile)
                 if lane in self.beside
-                else sink_tiles[lane]
+                else source_tiles[homes[(kind, lane)]] if homed else sink_tiles[lane]
             )
             ends = []
             # Packets out of order share one channel only where they pin it.
@@ -2762,7 +2778,9 @@ class Staging:
                         ),
                     )
                 )
-                if at == 0 and lane not in self.beside:
+                if (
+                    at == 0 or (homed and source_tiles[k] is tile)
+                ) and lane not in self.beside:
                     self._shares(end, tile, distributes=False)
                 ends.append(end)
             # A link's pool holds one object type: a lone end delivered in

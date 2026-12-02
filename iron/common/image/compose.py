@@ -421,35 +421,34 @@ CORE_NEIGHBOURS = (
 )
 
 
-def core_shortfall(module: ir.Module, dev: Device) -> str | None:
-    """Return why a core tile of ``module`` holds more locks or buffer descriptors for its own DMA than ``dev``'s core tiles have; None where each fits.
+@dataclasses.dataclass(frozen=True)
+class CoreCount:
+    """A core tile's locks and buffer descriptors for its own DMA (``core_counts``).
 
-    Every core tile counted, whatever steps share it. A fifo end on a core
-    tile moves by DMA where its fifo asks for a DMA transport or another of
-    its ends is a shim or a memtile. Its pool holds a lock pair on that tile
-    (a core tile's DMA uses only its own locks) and a buffer descriptor an
-    object: the end's depth or, landing in or drained from a link's pool on
-    the tile, that pool's depth for each of the end's objects a slot. A pool
-    only cores reach may hold its pair on any tile they reach, and an end
-    meeting another core with no transport asked may share its memory, so
-    neither is counted: a lower bound. Past it only with the ends whose
-    other ends are all cores, which move by DMA only as composed, it waits
-    on homing those pools on the other core's tile, written or read there as
-    a neighbour (``CORE_NEIGHBOURS``): read in place on this tile, a pool
-    keeps its segments' lock pairs here. Past it without them, no placement
-    takes it (``CORE_PAST``).
+    Attributes:
+        locks: Its lock pairs' locks: each pool its DMA fills or drains, and
+            each segment of a link's pool met in place on it.
+        bds: The descriptors its DMA ends take.
+        between_locks: Of ``locks``, those of ends whose other ends are all cores.
+        between_bds: Of ``bds``, those of the same ends.
+        fifos: The fifos counted, by name.
     """
-    model = get_target_model(dev.resolve())
-    row = next(r for r in range(model.rows()) if model.is_core_tile(0, r))
-    most = {
-        "locks": model.get_num_locks(0, row),
-        "buffer descriptors": model.get_num_bds(0, row),
-    }
+
+    locks: int
+    bds: int
+    between_locks: int
+    between_bds: int
+    fifos: tuple[str, ...]
+
+
+def core_counts(module: ir.Module) -> dict[str, CoreCount]:
+    """Return each core tile of ``module``'s count for its own DMA, by the tile's name, as ``core_shortfall`` reads it."""
     fifos: dict[str, ir.Operation] = {}
     # Each fifo's depth at each end, producer first, and elements an object.
     depths: dict[str, list[int]] = {}
     elements: dict[str, int] = {}
     links: list[ir.Operation] = []
+    allocated: set[str] = set()
     stack = [module.operation]
     while stack:
         operation = stack.pop()
@@ -469,6 +468,10 @@ def core_shortfall(module: ir.Module, dev: Device) -> str | None:
             elements[name] = math.prod(int(n) for n in shape.group(1).split("x"))
         elif operation.name == "aie.objectfifo.link":
             links.append(operation)
+        elif operation.name == "aie.objectfifo.allocate":
+            allocated.add(
+                ir.FlatSymbolRefAttr(operation.attributes["objFifo_name"]).value
+            )
         stack += [
             inner.operation
             for region in operation.regions
@@ -479,11 +482,16 @@ def core_shortfall(module: ir.Module, dev: Device) -> str | None:
     # Per link: its tile, its pool's depth there, and each end it moves on
     # that tile, by fifo and side, with its objects a slot.
     on_link: dict[tuple[str, int], tuple[str, int, int]] = {}
+    # The ends that are a segment of their link's pool: a join's inputs, a
+    # distribute's outputs.
+    segments: set[tuple[str, int]] = set()
+    in_links: set[str] = set()
     for link in links:
         ins, outs = (
             [ir.FlatSymbolRefAttr(n).value for n in ir.ArrayAttr(link.attributes[s])]
             for s in ("fifoIns", "fifoOuts")
         )
+        in_links.update(ins, outs)
         pool = outs[0] if len(ins) > 1 else ins[0]
         tile = fifos[outs[0]].operands[0].get_name()
         held = max(
@@ -510,26 +518,41 @@ def core_shortfall(module: ir.Module, dev: Device) -> str | None:
                         held,
                         max(1, slot // elements[name]),
                     )
+                    if len(ins) > 1:
+                        segments.add((name, side))
         for name in outs:
             on_link[(name, 0)] = (tile, held, 1)
+            if len(outs) > 1:
+                segments.add((name, 0))
     # Per core tile, its locks and descriptors, and those of ends between cores.
     taken: dict[str, list[int]] = {}
     names: dict[str, list[str]] = {}
     for name, fifo in fifos.items():
         tiles = [v.owner.opview for v in fifo.operands]
+        # A link moves its fifos through its tile's DMAs wherever it is placed,
+        # unless an allocate names a delegate both ends reach (dmaReason).
         dma = (
-            "transport" in fifo.attributes
-            and "dma" in str(fifo.attributes["transport"])
-        ) or any(t.is_mem_tile() or t.is_shim_tile() for t in tiles)
-        if not dma:
-            continue
+            (
+                "transport" in fifo.attributes
+                and "dma" in str(fifo.attributes["transport"])
+            )
+            or any(t.is_mem_tile() or t.is_shim_tile() for t in tiles)
+            or (name in in_links and name not in allocated)
+        )
         unlocked = "true" in str(fifo.attributes["disable_synchronization"])
         for side, (value, tile, depth) in enumerate(
             zip(fifo.operands, tiles, depths[name], strict=True)
         ):
             at = value.get_name()
+            # Met in place on a link's tile, its segment of the link's pool
+            # keeps its lock pair there, whichever cores touch it.
+            if not dma and (name, side) in segments and tile.is_core_tile():
+                if not unlocked and name not in names.get(at, ()):
+                    taken.setdefault(at, [0, 0, 0, 0])[0] += 2
+                    names.setdefault(at, []).append(name)
+                continue
             # Two ends on one tile share one pool there.
-            if not tile.is_core_tile() or name in names.get(at, ()):
+            if not dma or not tile.is_core_tile() or name in names.get(at, ()):
                 continue
             linked = on_link.get((name, side))
             descriptors = depth if linked is None else linked[1] * linked[2]
@@ -541,21 +564,125 @@ def core_shortfall(module: ir.Module, dev: Device) -> str | None:
                 counts[2] += 0 if unlocked else 2
                 counts[3] += descriptors
             names.setdefault(at, []).append(name)
+    return {
+        at: CoreCount(*counts, tuple(sorted(names[at]))) for at, counts in taken.items()
+    }
+
+
+def choose_homes(
+    candidates: Mapping[tuple[int, str], Mapping[tuple[str, int], tuple[int, bool]]],
+    variants: Sequence[
+        tuple[
+            Mapping[tuple[int, str], Mapping[tuple[str, int], int]],
+            Mapping[str, CoreCount],
+        ]
+    ],
+    dev: Device,
+) -> Mapping[tuple[int, str], Mapping[tuple[str, int], int]]:
+    """Return the homes of the variant whose touched core tiles fit their locks and descriptors best: where each held link between two cores goes.
+
+    A link's pool keeps a lock pair a segment on the tile that holds it, and
+    each piece crossing between the two cores a DMA end on each, so where it
+    sits decides both cores' counts (``core_counts``, as ``core_shortfall``
+    reads them). The touched tiles are those whose count differs between
+    the variants. Where they all fit with every link on its own side (its
+    source lane's core for a distribute, its sink lane's for a join), none
+    moves: a link homed on the other core ties the two cores as neighbours,
+    which the placer must then meet. Otherwise a variant all of whose
+    touched tiles fit wins over one that does not; then the larger least
+    headroom (a tile's locks or descriptors left, whichever is fewer); then
+    the most links on the core running fewer of the group's steps, so the
+    build is deterministic.
+
+    Args:
+        candidates: The links that may move, by ``(consumer, input)`` and
+            ``(kind, lane)``: the lane on the other core and whether that
+            core runs fewer of the group's steps (``fused_configuration``).
+        variants: Each choice of homes, and the composed module's counts.
+        dev: The device whose core tiles' locks and descriptors bound them.
+    """
+    model = get_target_model(dev.resolve())
+    row = next(r for r in range(model.rows()) if model.is_core_tile(0, r))
+    most = (model.get_num_locks(0, row), model.get_num_bds(0, row))
+    tiles = {t for _, counts in variants for t in counts}
+    touched = {
+        t
+        for t in tiles
+        if len(
+            {
+                (counts[t].locks, counts[t].bds) if t in counts else (0, 0)
+                for _, counts in variants
+            }
+        )
+        > 1
+    }
+    scored = []
+    for moved, counts in variants:
+        rooms = [
+            (
+                min(most[0] - counts[t].locks, most[1] - counts[t].bds)
+                if t in counts
+                else min(most)
+            )
+            for t in touched
+        ]
+        fewer = sum(
+            (link in moved.get(edge, {})) == other_fewer
+            for edge, links in candidates.items()
+            for link, (_, other_fewer) in links.items()
+        )
+        if not moved and all(r >= 0 for r in rooms):
+            return moved
+        scored.append(
+            ((all(r >= 0 for r in rooms), min(rooms, default=min(most)), fewer), moved)
+        )
+    return max(scored, key=lambda pair: pair[0])[1]
+
+
+def core_shortfall(module: ir.Module, dev: Device) -> str | None:
+    """Return why a core tile of ``module`` holds more locks or buffer descriptors for its own DMA than ``dev``'s core tiles have; None where each fits.
+
+    Every core tile counted, whatever steps share it. A fifo end on a core
+    tile moves by DMA where its fifo asks for a DMA transport, another of
+    its ends is a shim or a memtile, or a link passes it on with no
+    allocate naming a delegate both ends reach (the dialect's
+    ``dmaReason``). Its pool holds a lock pair on that tile (a core tile's
+    DMA uses only its own locks) and a buffer descriptor an object: the
+    end's depth or, landing in or drained from a link's pool on the tile,
+    that pool's depth for each of the end's objects a slot. An end meeting
+    a link in place on its tile (a pool homed there, ``Staging.wire``)
+    holds its segment's lock pair there too, as the allocator keeps it. Any
+    other pool only cores reach may hold its pair on any tile they reach,
+    and an end meeting another core with no transport asked may share its
+    memory, so neither is counted: a lower bound. Past it only with the
+    ends whose other ends are all cores, which move by DMA only as
+    composed, it waits on homing those pools on the other core's tile,
+    written or read there as a neighbour (``CORE_NEIGHBOURS``): read in
+    place on this tile, a pool keeps its segments' lock pairs here. Past it
+    without them, no placement takes it (``CORE_PAST``).
+    """
+    model = get_target_model(dev.resolve())
+    row = next(r for r in range(model.rows()) if model.is_core_tile(0, r))
+    most = {
+        "locks": model.get_num_locks(0, row),
+        "buffer descriptors": model.get_num_bds(0, row),
+    }
     # A tile past them however its ends between cores move is named first.
     waits = []
-    for at, (locks, bds, between_locks, between_bds) in taken.items():
+    for at, count in core_counts(module).items():
+        locks, bds = count.locks, count.bds
         over = [
             (what, n, between)
             for what, n, between in (
-                ("locks", locks, between_locks),
-                ("buffer descriptors", bds, between_bds),
+                ("locks", locks, count.between_locks),
+                ("buffer descriptors", bds, count.between_bds),
             )
             if n > most[what]
         ]
         if not over:
             continue
         took = (
-            f"the core tile {at}'s DMA ends ({', '.join(sorted(names[at]))}) take "
+            f"the core tile {at}'s DMA ends ({', '.join(count.fifos)}) take "
             f"{locks} locks, a pair a pool, and {bds} buffer descriptors"
         )
         hard = [(what, n) for what, n, between in over if n - between > most[what]]
@@ -1200,6 +1327,7 @@ def fused_configuration(
     shared: Mapping[int, Collection[str]] | None = None,
     spread: Mapping[int, Mapping[str, Sequence[tuple[int, int]]]] | None = None,
     tenants: Mapping[str, Sequence[OperatorDesign]] | None = None,
+    homed: Mapping[tuple[int, str], Mapping[tuple[str, int], int]] | None = None,
 ) -> tuple[DeviceConfiguration, list[BuiltArray]]:
     """Return ``fusion``'s members, ``designs`` in its step order, as one device configuration ``name`` and their arrays.
 
@@ -1451,6 +1579,157 @@ def fused_configuration(
             continue
         delivered[made_by] = slot
         slotted.add(made_by)
+    # Each worker group's lanes by the core ``share`` runs them on: lanes
+    # meeting lane for lane, or a restage's pairs, are one core. Its hub is
+    # the core running the most of a group's steps.
+    lanes_of: dict[tuple[int, int], frozenset[tuple[int, int]]] = {}
+    for e in fusion.edges:
+        if (
+            e.kind is EdgeKind.CASCADE
+            or e.across_calls
+            or not any({e.producer, e.consumer} <= set(g) for g in fusion.workers)
+        ):
+            continue
+        (made,) = [
+            b
+            for b in designs[fusion.steps.index(e.producer)].op.buffers
+            if b.name == e.output
+        ]
+        (taken,) = [
+            b
+            for b in designs[fusion.steps.index(e.consumer)].op.buffers
+            if b.name == e.input
+        ]
+        if not (made.streamed and taken.streamed) or made.join is not None:
+            continue
+        if taken.mismatch(made, taken.op.dev) is None:
+            paired = [(k, k) for k in range(made.lanes)]
+        else:
+            try:
+                paired = Staging(made, taken, held=e.kind is EdgeKind.STREAM).pairs
+            except Unstageable:
+                continue
+        for k, j in paired:
+            merged = lanes_of.get((e.producer, k), frozenset({(e.producer, k)})) | (
+                lanes_of.get((e.consumer, j), frozenset({(e.consumer, j)}))
+            )
+            lanes_of.update(dict.fromkeys(merged, merged))
+    steps_on = {core: len({s for s, _ in core}) for core in set(lanes_of.values())}
+    # Each held restage's link between exactly two of the group's cores may
+    # go on either's tile (``Staging.wire``): by ``(consumer, input)``, each
+    # join's sink lane to the source lane on the other core, each
+    # distribute's source lane to the sink lane on the other, and whether
+    # the other runs fewer of the group's steps.
+    candidates: dict[tuple[int, str], dict[tuple[str, int], tuple[int, bool]]] = {}
+    for e in fusion.edges:
+        if e.kind is not EdgeKind.STREAM or e.across_calls:
+            continue
+        if (e.producer, 0) not in lanes_of or (e.consumer, 0) not in lanes_of:
+            continue
+        (made,) = [
+            b
+            for b in designs[fusion.steps.index(e.producer)].op.buffers
+            if b.name == e.output
+        ]
+        (taken,) = [
+            b
+            for b in designs[fusion.steps.index(e.consumer)].op.buffers
+            if b.name == e.input
+        ]
+        if made.join is not None or taken.mismatch(made, taken.op.dev) is None:
+            continue
+        try:
+            plan = Staging(
+                made, taken, held=True, delivered=(e.producer, e.output) in slotted
+            )
+        except Unstageable:
+            continue
+        core = {
+            lane: lanes_of.get(lane, frozenset({lane}))
+            for k, j, *_ in plan.pieces
+            for lane in ((e.producer, k), (e.consumer, j))
+        }
+        cut = Counter(k for k, *_ in plan.pieces)
+        taking = Counter(j for _, j, *_ in plan.pieces)
+        # A source the host or another edge reads too pools its readers only
+        # on its writer's tile, so its distributes stay there.
+        alone = (e.producer, e.output) not in fusion.kept and [
+            (d.producer, d.output) for d in fusion.edges
+        ].count((e.producer, e.output)) == 1
+        for k in cut if alone else ():
+            here = core[(e.producer, k)]
+            others = {
+                j: core[(e.consumer, j)]
+                for q, j, *_ in plan.pieces
+                if q == k and core[(e.consumer, j)] != here
+            }
+            if cut[k] > 1 and len(set(others.values())) == 1:
+                j = min(others)
+                candidates.setdefault((e.consumer, e.input), {})[("distribute", k)] = (
+                    j,
+                    steps_on.get(others[j], 1) < steps_on.get(here, 1),
+                )
+        for j in taking:
+            here = core[(e.consumer, j)]
+            others = {
+                k: core[(e.producer, k)]
+                for k, i, *_ in plan.pieces
+                if i == j and core[(e.producer, k)] != here
+            }
+            if (
+                taking[j] > 1
+                and j not in plan.beside
+                and len(set(others.values())) == 1
+            ):
+                k = min(others)
+                candidates.setdefault((e.consumer, e.input), {})[("join", j)] = (
+                    k,
+                    steps_on.get(others[k], 1) < steps_on.get(here, 1),
+                )
+    # Each candidate link goes where the counts say (``choose_homes``): the
+    # fusion composed with each choice of homes, every one where four or
+    # fewer links may move, else none, each alone and all.
+    if homed is None and candidates:
+        links = [(edge, link) for edge, of in candidates.items() for link in of]
+        masks = (
+            list(itertools.product((False, True), repeat=len(links)))
+            if len(links) <= 4
+            else [
+                tuple(i == n for i in range(len(links))) for n in range(-1, len(links))
+            ]
+            + [(True,) * len(links)]
+        )
+        variants = []
+        for mask in masks:
+            moved: dict[tuple[int, str], dict[tuple[str, int], int]] = {}
+            for (edge, link), move in zip(links, mask, strict=True):
+                if move:
+                    moved.setdefault(edge, {})[link] = candidates[edge][link][0]
+            configured, _ = fused_configuration(
+                name,
+                fusion,
+                [OperatorDesign(d.op) for d in designs],
+                words,
+                dispatch,
+                independent,
+                device,
+                shared,
+                spread,
+                tenants,
+                homed=moved,
+            )
+            variants.append(
+                (
+                    moved,
+                    core_counts(
+                        Program.compose(
+                            [configured], entry=configured.runtimes[0]
+                        ).resolve_program()
+                    ),
+                )
+            )
+        homed = choose_homes(candidates, variants, next(iter(designs)).op.dev)
+    homes: Mapping[tuple[int, str], Mapping[tuple[str, int], int]] = homed or {}
     # Over packets, the whole lanes a held restage's join takes by DMA ride
     # out-of-order flows onto its tile's one shared input channel
     # (``Staging.whole_joined``), as its distributed pieces do: one delivering
@@ -1487,7 +1766,12 @@ def fused_configuration(
             )
         except Unstageable:
             continue
-        lanes = staging.whole_joined
+        # A lane whose join is homed on its own core lands there in place.
+        lanes = staging.whole_joined - {
+            k
+            for (kind, _), k in homes.get((e.consumer, e.input), {}).items()
+            if kind == "join"
+        }
         # As the dialect pools it: its rounds, its reader's chosen depth where
         # the output delivers it none, and the depth its reader's end keeps.
         if lanes:
@@ -1828,6 +2112,7 @@ def fused_configuration(
             shared,
             spread_of,
             tenants,
+            homes,
         )
     before: dict[int, list[Worker]] = {}
     after: dict[int, list[Worker]] = {}
@@ -1958,7 +2243,8 @@ def fused_configuration(
                     for f in fifos
                 ]
                 for fifos in (restage.source_fifos, sink.staged)
-            )
+            ),
+            homes=homes.get((e.consumer, e.input), {}),
         )
     # The allocate takes a fifo read by one link at most whose pool it owns (a
     # distribute's or a forward's, its one input): read by more, it moves by DMA.
@@ -2001,6 +2287,7 @@ def fused_configuration(
                 device=device,
                 shared=short,
                 tenants=tenants,
+                homed=homes,
             )
     for send, receive in relays:
         CascadeFlow(joined[id(send)], joined[id(receive)])
@@ -2025,7 +2312,16 @@ def fused_configuration(
             zip(
                 [str(j) for j in whole.steps],
                 fused_configuration(
-                    tenant, whole, own, words, None, None, device, shared, spread
+                    tenant,
+                    whole,
+                    own,
+                    words,
+                    None,
+                    None,
+                    device,
+                    shared,
+                    spread,
+                    homed=homes,
                 )[1],
                 strict=True,
             )
@@ -2615,7 +2911,6 @@ def short_channels(
         for h in core.fifos
         if isinstance(h, ObjectFifoHandle)
     )
-    worked = {id(core.tile) for core, _ in joined.values()}
     # The fifos each step reads beside their writer, on its writer's core.
     beside: dict[int, set[int]] = {}
     for core, steps in joined.values():
@@ -2694,8 +2989,9 @@ def short_channels(
                 isinstance(e, ObjectFifoLink) and e.tile is tile for e in others
             )
             # Short of channels, a core's input from another core is not
-            # taken to meet it in a neighbour's memory; a join's pool on a free
-            # core tile beside it (``Staging.beside``) is read there in place.
+            # taken to meet it in a neighbour's memory; a link's pool kept on
+            # another core tile, beside it (``Staging.beside``) or homed on the
+            # other core (``Staging.wire``), is met there in place.
             if (
                 apart
                 or any(
@@ -2706,7 +3002,6 @@ def short_channels(
                         and not (
                             h.object_fifo.delegate_tile is e.tile
                             and e.tile.tile_type == AIETileType.CoreTile
-                            and id(e.tile) not in worked
                         )
                     )
                     for e in others

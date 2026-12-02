@@ -31,6 +31,7 @@ from iron.common.graph.record import Recording
 from iron.common.graph.sdf import analyze
 from iron.common.image.compose import (
     Composition,
+    core_counts,
     fits,
     fused_configuration,
     placer_and_transport,
@@ -439,9 +440,13 @@ def test_an_output_a_slice_reads_too_delivers_no_slot_to_its_join_in_l1(device):
 def test_a_restage_held_in_l1_past_a_cores_memory_is_refused_before_any_build(
     device,
 ):
-    """A join held in L1 whose rounds, deep enough, outgrow the joining core's memory is refused before any build."""
+    """A join held in L1 whose rounds, deep enough, outgrow the joining core's memory is refused before any build.
+
+    Homed on its other lane's core instead, the pool outgrows that core's
+    memory too.
+    """
     _refused_in_l1(
-        *held_in_l1(*join_rows_into_one(size=1024), depth=14), device, "bytes"
+        *held_in_l1(*join_rows_into_one(size=1024), depth=16), device, "bytes"
     )
 
 
@@ -510,12 +515,55 @@ def test_a_ratio_held_in_l1_sharing_a_cores_channel_is_bit_identical(shape, devi
 def test_a_join_held_in_l1_past_a_cores_buffer_descriptors_is_refused_before_any_build(
     device,
 ):
-    """Two lanes joined into one held in L1, deep: the lane arriving by DMA takes a buffer descriptor a round, past the core's."""
+    """Three lanes joined into one held in L1, deep: the lanes arriving by DMA take a buffer descriptor a round, past the core's.
+
+    Homed on another lane's core instead, the third lane still lands there by
+    DMA, past that core's too.
+    """
     _refused_in_l1(
-        *held_in_l1(*join_rows_into_one(size=64), depth=13),
+        *held_in_l1(*join_rows_into_one(size=64, rows=3), depth=16),
         device,
         "buffer descriptors",
     )
+
+
+@pytest.mark.parametrize("depth", [3, 13])
+def test_a_join_between_two_cores_is_homed_where_the_counts_fit(device, depth):
+    """Two lanes joined into one held in L1 keep the join on the joining core where it fits there, and home it on the other lane's core where it does not.
+
+    Three deep, the joining core takes its lane's pieces by DMA within its
+    descriptors; thirteen deep it would take 17, so the join's pool goes to
+    the other lane's core, which writes it in place and the joining core
+    reads it there, neither by DMA.
+    """
+    recording, region = held_in_l1(*join_rows_into_one(size=64), depth=depth)
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    verdict = fit(profile, [Timed(recording)], device)
+    assert verdict.ok, verdict.why
+    _, (fusion,) = composed(recording, profile)
+    designs = [OperatorDesign(recording.steps[s].op.resolved()) for s in fusion.steps]
+    configured, _ = fused_configuration("l1", fusion, designs)
+    module = Program.compose(
+        [configured], entry=configured.runtimes[0]
+    ).resolve_program()
+    text = str(module)
+    (other,) = re.findall(r"aie\.objectfifo @made_4\((%\w+),", text)
+    homes = set(re.findall(r"aie\.objectfifo\.allocate @\w+\((%\w+)\)", text))
+    assert (homes == {other}) == (depth == 13), (depth, homes, other)
+    model = get_target_model(device.resolve())
+    row = next(r for r in range(model.rows()) if model.is_core_tile(0, r))
+    assert all(c.bds <= model.get_num_bds(0, row) for c in core_counts(module).values())
+
+
+@pytest.mark.supported_devices("npu1", "npu2")
+def test_a_join_homed_on_its_other_lanes_core_is_bit_identical(device):
+    """Two lanes joined into one held in L1 thirteen deep, its pool homed on the other lane's core, is bit-identical to the steps run apart."""
+    recording, region = held_in_l1(*join_rows_into_one(size=64), depth=13)
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    result = check(profile, Profile(), [Timed(recording)], device, Refinement.EXACT)
+    assert result.ok, result.why
 
 
 def _composed_in_l1(recording, region):

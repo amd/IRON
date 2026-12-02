@@ -10,6 +10,7 @@ import os
 import re
 import subprocess
 import sys
+from collections import Counter
 
 import aie.utils as aie_utils
 import pytest
@@ -28,10 +29,12 @@ from iron.common.image.compose import (
     ANNEALED,
     SEQUENTIAL,
     UNREPLENISHED,
+    core_counts,
     fits,
     fused_configuration,
     placer_and_transport,
     places,
+    run_placement,
 )
 from iron.common.image.link import FusedDesign
 from iron.common.image.step import EdgeKind, FusionKind, HandOff
@@ -892,6 +895,132 @@ def test_skip_join_one_deep_is_refused_at_counts_on_its_beside_join(device):
     assert "32 buffer descriptors for its own DMA, past" in (
         verdict.why or ""
     ), verdict.why
+
+
+@pytest.mark.skipif(
+    not JOIN_PIECES,
+    reason="needs mlir-aie landing an out-of-order join source's slot of several "
+    "objects, one segment each (aie.objectfifo.segment locksOf, batch-8)",
+)
+@pytest.mark.parametrize(
+    "device", [pytest.param("npu2", id="device_npu2")], indirect=True
+)
+def test_skip_join_s_links_between_core_0_and_core_3_are_homed_on_core_3(device):
+    """skip_join one deep: C's distribute and the tail's join, between the hub (core 0) and core 3, sit on core 3's tile.
+
+    Their pools and segment locks leave the hub: core 0 writes and reads
+    them there in place as a neighbour, core 3 its own lanes on its tile, no
+    flow between the two. Core 0 then takes 14 locks and 16 descriptors for
+    its own DMA, core 3 16 locks (8 of them the two pools' segments) and 10.
+    """
+    _, recording, region, index = combination_toy(device, *_SKIP_JOIN)
+    profile = Profile()
+    profile.add_entry(Entry(with_resolved_depth(region, index, 1)))
+    _, fused = composed(recording, profile)
+    (fusion,) = [f for f in fused if len(f.steps) > 1]
+    designs = [OperatorDesign(recording.steps[s].op.resolved()) for s in fusion.steps]
+    configured, _ = fused_configuration(
+        "skip_join", dataclasses.replace(fusion, packets=True), designs
+    )
+    module = Program.compose(
+        [configured], entry=configured.runtimes[0]
+    ).resolve_program()
+    text = str(module)
+    allocated = dict(re.findall(r"aie\.objectfifo\.allocate @(\w+)\((%\w+)\)", text))
+    homed = {
+        name: allocated[name]
+        for link in re.findall(r"objectfifo\.link \[[^\]]*\] -> \[[^\]]*\]", text)
+        for name in re.findall(r"@(\w+)", link)
+        if len(re.findall(r"@(\w+)", link)) == 3
+        and allocated.get(name, "%logical_core") != "%logical_core"
+    }
+    for name in homed:
+        (line,) = re.findall(rf"aie\.objectfifo @{name}\([^\n]*", text)
+        assert "transport" not in line, line
+    assert len(homed) == 6 and len(set(homed.values())) == 1, homed
+    (core_3,) = set(homed.values())
+    counts = core_counts(module)
+    assert (counts["%logical_core"].locks, counts["%logical_core"].bds) == (14, 16)
+    assert (counts[core_3].locks, counts[core_3].bds) == (16, 10)
+
+
+@pytest.mark.extensive
+@pytest.mark.skipif(
+    not JOIN_PIECES,
+    reason="needs mlir-aie landing an out-of-order join source's slot of several "
+    "objects, one segment each (aie.objectfifo.segment locksOf, batch-8)",
+)
+@pytest.mark.parametrize(
+    "device", [pytest.param("npu2", id="device_npu2")], indirect=True
+)
+def test_fit_s_core_counts_agree_with_the_split_pools_of_skip_join_one_deep(device):
+    """skip_join one deep, placed and split into pools: each core's DMA and link-segment locks and descriptors are fit's counts.
+
+    The split makes a lock pair a pool segment, on the tile of a core's DMA
+    using it, else on the pool's; a link's pool met in place keeps its
+    segments' pairs on its tile. Pools only one core touches outside a link
+    (and the barriers) may be homed elsewhere: neither side counts them.
+    """
+    _, recording, region, index = combination_toy(device, *_SKIP_JOIN)
+    profile = Profile()
+    profile.add_entry(Entry(with_resolved_depth(region, index, 1)))
+    _, fused = composed(recording, profile)
+    (fusion,) = [f for f in fused if len(f.steps) > 1]
+    designs = [OperatorDesign(recording.steps[s].op.resolved()) for s in fusion.steps]
+    configured, _ = fused_configuration(
+        "skip_join", dataclasses.replace(fusion, packets=True), designs
+    )
+    module = Program.compose(
+        [configured], entry=configured.runtimes[0]
+    ).resolve_program()
+    counts = core_counts(module)
+    outcome, split = run_placement(
+        str(module),
+        "builtin.module(aie-place-tiles{placer=sa_placer},"
+        "aie.device(aie-objectfifo-split))",
+        seconds=1200,
+    )
+    assert outcome == "fits", split
+    pools = {
+        name: (tile, int(depth), re.findall(r"segment @(\w+) \{([^}]*)\}", body))
+        for name, tile, depth, body in re.findall(
+            r"objectfifo\.pool @(\w+)\(%(\w+)\) \{depth = (\d+)[^}]*\}[^{]*\{(.*?)\n    \}",
+            split,
+            re.S,
+        )
+    }
+    ends = re.findall(
+        r"objectfifo\.(core|dma)_endpoint @(\w+)\(%(\w+)\) (?:fills|drains) @(\w+)"
+        r"([^\n]*)",
+        split,
+    )
+    linked = set(re.findall(r"objectfifo\.link \[[^\]]*\] -> \[[^\]]*\]", str(module)))
+    locks: Counter[str] = Counter()
+    bds: Counter[str] = Counter()
+    for name, (tile, depth, segments) in pools.items():
+        owners = [s for s, attrs in segments if "locksOf" not in attrs] or [None]
+        for owner in owners:
+            users = [
+                e
+                for e in ends
+                if e[3] == name
+                and (owner is None or "segments" not in e[4] or f"@{owner}" in e[4])
+            ]
+            dma = {e[2] for e in users if e[0] == "dma" and not e[2].startswith("mem")}
+            for at in dma or ({tile} if len(segments) > 1 else set()):
+                locks[at] += 2
+        for kind, _, at, _, attrs in (e for e in ends if e[3] == name):
+            if kind == "dma" and not at.startswith("mem"):
+                bds[at] += depth * max(1, attrs.count("@s"))
+    assert linked
+    split_cores = sorted(
+        (locks[at], bds[at])
+        for at in set(locks) | set(bds)
+        if at.startswith("tile_") and (locks[at] or bds[at])
+    )
+    assert split_cores == sorted(
+        (c.locks, c.bds) for c in counts.values() if c.locks or c.bds
+    ), split_cores
 
 
 @pytest.mark.skipif(

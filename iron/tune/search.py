@@ -5623,6 +5623,7 @@ def _restaged_on_cores(
     ends: tuple[int, int],
     kept: bool,
     model,
+    homes: Mapping[tuple[str, int], int] | None = None,
 ) -> tuple[str, str] | None:
     """Return what of a core ``edge``'s restage, held in L1 on the cores its two steps share, is past under every placement, and why; else None.
 
@@ -5650,6 +5651,14 @@ def _restaged_on_cores(
     between two cores of a step, may be free in the fused build (in one
     core, or a neighbour's memory), so it is not counted.
 
+    A link between two cores (a distribute of several pieces, a join not
+    beside its core) may sit on either's tile, as the composer's counts
+    choose (``compose.choose_homes``): homed on the other core, its pool and
+    each piece it moves are met in place there, a lock pair a segment and no
+    descriptor or channel, below the build wherever a piece still moves by
+    DMA. A restage is past only where it is under every choice of homes,
+    each counted as above.
+
     Channels are shared as the build shares them (``compose.short_channels``):
     a core's ends a call deep (``compose.call_ends``) share one channel
     each way, the pieces a join takes on it out of order over packets with
@@ -5667,10 +5676,14 @@ def _restaged_on_cores(
         ends: Its producer's and consumer's steps in ``derivation``.
         kept: Whether the host drains the producer's output too.
         model: The device's target model.
+        homes: The links homed on the other core, by ``("distribute",
+            source lane)`` or ``("join", sink lane)``, to that core's index;
+            None to count every choice of them.
 
     Returns:
         For the first core past a core tile's, its input or output channels,
-        bytes, buffer descriptors or locks, and why; or None.
+        bytes, buffer descriptors or locks, and why, under every choice of
+        homes (the first core of each, both named); or None.
 
     Raises:
         NotImplementedError: What ``Staging.held_fifos`` or the composer
@@ -6012,6 +6025,62 @@ def _restaged_on_cores(
         on_core.append([])
         for counted in (inputs, outputs, held, bds, locks, calls_in, calls_out):
             counted.append(0)
+    if homes is None:
+        # Each link between this core and others, to the first other: a
+        # distribute of a source the host or another edge reads too stays on
+        # its writer's tile, which alone pools its readers.
+        links: dict[tuple[str, int], int] = {}
+        for k in cut:
+            others = {core[j] for q, j, *_ in pieces if q == k} - {k}
+            if cut[k] > 1 and not fanned and not kept and others:
+                links[("distribute", k)] = min(others)
+        for j in taking:
+            others = {k for k, i, *_ in pieces if i == j} - {core[j]}
+            if taking[j] > 1 and j not in beside and others:
+                links[("join", j)] = min(others)
+        if links:
+            masks = (
+                list(itertools.product((False, True), repeat=len(links)))
+                if len(links) <= 4
+                else [
+                    tuple(i == n for i in range(len(links)))
+                    for n in range(-1, len(links))
+                ]
+                + [(True,) * len(links)]
+            )
+            outcomes: list[tuple[str, str] | NotImplementedError | None] = []
+            for mask in masks:
+                try:
+                    outcomes.append(
+                        _restaged_on_cores(
+                            derivation,
+                            edge,
+                            ends,
+                            kept,
+                            model,
+                            {
+                                link: other
+                                for (link, other), move in zip(
+                                    links.items(), mask, strict=True
+                                )
+                                if move
+                            },
+                        )
+                    )
+                except NotImplementedError as e:
+                    outcomes.append(e)
+            if None in outcomes:
+                return None
+            past_all = [o for o in outcomes if isinstance(o, tuple)]
+            if len(past_all) < len(outcomes):
+                raise next(o for o in outcomes if isinstance(o, NotImplementedError))
+            what, why = past_all[0]
+            homed = past_all[-1][1].removeprefix(f"{edge}, restaged in L1: ")
+            return what, (
+                f"{why}; with its links between cores homed on another core's "
+                f"tile, {homed}"
+            )
+        homes = {}
     # The restage's flows per core: into it, those a join takes sharing one
     # channel over packets (``taken``) and the rest a channel each
     # (``alone``); out of it, those it pushes as it releases them sharing one
@@ -6030,12 +6099,21 @@ def _restaged_on_cores(
         for e, q, r in derivation.wired
     )
     for k in cut:
-        if cut[k] > 1:
+        if ("distribute", k) in homes:
+            held[homes[("distribute", k)]] += deep * taken_of[k] * item
+            locks[homes[("distribute", k)]] += 2 * cut[k]
+        elif cut[k] > 1:
             held[k] += deep * taken_of[k] * item
             read_here = pooled[k] and k in lead and (k, lead[k]) not in landed
             locks[k] += 2 * (cut[k] - read_here + (dma_readers if pooled[k] else 0))
     for k in range(len(lanes[0])):
-        if k in cut and (cut[k] > 1 or k in lead) and not pooled[k] and k not in walked:
+        if (
+            k in cut
+            and (cut[k] > 1 or k in lead)
+            and not pooled[k]
+            and k not in walked
+            and ("distribute", k) not in homes
+        ):
             held[k] += own[k] * produce * item
             locks[k] += 2
             lands = 1 if cut[k] > 1 else walk_bds.get((k, lead[k]), 1)
@@ -6044,7 +6122,14 @@ def _restaged_on_cores(
             (sent if released[k] else apart)[k] += 1
     # A sink lane joins its pieces, or forwards a whole source lane, into a
     # pool on its core; one distributed piece alone is the sink's fifo.
-    joins = {j for k, j, *_ in pieces if taking[j] > 1 or cut[k] == 1}
+    joins = {
+        j
+        for k, j, *_ in pieces
+        if (taking[j] > 1 or cut[k] == 1) and ("join", j) not in homes
+    }
+    for j in {j for kind, j in homes if kind == "join"}:
+        held[homes[("join", j)]] += deep * given_of[j] * item
+        locks[homes[("join", j)]] += 2 * taking[j]
     for j in joins:
         held[core[j]] += deep * given_of[j] * item
         # Its pieces arrive by DMA but a whole lane leading it in place, read
@@ -6073,6 +6158,13 @@ def _restaged_on_cores(
     whole_in = [0] * len(on_core)
     sends: set[int] = set()
     for k, j, at, to, size in pieces:
+        # Homed, a join meets its leading piece and its home core's in place;
+        # any other lands there by DMA from its own core.
+        into = homes.get(("join", j), core[j])
+        if ("distribute", k) in homes or (
+            ("join", j) in homes and (k == into or to == 0)
+        ):
+            continue
         whole = cut[k] == 1
         # A pair's leading piece is a slot of its pool, on one core: in
         # place, a whole lane's reach counted with its pool, but for a
@@ -6088,13 +6180,13 @@ def _restaged_on_cores(
             continue
         (sent if (released[k] if whole else pooled[k]) else apart)[k] += 1
         if taking[j] > 1:
-            taken[core[j]] += 1
-            whole_in[core[j]] += whole
+            taken[into] += 1
+            whole_in[into] += whole
         else:
-            alone[core[j]] += 1
+            alone[into] += 1
         if taking[j] > 1 and len(sink.obj_shape) != 1:
-            shares[core[j]] = False
-        bds[core[j]] += deep * walk_bds.get((k, j), 1)
+            shares[into] = False
+        bds[into] += deep * walk_bds.get((k, j), 1)
         if k in walked:
             if k not in sends:
                 sends.add(k)
@@ -6109,8 +6201,8 @@ def _restaged_on_cores(
                 held[k] += deep * produce * item
                 locks[k] += 2
         if not whole and taking[j] == 1:
-            held[core[j]] += deep * size * item
-            locks[core[j]] += 2
+            held[into] += deep * size * item
+            locks[into] += 2
     # A sink lane whose objects are not of rank 1 reads its pool as its own
     # type, by DMA on its core: a channel each way, the pool's descriptors
     # out, and its own end in, as deep as its build reads it.
