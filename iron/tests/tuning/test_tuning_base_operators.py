@@ -325,8 +325,8 @@ def test_gather_and_an_add_as_one_configuration_over_packet_fills_is_bit_identic
         for i, s in enumerate(recording.steps)
     }
     chosen = placement(
-        [(False, 1), (True, 1)],
-        lambda placer, packets, _: fits(designs, placer=placer, packets=packets),
+        [(False, 1, 1), (True, 1, 1)],
+        lambda placer, packets, *_: fits(designs, placer=placer, packets=packets),
         device,
     )
     assert not isinstance(chosen, str) and chosen[1], chosen

@@ -358,24 +358,37 @@ def transports(
     designs: Sequence[OperatorDesign],
     packets: bool | None = None,
     drains: int | None = None,
-) -> Iterator[tuple[bool, int]]:
-    """Yield each ``(packets, drains)`` a fusion of ``designs`` may take, in the order a build tries them.
+    fills: int | None = None,
+) -> Iterator[tuple[bool, int, int]]:
+    """Yield each ``(packets, drains, fills)`` a fusion of ``designs`` may take, in the order a build tries them.
 
-    What is given is kept; what is None is varied: the drains each lane on
-    its own, then joined in runs of 2, 4, ... lanes up to the widest
-    output's (``Fusion.drains``), and at each the host fills as circuits,
-    then as packet flows (``Fusion.packets``): the fewest memtile hops
-    first, and circuits before channels shared by packets.
+    What is given is kept; what is None is varied: the host fills each lane
+    on its own, then joined in runs of 2, 4, ... lanes up to the widest
+    input's (``Fusion.fills``); at each the drains each lane on its own,
+    then joined likewise up to the widest output's (``Fusion.drains``); and
+    at each the host fills as circuits, then as packet flows
+    (``Fusion.packets``): the fewest memtile hops first, and circuits
+    before channels shared by packets.
     """
-    widest = max(
+    outputs = max(
         (b.lanes for d in designs for b in d.op.buffers if b.drains), default=1
     )
-    runs = (
-        [drains] if drains is not None else [1 << k for k in range(widest.bit_length())]
+    # An input its operator's own sequence moves, with no stream, has no
+    # lanes to join.
+    inputs = max(
+        (b.lanes for d in designs for b in d.op.buffers if b.fills and b.streamed),
+        default=1,
     )
-    for run in runs:
-        for packeted in [packets] if packets is not None else [False, True]:
-            yield packeted, run
+    for fill in (
+        [fills] if fills is not None else [1 << k for k in range(inputs.bit_length())]
+    ):
+        for run in (
+            [drains]
+            if drains is not None
+            else [1 << k for k in range(outputs.bit_length())]
+        ):
+            for packeted in [packets] if packets is not None else [False, True]:
+                yield packeted, run, fill
 
 
 def core_short(diagnostic: str, dev: Device) -> bool:
@@ -883,12 +896,12 @@ def past_device_budget(refused: str) -> bool:
 
 
 def placement(
-    tries: Iterable[tuple[bool, int]],
-    refusal: Callable[[str, bool, int], str | None],
+    tries: Iterable[tuple[bool, int, int]],
+    refusal: Callable[[str, bool, int, int], str | None],
     dev: Device,
     placers: Sequence[str] = PLACERS,
-) -> tuple[str, bool, int] | str:
-    """Return the first ``(placer, packets, drains)`` a design places under, else why each placer refuses it.
+) -> tuple[str, bool, int, int] | str:
+    """Return the first ``(placer, packets, drains, fills)`` a design places under, else why each placer refuses it.
 
     Under each of ``placers`` in turn, each of ``tries`` (``transports``)
     in turn, ``refusal`` returning why the placer refuses that transport,
@@ -905,15 +918,15 @@ def placement(
     """
     tried = list(tries)
     refusals: list[tuple[str, str]] = []
-    beyond: dict[tuple[bool, int], str] = {}
+    beyond: dict[tuple[bool, int, int], str] = {}
     for placer in placers:
         refused = None
-        for packets, drains in tried:
-            refused = beyond.get((packets, drains)) or refusal(placer, packets, drains)
+        for transport in tried:
+            refused = beyond.get(transport) or refusal(placer, *transport)
             if refused is None:
-                return placer, packets, drains
+                return placer, *transport
             if past_device_budget(refused):
-                beyond[(packets, drains)] = refused
+                beyond[transport] = refused
             # Another transport may move fewer ends by a core tile's own DMA,
             # or land none out of order where no core replenishes it.
             if (
@@ -953,11 +966,13 @@ def placer_and_transport(
     dev = designs[0].op.dev
     assert dev is not None, "a fusion is built with a device bound"
     chosen = placement(
-        transports(designs, fusion.packets, fusion.drains),
-        lambda placer, packets, drains: fits(
+        transports(designs, fusion.packets, fusion.drains, fusion.fills),
+        lambda placer, packets, drains, fills: fits(
             members,
             words,
-            fusion=dataclasses.replace(fusion, packets=packets, drains=drains),
+            fusion=dataclasses.replace(
+                fusion, packets=packets, drains=drains, fills=fills
+            ),
             placer=placer,
             streams=streams,
         ),
@@ -966,10 +981,14 @@ def placer_and_transport(
     )
     if isinstance(chosen, str):
         return SEQUENTIAL, fusion, chosen
-    placer, packets, drains = chosen
-    if (packets, drains) == (fusion.packets, fusion.drains):
+    placer, packets, drains, fills = chosen
+    if (packets, drains, fills) == (fusion.packets, fusion.drains, fusion.fills):
         return placer, fusion, None
-    return placer, dataclasses.replace(fusion, packets=packets, drains=drains), None
+    return (
+        placer,
+        dataclasses.replace(fusion, packets=packets, drains=drains, fills=fills),
+        None,
+    )
 
 
 def coupled_fills(
@@ -2037,6 +2056,22 @@ def fused_configuration(
                 fed[input] = next(
                     b for b in arrays[source_step].op.buffers if b.name == source_input
                 )
+        # Its host fills joined in runs of ``Fusion.fills``, each run's host lane
+        # split in a memtile, a circuit (``Operand.fill_join``).
+        joined_fills = (
+            {
+                b.name: fusion.fills
+                for b in design.op.buffers
+                if b.fills
+                and b.streamed
+                and (j, b.name) not in on_chip
+                and b.name not in (shared or {}).get(j, ())
+                and b.lanes > 1
+                and b.lanes % fusion.fills == 0
+            }
+            if fusion.fills is not None and fusion.fills > 1
+            else {}
+        )
         arrays[j] = BuiltArray(
             design,
             words,
@@ -2103,6 +2138,7 @@ def fused_configuration(
                     if not b.drains
                     and (j, b.name) not in on_chip
                     and b.name not in (shared or {}).get(j, ())
+                    and b.name not in joined_fills
                 ]
                 + held
                 if fusion.packets
@@ -2134,19 +2170,7 @@ def fused_configuration(
                 if fusion.drains is not None and fusion.drains > 1
                 else None
             ),
-            joined_fills=(
-                {
-                    b.name: fusion.fills
-                    for b in design.op.buffers
-                    if b.fills
-                    and (j, b.name) not in on_chip
-                    and b.name not in (shared or {}).get(j, ())
-                    and b.lanes > 1
-                    and b.lanes % fusion.fills == 0
-                }
-                if fusion.fills is not None and fusion.fills > 1
-                else None
-            ),
+            joined_fills=joined_fills,
             delivers={o: t for (p, o), t in delivered.items() if p == j},
             out_of_order={o: k for (p, o), k in out_of_order.items() if p == j},
             # Its joins re-armed every call, an output's memtile joins of the
@@ -3597,8 +3621,8 @@ class Composition:
                 # Placed as fit places a plain pack (``fusions.group_fit_verdict``):
                 # plain, then with its host fills over packet flows.
                 chosen = placement(
-                    [(False, 1), (True, 1)],
-                    lambda placer, packets, _: fits(
+                    [(False, 1, 1), (True, 1, 1)],
+                    lambda placer, packets, *_: fits(
                         designs,
                         self.shared_words,
                         placer=placer,
@@ -3817,8 +3841,8 @@ class Composition:
                         dev = next(iter(pack.values())).op.dev
                         assert dev is not None, "a pack is built with a device bound"
                         chosen = placement(
-                            [(False, 1), (True, 1)],
-                            lambda placer, packets, _: fits(
+                            [(False, 1, 1), (True, 1, 1)],
+                            lambda placer, packets, *_: fits(
                                 pack,
                                 words,
                                 placer=placer,

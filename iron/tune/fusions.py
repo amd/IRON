@@ -115,6 +115,7 @@ def _composed_module(
     least: Mapping[tuple[int, str, int, str], int] | None = None,
     held: Sequence[KeptLane] = (),
     hoisted: Sequence[tuple[int, str]] = (),
+    fills: int = 1,
 ) -> ir.Module:
     """Return the one module ``fits`` places ``designs`` as, built the same way it does.
 
@@ -129,8 +130,8 @@ def _composed_module(
     its producer's walk (``Fusion.bypassed``), each edge ``least`` names read at least that deep
     (``Fusion.least``), each of ``hoisted`` filled a phase early into a
     memtile pool a call deep (``Fusion.hoisted``), its host fills packet
-    flows given ``packets`` and its
-    drains joined in runs of ``drains`` (``fused_configuration``,
+    flows given ``packets``, its drains joined in runs of ``drains`` and
+    its host fills in runs of ``fills`` (``fused_configuration``,
     which also tells a pack's or a stream's own array per member, fuse=True, from a
     merge's shared one), and a placeholder of each lane of ``held`` its
     designs do not read, as every configuration of its image holds them
@@ -172,6 +173,7 @@ def _composed_module(
                 else ()
             ),
             hoisted=tuple(hoisted),
+            fills=fills,
         )
         configured, fused = fused_configuration("fused", fusion, list(designs.values()))
     read = {symbol for d in designs.values() for _, symbol, _, _ in d.op.resident}
@@ -329,8 +331,9 @@ def group_fit_verdict(
     (``Fusion.workers``). A fusion whose
     circuits run the shim's or a core's DMA channels short is placed again
     as its build would take it (``compose.placement``, under each of
-    ``placers`` in turn): its host fills as packet flows, its drains joined
-    in memtiles, a core's channels shared, unless ``packet_fills`` is False: a
+    ``placers`` in turn): its host fills as packet flows, its drains or
+    fills joined in memtiles, a core's channels shared, unless
+    ``packet_fills`` is False: a
     search pruning on "never faster narrower" holds that of circuits, not of
     fills sharing a channel. ``phases`` are its members' chosen
     phases (``Fusion.phases``), each of ``slices`` reads part of an output
@@ -366,7 +369,7 @@ def group_fit_verdict(
     """
     unbuilt: list[PacketsRefused] = []
 
-    def refusal(placer: str, packets: bool, drains: int) -> str | None:
+    def refusal(placer: str, packets: bool, drains: int, fills: int) -> str | None:
         try:
             found = _fit_record(
                 ops,
@@ -386,6 +389,7 @@ def group_fit_verdict(
                 least,
                 held,
                 hoisted,
+                fills,
             )
         except PacketsRefused as e:
             # The build's ``compose.fits`` refuses this transport and tries the
@@ -451,9 +455,9 @@ def group_fit_verdict(
     elif packet_fills and len(ops) > 1:
         # A pack short of the shims' channels shares its members' host fills
         # over packet flows (``compose.packed_arrays``).
-        tries = [(False, 1), (True, 1)]
+        tries = [(False, 1, 1), (True, 1, 1)]
     else:
-        tries = [(False, 1)]
+        tries = [(False, 1, 1)]
     chosen = placement(tries, refusal, dev, placers)
     if isinstance(chosen, str) and unbuilt:
         raise NotImplementedError(
@@ -486,6 +490,7 @@ def _fit_record(
     least: Mapping[tuple[int, str, int, str], int] | None = None,
     held: Sequence[KeptLane] = (),
     hoisted: Sequence[tuple[int, str]] = (),
+    fills: int = 1,
 ) -> tuple[str, Path] | str:
     """``ops`` composed into one module, its text and its placement verdict's file under ``fit_cache``; or why composing them refused.
 
@@ -521,6 +526,7 @@ def _fit_record(
             least,
             held,
             hoisted,
+            fills,
         )
     except (
         ir.MLIRError,

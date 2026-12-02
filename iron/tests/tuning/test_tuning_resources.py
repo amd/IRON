@@ -23,9 +23,12 @@ from iron.common.graph.record import Recording
 from iron.common.image.compose import (
     CORE_NEIGHBOURS,
     CORE_PAST,
+    SHIM_SHORT,
     Composition,
     core_shortfall,
+    fits,
     fused_configuration,
+    placer_and_transport,
     places,
 )
 from iron.common.image.link import FullELF
@@ -575,3 +578,33 @@ def test_a_fill_joined_is_bit_identical(device):
         versions.append(CompiledGraph(steps, chosen, fusions=fused, packing=packing))
     assert joined == [2], joined
     compare_graphs(call, *versions, timing=Timing(rounds=1, calls=1))
+
+
+def test_a_fusion_on_circuits_past_the_shims_sending_channels_places_with_its_fills_joined():
+    """Two two-lane adds chained on a two-column npu2 place with their host fills joined two to a host lane.
+
+    On circuits their six host lanes are past the shims' four sending
+    channels; the three joined fills take three.
+    """
+    dev = NPU2Col2()
+    with aie_utils.set_current_device(dev):
+        add = ElementwiseAdd(size=2048, tile_size=256, num_aie_columns=2)
+        then = ElementwiseAdd(size=2048, tile_size=256, num_aie_columns=2)
+        steps = sequences.steps((add, "a", "b", "y"), (then, "y", "c", "z"))
+        recording = Recording.of_steps("fills_joined", steps, ["a", "b", "c"], ["z"])
+        region = Region((member(add), member(then)), (Edge(0, "y", 1, "a"),))
+        profile = Profile()
+        profile.add_entry(Entry(root=region))
+        _, (fusion,) = composed(recording, profile)
+        fusion = dataclasses.replace(fusion, packets=False)
+        designs = [
+            OperatorDesign(recording.steps[s].op.resolved(dev)) for s in fusion.steps
+        ]
+        apart = fits(
+            dict(zip((str(j) for j in fusion.steps), designs, strict=True)),
+            fusion=dataclasses.replace(fusion, drains=1, fills=1),
+        )
+        _, chosen, refused = placer_and_transport(fusion, designs)
+    assert apart is not None and SHIM_SHORT in apart, apart
+    assert refused is None, refused
+    assert (chosen.packets, chosen.drains, chosen.fills) == (False, 1, 2)

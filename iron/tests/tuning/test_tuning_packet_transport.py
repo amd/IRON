@@ -178,8 +178,8 @@ def test_a_pack_whose_packet_fills_pass_a_shim_is_fitted_as_the_build_places_it(
     ]
     designs = {str(i): OperatorDesign(op.resolved(device)) for i, op in enumerate(ops)}
     built = placement(
-        [(False, 1), (True, 1)],
-        lambda placer, packets, _: fits(designs, placer=placer, packets=packets),
+        [(False, 1, 1), (True, 1, 1)],
+        lambda placer, packets, *_: fits(designs, placer=placer, packets=packets),
         device,
     )
     if isinstance(built, str):

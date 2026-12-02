@@ -276,14 +276,14 @@ def test_shims_short_after_greedy_assignments_are_left_to_the_annealing_placer()
     )
     assert past_device_budget(proven)
     assert not past_device_budget(greedy)
-    for refused, placed in ((greedy, (ANNEALED, False, 1)), (proven, None)):
+    for refused, placed in ((greedy, (ANNEALED, False, 1, 1)), (proven, None)):
         ran = []
 
         def refusal(placer: str, *_) -> str | None:
             ran.append(placer)
             return refused if placer == SEQUENTIAL else None
 
-        chosen = placement([(False, 1)], refusal, dev)
+        chosen = placement([(False, 1, 1)], refusal, dev)
         assert chosen == placed or (placed is None and isinstance(chosen, str))
         assert ran == ([SEQUENTIAL, ANNEALED] if placed else [SEQUENTIAL])
 
