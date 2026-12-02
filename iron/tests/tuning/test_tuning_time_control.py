@@ -14,7 +14,9 @@ import dataclasses
 import json
 from collections import Counter
 
+import numpy as np
 from aie.helpers.taplib import TensorAccessPattern
+from ml_dtypes import bfloat16
 
 from iron.common.declare import Profile
 from iron.common.declare.composition import Region
@@ -28,6 +30,7 @@ from iron.tests.support.fusable import (
     silu_mul,
     silu_mul_recording,
 )
+from iron.tests.support.toys_base_operators import Lookup
 from iron.tune.autotune import Timed
 from iron.tune.cli import dry_run, roofline
 from iron.tune.ddr import Ceiling, step_bytes
@@ -330,7 +333,7 @@ def test_a_stone_is_never_stalled_since_no_later_round_proposes_it(device):
 
 
 def test_a_roofline_floors_a_call_at_the_bytes_its_steps_move(device, tmp_path):
-    """GEMV 256x256 -> SiLU -> multiply in bf16: each operand's bytes once, an intermediate kept on chip none, a walk what it visits; at the best rates."""
+    """GEMV 256x256 -> SiLU -> multiply in bf16: each operand's bytes once, a fused intermediate none, a walk or gather what it visits; at the best rates."""
     recording, edits = _toy(device)
     call = Timed(recording)
     row = 256 * 2
@@ -357,6 +360,10 @@ def test_a_roofline_floors_a_call_at_the_bytes_its_steps_move(device, tmp_path):
         dst=TensorAccessPattern([1, 32], 0, [1, 32], [0, 1]),
     ).resolved(device)
     assert step_bytes(Timed(Recording.of_step(copy))) == [(64.0, 64.0)]
+    # A gather reads the rows its ids name, not its table.
+    lookup = Lookup(np.zeros((1024, 256), dtype=bfloat16)).record(ids=((8,), np.int32))
+    control = lookup.steps[0].slots[1].nbytes
+    assert step_bytes(Timed(lookup)) == [(8 * row + control, 8 * row)]
     # 2 bytes a cycle reading (4 streams), 4 reading and writing (2 streams).
     ceiling = Ceiling(1000.0, {2: 2.0}, {}, {1: 1.0, 4: 0.5})
     read, written = 256 * row + 4 * row, 3 * row

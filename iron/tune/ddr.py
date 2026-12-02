@@ -116,7 +116,8 @@ def step_bytes(call: Timed, fused: Sequence[Fusion] = ()) -> list[tuple[float, f
 
     Each operand's entries valid at a point (``Handle.valid_nbytes``), or,
     fewer, those its walk visits where its step walks the buffer
-    (``Operand.views``: a copy's row of a table), once, but where it stays
+    (``Operand.views``: a copy's row of a table) or the rows a per-call
+    gather names of its table (``Step.gather``), once, but where it stays
     on chip: an input a fusion of ``fused`` feeds on chip (an edge but a
     ``DDR`` one) or from another member's fill (``Fusion.inflows``), or a
     configuration keeps (``Operator.resident``), and an output a fusion
@@ -144,6 +145,11 @@ def step_bytes(call: Timed, fused: Sequence[Fusion] = ()) -> list[tuple[float, f
         unread.update((reader, name) for _, _, reader, name, _ in fusion.inflows)
     out = []
     for s, step in enumerate(call.recording.steps):
+        gathered = step.gather
+        # A gather's table is its first input (as the reference reads it).
+        table = (
+            None if gathered is None or step.inputs[0] is gathered else step.inputs[0]
+        )
         operands = list(zip(step.slots, step.op.buffers))
         visited: list[float] = []
         for h, b in operands:
@@ -157,6 +163,9 @@ def step_bytes(call: Timed, fused: Sequence[Fusion] = ()) -> list[tuple[float, f
                 **point.values,
             }
             for (h, b), most in zip(operands, visited):
+                if h is table and gathered is not None:
+                    rows = gathered.valid_nbytes(values) // bfp.itemsize(gathered.dtype)
+                    most = min(most, rows * h.nbytes // h.shape[0])
                 moved = point.weight * min(h.valid_nbytes(values), most)
                 if b.fills and (s, b.name) not in unread:
                     read += moved
