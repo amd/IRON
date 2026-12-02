@@ -73,7 +73,8 @@ def test_a_carried_value_held_while_its_slot_is_taken_needs_two():
 def test_each_edge_s_minimum_depth_is_the_least_a_scan_of_every_depth_runs_at():
     """On 300 random flows that complete, each edge's minimum depth is the least depth a replay completes at, from one up.
 
-    Every other edge is as deep as a call fills it.
+    Every other edge is as deep as a call fills it. Every depth past it runs
+    too, which bounding the search by the room a replay took relies on.
     """
     rng = random.Random(1)
     searched = 0
@@ -115,7 +116,7 @@ def test_each_edge_s_minimum_depth_is_the_least_a_scan_of_every_depth_runs_at():
                 for m in range(1, ceiling[e] + 1)
                 if flow.runs({**ceiling, e: m}) is None
             ]
-            assert depth == runs_at[0], (channels, e)
+            assert runs_at == list(range(depth, ceiling[e] + 1)), (channels, e)
     assert searched > 100
 
 

@@ -401,6 +401,11 @@ def _rematched(
 # Each operator's split verdict (``rows_apart``), by its parameters, dimension and shares.
 _APART: dict[str, str | None] = {}
 
+# Each laid-out walk's stride between positions, and whether it moves every
+# position whole by it (``Recording.laid``), by the walk and its positions:
+# each layer's state laid out alike is one arrangement.
+_POSITION_STRIDES: dict[tuple, tuple[int, bool]] = {}
+
 
 def rows_apart(
     op: Operator, dimension: str, shares: Sequence[tuple[int, int]]
@@ -1880,19 +1885,24 @@ class Recording:
                     shape = shapes[ref.root]
                     positions = shape[0] if len(shape) > 1 else 1
                     elements = math.prod(shape) // positions
-                    place = np.empty(math.prod(shape), dtype=np.int64)
-                    place[laid[ref.root].arrangement(shape)] = np.arange(place.size)
-                    grid = place.reshape(positions, elements)
-                    stride = int(grid[1, 0] - grid[0, 0]) if positions > 1 else 0
+                    walk = (laid[ref.root].walk(shape), positions)
+                    if walk not in _POSITION_STRIDES:
+                        place = np.empty(math.prod(shape), dtype=np.int64)
+                        place[laid[ref.root].arrangement(shape)] = np.arange(place.size)
+                        grid = place.reshape(positions, elements)
+                        stride = int(grid[1, 0] - grid[0, 0]) if positions > 1 else 0
+                        _POSITION_STRIDES[walk] = (
+                            stride,
+                            bool(
+                                (
+                                    grid
+                                    == grid[:1] + stride * np.arange(positions)[:, None]
+                                ).all()
+                            ),
+                        )
+                    stride, whole = _POSITION_STRIDES[walk]
                     scale, bias = e.scale * e.mul, e.bias * e.mul + e.add + e.post
-                    if (
-                        not e.linear
-                        or scale % elements
-                        or bias % elements
-                        or not (
-                            grid == grid[:1] + stride * np.arange(positions)[:, None]
-                        ).all()
-                    ):
+                    if not e.linear or scale % elements or bias % elements or not whole:
                         raise NotImplementedError(
                             f"{self.name}: {type(op).__name__}.{b.name} walks "
                             f"{laid[ref.root]} at a place {e.value.name} moves other "

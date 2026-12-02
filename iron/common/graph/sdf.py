@@ -221,31 +221,41 @@ class Flow:
 
     def runs(self, depths: Mapping[int, int]) -> str | None:
         """Return why the call deadlocks with each edge ``depths`` deep, or None where it completes."""
+        return self._replay(depths)[0]
+
+    def _replay(self, depths: Mapping[int, int]) -> tuple[str | None, list[int]]:
+        """Return why the call deadlocks with each edge ``depths`` deep (None where it completes), and the most objects each edge's writer took room for.
+
+        At that most, the edge alone shallower, the call replays as it did.
+        """
+        room = [0] * len(self.channels)
         filled = [c.initial for c in self.channels]
         totals = self._written
         phase_of = [c.phase for c in self.channels]
         written = [0] * len(self.channels)
         at = [0] * len(self.programs)
+        # Per phase, its edges not yet written all a call writes: the least
+        # phase holding one is open, each sweep.
+        unwritten = Counter(phase_of[e] for e, total in enumerate(totals) if total > 0)
+        last = max(phase_of, default=0)
         while True:
-            open_phase = min(
-                (
-                    c.phase
-                    for e, c in enumerate(self.channels)
-                    if written[e] < totals[e]
-                ),
-                default=max((c.phase for c in self.channels), default=0),
-            )
+            open_phase = min((q for q, n in unwritten.items() if n), default=last)
             ran = False
             for a, program in enumerate(self._steps):
                 n, length = at[a], len(program)
                 while n < length:
                     e, producer, acquire, count = program[n]
                     if producer and acquire:
-                        if depths[e] - filled[e] < count:
+                        need = filled[e] + count
+                        if need > depths[e]:
                             break
+                        if need > room[e]:
+                            room[e] = need
                     elif producer:
                         filled[e] += count
                         written[e] += count
+                        if totals[e] <= written[e] < totals[e] + count:
+                            unwritten[phase_of[e]] -= 1
                     elif acquire:
                         if filled[e] < count or phase_of[e] > open_phase:
                             break
@@ -256,28 +266,23 @@ class Flow:
                     at[a] = n
                     ran = True
             if all(n == len(p) for n, p in zip(at, self.programs)):
-                return None
+                return None, room
             if not ran:
                 waiting = [
                     f"actor {a} at access {n} of {len(p)}"
                     for a, (n, p) in enumerate(zip(at, self.programs))
                     if n < len(p)
                 ]
-                return "deadlocks: " + ", ".join(waiting)
+                return "deadlocks: " + ", ".join(waiting), room
 
     def _holds(self) -> dict[int, int]:
-        return {
-            e: max(
-                [c.initial, 1]
-                + [
-                    ev.count
-                    for program in self.programs
-                    for ev in program
-                    if ev.channel == e and ev.acquire
-                ]
-            )
-            for e, c in enumerate(self.channels)
-        }
+        """Return each edge's most objects an access holds, its initial ones, or one."""
+        most = [max(c.initial, 1) for c in self.channels]
+        for program in self._steps:
+            for e, _, acquire, count in program:
+                if acquire and count > most[e]:
+                    most[e] = count
+        return dict(enumerate(most))
 
     def ceiling(self, fixed: Mapping[int, int] | None = None) -> dict[int, int]:
         """Return each edge's depth past which more cannot matter: all a call writes on it, and what it starts with and holds; ``fixed`` edges at theirs."""
@@ -393,19 +398,23 @@ class Flow:
         fixed = dict(fixed or {})
         holds = self._holds()
         ceiling = self.ceiling(fixed)
-        why = self.runs(ceiling)
+        why, room = self._replay(ceiling)
         if why is not None:
             return {}, why
         depths = {}
         for e in range(len(self.channels)):
             if e in fixed:
                 continue
-            low, high = holds[e], ceiling[e]
-            # Most edges run at the least they hold: one replay, not a search.
+            # The room its writer took at the ceiling runs too (``_replay``).
+            low, high = holds[e], max(holds[e], room[e])
+            # Most edges run at the least they hold, or need all that room:
+            # a replay or two, not a search.
             if low < high and self.runs({**ceiling, e: low}) is None:
                 high = low
             elif low < high:
                 low += 1
+                if low < high and self.runs({**ceiling, e: high - 1}) is not None:
+                    low = high
             while low < high:
                 middle = (low + high) // 2
                 if self.runs({**ceiling, e: middle}) is None:
@@ -814,6 +823,10 @@ class Derivation:
         match: The match analysed, as given (its caller's, e.g. ``fit``'s
             on the recording its image is composed from); None for its
             first (``Recording.occurrences``).
+        walks: Each lane's walk gathered so far (``_streams``), by its
+            operand's elements and its transfers' patterns, which
+            ``least_depths`` shares across its analyses; None gathers each
+            afresh.
 
     Raises:
         NotImplementedError: What the analysis does not model yet: a
@@ -838,9 +851,11 @@ class Derivation:
         rates: Mapping[int, float] | None = None,
         match: tuple[int, ...] | None = None,
         designs: Designs | None = None,
+        walks: dict[tuple, np.ndarray] | None = None,
     ) -> None:
         if designs is None:
             designs = Designs()
+        self.walks = {} if walks is None else walks
         # A given match is checked as it is: enumerating a region of steps
         # alone runs to every ordered choice of their runs.
         if match is not None and not recording.holds(Entry(region), match):
@@ -1898,11 +1913,47 @@ class Derivation:
         if None in bounds:
             return False
         index = operation.regions[0].blocks[0].arguments[0]
+        trips = range(*bounds)
+        # Where nothing inside reads its index, each trip notes what the first
+        # does: noted once and repeated.
+        if len(trips) > 1 and not any(Derivation._reads(op, index) for op in inner):
+            first = len(accesses)
+            if not all(
+                self._called(op, written, words, (*env, (index, trips[0])), accesses)
+                for op in inner
+            ):
+                return False
+            accesses += accesses[first:] * (len(trips) - 1)
+            return True
         return all(
             self._called(op, written, words, (*env, (index, trip)), accesses)
-            for trip in range(*bounds)
+            for trip in trips
             for op in inner
         )
+
+    @staticmethod
+    def _reads(operation: ir.Operation, index: ir.Value) -> bool:
+        """Return whether an operand of ``operation`` or of an op nested in it is computed from ``index``, through every operand (more than ``_word`` reads)."""
+        ops = [operation]
+        seen: set[ir.Operation] = set()
+        while ops:
+            op = ops.pop()
+            if op in seen:
+                continue
+            seen.add(op)
+            for value in op.operands:
+                # The values' own identity: an arith value's == builds a comparison.
+                if ir.Value.__eq__(value, index) is True:
+                    return True
+                if isinstance(value.owner, ir.OpView):
+                    ops.append(value.owner.operation)
+            ops += [
+                inner.operation
+                for region in op.regions
+                for block in region.blocks
+                for inner in block.operations
+            ]
+        return False
 
     @staticmethod
     def _written(
@@ -2509,11 +2560,17 @@ class Derivation:
                 other than its last.
         """
         transfers = operand.transfers(self.device)
-        index = np.arange(operand.elements)
         streams = []
         for lane, handle in enumerate(operand.lane_handles):
             own = [(tap, length) for k, tap, length, _ in transfers if k == lane]
-            stream = np.concatenate([tap.gather(index) for tap, _ in own])
+            key = (operand.elements, tuple(repr(tap) for tap, _ in own))
+            if key not in self.walks:
+                index = np.arange(operand.elements)
+                walk = np.concatenate([tap.gather(index) for tap, _ in own])
+                # Shared by every analysis given the same walks: never written.
+                walk.flags.writeable = False
+                self.walks[key] = walk
+            stream = self.walks[key]
             # A lane pinned to a shim channel or a route moves its walk whole.
             if whole or not isinstance(handle, ObjectFifoHandle):
                 streams.append(stream)
@@ -2630,10 +2687,11 @@ class Derivation:
         produced, consumed = streams
         outs, ins = lanes
         moved = np.concatenate(produced)
-        if len(np.unique(moved)) != len(moved):
+        again = len(moved) - np.count_nonzero(np.bincount(moved))
+        if again:
             raise NotImplementedError(
                 f"{edge}: its producer's lanes move {len(moved)} elements, "
-                f"{len(moved) - len(np.unique(moved))} of them again; restaging "
+                f"{again} of them again; restaging "
                 f"an element written twice is not modelled yet"
             )
         read = np.concatenate([*consumed, moved])
@@ -2649,14 +2707,17 @@ class Derivation:
                 f"producer's lanes do not move this call; restaging a read past "
                 f"what its producer writes is not modelled yet"
             )
-        # Per consumer lane, per producer lane, the producer objects it takes, in order.
-        taken = [
-            {
-                lane: np.unique(obj_of[stream][lane_of[stream] == lane])
-                for lane in np.unique(lane_of[stream]).tolist()
-            }
-            for stream in consumed
-        ]
+        # Per consumer lane, per producer lane, the producer objects it takes, in
+        # order: marked, not sorted, as a lane's millions of elements take seconds.
+        taken: list[dict[int, np.ndarray]] = []
+        for stream in consumed:
+            from_lane, objects = lane_of[stream], obj_of[stream]
+            taken.append({})
+            for lane in np.flatnonzero(np.bincount(from_lane)).tolist():
+                objs = objects[from_lane == lane]
+                marked = np.zeros(int(objs.max()) + 1, dtype=bool)
+                marked[objs] = True
+                taken[-1][lane] = np.flatnonzero(marked)
         for lane, out in enumerate(outs):
             ingest = len(programs)
             to = [j for j, t in enumerate(taken) if lane in t]
@@ -2675,25 +2736,24 @@ class Derivation:
         ingests = {lane: len(programs) - len(outs) + lane for lane in range(len(outs))}
         for j, stream in enumerate(consumed):
             emit = len(programs)
-            rank = {
-                lane: {int(k): r for r, k in enumerate(objs)}
-                for lane, objs in taken[j].items()
-            }
             objects = stream.reshape(-1, consume)
-            needs = [
-                {
-                    lane: rank[lane][int(obj_of[o][lane_of[o] == lane].max())]
-                    for lane in np.unique(lane_of[o]).tolist()
-                }
-                for o in objects
-            ]
-            firsts = [
-                {
-                    lane: rank[lane][int(obj_of[o][lane_of[o] == lane].min())]
-                    for lane in np.unique(lane_of[o]).tolist()
-                }
-                for o in objects
-            ]
+            from_lane, objs_at = lane_of[objects], obj_of[objects]
+            # Per object, by producer lane in order, the rank among the lane's
+            # objects taken of the last and of the first that holds its elements.
+            needs: list[dict[int, int]] = [{} for _ in objects]
+            firsts: list[dict[int, int]] = [{} for _ in objects]
+            for lane, objs in taken[j].items():
+                holds = from_lane == lane
+                at = np.flatnonzero(holds.any(axis=1))
+                last = np.where(holds, objs_at, -1).max(axis=1)[at]
+                first = np.where(holds, objs_at, len(lane_of)).min(axis=1)[at]
+                for k, hi, lo in zip(
+                    at.tolist(),
+                    np.searchsorted(objs, last).tolist(),
+                    np.searchsorted(objs, first).tolist(),
+                ):
+                    needs[k][lane] = hi
+                    firsts[k][lane] = lo
             later: list[dict[int, int]] = [{} for _ in needs]
             for k in range(len(needs) - 2, -1, -1):
                 later[k] = dict(later[k + 1])
@@ -3606,7 +3666,12 @@ def least_depths(
         )
         if key in _LEASTS:
             return dict(_LEASTS[key])
-    derivation = Derivation(region, recording, device, match=match)
+    # Its members built alone once for every analysis it takes.
+    designs = Designs()
+    walks: dict[tuple, np.ndarray] = {}
+    derivation = Derivation(
+        region, recording, device, match=match, designs=designs, walks=walks
+    )
     tops = dict(derivation.values)
     seen: dict[tuple, dict[Edge, int]] = {}
     # The steps one dataflow joins (edges, shared cores, one host stream read
@@ -3662,7 +3727,14 @@ def least_depths(
         for at in itertools.product(*(points for *_, points in grid)):
             values = {**tops, **{name: v for (name, *_), v in zip(grid, at)}}
             for edge, depth in _least_at(
-                region, recording, device, derivation.match, values, seen
+                region,
+                recording,
+                device,
+                derivation.match,
+                values,
+                seen,
+                designs,
+                walks,
             ).items():
                 least[edge] = max(least.get(edge, 0), depth)
         axes += grid
@@ -3687,6 +3759,8 @@ def least_depths(
                     derivation.match,
                     {**tops, name: first + r + k},
                     seen,
+                    designs,
+                    walks,
                 )
                 for k in (0, period, middle, last)
             ]
@@ -3706,7 +3780,14 @@ def least_depths(
             for v in every:
                 values = {**tops, name: v}
                 for edge, depth in _least_at(
-                    region, recording, device, derivation.match, values, seen
+                    region,
+                    recording,
+                    device,
+                    derivation.match,
+                    values,
+                    seen,
+                    designs,
+                    walks,
                 ).items():
                     least[edge] = max(least.get(edge, 0), depth)
     if key is not None:
@@ -3721,12 +3802,22 @@ def _least_at(
     match: Sequence[int],
     values: Mapping[str, int],
     seen: dict[tuple, dict[Edge, int]],
+    designs: Designs,
+    walks: dict[tuple, np.ndarray],
 ) -> dict[Edge, int]:
-    """Return ``region``'s least depths at ``match`` and ``values``, each analysis once a call of ``least_depths`` (``seen``)."""
+    """Return ``region``'s least depths at ``match`` and ``values``, once a ``least_depths`` (``seen``), builds and walks shared (``designs``, ``walks``)."""
     point = tuple(sorted(values.items()))
     if point not in seen:
         seen[point] = (
-            Derivation(region, recording, device, values, match=match)
+            Derivation(
+                region,
+                recording,
+                device,
+                values,
+                match=match,
+                designs=designs,
+                walks=walks,
+            )
             .analysis()
             .min_depth
         )
