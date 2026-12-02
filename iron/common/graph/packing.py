@@ -86,8 +86,8 @@ def merges(
     end sending into the array in flight to its end (mlir-aie's ``ShimTransferSpans``),
     so its designs cannot take turns on a shim channel as a full ELF's separate
     sequences do. Each run carries the transport it places under
-    (``Fusion.packets``, ``Fusion.drains``), which its xclbin's build keeps
-    (``FusedDesign.module``).
+    (``Fusion.packets``, ``Fusion.drains``, ``Fusion.fills``), which its xclbin's
+    build keeps (``FusedDesign.module``).
 
     Raises:
         CoResidenceError: ``packing.required``, and a design leaves its group's
@@ -156,6 +156,7 @@ def merges(
                     tuple(range(lo, hi)),
                     packets=None if taken is None else taken.packets,
                     drains=None if taken is None else taken.drains,
+                    fills=None if taken is None else taken.fills,
                 )
             )
         lo = hi
