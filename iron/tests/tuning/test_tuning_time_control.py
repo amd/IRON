@@ -247,25 +247,22 @@ def test_pace_expects_an_edit_from_its_own_graph_s_records_first(tmp_path):
         assert (expected.wall_s, expected.alike) == (wall, alike)
 
 
-def test_pace_skips_a_record_of_another_format_and_logs_how_many(tmp_path, caplog):
-    """A line from before records had a format (no ``plan_s``) is skipped and counted, never a TypeError."""
-    older = {
-        "kind": "SetTunables",
-        "steps": 1,
-        "wall_s": 4.0,
-        "build_s": 0.0,
-        "timing_s": 2.0,
-    }
-    (tmp_path / "toy.jsonl").write_text(json.dumps(older) + "\n")
-    with caplog.at_level("WARNING"):
-        assert Pace.load("toy", root=tmp_path).records == []
+def test_pace_reads_formats_1_and_2_and_skips_any_other_counting_them(tmp_path, caplog):
+    """A format-1 line (no graph) loads beside a format-2 one; a line of format 3, or of none (no ``plan_s``), is skipped and counted, never a TypeError."""
+    seconds = {"wall_s": 4.0, "plan_s": 0.5, "build_s": 0.0, "timing_s": 2.0}
+    lines = [
+        {"kind": "SetTunables", "steps": 1, "wall_s": 4.0, "timing_s": 2.0},
+        {"format": 1, "kind": "SetTunables", "steps": 1, **seconds},
+        {"format": 3, "kind": "SetTunables", "steps": 1, "graph": "T", **seconds},
+    ]
+    (tmp_path / "toy.jsonl").write_text("".join(json.dumps(x) + "\n" for x in lines))
     pace = Pace("toy")
-    pace.add(Paced("SetTunables", 1, 4.0, 0.5, 0.0, 2.0), root=tmp_path)
-    caplog.clear()
+    pace.add(Paced("AddEntry/Region", 2, 10.0, 1.0, 6.0, 3.0, "T"), root=tmp_path)
     with caplog.at_level("WARNING"):
-        assert Pace.load("toy", root=tmp_path).records == pace.records
+        loaded = Pace.load("toy", root=tmp_path).records
+    assert loaded == [Paced("SetTunables", 1, 4.0, 0.5, 0.0, 2.0, ""), *pace.records]
     (message,) = [r.getMessage() for r in caplog.records]
-    assert "skipped 1 of 2 records" in message
+    assert "skipped 2 of 4 records" in message
 
 
 def test_a_dry_run_sizes_the_first_round_from_its_edits_and_pace(device, tmp_path):
@@ -273,7 +270,7 @@ def test_a_dry_run_sizes_the_first_round_from_its_edits_and_pace(device, tmp_pat
     recording, edits = _toy(device)
     pace = Pace(device.name)
     for kind, wall in (("AddEntry/Region", 10.0), ("SetTunables", 2.0)):
-        pace.add(Paced(kind, 1, wall, wall / 4, wall / 2, wall / 4), root=tmp_path)
+        pace.add(Paced(kind, 1, wall, wall / 4, wall / 2, wall / 4, ""), root=tmp_path)
     lines = dry_run(
         [Timed(recording)],
         Profile(),
