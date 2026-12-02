@@ -8487,9 +8487,9 @@ def search(
                 logger.info("search: %s", e)
             ordered = headroom.order(found)
             logger.info(
-                "search: %d edits of round %d ordered by the most each can save",
-                len(ordered),
+                "search: ordered round %d's %d edits by the most each can save",
                 rounds,
+                len(ordered),
             )
             edits = iter(ordered)
         # A region refused or waited on is a stepping stone: its held forms
@@ -8891,10 +8891,10 @@ def search(
             )
         if out_of_reach:
             logger.info(
-                "search: %d edits of round %d passed over, each saving less "
+                "search: passed over round %d's %d edits that each save less "
                 "than a pricing can tell from its noise",
-                out_of_reach,
                 rounds,
+                out_of_reach,
             )
         # Settings left to come are priced next round, even on this base.
         # Edits a stall passed over are priced next round, even on this base.
