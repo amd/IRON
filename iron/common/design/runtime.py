@@ -572,13 +572,16 @@ class OperatorRuntime(Runtime):
                     f"would freeze"
                 )
             return None  # a memtile sends it (``Operand.resident``)
-        # A sequence naming its own lanes, not the host lanes a drain join
-        # folds them into (``Operand.transfers``), names one past them.
-        if operand.drain_join > 1 and lane >= len(operand.handles):
+        # A sequence naming its own lanes, not the host lanes a drain or fill
+        # join folds them into (``Operand.transfers``), names one past them.
+        if (operand.drain_join > 1 or operand.fill_join > 1) and lane >= len(
+            operand.handles
+        ):
             raise NotImplementedError(
-                f"{type(self.op).__name__}.{operand.name}: its sequence drains its "
+                f"{type(self.op).__name__}.{operand.name}: its sequence moves its "
                 f"lane {lane} itself, which lanes joined in a memtile into "
-                f"{len(operand.handles)} host lanes (a drain join) do not take yet"
+                f"{len(operand.handles)} host lanes (a drain or fill join) do not "
+                f"take yet"
             )
         handle = operand.handles[lane]
         pinned = isinstance(handle, DmaEndpoint)

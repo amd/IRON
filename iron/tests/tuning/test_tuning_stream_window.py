@@ -376,7 +376,7 @@ def test_a_sequence_draining_its_own_lanes_waits_under_a_drain_join(device):
         configured, _ = compose.fused_configuration(
             "joined", Fusion(FusionKind.PACK, (0, 1), drains=2), designs
         )
-        with pytest.raises(NotImplementedError, match="a drain join"):
+        with pytest.raises(NotImplementedError, match="a drain or fill join"):
             Program.compose(
                 [configured], entry=configured.runtimes[0]
             ).resolve_program()

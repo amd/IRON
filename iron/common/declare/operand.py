@@ -235,7 +235,10 @@ class Operand:
     view, ``Operator.layout``). An output drained
     only to the host whose ``drain_join`` is above one joins each run of that
     many lanes in a memtile into one host lane (``joined_drains``), so it
-    takes fewer of the shim's receiving channels. An output whose first
+    takes fewer of the shim's receiving channels; an input filled only from
+    the host whose ``fill_join`` is above one takes each run of that many
+    lanes off one host lane a memtile splits (``joined_fills``), so it takes
+    fewer of the shim's sending channels. An output whose first
     on-chip reader takes other objects than its own, either a whole number
     of the other, ``delivers`` that reader's object type: each lane's fifo
     sends its own objects and its reader receives its own (the dialect's
@@ -314,6 +317,7 @@ class Operand:
         self.into: Operand | None = None
         self.read_lanes: set[int] = set()
         self.drain_join = 1
+        self.fill_join = 1
         self.delivers: type[np.ndarray] | None = None
         self.out_of_order_lanes: frozenset[int] = frozenset()
         self.rearmed = False
@@ -710,6 +714,28 @@ class Operand:
             self.lane_fifos = made
             self.lane_handles = [host.cons() for host in hosts]
             return [f.prod() for f in made]
+        if self.fills and self.fill_join > 1 and join is None and tiles is None:
+            # Each run of lanes a memtile splits, an object of each a round, off
+            # one host lane; the cores read the runs' own fifos.
+            runs = self.joined_fills()
+            elements = math.prod(self.obj_shape)
+            hosts, made = [], []
+            for run in runs:
+                host = ObjectFifo(
+                    np.ndarray[(len(run) * elements,), np.dtype[self.dtype]],
+                    depth=depth,
+                )
+                hosts.append(host)
+                made += host.cons().split(
+                    [k * elements for k in range(len(run))],
+                    depths=[depth] * len(run),
+                    obj_types=[types[k] for k in run],
+                )
+            self.lane_fifos = made
+            self.lane_handles = [host.prod() for host in hosts]
+            if readers is None:
+                return [f.cons() for f in made]
+            return [[f.cons() for _ in range(readers)] for f in made]
         # A delivered stream's chosen depth counts its producer's objects, as
         # the analysis and fit do: it deepens the producer's end, and the
         # reader's end keeps the lane's own depth.
@@ -1110,6 +1136,26 @@ class Operand:
             )
         return [list(range(k, k + g)) for k in range(0, self.lanes, g)]
 
+    def joined_fills(self) -> list[list[int]]:
+        """Return each host lane's run of this input's lanes, ``fill_join`` of them a run.
+
+        Raises:
+            ValueError: The input is fed on chip, or its lanes do not divide
+                into runs of ``fill_join``.
+        """
+        g = self.fill_join
+        if self.lanes % g:
+            raise ValueError(
+                f"{self.name}'s {self.lanes} lanes do not split off host lanes in "
+                f"runs of {g}"
+            )
+        if self.fed_from is not None or self.cascade is not None:
+            raise ValueError(
+                f"{self.name} is fed on chip: a fill join takes an input filled "
+                f"only from the host"
+            )
+        return [list(range(k, k + g)) for k in range(0, self.lanes, g)]
+
     def moved_per_lane(self, dev: Device) -> dict[int, int]:
         """Return the elements each lane moves in a call, by lane, as ``dev``'s descriptors take its transfers.
 
@@ -1473,7 +1519,13 @@ class Operand:
                 f"obj_shape= or override sequence(rt)"
             )
         if self.drains and self.drain_join > 1:
-            return self._joined_transfers(self._lane_transfers(dev), dev)
+            return self._joined_transfers(
+                self._lane_transfers(dev), self.joined_drains(), dev
+            )
+        if self.fills and self.fill_join > 1:
+            return self._joined_transfers(
+                self._lane_transfers(dev), self.joined_fills(), dev
+            )
         return self._lane_transfers(dev)
 
     def land(
@@ -1548,9 +1600,10 @@ class Operand:
     def _joined_transfers(
         self,
         lanes: list[tuple[int, TensorAccessPattern, Value | None, int | None]],
+        runs: list[list[int]],
         dev: Device,
     ) -> list[tuple[int, TensorAccessPattern, Value | None, int | None]]:
-        """Return ``lanes``' transfers as its joined drains take them: a host lane a run, each round an object of each lane.
+        """Return ``lanes``' transfers as its joined drains or fills take them: a host lane a run of ``runs``, each round an object of each lane.
 
         The run's pattern is the strided walk of those elements, held
         element for element to the lanes' own walks.
@@ -1566,13 +1619,13 @@ class Operand:
             if word is not None or taps[lane] is not None:
                 raise ValueError(
                     f"{self.name}'s lane {lane} moves a per-call count or more than "
-                    f"one transfer, which a drain join does not take"
+                    f"one transfer, which a drain or fill join does not take"
                 )
             taps[lane] = tap
         elements = math.prod(self.obj_shape)
         index = np.arange(self.elements)
         out = []
-        for host, run in enumerate(self.joined_drains()):
+        for host, run in enumerate(runs):
             walks = [taps[k].gather(index).reshape(-1, elements) for k in run]
             want = np.stack(walks, axis=1).reshape(-1)
             found = _walk(want)
