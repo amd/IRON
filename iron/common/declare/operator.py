@@ -582,6 +582,23 @@ class Operator(jit.Operator, library=True):
         """
         return None
 
+    def rereads(self, name: str) -> int:
+        """Return how many times a call reads its input ``name`` whole, one read after another.
+
+        One, unless its sequence reads the buffer again (GEMV's batches over
+        one matrix): an on-chip edge into it then needs its producer run once
+        a read (``run_again``).
+        """
+        return 1
+
+    def run_again(self, reads: int) -> dict[str, Any] | None:
+        """Return the tunables that run this operator ``reads`` times a call over the same inputs, each output pass after pass; None where it is not built to.
+
+        What an on-chip edge's producer takes where its consumer reads the
+        edge's buffer whole ``reads`` times a call (``rereads``).
+        """
+        return None
+
     def repeated(self, operand: Operand) -> bool:
         """Return whether ``sequence(rt)`` runs ``operand``'s walk a per-call count of times.
 
