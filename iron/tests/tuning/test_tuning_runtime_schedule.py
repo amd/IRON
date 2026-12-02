@@ -33,7 +33,7 @@ from iron.common.graph.compiled import apply_profile, unbuilt_image
 from iron.common.graph.fusion import composed
 from iron.common.graph.record import Recording
 from iron.common.image.compose import Composition, fused_configuration
-from iron.common.image.packaging import Plan
+from iron.common.image.packaging import Plan, plan
 from iron.common.image.step import EdgeKind
 from iron.operators.elementwise_add import ElementwiseAdd
 from iron.operators.elementwise_mul import ElementwiseMul
@@ -52,7 +52,7 @@ from iron.tests.support.toys_settings import kv_rows
 from iron.tests.support.tuning import planned_by_candidates
 from iron.tune.autotune import Timed
 from iron.tune.fusions import Applied
-from iron.tune.search import check, fit, search
+from iron.tune.search import AddEntry, PlanRegion, candidates, check, fit, search
 
 
 def _window_region(
@@ -106,9 +106,17 @@ def test_waits_axis_round_trips_and_is_proposed(tmp_path, device):
 
 
 def test_overlap_axis_round_trips_and_is_proposed(tmp_path, device):
-    """``RuntimePlan.overlap`` (none, prefetch, pipelined) round-trips and is a candidate."""
+    """``RuntimePlan.overlap`` (none, prefetch, pipelined) round-trips and is a candidate.
+
+    A prefetch on the phased GEMV -> GEMV.B, where a fill runs a phase early;
+    on a region of one phase it would hoist nothing (``Fusion.hoisted``).
+    """
     for overlap in ("none", "prefetch", "pipelined"):
-        region, recording = _window_region(overlap=overlap)
+        region, recording = (
+            _prefetch_region(columns=device.cols)
+            if overlap == "prefetch"
+            else _window_region(overlap=overlap)
+        )
         entry = Entry(root=region)
         profile = Profile()
         profile.add_entry(entry)
@@ -309,6 +317,263 @@ def test_a_burst_on_one_step_is_its_operators_own(device):
     assert [s.op.burst_length for s in built.steps[1:]] == [0, 0]
     plain, _, _ = apply_profile(recording, Profile(), device)
     assert built.steps[0].op.design_key() != plain.steps[0].op.design_key()
+
+
+def test_chunks_on_one_step_are_its_operators_own(device):
+    """A one-step region's chunks become its step's operator's (``Operator.transfer_chunks``), a design of its own; the other steps keep one task a transfer."""
+    gemv, silu, mul = gemv_silu_mul(M=256, cols=4, tile=64)
+    recording = gemv_silu_mul_recording("one_step_chunks_op", gemv, silu, mul)
+    profile = Profile()
+    profile.add_entry(
+        Entry(root=Region(parts=(member(gemv),), runtime=RuntimePlan(chunks=2)))
+    )
+    built, _, _ = apply_profile(recording, profile, device)
+    assert built.steps[0].op.transfer_chunks == 2
+    assert [s.op.transfer_chunks for s in built.steps[1:]] == [1, 1]
+    plain, _, _ = apply_profile(recording, Profile(), device)
+    assert built.steps[0].op.design_key() != plain.steps[0].op.design_key()
+
+
+@pytest.mark.supported_devices("npu1", "npu2")
+def test_chunks_are_bit_identical_with_no_hang(device):
+    """The window's host transfers in 2, 4 and 8 chunks (``RuntimePlan.chunks``): bit-identical to one task a transfer, no hang.
+
+    GEMV's A moves 64 rows on each of four lanes, cut into that many tasks;
+    the vector riding its first object and each lane's 64-element drain,
+    one object each, move whole. At 4 and 8 a lane's tasks pass its
+    channel's queue, the rest issued in turn once every other transfer is.
+    """
+    base_region, recording = _window_region()
+    base = Profile()
+    base.add_entry(Entry(root=base_region))
+    for chunks in (2, 4, 8):
+        profile = Profile()
+        profile.add_entry(
+            Entry(
+                root=dataclasses.replace(
+                    base_region, runtime=RuntimePlan(chunks=chunks)
+                )
+            )
+        )
+        result = check(profile, base, [Timed(recording)], device, Refinement.EXACT)
+        assert result.ok, f"{chunks} chunks: {result.why}"
+
+
+def test_tasks_in_flight_on_one_step_are_its_operators_own(device):
+    """A one-step region's tasks in flight become its step's operator's (``Operator.transfers_in_flight``), a design of its own; the other steps keep the queue's depth."""
+    gemv, silu, mul = gemv_silu_mul(M=256, cols=4, tile=64)
+    recording = gemv_silu_mul_recording("one_step_in_flight_op", gemv, silu, mul)
+    profile = Profile()
+    profile.add_entry(
+        Entry(root=Region(parts=(member(gemv),), runtime=RuntimePlan(in_flight=2)))
+    )
+    built, _, _ = apply_profile(recording, profile, device)
+    assert built.steps[0].op.transfers_in_flight == 2
+    assert [s.op.transfers_in_flight for s in built.steps[1:]] == [0, 0]
+    plain, _, _ = apply_profile(recording, Profile(), device)
+    assert built.steps[0].op.design_key() != plain.steps[0].op.design_key()
+
+
+@pytest.mark.supported_devices("npu1", "npu2")
+def test_tasks_in_flight_are_bit_identical_with_no_hang(device):
+    """The window at 1 to its queue's depth of tasks in flight a channel (``RuntimePlan.in_flight``): bit-identical to the queue's depth, no hang.
+
+    At one, each GEMV lane's rows wait on the vector ahead of them on its
+    channel, issued once every other transfer is; with 4 chunks, at 2 and 3
+    the rest of each lane's rows do too.
+    """
+    base_region, recording = _window_region()
+    base = Profile()
+    base.add_entry(Entry(root=base_region))
+    depth = get_target_model(device.resolve()).get_dma_task_queue_depth()
+    for in_flight in range(1, depth + 1):
+        for chunks in (1, 4):
+            profile = Profile()
+            profile.add_entry(
+                Entry(
+                    root=dataclasses.replace(
+                        base_region,
+                        runtime=RuntimePlan(in_flight=in_flight, chunks=chunks),
+                    )
+                )
+            )
+            result = check(profile, base, [Timed(recording)], device, Refinement.EXACT)
+            assert result.ok, f"{in_flight} in flight, {chunks} chunks: {result.why}"
+
+
+def _prefetch_region(
+    prefetch=True, phased=True, rows_a_tile=8, first_columns=None, columns=8, rows=1024
+):
+    """Return GEMV -> GEMV.B (the second fed its vector, a phase boundary) as a region, prefetching the second's weight or not, and its recording.
+
+    Eight columns wide (npu2's) unless ``columns`` says otherwise; the
+    second's weight ``rows`` rows.
+    """
+    first, second = toys_schedule.gemv_into_gemv(
+        rows_a_tile, first_columns, columns, rows
+    )
+    region = Region(
+        parts=(member(first), member(second)),
+        edges=(CompositionEdge(0, "C", 1, "B", kind=EdgeKind.STAGED),),
+        phases=(1,) if phased else None,
+        runtime=RuntimePlan(overlap="prefetch") if prefetch else None,
+    )
+    return region, toys_schedule.gemv_into_gemv_recording(
+        "prefetch_window", first, second
+    )
+
+
+def _composed(region, recording, device) -> str:
+    """Return the region's full ELF composed over ``recording``, as text."""
+    profile = Profile()
+    profile.add_entry(Entry(root=region))
+    with aie_utils.set_current_device(device):
+        applied = Applied.of(Timed(recording), profile, device)
+        return Composition(
+            unbuilt_image(
+                applied.recording,
+                plan(device, applied.recording, fusions=applied.fused),
+                fusions=applied.fused,
+                packing=applied.packing,
+            )
+        ).text()
+
+
+def _sequences(region, recording, device) -> list[set[str]]:
+    """Return the fifos each runtime sequence of the region's composed full ELF transfers, its main one last."""
+    return [
+        set(re.findall(r"dma_configure_task_for @(\w+)", body))
+        for body in _composed(region, recording, device).split("aie.runtime_sequence")[
+            1:
+        ]
+    ]
+
+
+@pytest.mark.parametrize("device", ["npu2"], indirect=True)
+def test_prefetch_fills_the_next_phase_s_weight_in_the_phase_before(device):
+    """Prefetching, the first phase also fills the second GEMV's weight, into memtile pools a call deep; the second phase fills none of it.
+
+    Its eight lanes take 16 objects each, so the pools hold a call apiece.
+    """
+    region, recording = _prefetch_region()
+    profile = Profile()
+    profile.add_entry(Entry(root=region))
+    assert fit(profile, [Timed(recording)], device).ok
+    with aie_utils.set_current_device(device):
+        (fusion,) = Applied.of(Timed(recording), profile, device).fused
+    assert fusion.hoisted == ((1, "A"),)
+    hoisted, later, _ = _sequences(region, recording, device)
+    plain, plain_later, _ = _sequences(
+        _prefetch_region(prefetch=False)[0], recording, device
+    )
+    assert len(hoisted) == len(plain) + 8 and len(later) == len(plain_later) - 8
+    assert hoisted - plain == plain_later - later
+
+
+@pytest.mark.parametrize("device", ["npu2"], indirect=True)
+def test_prefetch_in_one_phase_fills_nothing_early(device):
+    """A region of one phase has no phase before its members': prefetch hoists nothing, building what no overlap builds, and ``candidates`` does not propose it as it is.
+
+    It proposes it with the edge held a phase later, one edit in the
+    region's place: the later phase alone costs a little, and prefetch
+    needs it.
+    """
+    region, recording = _prefetch_region(phased=False)
+    profile = Profile()
+    profile.add_entry(Entry(root=region))
+    with aie_utils.set_current_device(device):
+        (fusion,) = Applied.of(Timed(recording), profile, device).fused
+    assert fusion.hoisted == ()
+    plain = Profile()
+    plain_entry = Entry(root=_prefetch_region(prefetch=False, phased=False)[0])
+    plain.add_entry(plain_entry)
+    found = list(candidates([Timed(recording)], plain, device))
+    assert not any(
+        isinstance(edit, PlanRegion) and edit.value == "prefetch" for edit in found
+    )
+    (joint,) = [
+        edit
+        for edit in found
+        if isinstance(edit, AddEntry)
+        and edit.replaces == (plain_entry,)
+        and edit.entry.root.runtime is not None
+    ]
+    assert joint.entry.root == _prefetch_region()[0]
+    # It applies in the region's place: the profile holds the phased prefetch alone.
+    assert joint.apply(plain).entries() == [joint.entry]
+
+
+@pytest.mark.parametrize("device", ["npu2"], indirect=True)
+def test_a_prefetch_pool_past_a_channel_s_descriptors_is_refused(device):
+    """A weight read two rows an object pools 64 objects a lane, past what a lock counts, so not walked whole, and past a memtile channel's descriptor ids: refused at the counts, naming the pool."""
+    region, recording = _prefetch_region(rows_a_tile=2)
+    profile = Profile()
+    profile.add_entry(Entry(root=region))
+    verdict = fit(profile, [Timed(recording)], device)
+    assert not verdict.ok and verdict.stage == "counts"
+    assert "into a memtile pool of 64 objects" in (verdict.why or "")
+    assert "not walked whole" in (verdict.why or "")
+
+
+@pytest.mark.parametrize("device", ["npu2"], indirect=True)
+def test_a_prefetch_pool_walked_whole_fits_past_a_channel_s_descriptor_ids(device):
+    """A weight of 896 rows read two rows an object pools 56 objects a lane, past a channel's 24 descriptor ids but walked whole, an id at either end: it fits, as it builds."""
+    region, recording = _prefetch_region(rows_a_tile=2, rows=896)
+    profile = Profile()
+    profile.add_entry(Entry(root=region))
+    verdict = fit(profile, [Timed(recording)], device)
+    assert verdict.ok, verdict.why
+
+
+@pytest.mark.supported_devices("npu2")
+@pytest.mark.parametrize("device", ["npu2"], indirect=True)
+def test_prefetch_is_bit_identical_with_no_hang(device):
+    """The prefetching region is bit-identical to the GEMVs run apart, and does not hang."""
+    region, recording = _prefetch_region()
+    profile = Profile()
+    profile.add_entry(Entry(root=region))
+    result = check(profile, Profile(), [Timed(recording)], device, Refinement.EXACT)
+    assert result.ok, result.why
+
+
+@pytest.mark.parametrize("device", ["npu2"], indirect=True)
+def test_tasks_in_flight_at_the_queue_s_depth_build_as_uncapped(device):
+    """A cap at the channel's queue depth holds nothing back: the window's tasks, tokens and awaits are those it composes uncapped."""
+    region, recording = _window_region()
+    depth = get_target_model(device.resolve()).get_dma_task_queue_depth()
+    texts = [
+        _composed(dataclasses.replace(region, runtime=runtime), recording, device)
+        for runtime in (None, RuntimePlan(in_flight=depth))
+    ]
+    for op in ("dma_configure_task_for", "issue_token = true", "dma_await_task"):
+        assert texts[0].count(op) == texts[1].count(op), op
+
+
+def test_chunks_across_phases_wait(device):
+    """Chunks of a phased region, each phase run again a chunk at a time, wait naming it."""
+    region, recording = _skip_region(phases=(0, 2, 1, 2))
+    profile = Profile()
+    profile.add_entry(
+        Entry(root=dataclasses.replace(region, runtime=RuntimePlan(chunks=2)))
+    )
+    with pytest.raises(NotImplementedError, match="2 chunks across phases"):
+        fit(profile, [Timed(recording)], device)
+
+
+def test_chunks_beside_a_transfer_size_are_refused(device):
+    """A runtime plan cutting each transfer both by size and into chunks is refused at the counts, naming both."""
+    region, recording = _window_region(chunks=2)
+    profile = Profile()
+    profile.add_entry(
+        Entry(
+            root=dataclasses.replace(
+                region, runtime=RuntimePlan(chunks=2, transfer_bytes=8192)
+            )
+        )
+    )
+    verdict = fit(profile, [Timed(recording)], device)
+    assert not verdict.ok and verdict.stage == "counts"
+    assert "both into tasks of 8192 bytes and into 2 chunks" in (verdict.why or "")
 
 
 def _one_column_window(transfer_bytes=None):

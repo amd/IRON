@@ -3,11 +3,15 @@
 
 """One call of actors replaying their objectFIFO accesses: balance, deadlock and the smallest depths."""
 
+import random
 from fractions import Fraction
 
+import numpy as np
 import pytest
+from aie.helpers.taplib import Affine, PerCall
 
-from iron.common.graph.sdf import Channel, Event, Flow, _priced
+from iron.common.graph.sdf import Channel, Event, Flow, _priced, changes
+from iron.common.image.packaging import Kind
 
 
 def test_a_two_to_three_edge_needs_p_plus_q_minus_their_gcd():
@@ -64,6 +68,55 @@ def test_a_carried_value_held_while_its_slot_is_taken_needs_two():
     depths, why = Flow([Channel(0, 0)], [held * 4]).minimum_depths()
     assert depths == {}
     assert why is not None and "actor 0 at access 0 of 16" in why
+
+
+def test_each_edge_s_minimum_depth_is_the_least_a_scan_of_every_depth_runs_at():
+    """On 300 random flows that complete, each edge's minimum depth is the least depth a replay completes at, from one up.
+
+    Every other edge is as deep as a call fills it.
+    """
+    rng = random.Random(1)
+    searched = 0
+    for _ in range(300):
+        actors = rng.randint(2, 4)
+        channels, programs = [], [[] for _ in range(actors)]
+        for e in range(rng.randint(1, 4)):
+            producer, consumer = rng.sample(range(actors), 2)
+            channels.append(
+                Channel(
+                    producer,
+                    consumer,
+                    initial=rng.choice([0, 0, 1]),
+                    phase=rng.choice([0, 0, 1]),
+                )
+            )
+            for _ in range(rng.randint(1, 6)):
+                n = rng.randint(1, 3)
+                programs[producer].append(
+                    [Event(e, True, True, n), Event(e, True, False, n)]
+                )
+                programs[consumer].append(
+                    [Event(e, False, True, n), Event(e, False, False, n)]
+                )
+        for program in programs:
+            if rng.random() < 0.5:
+                rng.shuffle(program)
+        flow = Flow(
+            channels, [[ev for pair in program for ev in pair] for program in programs]
+        )
+        depths, why = flow.minimum_depths()
+        if why is not None:
+            continue
+        searched += 1
+        ceiling = flow.ceiling()
+        for e, depth in depths.items():
+            runs_at = [
+                m
+                for m in range(1, ceiling[e] + 1)
+                if flow.runs({**ceiling, e: m}) is None
+            ]
+            assert depth == runs_at[0], (channels, e)
+    assert searched > 100
 
 
 def test_rates_that_do_not_balance_name_the_edge():
@@ -262,3 +315,31 @@ def test_a_span_not_read_leaves_its_work_access_unpriced():
     """A work access with a span its program does not read among its calls is priced as the operator says (None), not by the calls read around it."""
     spans = [((0, (1,)),), None, ((0, (2,)),)]
     assert _priced(spans, [0, 2]) == [((0, (1,)),), None]
+
+
+def test_a_form_changes_exactly_where_a_scan_of_every_value_finds_it():
+    """On 2000 random forms of a per-call value, ``changes`` gives each value in ``(lo, hi]`` where the form differs from the value before, as a scan of every one does."""
+    rng = random.Random(2)
+    n = PerCall("n", Kind.SCRATCHPAD, np.int32)
+    for _ in range(2000):
+        form = Affine(
+            n,
+            scale=rng.choice([-3, -1, 0, 1, 2, 5]),
+            bias=rng.randint(-40, 40),
+            down=rng.randint(0, 6),
+            mul=rng.choice([-2, -1, 0, 1, 3]),
+            add=rng.randint(-5, 5),
+            lo=rng.choice([None, rng.randint(-10, 10)]),
+            hi=rng.choice([None, rng.randint(0, 30)]),
+            mod=rng.choice([None, None, rng.randint(1, 7)]),
+            post=rng.randint(0, 3),
+        )
+        lo = rng.randint(-20, 20)
+        hi = lo + rng.randint(0, 300)
+        scanned = [
+            v
+            for v in range(lo + 1, hi + 1)
+            if form.evaluate({"n": v}) != form.evaluate({"n": v - 1})
+        ]
+        assert changes(form, lo, hi, 10**6) == scanned, form
+        assert changes(form, lo, hi, 0) in (None, []), form

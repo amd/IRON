@@ -29,7 +29,15 @@ from iron.tests.support.toys_settings import (
 )
 from iron.tune.autotune import Timed
 from iron.tune.fusions import Applied
-from iron.tune.search import LayOutState, candidates, check, fit, measure, search
+from iron.tune.search import (
+    LayOutState,
+    ScheduleVersion,
+    candidates,
+    check,
+    fit,
+    measure,
+    search,
+)
 
 pytestmark = pytest.mark.usefixtures("device")
 
@@ -126,6 +134,45 @@ def test_a_layout_is_proposed_once_for_both_versions_and_fits_both(device):
     assert len(set(layouts)) == len(layouts)
     for edit in proposed:
         assert fit(edit.apply(Profile()), calls, device).ok
+
+
+def test_a_layout_is_proposed_before_the_schedules(device):
+    """``candidates`` yields each layout reordering ``kv`` before any schedule edit, so a search's budget reaches it beside the compositions."""
+    graph = shared_kv_state(tile=32, positions=4)
+    calls = [Timed(graph.record(x=(256,))), Timed(graph.record(x=(512,)))]
+    kinds = [type(edit) for edit in candidates(calls, Profile(), device)]
+    assert LayOutState in kinds and ScheduleVersion in kinds
+    assert kinds.index(ScheduleVersion) > max(
+        k for k, kind in enumerate(kinds) if kind is LayOutState
+    )
+
+
+def test_a_layout_held_by_every_version_but_one_is_still_proposed_for_that_one(device):
+    """A profile holding a layout of ``kv`` for every version and another scoped to prefill alone still proposes the first: prefill holds the other.
+
+    Each call's version reads the layouts it takes (``Profile.for_version``),
+    not the last the profile holds for ``kv``.
+    """
+    graph = shared_kv_state(tile=32, positions=4)
+    prefill = graph.record(x=(256,))
+    decode = graph.record(x=(512,))
+    every = StateLayout(buffer="kv", order=("position", "element"), tile=(32,))
+    profile = Profile()
+    profile.add_state_layout(
+        StateLayout(
+            buffer="kv",
+            order=("element", "position"),
+            tile=(32,),
+            versions=frozenset({prefill.version}),
+        )
+    )
+    profile.add_state_layout(every)
+    proposed = [
+        edit.layout
+        for edit in candidates([Timed(prefill), Timed(decode)], profile, device)
+        if isinstance(edit, LayOutState)
+    ]
+    assert every in proposed
 
 
 def test_a_reordering_layout_walks_each_lane_through_the_buffer_so_laid_out():

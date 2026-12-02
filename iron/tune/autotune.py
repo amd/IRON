@@ -251,7 +251,8 @@ def settings(
             if not moved.has_sequence_override():
                 for buf in moved.buffers:
                     buf.transfers(dev)
-        except ValueError as e:  # unresolvable, incompatible or untransferable here
+        except (ValueError, NotImplementedError) as e:
+            # Unresolvable, incompatible, untransferable or not built here.
             logger.debug("%s at %s dropped: %s", type(op).__name__, tunables, e)
             dropped += 1
             continue

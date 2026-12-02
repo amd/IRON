@@ -743,6 +743,58 @@ def scan_bounded(rows=8, block_rows=2) -> tuple[Recording, Region]:
     return recording, Region((member(scan),))
 
 
+def racing_skip(rounds: int, tile: int = 256) -> tuple[Recording, Region]:
+    """Return SiLU's eight lanes, bounded per call, held in L1 into Mul's two and restaged through memtiles, one deep, into Add's two.
+
+    Bounded, each lane moves its ``rounds`` tiles of ``tile`` round-robin, so
+    each four-lane join takes ``rounds`` rounds a call. Over packets, three
+    lanes of each ride out of order into Mul's join, and so into Add's
+    memtile join too.
+    """
+    size = 8 * tile * rounds
+
+    class _RacingSkip(iron.Graph):
+        def body(self, x, up, *, n: Scratchpad[np.int32]):
+            y = SiLU.step(x[:n], tile_size=tile, num_aie_columns=8)
+            m = ElementwiseMul.step(y, up, tile_size=4 * tile, num_aie_columns=2)
+            return ElementwiseAdd.step(m, y, tile_size=4 * tile, num_aie_columns=2)
+
+    recording = _RacingSkip().record(x=(size,), up=(size,))
+    region = Region(
+        (Member(SiLU, {}), Member(ElementwiseMul, {}), Member(ElementwiseAdd, {})),
+        (
+            Edge(0, "y", 1, "a"),
+            Edge(0, "y", 2, "b", kind=EdgeKind.STAGED, depth=1),
+            Edge(1, "y", 2, "a"),
+        ),
+        workers=((0, 1, 2),),
+    )
+    return recording, region
+
+
+def join_read_first_outside_its_group() -> tuple[Recording, Region]:
+    """Return Add's eight lanes joined in L1 for RMSNorm, in Add's worker group, after a step outside it restages them through memtiles.
+
+    The output's first reader, the second Add, runs before RMSNorm and in no
+    worker group, so its staged edge has no chosen depth.
+    """
+    add = ElementwiseAdd(size=1536, num_aie_columns=8, tile_size=96)
+    add2 = ElementwiseAdd(size=1536, num_aie_columns=2, tile_size=768)
+    norm = RMSNorm(rows=1, tile_size=1536, num_aie_columns=1)
+    steps = sequences.steps(
+        (add, "a", "b", "h"), (add2, "c", "h", "s"), (norm, "h", "n")
+    )
+    recording = Recording.of_steps(
+        "join_read_first_outside", steps, ["a", "b", "c"], ["s", "n"]
+    )
+    region = Region(
+        (member(add), member(add2), member(norm)),
+        (Edge(0, "y", 1, "b", kind=EdgeKind.STAGED), Edge(0, "y", 2, "x")),
+        workers=((0, 2),),
+    )
+    return recording, region
+
+
 def sample_token_cycle(
     size=256, vocab=256, positions=4
 ) -> tuple[Recording, tuple[Member, ...], tuple[Edge, ...]]:
@@ -829,6 +881,31 @@ def split_in_two(dev: Device, size=2048):
     return recording, region
 
 
+def strided_state_written_then_read(
+    positions=64, row=128, run=32, tile=1024, read=None
+):
+    """Return a write of each position's first ``run`` elements of a state in objects of ``run``, read back in objects of ``tile``, and the region over both.
+
+    The staged edge carries part of the state's elements, restaged as
+    slices. The reader takes each position's first ``read`` elements, ``run``
+    unless given.
+    """
+    kv = iron.state((positions, row), name="kv")
+
+    class StridedWriteRead(iron.Graph):
+        def body(self, x):
+            Copy.step(x, kv[:, :run], tile_size=run, num_channels=1)
+            return Copy.step(kv[:, : read or run], tile_size=tile, num_channels=1)
+
+    recording = StridedWriteRead().record(x=(positions, run))
+    write, reader = (s.op for s in recording.steps)
+    region = Region(
+        (member(write), member(reader)),
+        (Edge(0, "y", 1, "x", kind=EdgeKind.STAGED),),
+    )
+    return recording, region
+
+
 def broadcast_weight_to_columns(dev: Device, size=2048):
     """One vector read by every column of a GEMV at half of ``dev``'s columns: realizes ``HandOff.BROADCAST``."""
     add = ElementwiseAdd(size=size, num_aie_columns=1, tile_size=size)
@@ -901,6 +978,43 @@ def ratio_two_into_three(dev: Device, size=288):
     recording = Recording.of_steps("toy_ratio", steps, ["A", "B", "up"], ["out"])
     region = Region(
         (member(gemv), member(mul)), (Edge(0, "C", 1, "a", kind=EdgeKind.STAGED),)
+    )
+    return recording, region
+
+
+def ratio_two_into_three_sliced_too(dev: Device, size=384):
+    """``ratio_two_into_three``, held in L1, its GEMV's output also read in halves by two SiLUs, off a memtile."""
+    producers, consumers = lane_counts(HandOff.RATIO, dev.cols)
+    gemv = GEMV(M=size, K=size, num_aie_columns=producers, feed_b=True)
+    mul = ElementwiseMul(
+        size=size, num_aie_columns=consumers, tile_size=size // consumers
+    )
+    halves = [
+        SiLU(size=size // 2, num_aie_columns=1, tile_size=size // 2) for _ in range(2)
+    ]
+    half = size // 2 * np.dtype(bfloat16).itemsize
+    steps = sequences.steps(
+        (gemv, "A", "B", "mid"),
+        (mul, "mid", "up", "out"),
+        *(
+            (silu, BufferRef("mid", k * half, half), name)
+            for k, (silu, name) in enumerate(zip(halves, ("head", "tail")))
+        ),
+    )
+    recording = Recording.of_steps(
+        "toy_ratio_sliced_too", steps, ["A", "B", "up"], ["out", "head", "tail"]
+    )
+    region = (
+        Region(
+            (member(gemv), member(mul), *(member(silu) for silu in halves)),
+            (
+                Edge(0, "C", 1, "a", kind=EdgeKind.STAGED),
+                Edge(0, "C", 2, "x", kind=EdgeKind.STAGED),
+                Edge(0, "C", 3, "x", kind=EdgeKind.STAGED),
+            ),
+        )
+        .held(0, Hold.L1)
+        .deepened(0, 2)
     )
     return recording, region
 
@@ -1112,10 +1226,10 @@ def rows_into_rope(cols=256, streamed=False):
     return recording, Region(tuple(member(op) for op in ops), edges)
 
 
-def join_of_sums_into_one(size=256):
-    """Return an add's two lanes joined into one SiLU lane: the add's own two host inputs take both of the joining core's input channels."""
-    add = ElementwiseAdd(size=2 * size, num_aie_columns=2, tile_size=size)
-    silu = SiLU(size=2 * size, num_aie_columns=1, tile_size=2 * size)
+def join_of_sums_into_one(size=256, lanes=2):
+    """Return an add's ``lanes`` lanes joined into one SiLU lane: the add's own two host inputs take both of the joining core's input channels."""
+    add = ElementwiseAdd(size=lanes * size, num_aie_columns=lanes, tile_size=size)
+    silu = SiLU(size=lanes * size, num_aie_columns=1, tile_size=lanes * size)
     steps = sequences.steps((add, "a", "b", "mid"), (silu, "mid", "out"))
     recording = Recording.of_steps("toy_join_of_sums", steps, ["a", "b"], ["out"])
     region = Region((member(add), member(silu)), (Edge(0, "y", 1, "x"),))

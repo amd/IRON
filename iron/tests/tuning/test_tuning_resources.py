@@ -11,13 +11,18 @@ import pytest
 from aie import ir
 from aie.dialects.aie import get_target_model
 from aie.iron import ObjectFifo, Program, Runtime, Worker
-from aie.iron.device import NPU2Col1, NPU2Col2
+from aie.iron.device import NPU2, NPU2Col1, NPU2Col2
 
 from iron.common.declare import Profile
 from iron.common.declare.composition import Entry, Member, Refinement, Region
 from iron.common.graph.fusion import composed
 from iron.common.graph.record import Recording
-from iron.common.image.compose import Composition
+from iron.common.image.compose import (
+    CORE_NEIGHBOURS,
+    CORE_PAST,
+    Composition,
+    core_shortfall,
+)
 from iron.common.image.link import FullELF
 from iron.common.image.sequence import Image
 from iron.common.image.step import Edge, EdgeKind
@@ -428,6 +433,38 @@ def test_fifos_over_packets_into_a_memtile_share_its_channel():
     device = NPU2Col1()
     with ir.Context(), ir.Location.unknown():
         assert memtile_shortfall(ir.Module.parse(text), device) is None
+
+
+def test_a_core_s_own_dma_past_its_locks_refuses_where_a_shim_feeds_it_and_waits_where_cores_do():
+    """Nine packet flows into a core tile hold nine lock pairs there, past 16: off a shim it refuses, off a core it waits, the refusal first.
+
+    A core tile's DMA uses only its own locks, a pair a pool it fills, and a
+    descriptor an object. Ends whose other ends are all cores move by DMA
+    only as composed: their pools homed on the other core's tile would not.
+    """
+    flows = "\n".join(
+        f"    aie.objectfifo @{name}{k}(%{source}, {{%{sink}}}, 2 : i32) {{transport = "
+        f"#aie.transport<dma, packet = #aie.packet_info<>>}} : "
+        f"!aie.objectfifo<memref<64xbf16>>"
+        for name, source, sink in (("c", "a", "b"), ("h", "shim", "d"))
+        for k in range(9)
+    )
+    device = NPU2()
+    for kept in ("c", "h", "ch"):
+        text = f"""module {{
+  aie.device(npu2) {{
+    %a = aie.logical_tile<CoreTile>(?, ?)
+    %b = aie.logical_tile<CoreTile>(?, ?)
+    %d = aie.logical_tile<CoreTile>(?, ?)
+    %shim = aie.logical_tile<ShimNOCTile>(?, ?)
+{chr(10).join(line for line in flows.splitlines() if line.split("@")[1][0] in kept)}
+  }}
+}}"""
+        with ir.Context(), ir.Location.unknown():
+            why = core_shortfall(ir.Module.parse(text), device)
+        assert why is not None and "take 18 locks" in why, why
+        assert (CORE_PAST in why) == ("h" in kept), why
+        assert (CORE_NEIGHBOURS in why) == (kept == "c"), why
 
 
 def test_a_fifo_in_two_time_links_takes_one_channel_at_each():

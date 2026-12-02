@@ -929,8 +929,10 @@ def apply_profile(
     regions (``composed``), which win over a tunable entry's
     (``Profile.as_built``), and the designs its configurations load
     together (``configured``). A region of one step whose runtime plan
-    chooses a burst length or a transfer size gives them to its step's operator
-    (``Operator.burst_length``, ``Operator.transfer_bytes``). A buffer a
+    chooses a burst length, a transfer size, chunks or tasks in flight gives
+    them to its step's operator (``Operator.burst_length``,
+    ``Operator.transfer_bytes``, ``Operator.transfer_chunks``,
+    ``Operator.transfers_in_flight``). A buffer a
     configuration keeps on chip is read from there by its steps
     (``Recording.resided``). An entry scoped to a device part applies only
     on that part (``attached_part``); where no runtime reads the part, none
@@ -955,9 +957,9 @@ def apply_profile(
         for i, step in enumerate(recording.steps)
     }
     recording = rebuild(recording, {i: t for i, t in built.items() if t}, dev)
-    # A region of one step whose runtime plan chooses a burst length or a
-    # transfer size: its operator's sequence takes them, the first entry
-    # naming the step winning.
+    # A region of one step whose runtime plan chooses a burst length, a
+    # transfer size, chunks or tasks in flight: its operator's sequence takes
+    # them, the first entry naming the step winning.
     access: dict[int, dict[str, int]] = {}
     for entry in profile.entries():
         root = entry.root
@@ -969,6 +971,8 @@ def apply_profile(
             for name, value in (
                 ("burst_length", plan.burst),
                 ("transfer_bytes", plan.transfer_bytes),
+                ("transfer_chunks", None if plan.chunks == 1 else plan.chunks),
+                ("transfers_in_flight", plan.in_flight),
             )
             if value is not None
         }

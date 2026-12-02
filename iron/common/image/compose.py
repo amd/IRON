@@ -62,8 +62,10 @@ from aie.utils.compile.jit.compilabledesign import compile_context
 from ..declare import Operator
 from ..declare.composition import Switch, Unschedulable
 from ..declare.operand import (
+    JOIN_PIECES,
     CoupledPacketFills,
     Operand,
+    OutOfOrderSlots,
     Slicing,
     Staging,
     Unstageable,
@@ -345,7 +347,7 @@ def places(
         seconds,
     )
     if outcome == "fits":
-        return None
+        return crossed_ports(found)
     if outcome == "refused":
         return found
     ended = {"crash": "crashed", "hang": "hung", "killed": "was killed"}[outcome]
@@ -407,17 +409,239 @@ def core_short(diagnostic: str, dev: Device) -> bool:
     return get_target_model(dev.resolve()).is_core_tile(col, row)
 
 
-def past_device_budget(refused: str) -> bool:
-    """Return whether ``refused`` proves no placer places the design: past its one packet id space, or a tile type's channels counted whole.
+# A composition's refusal where a core tile's own DMA takes more locks or
+# buffer descriptors than the tile has: no placement takes it.
+CORE_PAST = "for its own DMA, past a core tile's"
+# Its wait where only the ends between two cores take it past them: their
+# pools homed on the other core's tile, written or read there as a
+# neighbour, would take them off this tile's DMA and locks.
+CORE_NEIGHBOURS = (
+    "homing those pools on the other core's tile, a neighbour writing or "
+    "reading them there, is not built yet"
+)
 
-    The sequential placer's tally of a tile type's channels (``no ... has
+
+def core_shortfall(module: ir.Module, dev: Device) -> str | None:
+    """Return why a core tile of ``module`` holds more locks or buffer descriptors for its own DMA than ``dev``'s core tiles have; None where each fits.
+
+    Every core tile counted, whatever steps share it. A fifo end on a core
+    tile moves by DMA where its fifo asks for a DMA transport or another of
+    its ends is a shim or a memtile. Its pool holds a lock pair on that tile
+    (a core tile's DMA uses only its own locks) and a buffer descriptor an
+    object: the end's depth or, landing in or drained from a link's pool on
+    the tile, that pool's depth for each of the end's objects a slot. A pool
+    only cores reach may hold its pair on any tile they reach, and an end
+    meeting another core with no transport asked may share its memory, so
+    neither is counted: a lower bound. Past it only with the ends whose
+    other ends are all cores, which move by DMA only as composed, it waits
+    on homing those pools on the other core's tile, written or read there as
+    a neighbour (``CORE_NEIGHBOURS``): read in place on this tile, a pool
+    keeps its segments' lock pairs here. Past it without them, no placement
+    takes it (``CORE_PAST``).
+    """
+    model = get_target_model(dev.resolve())
+    row = next(r for r in range(model.rows()) if model.is_core_tile(0, r))
+    most = {
+        "locks": model.get_num_locks(0, row),
+        "buffer descriptors": model.get_num_bds(0, row),
+    }
+    fifos: dict[str, ir.Operation] = {}
+    # Each fifo's depth at each end, producer first, and elements an object.
+    depths: dict[str, list[int]] = {}
+    elements: dict[str, int] = {}
+    links: list[ir.Operation] = []
+    stack = [module.operation]
+    while stack:
+        operation = stack.pop()
+        if operation.name == "aie.objectfifo":
+            name = ir.StringAttr(operation.attributes["sym_name"]).value
+            fifos[name] = operation
+            number = operation.attributes["elemNumber"]
+            depths[name] = (
+                [ir.IntegerAttr(d).value for d in ir.ArrayAttr(number)]
+                if isinstance(number, ir.ArrayAttr)
+                else [ir.IntegerAttr(number).value] * len(operation.operands)
+            )
+            shape = re.search(
+                r"memref<([\dx]+)x\w+>", str(operation.attributes["elemType"])
+            )
+            assert shape is not None, "an objectfifo of a memref"
+            elements[name] = math.prod(int(n) for n in shape.group(1).split("x"))
+        elif operation.name == "aie.objectfifo.link":
+            links.append(operation)
+        stack += [
+            inner.operation
+            for region in operation.regions
+            for block in region.blocks
+            for inner in block.operations
+        ]
+
+    # Per link: its tile, its pool's depth there, and each end it moves on
+    # that tile, by fifo and side, with its objects a slot.
+    on_link: dict[tuple[str, int], tuple[str, int, int]] = {}
+    for link in links:
+        ins, outs = (
+            [ir.FlatSymbolRefAttr(n).value for n in ir.ArrayAttr(link.attributes[s])]
+            for s in ("fifoIns", "fifoOuts")
+        )
+        pool = outs[0] if len(ins) > 1 else ins[0]
+        tile = fifos[outs[0]].operands[0].get_name()
+        held = max(
+            d
+            for v, d in zip(fifos[pool].operands, depths[pool], strict=True)
+            if v.get_name() == tile
+        )
+        offsets = [
+            ir.IntegerAttr(o).value
+            for o in ir.ArrayAttr(link.attributes["src_offsets"])
+        ]
+        for k, name in enumerate(ins):
+            slot = (
+                (offsets[k + 1] if k + 1 < len(offsets) else elements[pool])
+                - offsets[k]
+                if offsets
+                else elements[name]
+            )
+            ends = [v.get_name() for v in fifos[name].operands]
+            for side in range(1, len(ends)):
+                if ends[side] == tile:
+                    on_link[(name, side)] = (
+                        tile,
+                        held,
+                        max(1, slot // elements[name]),
+                    )
+        for name in outs:
+            on_link[(name, 0)] = (tile, held, 1)
+    # Per core tile, its locks and descriptors, and those of ends between cores.
+    taken: dict[str, list[int]] = {}
+    names: dict[str, list[str]] = {}
+    for name, fifo in fifos.items():
+        tiles = [v.owner.opview for v in fifo.operands]
+        dma = (
+            "transport" in fifo.attributes
+            and "dma" in str(fifo.attributes["transport"])
+        ) or any(t.is_mem_tile() or t.is_shim_tile() for t in tiles)
+        if not dma:
+            continue
+        unlocked = "true" in str(fifo.attributes["disable_synchronization"])
+        for side, (value, tile, depth) in enumerate(
+            zip(fifo.operands, tiles, depths[name], strict=True)
+        ):
+            at = value.get_name()
+            # Two ends on one tile share one pool there.
+            if not tile.is_core_tile() or name in names.get(at, ()):
+                continue
+            linked = on_link.get((name, side))
+            descriptors = depth if linked is None else linked[1] * linked[2]
+            cores = all(t.is_core_tile() for i, t in enumerate(tiles) if i != side)
+            counts = taken.setdefault(at, [0, 0, 0, 0])
+            counts[0] += 0 if unlocked else 2
+            counts[1] += descriptors
+            if cores:
+                counts[2] += 0 if unlocked else 2
+                counts[3] += descriptors
+            names.setdefault(at, []).append(name)
+    # A tile past them however its ends between cores move is named first.
+    waits = []
+    for at, (locks, bds, between_locks, between_bds) in taken.items():
+        over = [
+            (what, n, between)
+            for what, n, between in (
+                ("locks", locks, between_locks),
+                ("buffer descriptors", bds, between_bds),
+            )
+            if n > most[what]
+        ]
+        if not over:
+            continue
+        took = (
+            f"the core tile {at}'s DMA ends ({', '.join(sorted(names[at]))}) take "
+            f"{locks} locks, a pair a pool, and {bds} buffer descriptors"
+        )
+        hard = [(what, n) for what, n, between in over if n - between > most[what]]
+        if hard:
+            what, n = hard[0]
+            return f"{took} {CORE_PAST} {most[what]} {what}"
+        what, n, between = over[0]
+        waits.append(
+            f"{took}, past a core tile's {most[what]} {what}; {between} of those "
+            f"{what} are ends between two cores, and {CORE_NEIGHBOURS}"
+        )
+    return waits[0] if waits else None
+
+
+# A composition's wait where an out-of-order receiving channel has no core
+# on its tile to replenish its tasks (a memtile, or a core tile beside).
+UNREPLENISHED = "no core of its own to replenish it"
+
+
+def unreplenished(module: ir.Module) -> str | None:
+    """Return why an out-of-order receiving channel of ``module`` has no core of its own to replenish it; None where every one has.
+
+    mlir-aie pushes an unbounded out-of-order receiving channel's tasks
+    again from the release of a core on the channel's own tile; a memtile
+    has none, nor a free core tile a join sits on beside the core reading
+    its pool in place (``Staging.beside``). Bounding each fifo sharing the
+    channel (``iter_count``) would hold the channel to one configuration's
+    passes, which only a reload every call renews.
+    """
+    fifos: list[ir.Operation] = []
+    cored: set[str] = set()
+    stack = [module.operation]
+    while stack:
+        operation = stack.pop()
+        if operation.name == "aie.objectfifo":
+            fifos.append(operation)
+        elif operation.name == "aie.core":
+            cored.add(operation.operands[0].get_name())
+        stack += [
+            inner.operation
+            for region in operation.regions
+            for block in region.blocks
+            for inner in block.operations
+        ]
+    landing: dict[str, list[str]] = {}
+    for fifo in fifos:
+        if (
+            "transport" not in fifo.attributes
+            or "out_of_order = true" not in str(fifo.attributes["transport"])
+            or "iter_count" in fifo.attributes
+        ):
+            continue
+        for value in list(fifo.operands)[1:]:
+            tile = value.owner.opview
+            if tile.is_mem_tile() or value.get_name() not in cored:
+                landing.setdefault(value.get_name(), []).append(
+                    ir.StringAttr(fifo.attributes["sym_name"]).value
+                )
+    if not landing:
+        return None
+    at, names = next(iter(sorted(landing.items())))
+    return (
+        f"{', '.join(sorted(names))} land out of order on {at}, a channel with "
+        f"{UNREPLENISHED} (mlir-aie pushes its tasks again from a local core's "
+        f"release, or bounds every fifo sharing it with iter_count): iter_count "
+        f"with a reload every call, or the per-call control code pushing its "
+        f"tasks, is not built yet"
+    )
+
+
+def past_device_budget(refused: str) -> bool:
+    """Return whether ``refused`` proves no placer places the design: past its packet id space, a tile type's channels, or a core tile's own DMA.
+
+    A core tile's own DMA counted on the composed module (``core_shortfall``),
+    or an out-of-order channel no core replenishes there (``unreplenished``),
+    proves it whatever the placer. The sequential placer's tally of a tile type's channels (``no ... has
     X input/Y output DMA channel(s) free: all N ... are at a/b input, c/d
     output``) proves it only where the channels the type's tiles use, with
     those the tile still needs, exceed the type's whole: short after its own
     greedy assignments only, another placer may pack the ends otherwise
     (a shim shared, a logical tile of several ends).
     """
-    if PACKET_IDS_PAST in refused:
+    if any(
+        past in refused
+        for past in (PACKET_IDS_PAST, CORE_PAST, CORE_NEIGHBOURS, UNREPLENISHED)
+    ):
         return True
     tally = _CHANNELS_LEFT.search(refused)
     if tally is None:
@@ -437,8 +661,9 @@ def placement(
     Under each of ``placers`` in turn, each of ``tries`` (``transports``)
     in turn, ``refusal`` returning why the placer refuses that transport,
     or None: the next try is taken only where the refusal is the channels
-    (a shim's, ``SHIM_SHORT``, or a core tile's, ``core_short``); any other
-    moves to the next placer. A transport whose refusal proves no placer
+    (a shim's, ``SHIM_SHORT``, or a core tile's, ``core_short``), a core
+    tile's own DMA (``core_shortfall``) or an out-of-order channel no core
+    replenishes (``unreplenished``); any other moves to the next placer. A transport whose refusal proves no placer
     places it (``past_device_budget``) is refused so under every later
     placer, which is not run on it. Fit (``fusions.group_fit_verdict``) and the
     build (``placer_and_transport``) both choose so, so neither takes a placement the
@@ -457,7 +682,15 @@ def placement(
                 return placer, packets, drains
             if past_device_budget(refused):
                 beyond[(packets, drains)] = refused
-            if SHIM_SHORT not in refused and not core_short(refused, dev):
+            # Another transport may move fewer ends by a core tile's own DMA,
+            # or land none out of order where no core replenishes it.
+            if (
+                SHIM_SHORT not in refused
+                and not core_short(refused, dev)
+                and CORE_PAST not in refused
+                and CORE_NEIGHBOURS not in refused
+                and UNREPLENISHED not in refused
+            ):
                 break
         assert refused is not None, "every placer tries at least one transport"
         refusals.append((placer, refused))
@@ -510,21 +743,24 @@ def placer_and_transport(
 def coupled_fills(
     fusion: Fusion,
     arrays: Mapping[int, BuiltArray],
-    depths: Mapping[Edge, int],
+    chosen: Mapping[Edge, int],
+    least: Mapping[Edge, int],
     exempt: Collection[Edge],
 ) -> tuple[str, list[tuple[int, str, int]]] | None:
     """Return the host fills over packet flows that must not share a shim channel, and why; else None.
 
     A shim channel sends each fill's call whole before the next. An on-chip
     edge whose producer moves more objects a lane a call than its reader
-    holds (``depths``, the build's: chosen, else least, else 2) couples its
-    steps within a call, as do the edges chained to it. A fill whose lane
-    takes more objects a call than its fifo holds lands only as its core
-    consumes it; on a channel ahead of another fill into the coupled steps,
-    its call waits on that fill's consumer, which waits behind it. Where
-    such a fill and a second lane over packets feed coupled steps, every
-    such lane takes a channel of its own. An edge in ``exempt`` (a restage
-    whose pools hold the call) and a DDR edge couple nothing.
+    holds couples its steps within a call, as do the edges chained to it.
+    The reader holds its ``chosen`` depth; else, a lane's first on-chip
+    reader, the end its build bound (the lane's own depth, never shallower
+    than the analysis's ``least``); else ``least``, else 2. A fill whose
+    lane takes more objects a call than its fifo holds lands only as its
+    core consumes it; on a channel ahead of another fill into the coupled
+    steps, its call waits on that fill's consumer, which waits behind it.
+    Where such a fill and a second lane over packets feed coupled steps,
+    every such lane takes a channel of its own. An edge in ``exempt`` (a
+    restage whose pools hold the call) and a DDR edge couple nothing.
 
     Returns:
         Why, and each coupled step's fills over packets: its step, operand
@@ -532,11 +768,22 @@ def coupled_fills(
     """
     group = {j: frozenset([j]) for j in fusion.steps}
     reasons: dict[frozenset[int], str] = {}
+    first_reader: dict[tuple[int, str], Edge] = {}
+    for e in sorted(fusion.edges, key=lambda e: fusion.steps.index(e.consumer)):
+        first_reader.setdefault((e.producer, e.output), e)
     for e in fusion.edges:
         if e.kind is EdgeKind.DDR or e in exempt:
             continue
         (source,) = [b for b in arrays[e.producer].op.buffers if b.name == e.output]
-        depth = depths.get(e, 2)
+        if e in chosen:
+            depth = chosen[e]
+        elif (
+            first_reader[(e.producer, e.output)] is e
+            and (e.producer, e.output) not in fusion.kept
+        ):
+            depth = min(h.depth for h in source.handles)
+        else:
+            depth = least.get(e, 2)
         try:
             moved = source.moved_per_lane(source.op.dev)
         except ValueError:  # a count only the sequence knows: no depth holds it
@@ -589,6 +836,315 @@ def coupled_fills(
     if not found:
         return None
     return "; ".join(why), found
+
+
+def fifo_components(arrays: Mapping[int, BuiltArray]) -> dict[int, tuple[Any, int]]:
+    """Return each fifo ``arrays``' cores touch, and each one a link joins to them, by id: the fifo and its component.
+
+    A component is what cores' fifos, and the links between fifos, join:
+    it advances only as a whole.
+    """
+    neighbours: dict[int, set[int]] = {}
+    fifos: dict[int, Any] = {}
+    for array in arrays.values():
+        for w in array.workers:
+            for h in w.fifos:
+                if isinstance(h, ObjectFifoHandle):
+                    neighbours.setdefault(id(w), set()).add(id(h.object_fifo))
+                    neighbours.setdefault(id(h.object_fifo), set()).add(id(w))
+                    fifos[id(h.object_fifo)] = h.object_fifo
+    reach = list(fifos.values())
+    while reach:
+        fifo = reach.pop()
+        for link in fifo.links:
+            for end in (*link.srcs, *link.dsts):
+                other = end.object_fifo
+                neighbours.setdefault(id(fifo), set()).add(id(other))
+                neighbours.setdefault(id(other), set()).add(id(fifo))
+                if id(other) not in fifos:
+                    fifos[id(other)] = other
+                    reach.append(other)
+    component: dict[int, int] = {}
+    for start in fifos:
+        if start in component:
+            continue
+        label, around = len(set(component.values())), [start]
+        component[start] = label
+        while around:
+            for other in neighbours.get(around.pop(), ()):
+                if other not in component:
+                    component[other] = label
+                    around.append(other)
+    return {key: (fifo, component[key]) for key, fifo in fifos.items()}
+
+
+def coupled_components(
+    arrays: Mapping[int, BuiltArray], fills: Sequence[tuple[int, str, int]]
+) -> dict[tuple[int, str, int], int]:
+    """Return each of ``fills``' lanes' component (``fifo_components``).
+
+    Args:
+        arrays: Each step's array, built.
+        fills: Fills: step, operand and lanes.
+
+    Returns:
+        Each lane's component, by ``(step, operand, lane)``.
+    """
+    of = fifo_components(arrays)
+    return {
+        (j, operand, lane): of[id(fifo)][1]
+        for j, operand, _ in fills
+        for b in arrays[j].op.buffers
+        if b.name == operand
+        for lane, fifo in enumerate(b.lane_fifos)
+    }
+
+
+def coupled_chains(
+    arrays: Mapping[int, BuiltArray], fills: Sequence[tuple[int, str, int]]
+) -> list[list[tuple[int, str, int]]]:
+    """Return ``fills``' lanes in chains a shim channel may carry one after another, each chain its operand's lanes in lane order.
+
+    A lane's component advances only as a whole (``coupled_components``).
+    The sequence issues an operand's fills in lane order, steps in their
+    order, so a channel carrying a chain sends each lane's call whole after
+    the one before. A chain holds no two lanes of one component, and every
+    chain takes the components in one order, so the first of them has each
+    of its lanes ahead on its channel: none waits behind a lane whose steps
+    wait on it. Where the chains take the components in no one order, each
+    lane is a chain of its own. Routed, no switch port may carry two
+    components' lanes off two channels (``crossed_ports``).
+
+    Args:
+        arrays: Each step's array, built.
+        fills: The coupled fills over packets: step, operand and lanes.
+
+    Returns:
+        The chains, each of ``(step, operand, lane)``.
+    """
+    of = coupled_components(arrays, fills)
+    lanes = list(of)
+    chains: list[list[tuple[int, str, int]]] = []
+    for j, operand, n in fills:
+        chain: list[tuple[int, str, int]] = []
+        for lane in range(n):
+            if chain and of[(j, operand, lane)] in {of[k] for k in chain}:
+                chains.append(chain)
+                chain = []
+            chain.append((j, operand, lane))
+        if chain:
+            chains.append(chain)
+    # Each chain's components in its order: none may come before another in
+    # one chain and after it in another.
+    after = {c: set() for c in of.values()}
+    for chain in chains:
+        for first, then in itertools.pairwise(chain):
+            after[of[first]].add(of[then])
+    order = [c for c in after if not any(c in later for later in after.values())]
+    placed: set[int] = set()
+    while order:
+        c = order.pop()
+        placed.add(c)
+        order += [
+            d
+            for d in after[c]
+            if d not in placed
+            and d not in order
+            and all(d not in after[e] for e in after if e not in placed)
+        ]
+    if len(placed) < len(after):
+        return [[lane] for lane in lanes]
+    return chains
+
+
+# A module attribute naming each coupled fill lane a shim channel carries in
+# a chain with others, by fifo, and its component (``stamp_chains``).
+CHAINED = "iron.chained_fills"
+
+# A routed module's coupled fills of two components off two shim channels on
+# one switch port (``crossed_ports``).
+CROSSED = "of two components off two sending channels"
+
+# A routed module's chained fill sharing its receiving S2MM with a packet flow
+# no route check follows (``crossed_ports``).
+UNTRACED = "which no route check follows yet"
+
+
+def stamp_chains(module: ir.Module, arrays: Mapping[int, BuiltArray]) -> None:
+    """Mark ``module`` with each of its fifos, by name, and its component (``CHAINED``).
+
+    Only where a shim channel carries several coupled lanes in a chain.
+    """
+    spread = [
+        (j, b)
+        for j, array in arrays.items()
+        for b in array.op.buffers
+        if b.spread is not None
+    ]
+    sharing = Counter(at for _, b in spread for at in b.spread)
+    if not sharing or max(sharing.values()) < 2:
+        return
+    with module.context:
+        module.operation.attributes[CHAINED] = ir.DictAttr.get(
+            {
+                fifo.name: ir.IntegerAttr.get(ir.IntegerType.get_signless(32), c)
+                for fifo, c in fifo_components(arrays).values()
+                if fifo.name is not None
+            }
+        )
+
+
+def crossed_ports(routed: str) -> str | None:
+    """Return why ``routed``, placed, routed and marked ``CHAINED``, may stall its chains; else None.
+
+    A packet holds each switch port on its route until its consumer takes
+    it whole. Where a port carries flows of two components off two sending
+    channels, a later component's flow, stalled mid-call because its own
+    next lane waits behind an earlier component's on a channel, can hold
+    the port the earlier one needs: a cycle. Flows off one channel run one
+    after another, so they never hold each other. Every packet flow is
+    followed from its sending channel: a shim's (its fills), a memtile's
+    or a core's MM2S (forwards, pieces, outputs over packets), across
+    packet rules and circuits alike, its component its fifo's (one the
+    module does not name, a component of its own). A port a followed flow
+    holds, fed by a packet rule no followed flow reaching it matches,
+    takes a flow no check follows.
+    """
+    marked = re.search(rf"{CHAINED} = \{{([^}}]*)\}}", routed)
+    if marked is None:
+        return None
+    of = {name: int(c) for name, c in re.findall(r"(\w+) = (\d+) : i32", marked[1])}
+    device = next(d for d in routed.split("aie.device(") if "shim_dma_allocation" in d)
+    rules: dict[tuple[int, int], list[tuple[str, int, int, list[str]]]] = {}
+    for column, row, body in re.findall(
+        r"%switchbox_(\d+)_(\d+) = aie\.switchbox\(%\w+\) \{(.*?)\n    \}",
+        device,
+        re.S,
+    ):
+        masters: dict[str, list[str]] = {}
+        for port, amsels in re.findall(r"aie\.masterset\((\w+ : \d+), ([^)]*)\)", body):
+            for amsel in amsels.split(","):
+                masters.setdefault(amsel.strip(), []).append(port)
+        # A packet flow may cross a switchbox on a circuit too: a connect
+        # takes every packet id its slave port carries.
+        rules[(int(column), int(row))] = [
+            (slave, 0, 0, [master])
+            for slave, master in re.findall(
+                r"aie\.connect<(\w+ : \d+), (\w+ : \d+)>", body
+            )
+        ] + [
+            (slave, int(mask), int(pkt), masters.get(amsel, []))
+            for slave, block in re.findall(
+                r"aie\.packet_rules\((\w+ : \d+)\) \{(.*?)\}", body, re.S
+            )
+            for mask, pkt, amsel in re.findall(
+                r"aie\.rule\((\d+), (\d+), (%\d+)\)", block
+            )
+        ]
+    sent = {
+        (int(column), int(channel)): f"South : {port}"
+        for column, body in re.findall(
+            r"%shim_mux_(\d+)_0 = aie\.shim_mux\(%\w+\) \{(.*?)\n    \}", device, re.S
+        )
+        for channel, port in re.findall(
+            r"aie\.connect<DMA : (\d+), North : (\d+)>", body
+        )
+    }
+    # Each packet flow: its sending channel, where it enters the switches,
+    # its packet id and its fifo.
+    flows = [
+        (("shim", int(column), int(channel)), (int(column), 0), entry, int(pkt), name)
+        for name, column, channel, pkt in re.findall(
+            r"aie\.shim_dma_allocation @(\w+)__shim_alloc\(%\w+_(\d+)_0, MM2S, "
+            r"(\d+), <pkt_id = (\d+)>\)",
+            device,
+        )
+        if (entry := sent.get((int(column), int(channel)))) is not None
+    ]
+    for column, row, body in re.findall(
+        r"%(?:mem|memtile_dma)_(\d+)_(\d+) = aie\.(?:mem|memtile_dma)\(%\w+\) "
+        r"\{(.*?)\n    \}",
+        device,
+        re.S,
+    ):
+        for channel, chain in re.findall(
+            r"aie\.dma_start\(MM2S, (\d+),(.*?)(?=aie\.dma_start|$)", body, re.S
+        ):
+            flows += [
+                (
+                    ("tile", int(column), int(row), int(channel)),
+                    (int(column), int(row)),
+                    f"DMA : {channel}",
+                    pkt,
+                    name,
+                )
+                for pkt, name in dict.fromkeys(
+                    (int(pkt), name)
+                    for pkt, name in re.findall(
+                        r"aie\.dma_bd_packet\(\d+, (\d+)\)\s+aie\.dma_bd\(%(\w+?)__",
+                        chain,
+                    )
+                )
+            ]
+    onward = {
+        "North": (0, 1, "South"),
+        "South": (0, -1, "North"),
+        "East": (1, 0, "West"),
+        "West": (-1, 0, "East"),
+    }
+    held: dict[tuple[tuple[int, int], str], list[int]] = {}
+    # The packet ids of followed flows reaching each switchbox's slave port.
+    arriving: dict[tuple[tuple[int, int], str], set[int]] = {}
+    for k, (_, start, entry, pkt, _) in enumerate(flows):
+        reach, seen = [(start, entry)], set()
+        while reach:
+            at, slave = reach.pop()
+            if (at, slave) in seen:
+                continue
+            seen.add((at, slave))
+            arriving.setdefault((at, slave), set()).add(pkt)
+            for into, mask, rule, ports in rules.get(at, []):
+                if into != slave or pkt & mask != rule & mask:
+                    continue
+                for port in ports:
+                    held.setdefault((at, port), []).append(k)
+                    bundle, number = port.split(" : ")
+                    if bundle in onward:
+                        dx, dy, back = onward[bundle]
+                        reach.append(((at[0] + dx, at[1] + dy), f"{back} : {number}"))
+    # A port a followed flow holds, fed by a packet rule that matches no
+    # followed flow reaching its slave port: a flow no check follows (a
+    # trace or control stream, a DMA printed in another form) merges there.
+    # A circuit carries what reached its slave, checked where it entered.
+    for (at, port), ks in sorted(held.items()):
+        for into, mask, rule, ports in rules.get(at, []):
+            if port in ports and not (
+                mask == 0
+                or any(
+                    pkt & mask == rule & mask for pkt in arriving.get((at, into), ())
+                )
+            ):
+                return (
+                    f"{flows[ks[0]][4]}'s way on tile {at}, {port}, takes a "
+                    f"packet flow from {into} that no sending channel the "
+                    f"module names reaches, {UNTRACED}"
+                )
+    for (at, port), ks in sorted(held.items()):
+        for first, then in itertools.combinations(sorted(set(ks)), 2):
+            (off_one, _, _, _, one), (off_other, _, _, _, other) = (
+                flows[first],
+                flows[then],
+            )
+            if off_one != off_other and of.get(one, ("own", first)) != of.get(
+                other, ("own", then)
+            ):
+                return (
+                    f"the router carries flows {one} and {other}, {CROSSED}, on "
+                    f"tile {at}'s {port}: a later component's packet stalled "
+                    f"there holds an earlier one's way, so chains sharing "
+                    f"channels may wait on each other"
+                )
+    return None
 
 
 def held_calls(
@@ -762,7 +1318,7 @@ def fused_configuration(
     # A lane's first reader of several objects run a phase after its producer
     # holds the producer's call: at its end, or restaged, in memtile pools (a
     # slice's memtile holds the whole output already).
-    later: set[Edge] = set()
+    later: list[Edge] = []
     phase = dict(
         zip(fusion.steps, fusion.phases or [0] * len(fusion.steps), strict=True)
     )
@@ -790,7 +1346,7 @@ def fused_configuration(
             fusion.kind is FusionKind.STAGED
             and sink.mismatch(source, sink.op.dev) is not None
         ):
-            later.add(e)
+            later.append(e)
             continue
         per_object = math.prod(source.obj_shape)
         call = max(
@@ -835,16 +1391,79 @@ def fused_configuration(
     # their objects: each lane's fifo delivers its slot (``Staging.delivers``).
     # Offered before the producer builds, which may join its cores instead.
     slotted: set[tuple[int, str]] = set()
+    # An output several restages held in L1 read delivers them one slot, the
+    # same to each; one restaged through memtiles takes it as the output's
+    # object (``Staging``'s ``reading``).
+    slots: dict[tuple[int, str], set[Any]] = {}
+    staged_readers: dict[tuple[int, str], list[Edge]] = {}
     for e in fusion.edges:
+        if (
+            e.kind is EdgeKind.STAGED
+            and (e.producer, e.output) not in kept
+            and (e.consumer, e.input) not in {(c, name) for c, name, _ in fusion.slices}
+        ):
+            staged_readers.setdefault((e.producer, e.output), []).append(e)
+            continue
         if (
             e.kind is not EdgeKind.STREAM
             or (e.producer, e.output) in kept
             or (e.consumer, e.input) in {(c, name) for c, name, _ in fusion.slices}
             or not any({e.producer, e.consumer} <= set(g) for g in fusion.workers)
-            or sum(
-                (d.producer, d.output) == (e.producer, e.output) for d in fusion.edges
-            )
-            != 1
+        ):
+            slots[(e.producer, e.output)] = {None}
+            continue
+        (made,) = [
+            b
+            for b in designs[fusion.steps.index(e.producer)].op.buffers
+            if b.name == e.output
+        ]
+        (taken,) = [
+            b
+            for b in designs[fusion.steps.index(e.consumer)].op.buffers
+            if b.name == e.input
+        ]
+        if made.join is not None or taken.mismatch(made, taken.op.dev) is None:
+            slots[(e.producer, e.output)] = {None}
+            continue
+        try:
+            slot = Staging(made, taken, held=True, delivered=True).delivers
+        except Unstageable:
+            slot = None
+        slots.setdefault((e.producer, e.output), set()).add(slot)
+    for made_by, offered in slots.items():
+        if len(offered) != 1 or None in offered:
+            continue
+        (slot,) = offered
+        made = next(
+            b
+            for b in designs[fusion.steps.index(made_by[0])].op.buffers
+            if b.name == made_by[1]
+        )
+        try:
+            for e in staged_readers.get(made_by, ()):
+                (later_input,) = [
+                    b
+                    for b in designs[fusion.steps.index(e.consumer)].op.buffers
+                    if b.name == e.input
+                ]
+                Staging(made, later_input, reading=slot)
+        except Unstageable:
+            continue
+        delivered[made_by] = slot
+        slotted.add(made_by)
+    # Over packets, the whole lanes a held restage's join takes by DMA ride
+    # out-of-order flows onto its tile's one shared input channel
+    # (``Staging.whole_joined``), as its distributed pieces do: one delivering
+    # a slot of several objects gives them a segment each (``JOIN_PIECES``).
+    out_of_order: dict[tuple[int, str], set[int]] = {}
+    # Each such output's joins and their pools' depths, in rounds.
+    pools: dict[tuple[int, str], dict[Edge, int]] = {}
+    for e in fusion.edges if fusion.packets else ():
+        if (
+            e.kind is not EdgeKind.STREAM
+            or (e.producer, e.output) in kept
+            or (e.consumer, e.input) in {(c, name) for c, name, _ in fusion.slices}
+            or not any({e.producer, e.consumer} <= set(g) for g in fusion.workers)
         ):
             continue
         (made,) = [
@@ -860,12 +1479,50 @@ def fused_configuration(
         if made.join is not None or taken.mismatch(made, taken.op.dev) is None:
             continue
         try:
-            slot = Staging(made, taken, held=True).delivers
+            staging = Staging(
+                made,
+                taken,
+                held=True,
+                delivered=(e.producer, e.output) in slotted,
+            )
         except Unstageable:
             continue
-        if slot is not None:
-            delivered[(e.producer, e.output)] = slot
-            slotted.add((e.producer, e.output))
+        lanes = staging.whole_joined
+        # As the dialect pools it: its rounds, its reader's chosen depth where
+        # the output delivers it none, and the depth its reader's end keeps.
+        if lanes:
+            pools.setdefault((e.producer, e.output), {})[e] = max(
+                [
+                    0 if (e.producer, e.output) in delivered else chosen.get(e, 0),
+                    *staging.rounds,
+                    taken.l1_depth,
+                ]
+            )
+        if lanes and (e.producer, e.output) in slotted and not JOIN_PIECES:
+            raise OutOfOrderSlots(
+                f"{e}: a held restage's lanes {sorted(lanes)} joined out of order, "
+                f"each delivering slots of several of its objects, which an "
+                f"out-of-order flow does not take, is not built yet"
+            )
+        if lanes:
+            out_of_order.setdefault((e.producer, e.output), set()).update(lanes)
+    # A lane landing its slot as k of its objects (``JOIN_PIECES``) names one
+    # receiving descriptor an object at every join it reaches, so each join's
+    # pool is the deepest's, D rounds, and the lane sends from D * k buffers.
+    pieced: dict[tuple[int, str], int] = {}
+    pooled: dict[Edge, int] = {}
+    for made_by, joins in pools.items() if JOIN_PIECES else ():
+        if made_by not in slotted:
+            continue
+        (made,) = [
+            b
+            for b in designs[fusion.steps.index(made_by[0])].op.buffers
+            if b.name == made_by[1]
+        ]
+        deepest = max(joins.values())
+        pooled.update(dict.fromkeys(joins, deepest))
+        slot = math.prod(np_ndarray_type_get_shape(delivered[made_by]))
+        pieced[made_by] = deepest * (slot // math.prod(made.obj_shape))
     arrays: dict[int, BuiltArray] = {}
     scalars = [None] * len(designs) if dispatch is None else dispatch
     # A member's buffers on-chip edges carry stay circuits: fed inputs, and
@@ -878,12 +1535,12 @@ def fused_configuration(
     )
     # A stream within one worker group whose producer joins its cores' fifos
     # in a memtile: its consumer's kernel is spliced into those cores.
-    joined_in = {
+    joined_in = [
         e
         for e in fusion.edges
         if e.kind is EdgeKind.STREAM
         and any({e.producer, e.consumer} <= set(group) for group in fusion.workers)
-    }
+    ]
     spliced: dict[int, Spliced] = {}
     spliced_from: dict[int, int] = {}
     slice_at = {(c, name): at for c, name, at in fusion.slices}
@@ -994,6 +1651,9 @@ def fused_configuration(
                     for (p, _), e in first_reader.items()
                     if p == j and e in chosen and (p, e.output) not in kept
                 },
+                # A pieced lane sends from D * k buffers whatever its first
+                # reader chose, or where it chose none.
+                **{o: d for (p, o), d in pieced.items() if p == j},
                 # A dissolved read's chosen depth is its reader's fill's.
                 **{
                     e.input: e.depth
@@ -1007,6 +1667,8 @@ def fused_configuration(
                     for e in incoming.get(j, ())
                     if e in chosen and (e.producer, e.output) not in delivered
                 },
+                # A join of pieced out-of-order lanes pools the deepest's rounds.
+                **{e.input: d for e, d in pooled.items() if e.consumer == j},
                 # A DDR edge's reader fills its input from host memory at the
                 # edge's chosen depth.
                 **{name: depth for s, name, depth in fusion.filled if s == j},
@@ -1073,12 +1735,14 @@ def fused_configuration(
                 else None
             ),
             delivers={o: t for (p, o), t in delivered.items() if p == j},
+            out_of_order={o: k for (p, o), k in out_of_order.items() if p == j},
             drain_depths={
                 e.output: e.depth
                 for e in through
                 if e.producer == j and e.depth is not None
             },
             passes={o: n for (p, o), n in passes.items() if p == j},
+            pooled=[name for s, name in fusion.hoisted if s == j],
         )
         # Joined, an output's cores deliver their own slots (``Staging``'s
         # cores), so a slot offered its lanes is not its reader's.
@@ -1096,37 +1760,63 @@ def fused_configuration(
                 (drained,) = [b for b in arrays[j].op.buffers if b.name == output]
                 drained.keeps_host = True
     coupled = (
-        coupled_fills(fusion, arrays, {**least, **chosen}, later)
+        coupled_fills(fusion, arrays, chosen, least, later)
         if fusion.packets and spread is None
         else None
     )
     if coupled is not None:
-        # A shim channel sends each fill's call whole before the next: each
-        # coupled lane over packets takes a channel of its own, across the
-        # shims' columns first. Interleaving their calls object by object on
-        # one channel would be the sequence's to do.
+        # A shim channel sends each fill's call whole before the next: the
+        # coupled lanes over packets share channels only in chains
+        # (``coupled_chains``), across the shims' columns first, each cut to
+        # spare channels and to the tasks a channel's queue takes, so every
+        # task is issued before any is awaited.
         why, fills = coupled
         dev = designs[0].op.dev
         assert dev is not None, "a fusion is built with a device bound"
+        model = get_target_model(dev.resolve())
         channels = [
             (column, channel)
             for channel in range(
-                get_target_model(dev.resolve()).get_num_source_shim_mux_connections(
-                    0, 0, WireBundle.DMA
-                )
+                model.get_num_source_shim_mux_connections(0, 0, WireBundle.DMA)
             )
             for column in range(dev.cols)
         ]
-        lanes = [(j, operand) for j, operand, n in fills for _ in range(n)]
-        if len(lanes) > len(channels):
+        queue = model.get_dma_task_queue_depth()
+        pieces = coupled_chains(arrays, fills)
+        # Cut in place, so each operand's lanes keep their channels' order.
+        while len(pieces) < len(channels) and any(len(p) > 1 for p in pieces):
+            longest = max(range(len(pieces)), key=lambda k: len(pieces[k]))
+            cut = pieces[longest]
+            pieces[longest : longest + 1] = [cut[: len(cut) // 2], cut[len(cut) // 2 :]]
+        if len(pieces) > len(channels) or any(len(p) > queue for p in pieces):
             raise CoupledPacketFills(
-                f"{why}: their {len(lanes)} lanes over packet flows take a shim "
-                f"channel each, sent a whole call after another's on a shared "
-                f"one, past the device's {len(channels)} shim sending channels"
+                f"{why}: their {sum(n for _, _, n in fills)} lanes over packet "
+                f"flows share a shim channel only in chains no lane waits behind "
+                f"a lane its steps wait on, at most {queue} a channel, and take "
+                f"{len(pieces)} such, past the device's {len(channels)} shim "
+                f"sending channels"
             )
+        chained = sorted(
+            {(j, operand) for p in pieces if len(p) > 1 for j, operand, _ in p}
+        )
+        # A chained lane relayed through a memtile has a second leg no route
+        # check follows yet.
+        for j, operand in chained:
+            (lanes,) = [b for b in arrays[j].op.buffers if b.name == operand]
+            if any(f.links for f in lanes.lane_fifos):
+                raise CoupledPacketFills(
+                    f"{why}: their lanes share shim channels in chains, and "
+                    f"{operand}'s lanes reach their cores through a memtile, "
+                    f"whose relay no route check follows yet"
+                )
+        at_lane: dict[tuple[int, str, int], tuple[int, int]] = {
+            lane: at for piece, at in zip(pieces, channels) for lane in piece
+        }
         spread_of: dict[int, dict[str, list[tuple[int, int]]]] = {}
-        for (j, operand), at in zip(lanes, channels):
-            spread_of.setdefault(j, {}).setdefault(operand, []).append(at)
+        for j, operand, n in fills:
+            spread_of.setdefault(j, {})[operand] = [
+                at_lane[(j, operand, lane)] for lane in range(n)
+            ]
         return fused_configuration(
             name,
             whole,
@@ -1281,6 +1971,20 @@ def fused_configuration(
         ]
         if fifo.delegate_tile is not None and len(owning) > 1:
             fifo.delegate_tile = None
+        if fifo.delegate_tile is None or owning:
+            continue
+        # A link's output allocated to a tile of its own shares that pool with
+        # one reader: the dialect's allocate is 1-to-1 off its producer's tile.
+        producer, *readers = next(
+            h for w in cores for h in w.fifos if h.object_fifo is fifo
+        ).all_of_endpoints()
+        if isinstance(producer, ObjectFifoLink) and len(readers) > 1:
+            raise NotImplementedError(
+                f"a link's pool {len(readers)} readers take, allocated to a tile "
+                f"of its own, is not built yet: the dialect "
+                f"allocates a pool to one reader only, off its producer's tile "
+                f"(objectfifo.allocate, 1-to-1)"
+            )
     if fusion.packets and shared is None:
         short = short_channels(
             {j: arrays[j] for j in fusion.steps},
@@ -1339,6 +2043,13 @@ def fused_configuration(
         burst=fusion.burst,
         transfer_bytes=fusion.transfer_bytes,
         device=device,
+        chunks=fusion.chunks,
+        in_flight=fusion.in_flight,
+        hoisted={
+            str(j): [name for s, name in fusion.hoisted if s == j]
+            for j in {s for s, _ in fusion.hoisted}
+            if j in running
+        },
         tenants={
             tenant: {str(j): own[str(j)] for j in running}
             for tenant, own in hosted.items()
@@ -1688,13 +2399,25 @@ def share(
             ]
         )
         for lane, (fifo, read) in enumerate(pairs):
+            # A reader sharing its core's channel takes the lane through a
+            # memtile forwarding it out of order (``Operand.arrive_out_of_order``).
+            reaching = [
+                {fifo},
+                {read}
+                | {
+                    d.object_fifo
+                    for link in read.links
+                    if any(s.object_fifo is read for s in link.srcs)
+                    for d in link.dsts
+                },
+            ]
             ends = [
                 [
                     w
                     for w in arrays[j].workers
-                    if any(h.object_fifo is f for h in w.fifos)
+                    if any(h.object_fifo in fs for h in w.fifos)
                 ]
-                for j, f in ((e.producer, fifo), (e.consumer, read))
+                for j, fs in zip((e.producer, e.consumer), reaching)
             ]
             if len(ends[0]) != 1 or not ends[1]:
                 raise NotImplementedError(
@@ -1776,15 +2499,16 @@ def call_ends(
 ) -> Iterator[tuple[Operand, ObjectFifo, str, int]]:
     """Yield each of ``array``'s lane fifo ends a core's DMA channel may share a call deep: its operand, fifo, side and bytes a call.
 
-    An input its step reads off the host (each lane read on one core),
-    another core or a memtile, or an output its core releases, each lane's
-    call count known (not ``Operator.repeated``) and its lanes built plain
-    (not ``Operand.formed``): each pool may hold a call, so none waits on
-    another sharing its channel. A reader beside its writer, on its core,
-    stays on its edge's own fifo: where the fifo moves by DMA (its output
-    kept) it takes a channel, never shared. ``short_channels``
-    shares a core's channel among them, and fit
-    (``search._bds_past``, ``search._restaged_on_cores``) counts them alike.
+    An input its step reads off the host (each lane read on one core, or
+    broadcast to its ``readers``), another core or a memtile, or an output
+    its core releases, each lane's call count known (not
+    ``Operator.repeated``) and its lanes built plain (not
+    ``Operand.formed``): each pool may hold a call, so none waits on another
+    sharing its channel. A reader beside its writer, on its core, stays on
+    its edge's own fifo: where the fifo moves by DMA (its output kept) it
+    takes a channel, never shared. ``short_channels`` shares a core's
+    channel among them, and fit (``search._bds_past``,
+    ``search._restaged_on_cores``) counts them alike.
 
     Args:
         array: A step's array.
@@ -1816,7 +2540,7 @@ def call_ends(
             # its feed's, built plain there however its own were formed.
             fifos = b.lane_fifos
         elif b.fills and b.fed_from is None:
-            fifos = [f for f in b.lane_fifos if on_cores[id(f)] == 1]
+            fifos = [f for f in b.lane_fifos if on_cores[id(f)] in (1, b.readers or 1)]
         else:
             fifos = []
         if not b.drains:
@@ -1891,6 +2615,7 @@ def short_channels(
         for h in core.fifos
         if isinstance(h, ObjectFifoHandle)
     )
+    worked = {id(core.tile) for core, _ in joined.values()}
     # The fifos each step reads beside their writer, on its writer's core.
     beside: dict[int, set[int]] = {}
     for core, steps in joined.values():
@@ -1969,12 +2694,21 @@ def short_channels(
                 isinstance(e, ObjectFifoLink) and e.tile is tile for e in others
             )
             # Short of channels, a core's input from another core is not
-            # taken to meet it in a neighbour's memory.
+            # taken to meet it in a neighbour's memory; a join's pool on a free
+            # core tile beside it (``Staging.beside``) is read there in place.
             if (
                 apart
                 or any(
                     not isinstance(e, (Worker, ObjectFifoLink))
-                    or (isinstance(e, ObjectFifoLink) and e.tile is not tile)
+                    or (
+                        isinstance(e, ObjectFifoLink)
+                        and e.tile is not tile
+                        and not (
+                            h.object_fifo.delegate_tile is e.tile
+                            and e.tile.tile_type == AIETileType.CoreTile
+                            and id(e.tile) not in worked
+                        )
+                    )
                     for e in others
                 )
                 or (isinstance(writer, Worker) and writer.tile is not tile)
@@ -2192,6 +2926,48 @@ def phases(fusion: Fusion, ops: Mapping[int, Operator]) -> dict[int, int]:
     return {j: merged[phase[j]] for j in fusion.steps}
 
 
+def hoistable(
+    fusion: Fusion, ops: Mapping[int, Operator]
+) -> tuple[tuple[int, str], ...]:
+    """Return each ``(step, input)`` of ``fusion`` whose host fill may run in the phase before its member's (``Fusion.hoisted``), given each member's resolved operator.
+
+    A member past the first phase (``phases``) on cores of its own, whose
+    words its own phase writes (not ``own_preamble``), with no input riding
+    another's lanes, and reading no host memory a member writes (no
+    ``Fusion.waits`` of its): each
+    input it streams from the host, read by no on-chip edge or inflow and
+    kept on no memtile across configurations. Its lanes then pool a call
+    deep in memtiles, so the fill completes in the earlier phase without
+    the member reading, and touches no buffer that phase writes.
+    """
+    phase = phases(fusion, ops)
+    first = min(phase.values())
+    on_chip = {(e.consumer, e.input) for e in fusion.edges} | {
+        (reader, name) for _, _, reader, name, _ in fusion.inflows
+    }
+    waiting = {consumer for _, consumer in fusion.waits}
+    found: list[tuple[int, str]] = []
+    for j in fusion.steps:
+        op = ops[j]
+        if (
+            phase[j] == first
+            or j in waiting
+            or any(j in group for group in fusion.workers)
+            or op.own_preamble
+            or any(b.fills and not b.streamed for b in op.buffers)
+        ):
+            continue
+        found += [
+            (j, b.name)
+            for b in op.buffers
+            if b.fills
+            and (j, b.name) not in on_chip
+            and b.resident is None
+            and not b.on_chip
+        ]
+    return tuple(found)
+
+
 def packed_arrays(
     designs: Mapping[str, OperatorDesign],
     words: Mapping[str, str] | None = None,
@@ -2252,7 +3028,7 @@ def fits(
                 independent = {
                     n: BuiltArray(d, words) for n, d in designs.items() if n not in keys
                 }
-                configured, _ = fused_configuration(
+                configured, fused = fused_configuration(
                     "fused",
                     fusion,
                     [designs[str(j)] for j in fusion.steps],
@@ -2262,13 +3038,15 @@ def fits(
             module = Program.compose(
                 [configured], entry=configured.runtimes[0]
             ).resolve_program()
+            if fusion is not None:
+                stamp_chains(module, dict(zip(fusion.steps, fused, strict=True)))
     except (
         ValueError,
         RuntimeError,
         ir.MLIRError,
     ) as e:
         return str(e)
-    return places(module, placer, streams)
+    return unreplenished(module) or places(module, placer, streams)
 
 
 class Composition:

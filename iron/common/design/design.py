@@ -223,6 +223,8 @@ class BuiltArray:
             memtile (``Operand.drain_join``).
         delivers: Output name -> the object type its first on-chip reader
             takes, either a whole number of the other (``Operand.delivers``).
+        out_of_order: Output name -> the lanes riding out-of-order packet
+            flows into a held restage's join (``Operand.out_of_order_lanes``).
         drain_depths: Output name -> the depth its lanes' fifos take where
             the host drains them at a dissolved edge's chosen depth
             (``Operand.drain_depth``).
@@ -230,6 +232,8 @@ class BuiltArray:
             stream into their objects (``Operand.walked``).
         passes: Output name -> the objects each lane moves in a call, which
             a stage spliced into its cores holds whole (``Operand.pass_objects``).
+        pooled: Input names whose lanes land in a memtile pool a call deep
+            (``Operand.pooled``), each lane's call's objects.
 
     Raises:
         ValueError: A full ELF is asked to carry a ``DispatchTime`` value, an
@@ -259,9 +263,11 @@ class BuiltArray:
         restaged_by: Mapping[str, Operand] | None = None,
         joined_drains: Mapping[str, int] | None = None,
         delivers: Mapping[str, Any] | None = None,
+        out_of_order: Mapping[str, Collection[int]] | None = None,
         drain_depths: Mapping[str, int] | None = None,
         walked: Mapping[str, Any] | None = None,
         passes: Mapping[str, int] | None = None,
+        pooled: Collection[str] = (),
     ):
         words = words or {}
         dispatch = dispatch or {}
@@ -291,6 +297,13 @@ class BuiltArray:
             built.chosen_depth = (depths or {}).get(mine.name)
             built.least_depth = (leasts or {}).get(mine.name)
             mine.packeted = built.packeted = mine.name in packeted
+            if mine.name in pooled:
+                moved = mine.moved_per_lane(op.dev)
+                per_object = math.prod(mine.obj_shape)
+                mine.pooled = built.pooled = [
+                    max(-(-moved.get(lane, 0) // per_object), 1)
+                    for lane in range(mine.lanes)
+                ]
             lanes = (spread or {}).get(mine.name)
             mine.spread = built.spread = None if lanes is None else list(lanes)
             if mine.name in shared and mine.name not in held:
@@ -304,6 +317,9 @@ class BuiltArray:
             built.as_host = mine
             mine.drain_join = built.drain_join = (joined_drains or {}).get(mine.name, 1)
             mine.delivers = built.delivers = (delivers or {}).get(mine.name)
+            mine.out_of_order_lanes = built.out_of_order_lanes = frozenset(
+                (out_of_order or {}).get(mine.name, ())
+            )
             built.drain_depth = (drain_depths or {}).get(mine.name)
             mine.walked = built.walked = (walked or {}).get(mine.name)
             mine.pass_objects = built.pass_objects = (passes or {}).get(mine.name)
@@ -356,7 +372,7 @@ class BuiltArray:
             mine.lane_fifos = built.lane_fifos
             mine.splices, mine.join = built.splices, built.join
             mine.core_fifos = built.core_fifos
-            mine.formed = built.formed
+            mine.formed, mine.readers = built.formed, built.readers
         self.design = design
         self.op = op
         self.workers = [w for w in self.built.objects if isinstance(w, Worker)]
@@ -574,6 +590,9 @@ def configuration(
     transfer_bytes: int | None = None,
     device: Device | None = None,
     tenants: Mapping[str, Mapping[str, BuiltArray]] | None = None,
+    chunks: int = 1,
+    in_flight: int | None = None,
+    hoisted: Mapping[str, Collection[str]] | None = None,
 ) -> DeviceConfiguration:
     """Build ``arrays`` as one device configuration ``name``.
 
@@ -591,8 +610,12 @@ def configuration(
     ``arrays`` outside ``steps`` takes its own sequence beside them, named for its key,
     identity-shared with another such key the same way as when no ``steps`` are given.
     ``burst`` is the shim DMA burst length, in bytes, the steps' host
-    transfers take, fused or merged, and ``transfer_bytes`` the bytes each of
-    their shim tasks moves; None leaves each operator's own. Each of
+    transfers take, fused or merged, ``transfer_bytes`` the bytes each of
+    their shim tasks moves, ``chunks`` the tasks each is cut into, and
+    ``in_flight`` the tasks kept in flight a channel; None (1 chunk) leaves
+    each operator's own. ``hoisted`` names, by step key, inputs whose fills
+    run in the phase before the step's: that phase's sequence issues and
+    awaits them, the step's own skips them (``Fusion.hoisted``). Each of
     ``tenants`` (by name, arrays by ``steps``' keys, each its namesake's array)
     runs its own steps' sequences over these arrays, as ``steps`` do, each
     named for it (``<name>_sequence``, ``<name>_sequence_<k>``).
@@ -601,7 +624,8 @@ def configuration(
         ValueError: The arrays are built for different devices, traced with
             different trace sizes, ``fuse`` is given no ``steps``, or ``phases``
             do not split ``steps``, each in step order, or are given without
-            ``fuse``, or a tenant's array is another than its namesake's.
+            ``fuse``, a tenant's array is another than its namesake's, or a
+            hoisted step has no phase before its own.
     """
     if fuse and not steps:
         raise ValueError("fuse needs steps to fuse")
@@ -655,24 +679,36 @@ def configuration(
             await_fills=bool(phases),
             burst_length=0 if burst is None else burst,
             transfer_bytes=0 if transfer_bytes is None else transfer_bytes,
+            transfer_chunks=chunks,
+            transfers_in_flight=in_flight or 0,
         )
         if fuse
         else MergedRuntime.merge
     )
     # A phase's sequence takes the other phases' steps' buffers too: the phases
     # take one argument list, as an xclbin's entries do.
+    hoisted = hoisted or {}
+    phase_of = {k: p for p, phase in enumerate(phases) for k in phase}
+    early = [k for k in hoisted if phase_of.get(k, 0) == 0]
+    if early:
+        raise ValueError(
+            f"{name}: step {early[0]} hoists fills, but no phase runs before its own"
+        )
     runtimes: list[OperatorRuntime | MergedRuntime] = []
     hosted: list[OperatorRuntime | MergedRuntime] = []
     for tenant, own in [(None, arrays), *(tenants or {}).items()]:
         for p, phase in enumerate(phases or ((steps,) if steps else ())):
-            members = [
-                (
-                    owners[of[k]].runtime(own[k], None)
-                    if k in phase
-                    else OtherPhase(own[k].op)
-                )
-                for k in steps
-            ]
+            members: list[OperatorRuntime | OtherPhase] = []
+            for k in steps:
+                if k in phase or (k in hoisted and phase_of[k] == p + 1):
+                    runtime = owners[of[k]].runtime(own[k], None)
+                    if k in phase:
+                        runtime.skipped = frozenset(hoisted.get(k, ()))
+                    else:
+                        runtime.only = frozenset(hoisted[k])
+                    members.append(runtime)
+                else:
+                    members.append(OtherPhase(own[k].op))
             if not fuse:
                 # A merge runs its members' own sequences back to back.
                 for runtime in members:
@@ -682,6 +718,10 @@ def configuration(
                         runtime.burst_length = burst
                     if transfer_bytes is not None:
                         runtime.transfer_bytes = transfer_bytes
+                    if chunks != 1:
+                        runtime.transfer_chunks = chunks
+                    if in_flight is not None:
+                        runtime.transfers_in_flight = in_flight
             if tenant is None:
                 runtimes.append(merge(members, phase_sequence(p)))
             else:

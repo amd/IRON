@@ -2368,6 +2368,12 @@ class Recording:
                     # Its share as the operator walks it: in the buffer's own
                     # shape, whatever shape the graph handed it in.
                     whole = dataclasses.replace(h, valid={})
+                    if h.elements != math.prod(b.shape):
+                        raise NotImplementedError(
+                            f"{self.name}: splitting step {s} ({name})'s "
+                            f"{b.name}, a view of a wider buffer, by fission is "
+                            f"not built yet"
+                        )
                     if h.shape != tuple(b.shape):
                         if h.valid:
                             raise NotImplementedError(
@@ -2505,7 +2511,7 @@ class Recording:
         as the composer builds them: an entry of one step one part, each
         other one each of its root's parts, depth-first; a configuration
         naming designs (``Configuration.by_shape``) each step part's every
-        run (``runs``).
+        run (``runs``), none for a part whose shape runs nowhere here.
         """
         found: list[tuple[tuple[int, ...], tuple[int, ...]]] = []
         taken: set[int] = set()
@@ -2519,7 +2525,7 @@ class Recording:
                     if taken & set(match):
                         continue
                     taken.update(match)
-                    found += [(match, run) for run in runs]
+                    found += [(match, run) for run in runs if run]
                     continue
                 if taken & set(match):
                     continue

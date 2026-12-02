@@ -17,7 +17,13 @@ from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, get_args
 
 import numpy as np
-from aie.dialects.aie import AIETileType, DMAChannelDir, WireBundle, get_target_model
+from aie.dialects.aie import (
+    AIETileType,
+    DMAChannelDir,
+    ObjectFifoSegmentOp,
+    WireBundle,
+    get_target_model,
+)
 from aie.helpers.npdtypes import (
     np_ndarray_type_get_dtype,
     np_ndarray_type_get_shape,
@@ -45,6 +51,10 @@ from .value import ExtentWord, Value
 if TYPE_CHECKING:
     from ..design import OperatorRuntime
     from .operator import Operator
+
+# Whether the dialect fills an out-of-order join source's slot of several of
+# its objects one segment an object, all on the first's lock pair.
+JOIN_PIECES = "locksOf" in vars(ObjectFifoSegmentOp)
 
 # The OperatorRuntime whose sequence body is running, which fill/drain emit through.
 active_runtime: ContextVar[OperatorRuntime | None] = ContextVar(
@@ -240,7 +250,9 @@ class Operand:
     its readers' pools a call deep too.
     An input restaged in L1 with ``shared_pieces`` sends the pieces leaving
     each source lane's core on that core's one output channel
-    (``Staging.sent``).
+    (``Staging.sent``). An output's ``out_of_order_lanes`` each ride an
+    out-of-order packet flow, read on one input channel of the tile a held
+    restage joins them on (``Staging.whole_joined``).
     An operand of a step that passes through, held in L1
     beside a neighbour that computes, is ``dissolved``: the neighbour's DMA
     moves its buffer, and it moves nothing itself (``Fusion.dissolved``); the
@@ -256,7 +268,10 @@ class Operand:
     by, each lane's elements a call and the column of the memtile each lane
     is pinned to (none: the placer's choice): each lane is a memtile sending
     what an earlier configuration left there, again each call, rather than
-    a host fill.
+    a host fill. An input ``pooled`` takes each lane's call into a memtile
+    pool that many objects deep (a call's), which forwards it to the lane's
+    core: its fill completes without the core reading, so a phase before its
+    reader's may issue it (``Fusion.hoisted``).
     """
 
     def __init__(self, member: Any, op: Operator) -> None:
@@ -276,10 +291,13 @@ class Operand:
         self.spread: list[tuple[int, int]] | None = None
         self.shared_depths: list[int] | None = None
         self.shared_pieces = False
-        # Its lanes built, by any call, with several readers, on given tiles
-        # or joined at a memtile (``fifos``): none shares its core's channel a
-        # call deep.
+        # Its lanes built, by any call, on given tiles or joined at a memtile
+        # (``fifos``): none shares its core's channel a call deep.
         self.formed = False
+        # The ends each lane gives the cores reading it, where its lanes are
+        # built with several (``fifos``' ``readers``): a broadcast, whose
+        # readers may each share their channel a call deep.
+        self.readers: int | None = None
         self.chosen_depth: int | None = None
         self.dissolved = False
         self.through: tuple[TensorAccessPattern, Value | None] | None = None
@@ -296,9 +314,11 @@ class Operand:
         self.read_lanes: set[int] = set()
         self.drain_join = 1
         self.delivers: type[np.ndarray] | None = None
+        self.out_of_order_lanes: frozenset[int] = frozenset()
         self.walked: Any = None
         self.pass_objects: int | None = None
         self.resident: tuple[str, tuple[int, ...], tuple[int, ...]] | None = None
+        self.pooled: list[int] | None = None
         self._decl = member.of(op)
 
     def __getattr__(self, name: str) -> Any:
@@ -504,7 +524,7 @@ class Operand:
                 name one tile a lane, or ``join`` is asked of an input.
             NotImplementedError: A lane of an operand neither fed nor staged
                 shares its core's channel (``shared_depths``) and is asked
-                with ``readers``, ``tiles`` or ``join``.
+                with ``tiles`` or ``join``.
         """
         if join is not None and not self.drains:
             raise ValueError(f"{self.name} is an input: join= joins an output's lanes")
@@ -619,12 +639,13 @@ class Operand:
         if self.packeted:
             objectfifo_kwargs.setdefault("transport", Transport.dma(packet=Packet()))
         shared = self.shared_depths
-        self.formed |= not (readers is None and tiles is None and join is None)
+        self.formed |= tiles is not None or join is not None
+        if readers is not None:
+            self.readers = readers
         if shared is not None and self.formed:
             raise NotImplementedError(
                 f"{self.name}: a lane sharing its core's channel a call deep is not "
-                f"built yet read by several readers, on given tiles, or joined at a "
-                f"memtile"
+                f"built yet on given tiles, or joined at a memtile"
             )
         if shared is not None:
             held = [max(depth, d) for d in shared]
@@ -633,21 +654,34 @@ class Operand:
                     ObjectFifo(
                         obj_type,
                         depth=d,
-                        transport=Transport.dma(packet=Packet()),
+                        transport=Transport.dma(
+                            packet=Packet(),
+                            out_of_order=lane in self.out_of_order_lanes,
+                        ),
                         **objectfifo_kwargs,
                     )
-                    for d in held
+                    for lane, d in enumerate(held)
                 ]
                 self.lane_fifos = made
+                # A lane its reader joins out of order lands on its channel 0.
                 self.bind(
-                    [f.cons(max(d, self.chosen_depth or 0)) for f, d in zip(made, held)]
+                    [
+                        f.cons(
+                            max(d, self.chosen_depth or 0),
+                            port=(
+                                Port.dma(0) if lane in self.out_of_order_lanes else None
+                            ),
+                        )
+                        for lane, (f, d) in enumerate(zip(made, held))
+                    ]
                 )
                 return [f.prod(port=Port.dma(0)) for f in made]
             hops = [ObjectFifo(obj_type, depth=d, **objectfifo_kwargs) for d in held]
             self.lane_fifos = hops
             self.bind([hop.prod(port=port) for hop in hops])
             return [
-                self.arrive_out_of_order(hop.cons(), d) for hop, d in zip(hops, held)
+                self.arrive_out_of_order(hop.cons(), d, readers)
+                for hop, d in zip(hops, held)
             ]
         if self.drains and self.drain_join > 1 and join is None and tiles is None:
             # Each run of lanes a memtile joins, an object of each a round, into
@@ -673,8 +707,9 @@ class Operand:
         # the analysis and fit do: it deepens the producer's end, and the
         # reader's end keeps the lane's own depth.
         delivered = self.drains and self.delivers is not None
-        if delivered:
-            objectfifo_kwargs.setdefault("consumer_obj_type", self.delivers)
+        # Out of order, a lane gives its slot as its own objects where the
+        # dialect lands them a segment each (``JOIN_PIECES``).
+        pieced = self.out_of_order_lanes if delivered and JOIN_PIECES else frozenset()
         if self.drains and self.walked is not None:
             objectfifo_kwargs.setdefault("from_stream_per_cons", self.walked)
         made = [
@@ -685,9 +720,21 @@ class Operand:
                     if delivered and self.chosen_depth is not None
                     else depth
                 ),
-                **objectfifo_kwargs,
+                **(
+                    (
+                        {"consumer_obj_type": self.delivers}
+                        if delivered and lane not in pieced
+                        else {}
+                    )
+                    | objectfifo_kwargs
+                    | (
+                        {"transport": Transport.dma(packet=Packet(), out_of_order=True)}
+                        if lane in self.out_of_order_lanes
+                        else {}
+                    )
+                ),
             )
-            for lane_type in types
+            for lane, lane_type in enumerate(types)
         ]
         self.lane_fifos = made
         if self.drains:
@@ -696,7 +743,17 @@ class Operand:
             reading = None if spliced else depth if delivered else self.chosen_depth
             if reading is None and not spliced and self.least_depth is not None:
                 reading = max(self.least_depth, depth)
-            self.bind([f.cons(reading, tile=t) for f, t in zip(made, lane_tiles)])
+            # A lane its reader joins out of order lands on its channel 0.
+            self.bind(
+                [
+                    f.cons(
+                        reading,
+                        tile=t,
+                        port=Port.dma(0) if lane in self.out_of_order_lanes else None,
+                    )
+                    for lane, (f, t) in enumerate(zip(made, lane_tiles))
+                ]
+            )
             if join is not None:
                 join = dataclasses.replace(
                     join, walk=objectfifo_kwargs.get("to_stream")
@@ -763,17 +820,34 @@ class Operand:
             )
         else:
             self.bind([f.prod(tile=t, port=port) for f, t in zip(made, lane_tiles)])
+        if self.pooled is not None:
+            if readers is not None or tiles is not None or self.packeted:
+                raise NotImplementedError(
+                    f"{self.name}: a lane pooled a call deep in a memtile, read by "
+                    f"several readers, on given tiles or over packets, is not "
+                    f"built yet"
+                )
+            # The host lane lands in a memtile pool holding its whole call,
+            # which forwards it to the core at the lane's own depth.
+            return [
+                f.cons(pool).forward(depth=depth).cons()
+                for f, pool in zip(made, self.pooled, strict=True)
+            ]
         if readers is None:
             return [f.cons() for f in made]
         return [[f.cons() for _ in range(readers)] for f in made]
 
-    def arrive_out_of_order(self, end: Any, depth: int) -> Any:
+    def arrive_out_of_order(
+        self, end: Any, depth: int, readers: int | None = None
+    ) -> Any:
         """Return this core's end of a fifo a memtile forwards ``end``'s objects into, out of order onto the core's input channel 0, ``depth`` deep.
 
         The pool is ``depth`` deep at both ends. ``end`` is the memtile's
         end of the fifo the host, another core or a memtile sends the lane
         on: neither names the core's receiving slot in each object's header,
-        which the memtile's sending descriptors do.
+        which the memtile's sending descriptors do. Given ``readers``, the
+        memtile broadcasts each object to that many cores, each onto its own
+        input channel 0, and their ends are returned.
         """
         # The memtile's pool is as deep as ``end``, and each object sent out
         # of order names a slot of the core's, as deep.
@@ -783,7 +857,9 @@ class Operand:
             transport=Transport.dma(packet=Packet(), out_of_order=True),
         )
         ObjectFifoLink(end, fifo.prod(), AnyMemTile, [], [])
-        return fifo.cons(port=Port.dma(0))
+        if readers is None:
+            return fifo.cons(port=Port.dma(0))
+        return [fifo.cons(port=Port.dma(0)) for _ in range(readers)]
 
     def join_from(self, lane: int, stages: Sequence[Operand]) -> None:
         """Join lane ``lane`` in its memtile from ``stages``, one output a core, at the ``join``'s offsets.
@@ -895,7 +971,15 @@ class Operand:
         # however its lanes meet.
         cores = source.join if held and source.splices else None
         if mismatch is not None or cores is not None:
-            self.restage = Staging(source, self, held, later, cores)
+            self.restage = Staging(
+                source,
+                self,
+                held,
+                later,
+                cores,
+                delivered=source.delivers is not None,
+                reading=None if held else source.delivers,
+            )
             self.staged = self.restage.build()
         self.fed_from = source
         source.feeds.append(self)
@@ -1032,6 +1116,7 @@ class Operand:
         depth: int | None = None,
         exact: bool = False,
         least: int | None = None,
+        port: Port | None = None,
     ) -> Any:
         """Return a consumer end of output lane ``lane`` for an on-chip reader.
 
@@ -1045,7 +1130,9 @@ class Operand:
         it is: a composition's chosen depth, which the dataflow analysis has held
         free of that deadlock. ``least``, the analysis's least for this end where
         none is chosen, stands for the call's objects: the end is as deep as the
-        deeper of it and ``depth``.
+        deeper of it and ``depth``. ``port`` pins a new end's channel (a join
+        taking the lane out of order on its channel 0); the bound end keeps
+        its own.
 
         An input's lane is read by its own cores already: another reader
         (an inflow's) is a later reader of the host's stream.
@@ -1068,12 +1155,13 @@ class Operand:
         if exact:
             # A lane its core pushes onto a shared channel lands a call deep.
             return fifo.cons(
-                depth if self.shared_depths is None else max(depth or 1, whole)
+                depth if self.shared_depths is None else max(depth or 1, whole),
+                port=port,
             )
         own = fifo.depth if depth is None else depth
         if least is not None:
-            return fifo.cons(max(least, own or 1))
-        return fifo.cons(max(whole, own or 1))
+            return fifo.cons(max(least, own or 1), port=port)
+        return fifo.cons(max(whole, own or 1), port=port)
 
     @property
     def on_chip(self) -> bool:
@@ -1627,7 +1715,22 @@ class Undescribed(NotImplementedError):
     """An operand its operator's own sequence moves, bounded per call with no word counting its tiles, whose lanes ``lane_transfers`` does not describe."""
 
 
-class SharedChannelDeadlock(NotImplementedError):
+class PacketsRefused(NotImplementedError):
+    """A fusion's packet transport the build refuses, as it refuses a placement.
+
+    The next transport and placer are tried, and it is waited on only where
+    none places.
+    """
+
+
+class OutOfOrderSlots(PacketsRefused):
+    """Whole lanes a held join takes over out-of-order flows, each delivering slots of several of its objects.
+
+    An out-of-order descriptor fills one whole receiving descriptor.
+    """
+
+
+class SharedChannelDeadlock(PacketsRefused):
     """Host fills over packet flows that may deadlock on a shared shim channel, refused for that transport.
 
     A shim channel sends each fill's call whole before the next, while their
@@ -1699,6 +1802,12 @@ class Staging:
     lanes instead, each its own fifo (``source_fifos``) moving its slot of
     each of a lane's objects (``Join.core_streams``): its join is not built.
 
+    ``delivered``, its source's lanes may deliver it their slots of a round
+    (``delivers``): the composer offers them to an output restages held in
+    L1 read, one slot to each, the host's drain none. ``reading``, a restage
+    through memtiles of such an output takes the slot each lane delivers as
+    the source's object.
+
     Held, each walk is a core tile objectfifo end's, which the dialect
     moves as a chain of descriptors where one does not hold it
     (``walk_bds``, ``Device.objectfifo_walk_bds``); what the dialect leaves
@@ -1740,8 +1849,11 @@ class Staging:
         held: bool = False,
         later: bool = False,
         cores: Join | None = None,
+        delivered: bool = False,
+        reading: type[np.ndarray] | None = None,
     ) -> None:
         self.source, self.sink, self.held, self.later = source, sink, held, later
+        self.delivered = delivered
         edge = (
             f"{type(source.op).__name__}.{source.name} -> "
             f"{type(sink.op).__name__}.{sink.name}"
@@ -1810,7 +1922,11 @@ class Staging:
             if len(transfers) != side.lanes or sorted(taps) != list(range(side.lanes)):
                 why = f"{edge}: {side.name} has not one transfer a lane"
                 raise Unstageable(why) if own else RuntimeError(why)
-            obj = math.prod(side.obj_shape)
+            obj = math.prod(
+                side.obj_shape
+                if side is sink or reading is None
+                else np_ndarray_type_get_shape(reading)
+            )
             index = np.arange(side.elements)
             stream = [taps[lane].gather(index) for lane in range(side.lanes)]
             if any(len(s) % obj for s in stream) or not np.array_equal(
@@ -1823,7 +1939,10 @@ class Staging:
                 raise Unstageable(why) if own else RuntimeError(why)
             streams.append(stream)
         produced, consumed = streams
-        produce, consume = math.prod(source.obj_shape), math.prod(sink.obj_shape)
+        produce = math.prod(
+            source.obj_shape if reading is None else np_ndarray_type_get_shape(reading)
+        )
+        consume = math.prod(sink.obj_shape)
         self.cores = cores
         if cores is not None:
             if bounds[0] is not None:
@@ -2356,14 +2475,17 @@ class Staging:
             for j, g in slot.items()
         }
         parts: dict[tuple[int, int], ObjectFifo] = {}
-        # A whole source lane's fifo is its producer's, so a join taking one
-        # by DMA stays on circuits.
+        # A whole source lane's fifo is its producer's: a join taking one by
+        # DMA shares its channel only where the lane rides out of order.
         self.shared = {
             j
             for j, pieces in taking.items()
             if sink.packeted
             and len(pieces) > 1
-            and all(len(cut[k]) > 1 or to == 0 for k, _, _, to, _ in pieces)
+            and all(
+                len(cut[k]) > 1 or to == 0 or k in self.source.out_of_order_lanes
+                for k, _, _, to, _ in pieces
+            )
         }
         # A piece leaves its source lane's core unless its sink lane runs
         # there (``pairs``).
@@ -2488,8 +2610,24 @@ class Staging:
             return set()
         cut = Counter(k for k, *_ in self.pieces)
         taking = Counter(j for _, j, *_ in self.pieces)
-        kept = {
+        return {
             j
+            for k, j, *_ in self.pieces
+            if (taking[j] > 1 or cut[k] == 1)
+            and j in {i for _, i in self.pairs}
+            and j not in self.led_in_place
+        }
+
+    @property
+    def led_in_place(self) -> dict[int, int]:
+        """Each sink lane whose join a whole source lane leads kept in place in its pool, and that lane.
+
+        Rank 1, landing by no walk, delivering its own objects: its core
+        writes the pool its sink lane's core reads.
+        """
+        cut = Counter(k for k, *_ in self.pieces)
+        return {
+            j: k
             for k, j, _, to, _ in self.pieces
             if cut[k] == 1
             and to == 0
@@ -2498,12 +2636,21 @@ class Staging:
             and self.delivers is None
             and len(self.source.obj_shape) == 1
         }
+
+    @property
+    def whole_joined(self) -> set[int]:
+        """The source lanes a join takes whole by DMA, with other pieces: each rides an out-of-order packet flow where the join shares its tile's channel (``Operand.out_of_order_lanes``).
+
+        But a lane leading its join in place (``led_in_place``), which moves
+        nothing.
+        """
+        cut = Counter(k for k, *_ in self.pieces)
+        taking = Counter(j for _, j, *_ in self.pieces)
+        led = self.led_in_place
         return {
-            j
+            k
             for k, j, *_ in self.pieces
-            if (taking[j] > 1 or cut[k] == 1)
-            and j in {i for _, i in self.pairs}
-            and j not in kept
+            if cut[k] == 1 and taking[j] > 1 and (led.get(j) != k or j in self.beside)
         }
 
     @property
@@ -2516,7 +2663,8 @@ class Staging:
         """
         slots = {t for _, taken, _, _ in self.groups for t in taken}
         if (
-            self.cores is not None
+            not self.delivered
+            or self.cores is not None
             or len(self.source.obj_shape) != 1
             or len(slots) != 1
             or slots == {self.produce}
@@ -2607,7 +2755,12 @@ class Staging:
                 end = (
                     self.source_fifos[k].cons(self.depth, from_stream=placed)
                     if self.cores is not None
-                    else self.source.reader(k)
+                    else self.source.reader(
+                        k,
+                        port=(
+                            Port.dma(0) if k in self.source.out_of_order_lanes else None
+                        ),
+                    )
                 )
                 if at == 0 and lane not in self.beside:
                     self._shares(end, tile, distributes=False)
@@ -2686,12 +2839,19 @@ class Staging:
         Two where two rounds fit a memtile, else one: a round is a slot of
         whole objects from each lane it joins, so ``depth`` objects a lane
         take as many rounds as hold them, where that is more. ``later``, a
-        call's rounds at least. A ``direct`` split's lane end holds
-        ``depth`` as it is.
+        call's rounds at least, as is a join two or more of whose lanes ride
+        out of order (``Operand.out_of_order_lanes``): on their shared
+        channel, a lane a round ahead into a full slot stalls the others'
+        packets behind it. A ``direct`` split's lane end holds ``depth`` as
+        it is.
+
+        Raises:
+            NotImplementedError: A join two or more lanes ride out of order
+                into cannot hold a call's rounds on a memtile.
         """
         produce = math.prod(self.source.obj_shape)
         pools = []
-        for group, ((_, taken, _, _), rounds) in enumerate(
+        for group, ((ins, taken, _, _), rounds) in enumerate(
             zip(self.groups, self.rounds, strict=True)
         ):
             if depth is not None and self.direct(group):
@@ -2700,7 +2860,18 @@ class Staging:
             pool = self.least(sum(taken))
             if depth is not None:
                 pool = max(pool, *(-(-depth * produce // slot) for slot in taken))
-            pools.append(max(pool, rounds) if self.later else pool)
+            racing = [k for k in ins if k in self.source.out_of_order_lanes]
+            if len(racing) > 1 and rounds * sum(taken) * self.item > self.capacity:
+                raise NotImplementedError(
+                    f"{type(self.source.op).__name__}.{self.source.name} -> "
+                    f"{type(self.sink.op).__name__}.{self.sink.name}: lanes "
+                    f"{racing} ride out of order into one memtile pool, which "
+                    f"holds a call's {rounds} rounds of {sum(taken)} elements only "
+                    f"past {self.holder}'s {self.capacity} bytes; a shallower pool "
+                    f"deadlocks their shared channel (COMPILER-FAILURES #30), and "
+                    f"a sender-side round barrier is not built yet"
+                )
+            pools.append(max(pool, rounds) if self.later or len(racing) > 1 else pool)
         return pools
 
     def joined(
@@ -3023,12 +3194,15 @@ def concrete(values, where) -> tuple[int, ...]:
 def viewed(view: TensorAccessPattern, tap: TensorAccessPattern) -> TensorAccessPattern:
     """Return ``tap``, a walk of the contiguous tensor ``view.sizes`` shapes, as a walk of the buffer ``view`` walks.
 
-    Each of ``tap``'s dimensions steps along one axis of that tensor: its
-    stride a whole number of the axis's elements, its walk within it.
+    Each of ``tap``'s dimensions steps along one axis of that tensor, its
+    stride a whole number of the axis's elements; or it runs on past the
+    axis in whole walks of it, and walks a dimension for each axis it
+    crosses.
 
     Raises:
-        ValueError: A dimension of ``tap`` steps across the tensor's axes or
-            past one, or ``tap`` walks another tensor's elements.
+        ValueError: A dimension of ``tap`` steps across the tensor's axes
+            other than in whole walks of one, or past one, or ``tap`` walks
+            another tensor's elements.
     """
     shape = concrete(view.sizes, view)
     units = [math.prod(shape[i + 1 :]) for i in range(len(shape))]
@@ -3046,15 +3220,31 @@ def viewed(view: TensorAccessPattern, tap: TensorAccessPattern) -> TensorAccessP
             sizes.append(size)
             strides.append(0)
             continue
+        walk = (stride, size)
         axis = next((i for i, u in enumerate(units) if stride % u == 0), None)
-        if axis is None or (stride // units[axis]) * (size - 1) >= shape[axis]:
+        pieces = []
+        while axis is not None and (stride // units[axis]) * (size - 1) >= shape[axis]:
+            step = stride // units[axis]
+            inner = shape[axis] // step
+            if (
+                axis == 0
+                or inner * step != shape[axis]
+                or size % inner
+                or index[axis] >= step
+            ):
+                axis = None
+                break
+            pieces.insert(0, (axis, inner, step))
+            size, stride, axis = size // inner, stride * inner, axis - 1
+        if axis is None:
             raise ValueError(
-                f"{tap} steps {stride} elements {size} times, across the axes of "
-                f"the {shape} {view} views"
+                f"{tap} steps {walk[0]} elements {walk[1]} times, across the axes "
+                f"of the {shape} {view} views"
             )
-        reach[axis] += (stride // units[axis]) * (size - 1)
-        sizes.append(size)
-        strides.append(stride // units[axis] * concrete(view.strides, view)[axis])
+        for axis, size, step in [(axis, size, stride // units[axis]), *pieces]:
+            reach[axis] += step * (size - 1)
+            sizes.append(size)
+            strides.append(step * concrete(view.strides, view)[axis])
     if any(r >= n for r, n in zip(reach, shape)):
         raise ValueError(f"{tap} walks past the {shape} {view} views")
     (base,) = concrete((view.offset,), view)

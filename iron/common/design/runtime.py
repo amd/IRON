@@ -165,10 +165,12 @@ class OperatorRuntime(Runtime):
     aie.iron's ``Runtime`` running the preamble, then that sequence or the
     one its declaration derives. A managed transfer on a pinned lane keeps
     at most the operand's ``depth`` in flight, all awaited at the
-    sequence's end. A transfer cut into tasks of ``transfer_bytes`` puts on
-    its channel at most the task queue's depth (``chunked``); the rest of
-    one such transfer is issued once every other transfer of the sequence
-    is (``issue_held``), each task after its channel's oldest completes.
+    sequence's end. A transfer cut into tasks of ``transfer_bytes``, or into
+    ``transfer_chunks`` tasks, puts on its channel at most the task queue's
+    depth (``chunked``), or ``transfers_in_flight`` where fewer, as any
+    transfer does where those are chosen; the rest of one such transfer is
+    issued once every other transfer of the sequence is (``issue_held``),
+    each task after its channel's oldest completes.
 
     Args:
         op: The resolved operator, its array built and its operands' lanes
@@ -199,6 +201,14 @@ class OperatorRuntime(Runtime):
         # The bytes each shim task of its transfers moves (0: one task a
         # transfer), likewise.
         self.transfer_bytes = op.transfer_bytes
+        # The tasks each of its transfers is cut into, and the tasks it keeps
+        # in flight on a channel (0: its queue's depth), likewise.
+        self.transfer_chunks = op.transfer_chunks
+        self.transfers_in_flight = op.transfers_in_flight
+        # A phase's sequence issuing only these operands' fills for a member
+        # of the next phase, which skips them (``Fusion.hoisted``).
+        self.only: frozenset[str] | None = None
+        self.skipped: frozenset[str] = frozenset()
         # Transfers' tasks past their channels' queues, issued last: the
         # channel's symbol, the operand's name, then how to issue the rest.
         self.held: list[tuple[str, str, Callable[..., Task], Any, list, dict]] = []
@@ -454,6 +464,10 @@ class OperatorRuntime(Runtime):
             if operand.lanes != 1:
                 raise ValueError(f"{operand.name} is per-{operand.lanes}; name a lane")
             lane = 0
+        if operand.name in self.skipped or (
+            self.only is not None and operand.name not in self.only
+        ):
+            return None  # issued in the phase before (``Fusion.hoisted``)
         buffer = operand if source is None else source
         tap = buffer.tap if tap is None else tap
         # Its data, ``source``'s too, moved through a dissolved step's walk of
@@ -587,12 +601,18 @@ class OperatorRuntime(Runtime):
                 )
         data = self._tensors[buffer.name]
         # Invariant: every host drain is awaited and each input is consumed before the last output leaves, so that await proves the fills done.
+        # A hoisted fill's phase holds none of its member's drains to prove it.
         settled = (
-            self.await_fills
-            and not managed
+            not managed
             and verb == "fill"
             and not wait
-            and not any(b.drains and not b.on_chip for b in self.op.buffers)
+            and (
+                self.only is not None
+                or (
+                    self.await_fills
+                    and not any(b.drains and not b.on_chip for b in self.op.buffers)
+                )
+            )
         )
         common: dict[str, Any]
         if pinned and managed:
@@ -635,14 +655,20 @@ class OperatorRuntime(Runtime):
                 )
             )
         on_channel = self.on_channel.get(symbol, 0)
-        if self.transfer_bytes and not pinned:
+        device = self.op.array_device()
+        assert device is not None, "a built operator's device is bound"
+        depth = get_target_model(device.resolve()).get_dma_task_queue_depth()
+        # Tasks in flight at the queue's depth or past it hold nothing back:
+        # the transfer builds as it does uncapped.
+        capped = 0 < self.transfers_in_flight < depth
+        cuts = self.transfer_bytes or self.transfer_chunks > 1
+        if (cuts or capped) and not pinned:
             # Cut into tasks, every task on a lane's channel is this runtime's,
             # awaited at the sequence's end (``await_queues``), none the
             # caller's: at most the queue's depth issued, the rest of the
             # channel's tasks held, in order, past every other transfer.
-            device = self.op.array_device()
-            assert device is not None, "a built operator's device is bound"
-            depth = get_target_model(device.resolve()).get_dma_task_queue_depth()
+            if capped:
+                depth = self.transfers_in_flight
             holding = any(h[0] == symbol for h in self.held)
             if (offset_parameter, length_parameter, repeat_parameter) != (None,) * 3:
                 if holding or on_channel >= depth:
@@ -652,7 +678,21 @@ class OperatorRuntime(Runtime):
                         f"its queue's depth ({depth}), is not built yet"
                     )
             else:
-                chunks = chunked(tap, buffer, operand, self.transfer_bytes)
+                moved = prod(n for n in tap.sizes if isinstance(n, int))
+                if self.transfer_bytes:
+                    chunks = chunked(tap, buffer, operand, self.transfer_bytes)
+                elif (
+                    self.transfer_chunks > 1
+                    and moved % (self.transfer_chunks * prod(operand.obj_shape)) == 0
+                ):
+                    each = moved // self.transfer_chunks
+                    chunks = chunked(
+                        tap, buffer, operand, each * buffer.nbytes // buffer.elements
+                    )
+                else:
+                    # Uncut, or objects the chunks do not divide (one vector
+                    # every chunk reads): whole, in its turn on the channel.
+                    chunks = [tap]
                 queue = self._queues.setdefault(symbol, [])
                 free = 0 if holding else max(depth - on_channel, 0)
                 tasks = dict(common, wait=True, managed=False)
@@ -673,9 +713,9 @@ class OperatorRuntime(Runtime):
                     if self.group is None and self.op.has_sequence_override():
                         # Its own sequence may await inline, before the rest issues.
                         raise NotImplementedError(
-                            f"{type(self.op).__name__}.{buffer.name}: cutting a "
-                            f"transfer of an operator's own sequence, run alone, "
-                            f"into more tasks than a channel's queue ({depth}) holds "
+                            f"{type(self.op).__name__}.{buffer.name}: an "
+                            f"operator's own sequence, run alone, putting more "
+                            f"tasks on a channel than it keeps in flight ({depth}) "
                             f"is not built yet"
                         )
                     self.held.append(
@@ -908,6 +948,8 @@ class MergedRuntime(Runtime):
         await_fills: bool = False,
         burst_length: int = 0,
         transfer_bytes: int = 0,
+        transfer_chunks: int = 1,
+        transfers_in_flight: int = 0,
     ) -> MergedRuntime:
         """Operator runtimes whose streams meet on-chip, as one sequence.
 
@@ -921,8 +963,11 @@ class MergedRuntime(Runtime):
         group awaits the fills as well as the drains, so the next phase's sequence,
         which may take the same shim channels and descriptors, runs once they are done.
         Every transfer takes ``burst_length`` bytes a burst and is cut into
-        tasks of ``transfer_bytes``; 0 leaves each operator's own
-        (``Operator.burst_length``, ``Operator.transfer_bytes``). The one
+        tasks of ``transfer_bytes``, or into ``transfer_chunks`` tasks, and
+        keeps ``transfers_in_flight`` tasks in flight a channel; 0 (1 chunk)
+        leaves each operator's own (``Operator.burst_length``,
+        ``Operator.transfer_bytes``, ``Operator.transfer_chunks``,
+        ``Operator.transfers_in_flight``). The one
         transfer whose tasks pass its channel's queue finishes issuing once
         every member has issued (``OperatorRuntime.issue_held``).
         An unmanaged fill (a sequence an operator writes itself, GEMV's) is never freed,
@@ -942,12 +987,13 @@ class MergedRuntime(Runtime):
                 runtime.take(*args)
                 token = active_runtime.set(runtime)
                 try:
-                    if not runtime.op.own_preamble:
+                    # A member's hoisted fills alone write none of its words.
+                    if not runtime.op.own_preamble and runtime.only is None:
                         runtime.preamble(opened=False)
                 finally:
                     active_runtime.reset(token)
             for runtime, _ in calls:
-                if not runtime.op.own_preamble:
+                if not runtime.op.own_preamble and runtime.only is None:
                     runtime.open_barriers()
             tg = TaskGroup()
             for runtime, _ in sorted(
@@ -958,6 +1004,14 @@ class MergedRuntime(Runtime):
                 runtime.await_fills = await_fills
                 runtime.burst_length = burst_length or runtime.op.burst_length
                 runtime.transfer_bytes = transfer_bytes or runtime.op.transfer_bytes
+                runtime.transfer_chunks = (
+                    transfer_chunks
+                    if transfer_chunks != 1
+                    else runtime.op.transfer_chunks
+                )
+                runtime.transfers_in_flight = (
+                    transfers_in_flight or runtime.op.transfers_in_flight
+                )
                 try:
                     runtime.run()
                 finally:
@@ -965,6 +1019,8 @@ class MergedRuntime(Runtime):
                     runtime.await_fills = False
                     runtime.burst_length = runtime.op.burst_length
                     runtime.transfer_bytes = runtime.op.transfer_bytes
+                    runtime.transfer_chunks = runtime.op.transfer_chunks
+                    runtime.transfers_in_flight = runtime.op.transfers_in_flight
                     active_runtime.reset(token)
             OperatorRuntime.issue_held([runtime for runtime, _ in calls])
             tg.finish()
@@ -974,7 +1030,8 @@ class MergedRuntime(Runtime):
         return cls.merge(runtimes, name, run)
 
     def resolve(self, loc=None, ip=None, *, device=None, **options) -> None:
-        # Steps of one design share its array: one runtime declares it.
-        for runtime in {id(r.op): r for r in self.runtimes}.values():
+        # Steps of one design share its array: one runtime declares it, in
+        # the phase that runs the step, not one only hoisting its fills.
+        for runtime in {id(r.op): r for r in self.runtimes if r.only is None}.values():
             runtime.declare(device)
         super().resolve(loc, ip, device=device, **options)

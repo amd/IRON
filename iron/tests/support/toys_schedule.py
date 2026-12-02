@@ -5,6 +5,9 @@
 
 from __future__ import annotations
 
+import ml_dtypes
+from aie.helpers.taplib import TensorAccessPattern
+
 import iron
 from iron import Precision
 from iron.common.graph.record import Recording
@@ -55,6 +58,75 @@ def two_gemv_window_recording(name, norm, gate, up) -> Recording:
         (norm, "x", "n"), (gate, "Wg", "n", "g"), (up, "Wu", "n", "u")
     )
     return Recording.of_steps(name, steps, ["x", "Wg", "Wu"], ["g", "u"])
+
+
+def gemv_into_gemv(
+    rows_a_tile=8, first_columns=None, columns=8, rows=1024
+) -> tuple[GEMV, GEMV]:
+    """Return a 1024x1024 GEMV and a ``rows``x1024 one, the second fed the first's output as its vector (``feed_b``): a phase boundary.
+
+    The second reads its weight ``rows_a_tile`` rows an object on
+    ``columns`` lanes, each lane's call ``rows`` / ``columns`` rows; the
+    first runs ``first_columns`` wide, else as wide as the second.
+    """
+    first = GEMV(
+        M=1024, K=1024, num_aie_columns=first_columns or columns, num_channels=1
+    )
+    second = GEMV(
+        M=rows,
+        K=1024,
+        num_aie_columns=columns,
+        num_channels=1,
+        feed_b=True,
+        tile_size_input=rows_a_tile,
+        tile_size_output=rows // columns,
+    )
+    return first, second
+
+
+def gemv_into_gemv_recording(name, first, second) -> Recording:
+    steps = sequences.steps((first, "W1", "x", "y"), (second, "W2", "y", "out"))
+    return Recording.of_steps(name, steps, ["W1", "x", "W2"], ["out"])
+
+
+class StridedGEMVs(iron.Graph):
+    """A GEMV on one column fed into a second GEMV's vector (a phase boundary), the second reading its weight through a view of short runs.
+
+    The second's 1024x1024 weight is ``run`` elements of every ``2 * run``
+    of a 1024x2048 one (``Handle.at``): from DDR, its lanes walk runs of
+    ``run`` elements. Fetched in the phase before, a memtile pool takes them
+    gathered, and the second's cores read it as one walk.
+
+    Args:
+        run: The elements of each run of the second's weight.
+        columns: The second's columns, the array's width on the device tuned.
+    """
+
+    def __init__(self, run: int = 16, columns: int = 8) -> None:
+        self.run = run
+        self.columns = columns
+
+    def body(self, w1, x, w2):
+        y = GEMV.step(w1, x, num_aie_columns=1, num_channels=1)
+        runs = TensorAccessPattern(
+            (1024, 2048), 0, [1024, 1024 // self.run, self.run], [2048, 2 * self.run, 1]
+        )
+        return GEMV.step(
+            w2.at(runs, (1024, 1024)),
+            y,
+            num_aie_columns=self.columns,
+            num_channels=1,
+            feed_b=True,
+            tile_size_input=8,
+            tile_size_output=1024 // self.columns,
+        )
+
+    def recording(self) -> Recording:
+        """Return the graph's one call, recorded."""
+        bf16 = ml_dtypes.bfloat16
+        return self.record(
+            w1=((1024, 1024), bf16), x=((1024,), bf16), w2=((1024, 2048), bf16)
+        )
 
 
 class Alternating(iron.Graph):

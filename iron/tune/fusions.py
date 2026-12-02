@@ -34,9 +34,11 @@ from aie.utils.compile.jit.operator import Unresolvable
 from iron.common.declare import Operator, Profile
 from iron.common.declare.composition import Switch
 from iron.common.declare.operand import (
+    CoupledPacketFills,
     DescriptorRefused,
+    PacketsRefused,
     PastMemtile,
-    SharedChannelDeadlock,
+    Unstageable,
 )
 from iron.common.design import OperatorDesign, configuration
 from iron.common.graph.compiled import (
@@ -48,21 +50,27 @@ from iron.common.graph.compiled import (
 from iron.common.graph.record import Recording
 from iron.common.image.compose import (
     _FIT_PIPELINE,
+    CROSSED,
     PLACERS,
     SEQUENTIAL,
+    UNTRACED,
     CoResidenceError,
     KeptLane,
     Packing,
+    core_shortfall,
+    crossed_ports,
     fused_configuration,
     hold,
     packed_arrays,
     placement,
     run_placement,
+    stamp_chains,
     transports,
+    unreplenished,
     unvalued,
 )
 from iron.common.image.packaging import plan
-from iron.common.image.step import Edge, EdgeKind, Fusion, FusionKind
+from iron.common.image.step import Edge, Fusion, FusionKind
 from iron.common.testing import draws
 
 from .autotune import (
@@ -93,12 +101,10 @@ logger = logging.getLogger(__name__)
 def _composed_module(
     designs: Mapping[str, OperatorDesign],
     kind: FusionKind | None = None,
-    edges: Sequence[tuple[int, str, int, str]] = (),
+    edges: Sequence[Edge] = (),
     kept: Sequence[tuple[int, str]] = (),
-    depths: Mapping[tuple[int, str, int, str], int] | None = None,
     waits: Sequence[tuple[int, int]] = (),
     workers: Sequence[tuple[int, ...]] = (),
-    cascades: Sequence[tuple[int, str, int, str]] = (),
     packets: bool = False,
     phases: Sequence[int] | None = None,
     drains: int = 1,
@@ -108,18 +114,22 @@ def _composed_module(
     bypassed: Sequence[tuple[int, str, int, str]] = (),
     least: Mapping[tuple[int, str, int, str], int] | None = None,
     held: Sequence[KeptLane] = (),
+    hoisted: Sequence[tuple[int, str]] = (),
 ) -> ir.Module:
     """Return the one module ``fits`` places ``designs`` as, built the same way it does.
 
     Plain (``configuration``), or, given ``kind``, as ``kind``'s own fusion wires
-    ``edges`` (and ``cascades`` over the cascade), each output ``kept`` drained
+    ``edges``, each as its kind and depth say (a staged edge restaged through
+    memtiles, a cascade over the cascade), each output ``kept`` drained
     to the host too, each of ``waits`` a phase apart, each member at its
     chosen ``phases``, each of ``slices`` read off a memtile (``Fusion.slices``),
     each of ``filled`` filled from host memory that deep (``Fusion.filled``),
     each of ``inflows`` reading another member's host fill (``Fusion.inflows``),
-    each of ``bypassed`` (among ``edges``) read through its producer's walk
-    (``Fusion.bypassed``), each edge ``least`` names read at least that deep
-    (``Fusion.least``), its host fills packet flows given ``packets`` and its
+    each of ``bypassed`` (among ``edges``, at its depth there) read through
+    its producer's walk (``Fusion.bypassed``), each edge ``least`` names read at least that deep
+    (``Fusion.least``), each of ``hoisted`` filled a phase early into a
+    memtile pool a call deep (``Fusion.hoisted``), its host fills packet
+    flows given ``packets`` and its
     drains joined in runs of ``drains`` (``fused_configuration``,
     which also tells a pack's or a stream's own array per member, fuse=True, from a
     merge's shared one), and a placeholder of each lane of ``held`` its
@@ -134,17 +144,11 @@ def _composed_module(
         arrays = packed_arrays(designs, packets=packets)
         configured = configuration(next(iter(arrays)), arrays)
     else:
+        depths = {(e.producer, e.output, e.consumer, e.input): e.depth for e in edges}
         fusion = Fusion(
             kind,
             tuple(range(len(designs))),
-            tuple(
-                Edge(p, out, c, inp, depth=(depths or {}).get((p, out, c, inp)))
-                for p, out, c, inp in edges
-            )
-            + tuple(
-                Edge(p, out, c, inp, kind=EdgeKind.CASCADE)
-                for p, out, c, inp in cascades
-            ),
+            tuple(edges),
             phased=bool(waits) or phases is not None,
             kept=tuple(kept),
             waits=tuple(waits),
@@ -156,23 +160,32 @@ def _composed_module(
             filled=tuple(filled),
             inflows=tuple(inflows),
             bypassed=tuple(
-                Edge(p, out, c, inp, depth=(depths or {}).get((p, out, c, inp)))
+                Edge(p, out, c, inp, depth=depths.get((p, out, c, inp)))
                 for p, out, c, inp in bypassed
             ),
             least=(
-                tuple((least or {}).get(e) for e in (*edges, *cascades))
+                tuple(
+                    least.get((e.producer, e.output, e.consumer, e.input))
+                    for e in edges
+                )
                 if least
                 else ()
             ),
+            hoisted=tuple(hoisted),
         )
-        configured, _ = fused_configuration("fused", fusion, list(designs.values()))
+        configured, fused = fused_configuration("fused", fusion, list(designs.values()))
     read = {symbol for d in designs.values() for _, symbol, _, _ in d.op.resident}
     hold(
         configured,
         [lane for lane in held if lane.buffer not in read],
         next(iter(designs.values())).op.dev,
     )
-    return Program.compose([configured], entry=configured.runtimes[0]).resolve_program()
+    module = Program.compose(
+        [configured], entry=configured.runtimes[0]
+    ).resolve_program()
+    if kind is not None:
+        stamp_chains(module, dict(enumerate(fused)))
+    return module
 
 
 # A composition's refusal where its memtile fifo ends outnumber the device's
@@ -289,13 +302,11 @@ def group_fit_verdict(
     ops: Sequence[Operator],
     fit_cache: Path = FIT_CACHE,
     kind: FusionKind | None = None,
-    edges: Sequence[tuple[int, str, int, str]] = (),
+    edges: Sequence[Edge] = (),
     ledger: Ledger | None = None,
     kept: Sequence[tuple[int, str]] = (),
-    depths: Mapping[tuple[int, str, int, str], int] | None = None,
     waits: Sequence[tuple[int, int]] = (),
     workers: Sequence[tuple[int, ...]] = (),
-    cascades: Sequence[tuple[int, str, int, str]] = (),
     phases: Sequence[int] | None = None,
     packet_fills: bool = True,
     placers: Sequence[str] = PLACERS,
@@ -306,14 +317,16 @@ def group_fit_verdict(
     least: Mapping[tuple[int, str, int, str], int] | None = None,
     held: Sequence[KeptLane] = (),
     streams: bool = False,
+    hoisted: Sequence[tuple[int, str]] = (),
 ) -> str | None:
     """Why ``placers`` refuse ``ops``' resolved designs sharing one device configuration (plain, or as ``kind``'s fusion wires ``edges``).
 
-    Each output ``kept`` drains to the host too (``Fusion.kept``), each
-    edge ``depths`` names is built at that depth, and each of ``waits``
-    runs its consumer a phase after its producer (``Fusion.waits``); each of
-    ``workers`` shares its members' cores (``Fusion.workers``); each of
-    ``cascades`` carries an output to an input over the cascade. A fusion whose
+    Each of ``edges`` is built as its kind and depth say (staged through
+    memtiles, over the cascade, ...), as the build composes the region's own,
+    each output ``kept`` drains to the host too (``Fusion.kept``), and each
+    of ``waits`` runs its consumer a phase after its producer
+    (``Fusion.waits``); each of ``workers`` shares its members' cores
+    (``Fusion.workers``). A fusion whose
     circuits run the shim's or a core's DMA channels short is placed again
     as its build would take it (``compose.placement``, under each of
     ``placers`` in turn): its host fills as packet flows, its drains joined
@@ -326,7 +339,8 @@ def group_fit_verdict(
     reads another member's host fill (``Fusion.inflows``), each of
     ``bypassed`` is read through its producer's walk (``Fusion.bypassed``),
     and each edge ``least`` names is read at least that deep
-    (``Fusion.least``). The configuration holds a placeholder of each lane
+    (``Fusion.least``), each of ``hoisted`` filled a phase early into a
+    memtile pool a call deep (``Fusion.hoisted``). The configuration holds a placeholder of each lane
     of ``held`` its steps do not read, on its pinned memtile, as every
     configuration of its image
     does (``compose.hold``). Where ``streams``, its image loads each
@@ -339,15 +353,18 @@ def group_fit_verdict(
     ``autotune.refusal`` keeps a single design's): a change to any code path composing
     takes invalidates it by construction, not only one to ``compose.py``'s own source.
     The placer runs in a process of its own (``compose.run_placement``): a compiler crash
-    refuses the group, recorded in ``ledger`` where one is given. A transport
-    whose packet-shared fills may deadlock on a shared shim channel
-    (``SharedChannelDeadlock``) is refused as the build refuses it, the next
-    tried; it is waited on only where no placer places the group.
+    refuses the group, recorded in ``ledger`` where one is given. A packet
+    transport the composer refuses (``PacketsRefused``: fills that may
+    deadlock on a shared shim channel, or slots no out-of-order flow
+    carries) is refused as the build refuses it, the next tried; it is
+    waited on only where no placer places the group, at the placer, in
+    fit's own words.
 
     Raises:
-        NotImplementedError: Composing them is not built yet.
+        NotImplementedError: Composing them is not built yet, or no transport
+            places them and a deadlocking one waits on what is not built.
     """
-    unbuilt: list[SharedChannelDeadlock] = []
+    unbuilt: list[PacketsRefused] = []
 
     def refusal(placer: str, packets: bool, drains: int) -> str | None:
         try:
@@ -357,10 +374,8 @@ def group_fit_verdict(
                 kind,
                 edges,
                 kept,
-                depths,
                 waits,
                 workers,
-                cascades,
                 packets,
                 phases,
                 drains,
@@ -370,8 +385,9 @@ def group_fit_verdict(
                 bypassed,
                 least,
                 held,
+                hoisted,
             )
-        except SharedChannelDeadlock as e:
+        except PacketsRefused as e:
             # The build's ``compose.fits`` refuses this transport and tries the
             # next; fit too, waiting on it only where none places.
             unbuilt.append(e)
@@ -410,11 +426,20 @@ def group_fit_verdict(
                 )
             elif outcome == "killed":
                 diagnostic = f"the compiler was killed: {diagnostic}"
-            verdict = "fits" if outcome == "fits" else f"refused: {diagnostic}"
+            crossed = crossed_ports(diagnostic) if outcome == "fits" else None
+            verdict = (
+                "fits"
+                if outcome == "fits" and crossed is None
+                else f"refused: {crossed or diagnostic}"
+            )
             # A hang or a kill may be the host's load rather than the module's:
             # not kept.
             if outcome not in ("hang", "killed"):
                 write(record, verdict)
+        if CROSSED in verdict or UNTRACED in verdict:
+            # The build's ``compose.places`` refuses this route and tries the
+            # next placer; fit too, waiting on it only where none places.
+            unbuilt.append(CoupledPacketFills(verdict.removeprefix("refused: ")))
         return None if verdict == "fits" else verdict.removeprefix("refused: ")
 
     dev = ops[0].dev
@@ -431,7 +456,9 @@ def group_fit_verdict(
         tries = [(False, 1)]
     chosen = placement(tries, refusal, dev, placers)
     if isinstance(chosen, str) and unbuilt:
-        raise unbuilt[0]
+        raise NotImplementedError(
+            f"the placer refuses it under every transport: {chosen}"
+        ) from unbuilt[0]
     return chosen if isinstance(chosen, str) else None
 
 
@@ -445,12 +472,10 @@ def _fit_record(
     ops: Sequence[Operator],
     fit_cache: Path,
     kind: FusionKind | None,
-    edges: Sequence[tuple[int, str, int, str]],
+    edges: Sequence[Edge],
     kept: Sequence[tuple[int, str]] = (),
-    depths: Mapping[tuple[int, str, int, str], int] | None = None,
     waits: Sequence[tuple[int, int]] = (),
     workers: Sequence[tuple[int, ...]] = (),
-    cascades: Sequence[tuple[int, str, int, str]] = (),
     packets: bool = False,
     phases: Sequence[int] | None = None,
     drains: int = 1,
@@ -460,6 +485,7 @@ def _fit_record(
     bypassed: Sequence[tuple[int, str, int, str]] = (),
     least: Mapping[tuple[int, str, int, str], int] | None = None,
     held: Sequence[KeptLane] = (),
+    hoisted: Sequence[tuple[int, str]] = (),
 ) -> tuple[str, Path] | str:
     """``ops`` composed into one module, its text and its placement verdict's file under ``fit_cache``; or why composing them refused.
 
@@ -473,7 +499,8 @@ def _fit_record(
     a bug, and raises.
 
     Raises:
-        NotImplementedError: Composing them is not built yet.
+        NotImplementedError: Composing them is not built yet, a restage
+            ``Staging`` does not plan among them.
     """
     designs = {str(i): OperatorDesign(op.resolved()) for i, op in enumerate(ops)}
     try:
@@ -482,10 +509,8 @@ def _fit_record(
             kind,
             edges,
             kept,
-            depths,
             waits,
             workers,
-            cascades,
             packets,
             phases,
             drains,
@@ -495,6 +520,7 @@ def _fit_record(
             bypassed,
             least,
             held,
+            hoisted,
         )
     except (
         ir.MLIRError,
@@ -504,8 +530,17 @@ def _fit_record(
         Unresolvable,
     ) as e:
         return str(e)
-    short = memtile_shortfall(module, ops[0].dev)
-    if short is not None:
+    except Unstageable as e:
+        raise NotImplementedError(
+            f"a restage Staging does not plan is not built yet: {e}"
+        ) from e
+    # Both a core's own DMA and an unreplenished channel are named where both hold.
+    short = memtile_shortfall(module, ops[0].dev) or "; and ".join(
+        why
+        for why in (core_shortfall(module, ops[0].dev), unreplenished(module))
+        if why is not None
+    )
+    if short:
         return short
     text = str(module)
     builds = sorted(d.compilable().artifact_hash for d in designs.values())
