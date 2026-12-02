@@ -147,6 +147,13 @@ class Handle:
             key[axis] = slice(count.evaluate(values))
         return tuple(key)
 
+    def valid_nbytes(self, values: Mapping[str, int]) -> int:
+        """Return the bytes of the entries valid in a call with per-call ``values`` (``valid_index``)."""
+        return prod(
+            min(self.valid[axis].evaluate(values), n) if axis in self.valid else n
+            for axis, n in enumerate(self.shape)
+        ) * bfp.itemsize(self.dtype)
+
     @property
     def name(self) -> str:
         return self.buffer.name
