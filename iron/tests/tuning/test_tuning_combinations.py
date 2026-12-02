@@ -1040,6 +1040,31 @@ def test_skip_join_s_out_of_order_joins_with_no_core_of_their_own_wait_at_compos
         fit(profile, [Timed(recording)], device)
 
 
+def test_a_lane_filled_in_pieces_and_read_elsewhere_too_waits_at_compose(device):
+    """A lane filled in pieces, read in place by a restage and through a memtile: the build waits naming it, at either transport, and fit waits on it.
+
+    skip split l1 more different: the first add fills each object of its
+    lanes in two pieces, the second add's restage reads them in place on its
+    core and RMSNorm through a memtile. The dialect fills an object in pieces
+    in place for one reader only; its allocate refused the lane at resolve.
+    """
+    _, recording, region, _ = combination_toy(
+        device, HandOff.SPLIT, "skip", "l1", "more", "different", "recorded"
+    )
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    _, fused = composed(recording, profile)
+    (fusion,) = [f for f in fused if len(f.steps) > 1]
+    designs = [OperatorDesign(recording.steps[s].op.resolved()) for s in fusion.steps]
+    for packets in (False, True):
+        with pytest.raises(NotImplementedError, match="elements a piece into the"):
+            fused_configuration(
+                "skip", dataclasses.replace(fusion, packets=packets), designs
+            )
+    with pytest.raises(NotImplementedError, match="in place for one reader only"):
+        fit(profile, [Timed(recording)], device)
+
+
 @pytest.mark.parametrize(
     "device", [pytest.param("npu2", id="device_npu2")], indirect=True
 )
