@@ -88,6 +88,11 @@ def test_an_edit_saves_at_most_the_runs_and_switches_of_the_steps_it_can_change(
     assert headroom.saved_us(gemv) == {recording.version: 105.0}
     assert headroom.saved_us(mul) == {recording.version: 15.0}
     assert headroom.saved_us(pair) == {recording.version: 30.0}
+    # In a 150 us call, its runs' 20 us and the 30 us no step runs; the switch
+    # bounds (15 us) are not subtracted.
+    assert headroom.saved_us(pair, {recording.version: 150.0}) == {
+        recording.version: 50.0
+    }
     assert headroom.saved_us(halves) == {recording.version: 105.0}
     # A schedule can change any step of its version.
     assert headroom.saved_us(schedule) is None

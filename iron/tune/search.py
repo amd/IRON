@@ -9129,11 +9129,12 @@ class Headroom:
         Args:
             edit: The edit.
             called: Each version's call time as last measured. Given it, an
-                edit over more than one step of a call can also save the
-                call's time no step owns: its time less its steps' runs and
-                switches (the host's gaps between dispatches, say), which
-                fusing the steps can remove; unbounded (``inf``) in a
-                version with no time measured.
+                edit over more than one step of a call saves at most its
+                steps' runs and every microsecond of the call no step runs
+                (the switches, the host's gaps between dispatches), which
+                fusing the steps can remove: the call's time less every
+                step's run; unbounded (``inf``) in a version with no time
+                measured.
         """
         out: dict[Version, float] = {}
         for recording, runs, switches in zip(
@@ -9146,9 +9147,13 @@ class Headroom:
             if math.isnan(saved):
                 return None
             if called is not None and len(steps) > 1:
-                owned = sum(r for r in runs if not math.isnan(r)) + sum(switches)
-                saved += (
-                    max(0.0, called[recording.version] - owned)
+                saved = (
+                    sum(runs[s] for s in steps)
+                    + max(
+                        0.0,
+                        called[recording.version]
+                        - sum(r for r in runs if not math.isnan(r)),
+                    )
                     if recording.version in called
                     else math.inf
                 )
