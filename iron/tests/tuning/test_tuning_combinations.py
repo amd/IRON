@@ -704,6 +704,43 @@ def test_a_lane_delivering_its_slot_out_of_order_lands_an_object_a_descriptor(de
     assert what == "buffer descriptors" and "takes 18 buffer descriptors" in why, why
 
 
+@pytest.mark.skipif(
+    not JOIN_PIECES,
+    reason="needs mlir-aie landing an out-of-order join source's slot of several "
+    "objects, one segment each (aie.objectfifo.segment locksOf, batch-8)",
+)
+@pytest.mark.parametrize(
+    "device", [pytest.param("npu2", id="device_npu2")], indirect=True
+)
+def test_a_core_reading_a_join_beside_it_shares_only_the_inputs_past_its_channels(
+    device,
+):
+    """skip_join over packets: RMSNorm's core reads its join's pool in place on the free core tile beside it, which takes none of its channels.
+
+    Its other inputs share its two input channels only as many as run it
+    short, so the GEMV's weights, a call of which no memtile holds, keep a
+    channel of their own, filled straight from the shim.
+    """
+    _, recording, region, _ = combination_toy(device, *_SKIP_JOIN)
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    _, fused = composed(recording, profile)
+    (fusion,) = [f for f in fused if len(f.steps) > 1]
+    designs = [OperatorDesign(recording.steps[s].op.resolved()) for s in fusion.steps]
+    configured, _ = fused_configuration(
+        "skip_join", dataclasses.replace(fusion, packets=True), designs
+    )
+    text = str(
+        Program.compose([configured], entry=configured.runtimes[0]).resolve_program()
+    )
+    weights = re.findall(
+        r"objectfifo @\w+\(%(\w+?)(?:_\d+)?, \{%(\w+?)(?:_\d+)?\}, (\d+) : i32\)"
+        r"[^\n]*!aie\.objectfifo<memref<2x1536xbf16>>",
+        text,
+    )
+    assert weights == [("logical_shim_noc", "logical_core", "2")], weights
+
+
 @pytest.mark.extensive
 @pytest.mark.parametrize("combo", COMBOS, ids=_combo_id)
 @pytest.mark.supported_devices("npu1", "npu2")

@@ -2383,6 +2383,7 @@ def short_channels(
         for h in core.fifos
         if isinstance(h, ObjectFifoHandle)
     )
+    worked = {id(core.tile) for core, _ in joined.values()}
     # The fifos each step reads beside their writer, on its writer's core.
     beside: dict[int, set[int]] = {}
     for core, steps in joined.values():
@@ -2461,12 +2462,21 @@ def short_channels(
                 isinstance(e, ObjectFifoLink) and e.tile is tile for e in others
             )
             # Short of channels, a core's input from another core is not
-            # taken to meet it in a neighbour's memory.
+            # taken to meet it in a neighbour's memory; a join's pool on a free
+            # core tile beside it (``Staging.beside``) is read there in place.
             if (
                 apart
                 or any(
                     not isinstance(e, (Worker, ObjectFifoLink))
-                    or (isinstance(e, ObjectFifoLink) and e.tile is not tile)
+                    or (
+                        isinstance(e, ObjectFifoLink)
+                        and e.tile is not tile
+                        and not (
+                            h.object_fifo.delegate_tile is e.tile
+                            and e.tile.tile_type == AIETileType.CoreTile
+                            and id(e.tile) not in worked
+                        )
+                    )
                     for e in others
                 )
                 or (isinstance(writer, Worker) and writer.tile is not tile)
