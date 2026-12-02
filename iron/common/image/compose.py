@@ -508,7 +508,11 @@ def core_counts(module: ir.Module, dev: Device) -> dict[str, CoreCount]:
             held_bytes[at] = held_bytes.get(at, 0) + _memref_bytes(
                 str(operation.results[0].type)
             )
-        elif operation.name == "aie.objectfifo.acquire" and core is not None:
+        elif (
+            operation.name == "aie.objectfifo.acquire"
+            and core is not None
+            and "port" in operation.attributes
+        ):
             key = (
                 ir.FlatSymbolRefAttr(operation.attributes["objFifo_name"]).value,
                 core,
@@ -543,6 +547,12 @@ def core_counts(module: ir.Module, dev: Device) -> dict[str, CoreCount]:
                 else made
             )
             sizes[name] = [made] + [taken_as] * (len(operation.operands) - 1)
+        elif operation.name == "aie.objectfifo.pool":
+            # A pool its cores read in place (``ObjectFifo``): its objects.
+            at = operation.operands[0].get_name()
+            held_bytes[at] = held_bytes.get(at, 0) + ir.IntegerAttr(
+                operation.attributes["depth"]
+            ).value * _memref_bytes(str(operation.attributes["elemType"]))
         elif operation.name == "aie.objectfifo.link":
             links.append(operation)
         elif operation.name == "aie.objectfifo.allocate":
@@ -2415,6 +2425,9 @@ def fused_configuration(
             for fifo in source.lane_fifos:
                 ends = [(w, h) for w in cores for h in w.fifos if h.object_fifo is fifo]
                 readers = sum(h.handle_type == "cons" for _, h in ends)
+                # Every end on one core, the fifo is that core's own already.
+                if len({id(w) for w, _ in ends}) == 1:
+                    continue
                 if readers > 1 and in_place(fifo):
                     fifo.delegate_tile = next(
                         w for w, h in ends if h.handle_type == "prod"
@@ -2920,13 +2933,17 @@ def share(
                 readers.setdefault(id(fifo), []).extend((e, lane, w) for w in ends[1])
     for reading in readers.values():
         for (e, lane, w), (f, _, v) in itertools.combinations(reading, 2):
-            # An acquire names the fifo, not the end, so a core reads one end.
-            if e.consumer != f.consumer and id(v) in joined[id(w)]:
+            if e.consumer == f.consumer or id(v) not in joined[id(w)]:
+                continue
+            # Read twice on its writer's core, the fifo is a pool there
+            # (``ObjectFifo``), which no other core reaches.
+            apart = [g for g, _, u in reading if id(u) not in joined[id(w)]]
+            if apart:
                 raise NotImplementedError(
                     f"one core for steps {tuple(group)} is not built yet: steps "
                     f"{e.consumer} and {f.consumer} read lane {lane} of step "
-                    f"{e.producer}'s {e.output} on one core, through one end of "
-                    f"its fifo"
+                    f"{e.producer}'s {e.output} on one core, and step "
+                    f"{apart[0].consumer} on another"
                 )
     workers = {id(w): (j, w) for j in group for w in arrays[j].workers}
     if not restaged and len(workers) != len(group) * len(arrays[group[0]].workers):
