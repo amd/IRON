@@ -28,6 +28,7 @@ from iron.common.image.compose import (
     ANNEALED,
     SEQUENTIAL,
     UNREPLENISHED,
+    core_counts,
     fits,
     fused_configuration,
     placer_and_transport,
@@ -44,7 +45,11 @@ from iron.tests.support.toys_edges import (
     racing_skip,
     with_resolved_depth,
 )
-from iron.tests.support.tuning import reached_by_candidates, unbuilt
+from iron.tests.support.tuning import (
+    reached_by_candidates,
+    split_core_counts,
+    unbuilt,
+)
 from iron.tune.autotune import Timed
 from iron.tune.ddr import Ceiling
 from iron.tune.fusions import _composed_module
@@ -397,7 +402,7 @@ def test_each_toy_round_trips_and_is_reached_by_candidate_edits(
     "device", [pytest.param("npu1", id="device_npu1")], indirect=True
 )
 def test_the_diamond_past_a_core_is_refused_at_counts_on_npu1(device):
-    """diamond equal later_phase knee on npu1, as on npu2: fit refuses it at counts, its core past a core tile's input channels, before any composition."""
+    """The diamond equal later_phase knee on npu1, as on npu2: fit refuses it at counts, its core past a core tile's input channels, before any composition."""
     (combo,) = _DIAMOND_PAST_A_CORE
     _, recording, region, _ = combination_toy(device, *combo)
     profile = Profile()
@@ -902,10 +907,88 @@ def test_skip_join_one_deep_is_refused_at_counts_on_its_beside_join(device):
 @pytest.mark.parametrize(
     "device", [pytest.param("npu2", id="device_npu2")], indirect=True
 )
+def test_skip_join_s_links_between_core_0_and_core_3_are_homed_on_core_3(device):
+    """skip_join one deep: C's distribute and the tail's join, between the hub (core 0) and core 3, sit on core 3's tile.
+
+    Their pools and segment locks leave the hub: core 0 writes and reads
+    them there in place as a neighbour, core 3 its own lanes on its tile, no
+    flow between the two. Core 0 then takes 14 locks and 16 descriptors for
+    its own DMA, core 3 16 locks (8 of them the two pools' segments) and 10.
+    """
+    _, recording, region, index = combination_toy(device, *_SKIP_JOIN)
+    profile = Profile()
+    profile.add_entry(Entry(with_resolved_depth(region, index, 1)))
+    _, fused = composed(recording, profile)
+    (fusion,) = [f for f in fused if len(f.steps) > 1]
+    designs = [OperatorDesign(recording.steps[s].op.resolved()) for s in fusion.steps]
+    configured, _ = fused_configuration(
+        "skip_join", dataclasses.replace(fusion, packets=True), designs
+    )
+    module = Program.compose(
+        [configured], entry=configured.runtimes[0]
+    ).resolve_program()
+    text = str(module)
+    allocated = dict(re.findall(r"aie\.objectfifo\.allocate @(\w+)\((%\w+)\)", text))
+    homed = {
+        name: allocated[name]
+        for link in re.findall(r"objectfifo\.link \[[^\]]*\] -> \[[^\]]*\]", text)
+        for name in re.findall(r"@(\w+)", link)
+        if len(re.findall(r"@(\w+)", link)) == 3
+        and allocated.get(name, "%logical_core") != "%logical_core"
+    }
+    for name in homed:
+        (line,) = re.findall(rf"aie\.objectfifo @{name}\([^\n]*", text)
+        assert "transport" not in line, line
+    assert len(homed) == 6 and len(set(homed.values())) == 1, homed
+    (core_3,) = set(homed.values())
+    counts = core_counts(module, device)
+    assert (counts["%logical_core"].locks, counts["%logical_core"].bds) == (14, 16)
+    assert (counts[core_3].locks, counts[core_3].bds) == (16, 10)
+
+
+@pytest.mark.extensive
+@pytest.mark.skipif(
+    not JOIN_PIECES,
+    reason="needs mlir-aie landing an out-of-order join source's slot of several "
+    "objects, one segment each (aie.objectfifo.segment locksOf, batch-8)",
+)
+@pytest.mark.parametrize(
+    "device", [pytest.param("npu2", id="device_npu2")], indirect=True
+)
+def test_fit_s_core_counts_agree_with_the_split_pools_of_skip_join_one_deep(device):
+    """skip_join one deep, placed and split into pools: each core's DMA and link-segment locks and descriptors are fit's counts (``split_core_counts``)."""
+    _, recording, region, index = combination_toy(device, *_SKIP_JOIN)
+    profile = Profile()
+    profile.add_entry(Entry(with_resolved_depth(region, index, 1)))
+    _, fused = composed(recording, profile)
+    (fusion,) = [f for f in fused if len(f.steps) > 1]
+    designs = [OperatorDesign(recording.steps[s].op.resolved()) for s in fusion.steps]
+    configured, _ = fused_configuration(
+        "skip_join", dataclasses.replace(fusion, packets=True), designs
+    )
+    module = Program.compose(
+        [configured], entry=configured.runtimes[0]
+    ).resolve_program()
+    assert re.search(r"objectfifo\.link \[", str(module))
+    assert split_core_counts(str(module), seconds=1200) == sorted(
+        (c.locks, c.bds)
+        for c in core_counts(module, device).values()
+        if c.locks or c.bds
+    )
+
+
+@pytest.mark.skipif(
+    not JOIN_PIECES,
+    reason="needs mlir-aie landing an out-of-order join source's slot of several "
+    "objects, one segment each (aie.objectfifo.segment locksOf, batch-8)",
+)
+@pytest.mark.parametrize(
+    "device", [pytest.param("npu2", id="device_npu2")], indirect=True
+)
 def test_skip_join_s_out_of_order_joins_with_no_core_of_their_own_wait_at_compose(
     device,
 ):
-    """skip_join over packets: y's lanes land out of order where no core replenishes the channel; the build refuses that transport before placing, and fit names it.
+    """skip_join over packets: y's lanes land out of order where no core replenishes the channel; build and fit refuse it.
 
     RMSNorm's join sits on a free core tile beside its core, and the later
     Add's joins on memtiles: none has a core of its own to push the
@@ -986,7 +1069,7 @@ def test_a_memtile_join_lanes_race_into_out_of_order_holds_a_call_s_rounds(devic
     (COMPILER-FAILURES #30): Add's memtile join, chosen one deep, pools all
     eight, as Mul's join on its core does.
     """
-    for rounds, fits in ((8, True), (300, False)):
+    for rounds, within in ((8, True), (300, False)):
         recording, region = racing_skip(rounds)
         profile = Profile()
         profile.add_entry(Entry(region))
@@ -996,7 +1079,7 @@ def test_a_memtile_join_lanes_race_into_out_of_order_holds_a_call_s_rounds(devic
             OperatorDesign(recording.steps[s].op.resolved()) for s in fusion.steps
         ]
         packeted = dataclasses.replace(fusion, packets=True)
-        if not fits:
+        if not within:
             with pytest.raises(NotImplementedError, match="COMPILER-FAILURES #30"):
                 fused_configuration("racing_skip", packeted, designs)
             continue

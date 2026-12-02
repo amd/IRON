@@ -4,12 +4,15 @@
 """What the transformation tests share.
 
 The marks for a type IRON does not build yet and for one that waits on a
-kernel, and reaching a region, its runtime plan or a schedule by composing
-``candidates``' edits.
+kernel, reaching a region, its runtime plan or a schedule by composing
+``candidates``' edits, and a composed module's per-core counts once placed
+and split.
 """
 
 import dataclasses
 import itertools
+import re
+from collections import Counter
 from collections.abc import Sequence
 
 import pytest
@@ -17,6 +20,7 @@ from aie.iron.device import Device
 
 from iron.common.declare import Profile
 from iron.common.declare.composition import Hold, Region, RuntimePlan, Schedule
+from iron.common.image.compose import run_placement
 from iron.common.image.step import EdgeKind
 from iron.tune.autotune import Timed
 from iron.tune.search import (
@@ -197,3 +201,64 @@ def scheduled_by_candidates(
             == (schedule.version, name, value)
         ).apply(reached)
     return reached
+
+
+def split_core_counts(module: str, seconds: float = 600) -> list[tuple[int, int]]:
+    """Return each core tile's locks and descriptors for its own DMA in ``module`` placed by the annealing placer and split into pools, sorted.
+
+    The split makes a lock pair a pool segment, on the tile of a core's DMA
+    using it, else on the pool's where the pool has several segments; each
+    DMA end takes its pool's depth in descriptors a segment it selects. A
+    pool one core touches outside a link, and a barrier, are left out, as
+    ``compose.core_counts`` leaves them: the allocator may home them on
+    another tile.
+
+    Args:
+        module: The composed module's text.
+        seconds: How long the placement may take.
+
+    Returns:
+        Each core tile's ``(locks, descriptors)``, of those with any.
+    """
+    outcome, split = run_placement(
+        module,
+        "builtin.module(aie-place-tiles{placer=sa_placer},"
+        "aie.device(aie-objectfifo-split))",
+        seconds=seconds,
+    )
+    assert outcome == "fits", split
+    pools = {
+        name: (tile, int(depth), re.findall(r"segment @(\w+) \{([^}]*)\}", body))
+        for name, tile, depth, body in re.findall(
+            r"objectfifo\.pool @(\w+)\(%(\w+)\) \{depth = (\d+)[^}]*\}[^{]*\{(.*?)\n    \}",
+            split,
+            re.S,
+        )
+    }
+    ends = re.findall(
+        r"objectfifo\.(core|dma)_endpoint @(\w+)\(%(\w+)\) (?:fills|drains) @(\w+)"
+        r"([^\n]*)",
+        split,
+    )
+    locks: Counter[str] = Counter()
+    bds: Counter[str] = Counter()
+    for name, (tile, depth, segments) in pools.items():
+        owners = [s for s, attrs in segments if "locksOf" not in attrs] or [None]
+        for owner in owners:
+            users = [
+                e
+                for e in ends
+                if e[3] == name
+                and (owner is None or "segments" not in e[4] or f"@{owner}" in e[4])
+            ]
+            dma = {e[2] for e in users if e[0] == "dma" and not e[2].startswith("mem")}
+            for at in dma or ({tile} if len(segments) > 1 else set()):
+                locks[at] += 2
+        for kind, _, at, _, attrs in (e for e in ends if e[3] == name):
+            if kind == "dma" and not at.startswith("mem"):
+                bds[at] += depth * max(1, attrs.count("@s"))
+    return sorted(
+        (locks[at], bds[at])
+        for at in set(locks) | set(bds)
+        if at.startswith("tile_") and (locks[at] or bds[at])
+    )
