@@ -456,8 +456,9 @@ def test_each_merge_of_llama_s_npu2_packing_places():
     not place under any transport its build may take
     (``placer_and_transport``), or its steps' host buffers would pass what one
     kernel takes. Each run's xclbin, its dispatch parameters bound
-    (``FusedDesign.module``), places under the transport ``merges`` chose:
-    some take packets.
+    (``FusedDesign.module``), places under the transport ``merges`` chose,
+    which carries the whole of it (packets, drains and fills) as the build
+    would choose it: some take packets.
     """
     dev = aie_utils.ensure_current_device()
     model = llama_1b(num_hidden_layers=1)
@@ -476,8 +477,15 @@ def test_each_merge_of_llama_s_npu2_packing_places():
             )
         steps = tuple(firsts.values())
         designs = [OperatorDesign(recording.steps[j].op.resolved(dev)) for j in steps]
-        _, _, refused = placer_and_transport(Fusion(FusionKind.MERGE, steps), designs)
+        _, chosen, refused = placer_and_transport(
+            Fusion(FusionKind.MERGE, steps), designs
+        )
         assert refused is None, (f.steps, refused)
+        assert (chosen.packets, chosen.drains, chosen.fills) == (
+            f.packets,
+            f.drains,
+            f.fills,
+        ), f.steps
         design = FusedDesign(f, [recording.steps[j].op.resolved(dev) for j in f.steps])
         module = design.module(**dict.fromkeys(design.symbols, 1))
         assert places(module, SEQUENTIAL) is None, f.steps
