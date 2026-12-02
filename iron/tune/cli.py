@@ -968,11 +968,13 @@ def dry_run(
             f"by kind: " + ", ".join(f"{k} {n}" for k, n in kinds.most_common())
         )
         return lines
+    graph = "/".join(sorted({c.recording.name for c in calls}))
     lines.append(
         f"pace: {len(pace.records)} records "
         + ("from the seed, none on this host yet" if pace.seeded else "on this host")
+        + f", {sum(r.graph == graph for r in pace.records)} of them {graph}'s"
     )
-    expected = [pace.expected(kind_of(e), len(e.touches)) for e in ordered]
+    expected = [pace.expected(kind_of(e), len(e.touches), graph) for e in ordered]
     assert all(x is not None for x in expected), "records exist"
     for kind, n in kinds.most_common():
         mine = [x for e, x in zip(ordered, expected) if kind_of(e) == kind]

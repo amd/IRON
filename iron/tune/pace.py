@@ -42,6 +42,9 @@ class Paced:
         build_s: Of them, the seconds counted waiting on builds.
         timing_s: Of them, the seconds counted loading, checking and timing
             on the device; none where it was refused before it was timed.
+        graph: The graph whose calls it edits (``Recording.name``, several
+            joined by ``/``); empty in a record from before graphs were
+            named.
     """
 
     kind: str
@@ -50,6 +53,7 @@ class Paced:
     plan_s: float
     build_s: float
     timing_s: float
+    graph: str = ""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -63,8 +67,9 @@ class Expected:
         timing_s: Of them, the mean counted timing.
         timed: The share of them timed on the device, the rest refused
             before (at fit, say).
-        alike: Which records it is from: ``"kind and steps"``, ``"kind"``,
-            or ``"every kind"`` where none is of its kind.
+        alike: Which records it is from: ``"graph, kind and steps"``,
+            ``"graph and kind"``, ``"kind and steps"``, ``"kind"``, or
+            ``"every kind"`` where none is of its kind.
     """
 
     wall_s: float
@@ -128,15 +133,29 @@ class Pace:
         with open(root / f"{self.device}.jsonl", "a") as f:
             f.write(json.dumps({"format": FORMAT, **dataclasses.asdict(paced)}) + "\n")
 
-    def expected(self, kind: str, steps: int) -> Expected | None:
-        """Return what an edit of ``kind`` over ``steps`` steps takes, from the records most like it; None where there is none.
+    def expected(self, kind: str, steps: int, graph: str) -> Expected | None:
+        """Return what an edit of ``kind`` over ``steps`` steps of ``graph``'s calls takes, from the records most like it; None where there is none.
 
-        From the records of its kind and steps, else of its kind, else every
-        record: a kind's edits over more steps are refused at fit more often
-        (a region whose steps take more cores than the array has), so the
-        records alike in both say most.
+        From the records of its graph, kind and steps, else its graph and
+        kind, else its kind and steps, else its kind, else every record: a
+        kind's edits over more steps are refused at fit more often (a region
+        whose steps take more cores than the array has), and a graph's own
+        designs take what they take to build and time, so the records alike
+        in all three say most.
         """
         for alike, records in (
+            (
+                "graph, kind and steps",
+                [
+                    r
+                    for r in self.records
+                    if (r.graph, r.kind, r.steps) == (graph, kind, steps)
+                ],
+            ),
+            (
+                "graph and kind",
+                [r for r in self.records if (r.graph, r.kind) == (graph, kind)],
+            ),
             (
                 "kind and steps",
                 [r for r in self.records if (r.kind, r.steps) == (kind, steps)],

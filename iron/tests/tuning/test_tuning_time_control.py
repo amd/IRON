@@ -204,22 +204,47 @@ def test_pace_round_trips_and_expects_an_edit_from_the_records_most_like_it(
     tmp_path,
 ):
     pace = Pace("toy")
-    pace.add(Paced("AddEntry/Region", 2, 10.0, 1.0, 6.0, 3.0), root=tmp_path)
-    pace.add(Paced("AddEntry/Region", 2, 20.0, 3.0, 12.0, 0.0), root=tmp_path)
-    pace.add(Paced("AddEntry/Region", 9, 0.5, 0.5, 0.0, 0.0), root=tmp_path)
-    pace.add(Paced("SetTunables", 1, 4.0, 0.5, 0.0, 2.0), root=tmp_path)
+    pace.add(Paced("AddEntry/Region", 2, 10.0, 1.0, 6.0, 3.0, "T"), root=tmp_path)
+    pace.add(Paced("AddEntry/Region", 2, 20.0, 3.0, 12.0, 0.0, "T"), root=tmp_path)
+    pace.add(Paced("AddEntry/Region", 9, 0.5, 0.5, 0.0, 0.0, "T"), root=tmp_path)
+    pace.add(Paced("SetTunables", 1, 4.0, 0.5, 0.0, 2.0, "T"), root=tmp_path)
     loaded = Pace.load("toy", root=tmp_path)
     assert loaded.records == pace.records and not loaded.seeded
-    assert loaded.expected("AddEntry/Region", 2) == Expected(
+    # Another graph's calls, so none of its own.
+    assert loaded.expected("AddEntry/Region", 2, "U") == Expected(
         15.0, 2.0, 9.0, 1.5, 0.5, "kind and steps"
     )
-    assert loaded.expected("AddEntry/Region", 3) == Expected(
+    assert loaded.expected("AddEntry/Region", 3, "U") == Expected(
         30.5 / 3, 1.5, 6.0, 1.0, 1 / 3, "kind"
     )
-    assert loaded.expected("Retile", 1) == Expected(
+    assert loaded.expected("Retile", 1, "U") == Expected(
         8.625, 1.25, 4.5, 1.25, 0.5, "every kind"
     )
-    assert Pace("none").expected("SetTunables", 1) is None
+    assert Pace("none").expected("SetTunables", 1, "U") is None
+
+
+def test_pace_expects_an_edit_from_its_own_graph_s_records_first(tmp_path):
+    """A record from before graphs were named loads as no graph's."""
+    pace = Pace("toy")
+    for steps, wall, graph in (
+        (2, 10.0, "Small"),
+        (2, 30.0, "toy"),
+        (4, 50.0, "Small"),
+    ):
+        pace.add(Paced("AddEntry/Region", steps, wall, 0.0, 0.0, 0.0, graph), tmp_path)
+    unnamed = {"format": 1, "kind": "SetTunables", "steps": 1, "wall_s": 4.0}
+    with open(tmp_path / "toy.jsonl", "a") as f:
+        f.write(json.dumps(unnamed | {"plan_s": 0.0, "build_s": 0.0, "timing_s": 0.0}))
+    loaded = Pace.load("toy", root=tmp_path)
+    assert loaded.records[-1].graph == ""
+    for steps, graph, wall, alike in (
+        (2, "Small", 10.0, "graph, kind and steps"),
+        (3, "Small", 30.0, "graph and kind"),
+        (2, "Llama", 20.0, "kind and steps"),
+    ):
+        expected = loaded.expected("AddEntry/Region", steps, graph)
+        assert expected is not None
+        assert (expected.wall_s, expected.alike) == (wall, alike)
 
 
 def test_pace_skips_a_record_of_another_format_and_logs_how_many(tmp_path, caplog):
@@ -266,7 +291,9 @@ def test_a_dry_run_sizes_the_first_round_from_its_edits_and_pace(device, tmp_pat
         f"  SetTunables: {n} edits, about 2.0 s each (fitting 0.5 s), {2 * n} s in all"
         in report
     )
-    total = sum(pace.expected(kind_of(e), len(e.touches)).wall_s for e in edits)
+    total = sum(
+        pace.expected(kind_of(e), len(e.touches), recording.name).wall_s for e in edits
+    )
     assert f"round 1: about {total:.0f} s in all" in report
     assert "its first composition timed by about edit 1, at about 10 s" in report
     assert "--budget 100 s: about 60 s searching" in lines[-1]
