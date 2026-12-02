@@ -434,23 +434,7 @@ def test_prefill_s_lookup_beside_the_rotary_table_s_copy_fits(norm, device):
 @pytest.mark.supported_devices("npu1", "npu2")
 @pytest.mark.parametrize(
     "device",
-    [
-        # Passes on npu2; npu1's runs only on host 203.
-        pytest.param(
-            d,
-            id=f"device_{d}",
-            marks=(
-                pytest.mark.xfail(
-                    strict=True,
-                    reason="fits and builds device-free; its bit-identity run waits "
-                    "on the NPU, unmarked once it passes",
-                )
-                if d != "npu2"
-                else ()
-            ),
-        )
-        for d in sorted(DEVICES)
-    ],
+    [pytest.param(d, id=f"device_{d}") for d in sorted(DEVICES)],
     indirect=True,
 )
 def test_an_embedding_lookup_held_in_ddr_into_its_add_is_bit_identical(device):

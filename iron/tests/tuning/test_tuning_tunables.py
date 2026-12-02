@@ -41,7 +41,6 @@ from iron.tests.support.toys_base_operators import alone
 from iron.tests.support.toys_composition import decode_attention_ops
 from iron.tests.support.toys_edges import member
 from iron.tests.support.toys_schedule import StridedGEMVs
-from iron.tests.support.tuning import unbuilt
 from iron.tune.autotune import Shape, Timed, settings, shapes
 from iron.tune.fusions import Applied
 from iron.tune.search import (
@@ -360,11 +359,7 @@ def test_a_tunable_is_exact_unless_declared_otherwise():
 @pytest.mark.extensive
 @pytest.mark.parametrize(
     "device,cls,case",
-    [
-        # npu1's Decode has not run on its device yet.
-        pytest.param(*p.values, id=p.id, marks=unbuilt if p.id == "npu1-Decode" else ())
-        for p in _PARAMS_WITH_TUNABLES
-    ],
+    [pytest.param(*p.values, id=p.id) for p in _PARAMS_WITH_TUNABLES],
     indirect=["device"],
 )
 @pytest.mark.supported_devices("npu1", "npu2")

@@ -26,7 +26,6 @@ from iron.tests.support import toys_dataflow as toys
 from iron.tests.support.declare import Coded, Ramp, Triangle
 from iron.tests.support.tools import DEVICES
 from iron.tests.support.toys_settings import BoundRows
-from iron.tests.support.tuning import unbuilt
 from iron.tune.autotune import Timed
 from iron.tune.search import BindValue, candidates, check, fit, search
 
@@ -385,12 +384,8 @@ def test_a_valid_kv_length_streamed_into_its_rows_is_refused_past_whole_tiles(de
         assert "objects written a call" in result.why
 
 
-# Where the search over GEMM beside another operator is checked: npu1's waits on
-# an npu1 host.
-_GEMM_BESIDE = [
-    pytest.param(name, id=f"device_{name}", marks=() if name == "npu2" else unbuilt)
-    for name in sorted(DEVICES)
-]
+# Where the search over GEMM beside another operator is checked.
+_GEMM_BESIDE = [pytest.param(name, id=f"device_{name}") for name in sorted(DEVICES)]
 
 
 @pytest.mark.parametrize("row_tile", [16, 64])

@@ -31,7 +31,7 @@ from iron.tests.support import hang, sequences, toys_schedule
 from iron.tests.support.tools import DEVICES
 from iron.tests.support.toys_edges import kv_write_then_read, member
 from iron.tests.support.toys_settings import shared_kv_state
-from iron.tests.support.tuning import scheduled_by_candidates, unbuilt
+from iron.tests.support.tuning import scheduled_by_candidates
 from iron.tune.autotune import Timed
 from iron.tune.measure import WATCHDOG_HEADROOM, Cache, Timing, watchdog_s
 from iron.tune.measure import measure as time_steps
@@ -277,8 +277,7 @@ def test_per_call_values_of_calls_in_one_command_are_each_their_own(
 @pytest.mark.parametrize(
     ("device", "packaging"),
     [
-        # npu1's xclbin per step is checked on its NPU (host 203).
-        pytest.param("npu1", "xclbin", id="device_npu1-xclbin", marks=unbuilt),
+        pytest.param("npu1", "xclbin", id="device_npu1-xclbin"),
         pytest.param("npu2", "full_elf", id="device_npu2-full_elf"),
         pytest.param("npu2", "xclbin", id="device_npu2-xclbin"),
     ],
