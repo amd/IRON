@@ -938,10 +938,11 @@ def test_skip_join_one_deep_s_beside_join_holds_its_call_s_one_round(device):
 def test_skip_join_s_links_between_core_0_and_core_3_are_homed_on_core_3(device):
     """skip_join one deep: C's distribute and the tail's join, between the hub (core 0) and core 3, sit on core 3's tile.
 
-    Their pools and segment locks leave the hub: core 0 writes and reads
-    them there in place as a neighbour, core 3 its own lanes on its tile, no
-    flow between the two. Core 0 then takes 14 locks and 14 descriptors for
-    its own DMA, core 3 16 locks (8 of them the two pools' segments) and 8.
+    Their pools leave the hub: core 0 writes and reads them there in place
+    as a neighbour, core 3 its own lanes on its tile, no flow between the
+    two. Core 0 then takes 14 locks and 14 descriptors that cannot leave
+    its tile, core 3 12 locks (4 of them the pools' segments both cores
+    use) and 8; a segment only core 0 uses may hold its pair on either.
     """
     _, recording, region, index = combination_toy(device, *_SKIP_JOIN)
     profile = Profile()
@@ -971,7 +972,7 @@ def test_skip_join_s_links_between_core_0_and_core_3_are_homed_on_core_3(device)
     (core_3,) = set(homed.values())
     counts = core_counts(module, device)
     assert (counts["%logical_core"].locks, counts["%logical_core"].bds) == (14, 14)
-    assert (counts[core_3].locks, counts[core_3].bds) == (16, 8)
+    assert (counts[core_3].locks, counts[core_3].bds) == (12, 8)
 
 
 @pytest.mark.extensive

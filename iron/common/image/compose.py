@@ -548,9 +548,11 @@ def core_counts(module: ir.Module, dev: Device) -> dict[str, CoreCount]:
     # Per link: its tile, its pool's depth there, and each end it moves on
     # that tile, by fifo and side, with its objects a slot.
     on_link: dict[tuple[str, int], tuple[str, int, int]] = {}
-    # The ends that are a segment of their link's pool: a join's inputs, a
-    # distribute's outputs.
-    segments: set[tuple[str, int]] = set()
+    # The ends that are a segment of their link's pool (a join's inputs, a
+    # distribute's outputs), each with the tiles of the cores using it: its
+    # own fifo's far end, and the link's other side's (the join's reader,
+    # the distribute's writer).
+    segments: dict[tuple[str, int], set[str]] = {}
     in_links: set[str] = set()
     for link in links:
         ins, outs = (
@@ -588,11 +590,15 @@ def core_counts(module: ir.Module, dev: Device) -> dict[str, CoreCount]:
                         max(1, slot // elements[name]),
                     )
                     if len(ins) > 1:
-                        segments.add((name, side))
+                        segments[(name, side)] = {
+                            fifos[name].operands[0].get_name()
+                        } | {v.get_name() for v in fifos[outs[0]].operands[1:]}
         for name in outs:
             on_link[(name, 0)] = (tile, held, 1)
             if len(outs) > 1:
-                segments.add((name, 0))
+                segments[(name, 0)] = {
+                    v.get_name() for v in fifos[name].operands[1:]
+                } | {fifos[ins[0]].operands[0].get_name()}
     # Per core tile, its locks and descriptors, and those of ends between cores.
     taken: dict[str, list[int]] = {}
     names: dict[str, list[str]] = {}
@@ -613,10 +619,15 @@ def core_counts(module: ir.Module, dev: Device) -> dict[str, CoreCount]:
             zip(fifo.operands, tiles, depths[name], strict=True)
         ):
             at = value.get_name()
-            # Met in place on a link's tile, its segment of the link's pool
-            # keeps its lock pair there, whichever cores touch it.
+            # Met in place on a link's tile by two cores, its segment of the
+            # link's pool keeps its lock pair there, the one tile both reach;
+            # one core's alone may go on any tile it reaches.
             if not dma and (name, side) in segments and tile.is_core_tile():
-                if not unlocked and name not in names.get(at, ()):
+                if (
+                    not unlocked
+                    and name not in names.get(at, ())
+                    and len(segments[(name, side)]) > 1
+                ):
                     taken.setdefault(at, [0, 0, 0, 0])[0] += 2
                     names.setdefault(at, []).append(name)
                 continue
