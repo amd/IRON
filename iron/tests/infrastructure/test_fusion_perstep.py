@@ -23,7 +23,7 @@ from iron.applications.llama import Llama
 from iron.common.declare.composition import Entry, Member, Region
 from iron.common.graph.fusion import candidates, composed
 from iron.common.graph.record import Recording
-from iron.common.image.callable import PerStepCallable
+from iron.common.image.callable import PerStepCallable, in_flight_starts
 from iron.common.image.link import FusedDesign, PerStep
 from iron.common.image.sequence import Image
 from iron.common.image.step import BufferRef, Edge, Fusion, FusionKind
@@ -39,6 +39,17 @@ from iron.tests.support.llama_model import llama_1b
 from iron.tests.support.toys_edges import kv_write_then_read
 
 LLAMA_1B_WEIGHTS = Path("/scratch/ehunhoff/iron-next/weights-220/llama3.2-1b")
+
+
+def test_commands_in_flight_start_each_command_s_phases_in_turn():
+    """Three commands in flight on a dispatch of two phases start each command's phases before the next command's first.
+
+    Phase by phase (every command's first, then every command's second),
+    region_shape's DDR hold hung at 3 or more in flight: each command's first
+    phase fills a 2-buffer pool its own second phase drains.
+    """
+    assert in_flight_starts(2, 3) == [(0, 0), (0, 1), (1, 0), (1, 1), (2, 0), (2, 1)]
+    assert in_flight_starts(1, 3) == [(0, 0), (1, 0), (2, 0)]
 
 
 # ---------------------------------------------------------------------------

@@ -749,6 +749,19 @@ class PerStepSlot:
             raise RuntimeError(f"a run of dispatch {dispatch} ended in {state}")
 
 
+def in_flight_starts(kernels: int, slots: int) -> list[tuple[int, int]]:
+    """Return the order ``slots`` commands start their runs of one dispatch of ``kernels`` kernels in, as ``(slot, kernel)``: each command's in turn.
+
+    Its kernels (a phased fusion's phases) share one hardware context, which
+    runs them in that order. A command's later phase drains what its earlier
+    one leaves in a pool the phases share (a fifo between their cores) before
+    the next command's earlier phase fills it: started phase by phase, every
+    command's first phase but the pool's depth worth would wait on a drain
+    none can run.
+    """
+    return [(s, k) for s in range(slots) for k in range(kernels)]
+
+
 class PerStepCallable(ImageCallable):
     """Run a ``PerStep`` a dispatch at a time.
 
@@ -922,15 +935,15 @@ class PerStepCallable(ImageCallable):
         )
 
     def run_in_flight(self, slots: Sequence[PerStepSlot]) -> None:
-        """Run a command on each of ``slots``, each dispatch's runs for every slot started back to back.
+        """Run a command on each of ``slots``, each dispatch's runs for every slot started back to back (``in_flight_starts``).
 
-        A dispatch's kernel holds one hardware context, whose runs keep the
-        order they were started in: each slot's run follows the slot
-        before's. A command's next dispatch, another context, starts once
-        every slot's run of the one before is done. A slot's ``idle``
-        dispatches are not started, as one at a time. Each slot holds its own
-        buffers, so its commands share only ``shared_by_slots``, which none
-        writes.
+        A dispatch's kernels (a phased fusion's phases, the entries of one
+        xclbin) hold one hardware context, whose runs keep the order they
+        were started in: each slot's phases in turn, then the next slot's. A
+        command's next dispatch, another context, starts once every slot's
+        run of the one before is done. A slot's ``idle`` dispatches are not
+        started, as one at a time. Each slot holds its own buffers, so its
+        commands share only ``shared_by_slots``, which none writes.
         """
         self._follow_arena()
         for slot in slots:
@@ -942,18 +955,19 @@ class PerStepCallable(ImageCallable):
         for d, link in enumerate(self._links):
             symbols = link.symbols
             running = [slot for slot in slots if d not in slot.idle]
-            for k, npu in enumerate((link.kernel, *link.phases)):
-                for slot in running:
-                    slot.start(
-                        d,
-                        k,
-                        {
-                            name: slot.values[symbols.get(name, name)]
-                            for name in npu.dispatch_params
-                        },
-                    )
-                for slot in running:
-                    slot.wait(d, k)
+            kernels = (link.kernel, *link.phases)
+            started = in_flight_starts(len(kernels), len(running))
+            for s, k in started:
+                running[s].start(
+                    d,
+                    k,
+                    {
+                        name: running[s].values[symbols.get(name, name)]
+                        for name in kernels[k].dispatch_params
+                    },
+                )
+            for s, k in started:
+                running[s].wait(d, k)
         for slot in slots:
             for root in self.op.layout:
                 if root not in self.op.inputs:
