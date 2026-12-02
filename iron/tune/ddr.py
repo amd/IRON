@@ -121,10 +121,10 @@ def _median_us(op: Operator, log: Callable[[str], object]) -> float:
     Each run's dispatch median (``time_call``'s "Dispatch latency", submit
     to completion): its fixed per-dispatch overhead falls in the slope's
     intercept, and no separately timed empty dispatch's median is taken
-    from it, as the "Latency" figure takes one. A run whose timed
-    dispatches waited for a CPU more than ``CPU_WAIT_US`` a call
-    (``time_call``'s "CPU wait": another process on the host) is timed
-    again, as a tune's timing refuses one.
+    from it, as the "Latency" figure takes one. A run whose median timed
+    call waited for a CPU more than ``CPU_WAIT_US`` (``time_call``'s "CPU
+    wait": another process on the host) is timed again, as a tune's timing
+    refuses one.
 
     Raises:
         RuntimeError: An output differs from its operator's reference.
