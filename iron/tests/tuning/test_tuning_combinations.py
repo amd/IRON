@@ -763,7 +763,7 @@ def test_a_core_reading_a_join_beside_it_shares_only_the_inputs_past_its_channel
     "device", [pytest.param("npu2", id="device_npu2")], indirect=True
 )
 def test_a_shared_output_s_lanes_joined_out_of_order_ride_out_of_order(device):
-    """fan_out join later_phase over packets: GEMV's lanes, sent on its cores' shared output channel, ride out of order wherever they land on a join's channel 0.
+    """fan_out join later_phase over packets: RMSNorm's lanes, sent on its cores' shared output channel, ride out of order wherever they land on a join's channel 0.
 
     Both of core 0's joins take each lane on channel 0; a lane landing there
     in order would share it with the out-of-order ones, which the dialect
