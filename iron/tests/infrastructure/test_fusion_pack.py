@@ -533,8 +533,9 @@ _ASSIGNED = (
 def test_a_merge_s_members_leave_no_transfer_neither_awaited_nor_freed(device):
     """GEMV, SiLU and ElementwiseMul merged on an xclbin: no member leaves its channel's transfers unfinished for the next.
 
-    GEMV's own sequence awaits only its drains; its fills, which those
-    prove done, are freed after them (``OperatorRuntime.await_tasks``).
+    GEMV's own sequence awaits only its drains; its fills are settled after
+    them (``OperatorRuntime.await_tasks``): freed on a circuit, which the
+    drains prove done, and awaited on a packet flow, as npu1's merge rides.
     On npu1 the merge left 5 of them on shim (0,0) MM2S 0.
     """
     dev = DEVICES[device]()
