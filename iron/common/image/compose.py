@@ -548,9 +548,11 @@ def core_counts(module: ir.Module, dev: Device) -> dict[str, CoreCount]:
     # Per link: its tile, its pool's depth there, and each end it moves on
     # that tile, by fifo and side, with its objects a slot.
     on_link: dict[tuple[str, int], tuple[str, int, int]] = {}
-    # The ends that are a segment of their link's pool: a join's inputs, a
-    # distribute's outputs.
-    segments: set[tuple[str, int]] = set()
+    # The ends that are a segment of their link's pool (a join's inputs, a
+    # distribute's outputs), each with the tiles of the cores using it: its
+    # own fifo's far end, and the link's other side's (the join's reader,
+    # the distribute's writer).
+    segments: dict[tuple[str, int], set[str]] = {}
     in_links: set[str] = set()
     for link in links:
         ins, outs = (
@@ -560,10 +562,12 @@ def core_counts(module: ir.Module, dev: Device) -> dict[str, CoreCount]:
         in_links.update(ins, outs)
         pool = outs[0] if len(ins) > 1 else ins[0]
         tile = fifos[outs[0]].operands[0].get_name()
+        # A pool allocated on the link's tile is shared by every end of its
+        # fifo, as deep as its deepest.
         held = max(
             d
             for v, d in zip(fifos[pool].operands, depths[pool], strict=True)
-            if v.get_name() == tile
+            if v.get_name() == tile or allocated.get(pool) == tile
         )
         held_bytes[tile] = held_bytes.get(tile, 0) + held * max(sizes[pool])
         offsets = [
@@ -586,11 +590,15 @@ def core_counts(module: ir.Module, dev: Device) -> dict[str, CoreCount]:
                         max(1, slot // elements[name]),
                     )
                     if len(ins) > 1:
-                        segments.add((name, side))
+                        segments[(name, side)] = {
+                            fifos[name].operands[0].get_name()
+                        } | {v.get_name() for v in fifos[outs[0]].operands[1:]}
         for name in outs:
             on_link[(name, 0)] = (tile, held, 1)
             if len(outs) > 1:
-                segments.add((name, 0))
+                segments[(name, 0)] = {
+                    v.get_name() for v in fifos[name].operands[1:]
+                } | {fifos[ins[0]].operands[0].get_name()}
     # Per core tile, its locks and descriptors, and those of ends between cores.
     taken: dict[str, list[int]] = {}
     names: dict[str, list[str]] = {}
@@ -611,10 +619,15 @@ def core_counts(module: ir.Module, dev: Device) -> dict[str, CoreCount]:
             zip(fifo.operands, tiles, depths[name], strict=True)
         ):
             at = value.get_name()
-            # Met in place on a link's tile, its segment of the link's pool
-            # keeps its lock pair there, whichever cores touch it.
+            # Met in place on a link's tile by two cores, its segment of the
+            # link's pool keeps its lock pair there, the one tile both reach;
+            # one core's alone may go on any tile it reaches.
             if not dma and (name, side) in segments and tile.is_core_tile():
-                if not unlocked and name not in names.get(at, ()):
+                if (
+                    not unlocked
+                    and name not in names.get(at, ())
+                    and len(segments[(name, side)]) > 1
+                ):
                     taken.setdefault(at, [0, 0, 0, 0])[0] += 2
                     names.setdefault(at, []).append(name)
                 continue
@@ -1714,7 +1727,11 @@ def fused_configuration(
     # the other runs fewer of the group's steps.
     candidates: dict[tuple[int, str], dict[tuple[str, int], tuple[int, bool]]] = {}
     for e in fusion.edges:
-        if e.kind is not EdgeKind.STREAM or e.across_calls:
+        if (
+            e.kind is not EdgeKind.STREAM
+            or e.across_calls
+            or (e.consumer, e.input) in {(c, name) for c, name, _ in fusion.slices}
+        ):
             continue
         if (e.producer, 0) not in lanes_of or (e.consumer, 0) not in lanes_of:
             continue
@@ -1828,8 +1845,10 @@ def fused_configuration(
     # (``Staging.whole_joined``), as its distributed pieces do: one delivering
     # a slot of several objects gives them a segment each (``JOIN_PIECES``).
     out_of_order: dict[tuple[int, str], set[int]] = {}
-    # Each such output's joins and their pools' depths, in rounds.
+    # Each such output's joins and their pools' depths, in rounds, and those
+    # with a join on a core, which keeps its reader's depth.
     pools: dict[tuple[int, str], dict[Edge, int]] = {}
+    core_joined: set[tuple[int, str]] = set()
     for e in fusion.edges if fusion.packets else ():
         if (
             e.kind is not EdgeKind.STREAM
@@ -1866,15 +1885,19 @@ def fused_configuration(
             if kind == "join"
         }
         # As the dialect pools it: its rounds, its reader's chosen depth where
-        # the output delivers it none, and the depth its reader's end keeps.
+        # the output delivers it none, and the depth its reader's end keeps,
+        # but for joins all beside their cores, re-armed every call, which
+        # hold the call's rounds (``Staging.joined_beside``).
         if lanes:
             pools.setdefault((e.producer, e.output), {})[e] = max(
                 [
                     0 if (e.producer, e.output) in delivered else chosen.get(e, 0),
                     *staging.rounds,
-                    taken.l1_depth,
+                    *([] if staging.joined_beside else [taken.l1_depth]),
                 ]
             )
+            if not staging.joined_beside:
+                core_joined.add((e.producer, e.output))
         if lanes and (e.producer, e.output) in slotted and not JOIN_PIECES:
             raise OutOfOrderSlots(
                 f"{e}: a held restage's lanes {sorted(lanes)} joined out of order, "
@@ -2113,6 +2136,9 @@ def fused_configuration(
             ),
             delivers={o: t for (p, o), t in delivered.items() if p == j},
             out_of_order={o: k for (p, o), k in out_of_order.items() if p == j},
+            # Its joins re-armed every call, an output's memtile joins of the
+            # same lanes hold the call's rounds too (``Staging.pooled``).
+            rearmed=[o for p, o in set(pools) - core_joined if p == j],
             drain_depths={
                 e.output: e.depth
                 for e in through
