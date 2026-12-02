@@ -16,7 +16,14 @@ from iron.common.graph.sdf import analyze
 from iron.common.testing import run_test, vectors
 from iron.tests.support import toys_dataflow as toys
 from iron.tune.costmodel import CostModel
-from iron.tune.ddr import PER_STREAM, Ceiling, off_line, read_gemv, read_gemvs
+from iron.tune.ddr import (
+    PER_STREAM,
+    Ceiling,
+    Curve,
+    off_line,
+    read_gemv,
+    read_gemvs,
+)
 from iron.tune.measure import platform
 
 # (columns, channels) requested per nominal stream count; ``read_gemv`` takes
@@ -106,6 +113,76 @@ def test_a_slow_size_behind_a_bend_kept_alike_is_found_past_it():
     slowed = [88.2, 119.3 * 1.5, 164.5 * 1.3, 236.8]
     assert off_line(moved, slowed) == 3
     assert off_line(moved, slowed, alike={3}) == 1
+
+
+# npu1 (host 203) Copy dispatch latencies (us), 20 separate runs of 50 timed calls a size in
+# the order measured, at 256 KB, 512 KB and 1 MB a stream (run 11) and 2 MB (run 10).
+_NPU1_RUNS = {
+    1: [
+        [279.3, 271.9, 270.8, 271.2, 275.8, 272.1, 271.0, 272.4, 271.4, 286.4]
+        + [269.0, 270.4, 270.3, 271.0, 270.1, 270.5, 266.7, 270.5, 300.5, 271.2],
+        [422.3, 445.4, 1236.6, 403.8, 405.3, 408.0, 449.1, 402.9, 401.6, 399.9]
+        + [402.4, 412.8, 405.8, 408.7, 413.0, 717.7, 403.4, 404.8, 399.5, 397.6],
+        [753.5, 666.4, 675.0, 671.9, 3106.7, 703.2, 3012.8, 706.6, 852.5, 745.2]
+        + [724.2, 667.4, 3195.7, 2430.9, 775.9, 703.7, 721.1, 735.5, 714.9, 693.6],
+        [1262.4, 3206.7, 1235.3, 3300.2, 3293.8, 3309.4, 2268.2, 1284.6, 3241.3]
+        + [2412.5, 1268.1, 3219.0, 3124.2, 3032.3, 1520.7, 1355.4, 2919.4, 2127.9]
+        + [2059.3, 1203.7],
+    ],
+    3: [
+        [273.6, 278.8, 281.1, 280.8, 276.7, 283.1, 276.6, 277.2, 278.0, 283.7]
+        + [279.0, 303.7, 273.8, 275.4, 276.2, 271.1, 272.2, 272.9, 261.7, 268.2],
+        [412.9, 410.6, 412.7, 409.7, 422.9, 413.0, 414.2, 404.8, 410.1, 390.0]
+        + [401.4, 413.7, 411.6, 389.8, 422.0, 413.5, 406.8, 397.0, 412.8, 413.9],
+        [700.2, 723.0, 684.6, 3162.8, 858.0, 661.5, 663.7, 795.1, 673.1, 723.1]
+        + [718.9, 711.8, 666.7, 662.9, 761.6, 706.1, 667.5, 721.8, 3164.5, 665.7],
+        [2077.7, 2054.8, 2127.3, 2168.2, 2117.0, 1260.8, 3279.7, 3307.6, 3345.9]
+        + [1267.1, 3321.0, 3335.0, 1269.7, 1351.5, 3016.6, 2763.0, 1222.2, 3058.5]
+        + [3242.9, 3380.8],
+    ],
+}
+
+
+def test_a_curve_fits_each_sizes_fastest_run_so_npu1s_slow_runs_are_no_rate():
+    """npu1's Copy runs flip to slow levels about 1 ms apart: through each size's fastest the curve is on its line at 1.23 B/cycle, where medians put 2 MB off it."""
+    moved = [2 * n for n in PER_STREAM]
+    hz = 1600e6
+    for channels, rows in _NPU1_RUNS.items():
+        assert round(Curve(moved[:3], [list(r) for r in rows[:3]]).rate(hz), 2) == 1.23
+        every = Curve(moved, [list(r) for r in rows])
+        assert every.off() is None
+        assert 1.18 < every.rate(hz) < 1.23
+        assert Curve(moved, [[float(np.median(r))] for r in rows]).off() == 3
+    # One window of RUNS runs a size: the median of three lands on a slow
+    # run at 1 MB (3012.8 us), its fastest does not.
+    window = Curve(moved, [r[4:7] for r in _NPU1_RUNS[1]])
+    assert window.latencies[:3] == [271.0, 405.3, 703.2]
+    # Its 2 MB runs are slow all three, and measured again the fast one
+    # among the next three puts it on the line: no bend, never kept alike.
+    assert window.off() == 3
+    assert not window.add(3, _NPU1_RUNS[1][3][7:10])
+    assert window.off() is None
+    assert window.latencies[3] == 1284.6
+    first = Curve(moved, [r[:3] for r in _NPU1_RUNS[3]])
+    assert first.off() == 3
+    assert not first.add(3, _NPU1_RUNS[3][3][3:6])
+    assert first.off() is None
+    assert 1.15 < first.rate(hz) < 1.23
+
+
+def test_only_a_size_under_the_line_measured_alike_again_is_the_curves_own():
+    """npu2's two-stream read bends under the line at 2 MB, alike again; npu1's Copy at 2 MB read slow alike twice over the line, which once stored 0.382."""
+    moved = [2 * n for n in PER_STREAM]
+    bend = Curve(moved, [[85.9], [118.5], [175.5], [235.0]])
+    assert bend.off() == 3
+    assert bend.add(3, [236.3])
+    assert bend.off() is None and bend.alike == {3}
+    slow = Curve(moved, [[259.7], [410.0], [735.4], [3237.6]])
+    assert slow.off() == 3
+    assert not slow.add(3, [3193.9])
+    assert slow.off() == 3 and not slow.alike
+    with pytest.raises(ValueError, match="2097152 B stays off the line"):
+        slow.rate(1600e6)
 
 
 def test_a_read_width_is_measured_under_the_streams_it_places_and_a_duplicate_is_skipped(

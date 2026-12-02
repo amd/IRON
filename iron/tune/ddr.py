@@ -6,12 +6,13 @@
 Each figure is the slope of a call's latency over the bytes each stream
 moves, fitted across four sizes of one design, so a call's fixed cost
 drops out; every timed run is first checked against its operator's
-reference. A size's latency is the median of ``RUNS`` separate timed runs,
-and one off the line the other sizes make (``off_line``: a run that came
-out slow, or fast, throughout), or no latency at all, is measured again:
-kept where it measures alike (the curve's own shape), the curve refused
-with its numbers where it keeps moving; the others are checked again
-past one kept. Latencies are
+reference. A size's latency is the fastest of its separate timed runs
+(``Curve``: a long dispatch flips to slow levels about 1 ms apart from one
+run to the next, and a slow run is no DDR rate), and one off the line the
+other sizes make (``off_line``), or no latency at all, is measured again,
+its runs added: kept where it measures alike under the line (the curve's
+own bend), the curve refused with its numbers where it stays off; the
+others are checked again past one kept. Latencies are
 dispatch times, submit to completion, whose fixed overhead the slope
 drops. Read and write together are ``Copy``'s memtile
 pass-throughs, each channel a stream in and a stream out; read alone is a
@@ -36,7 +37,6 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import math
-import statistics
 import subprocess
 from collections.abc import Callable, Collection, Mapping, Sequence
 from pathlib import Path
@@ -72,16 +72,17 @@ READ_WIDTHS = ((1, 1), (2, 1), (4, 1), (8, 1), (8, 2))
 READ_K, READ_ROWS = 2048, (64, 128, 256, 512)
 FIELDS = ("mixed", "objects", "read")
 TIMED_ITERS = 50
-# Separate timed runs, each TIMED_ITERS runs' median, a size's latency is the median of.
+# Separate timed runs, each TIMED_ITERS runs' median, a size is measured at each time.
 RUNS = 3
 # A size this far off the line the others make, as a share of the line's rise across the sizes, is off it.
 OFF_LINE = 0.1
 # How many times sizes off the line are measured again before the curve is refused: once
 # each of a curve's four sizes, the bend kept alike and up to three slow runs past it.
 AGAIN = 4
-# A size off the line measured again within this share of its latency is the curve's own:
-# npu2's GEMV reads bend under the line at 2 MB alike each time (236.3, 237.1, 236.8 us),
-# where a run slowed throughout reads otherwise each time (969.8 then 222.8 us).
+# A size under the line measured again within this share of its latency is the curve's own:
+# npu2's GEMV reads bend under the line at 2 MB alike each time (236.3, 237.1, 236.8 us).
+# One over it never is: npu1's Copy at 2 MB a stream read slow alike twice (3237.6, 3193.9 us)
+# where its fast runs sit on the line (1222.2 us).
 AGREE = 0.02
 # A stored figure a new curve moves by more than this share is not replaced unless asked,
 # and a first store's two measurements apart by more are not stored:
@@ -135,8 +136,79 @@ def off_line(
     return worst if off[worst] > OFF_LINE else None
 
 
-def _median_us(op: Operator, log: Callable[[str], object]) -> float:
-    """Return ``op``'s dispatch latency in microseconds: the median of ``RUNS`` separate timed runs, each checked against its reference first.
+@dataclasses.dataclass
+class Curve:
+    """One design's timed runs at each of its sizes, fitted through each size's fastest.
+
+    A dispatch running past about a millisecond flips between a fast mode and
+    slow levels about 1 ms apart from one run to the next, the same binary
+    throughout (npu1 and npu2): a slow run is no DDR rate, and the median of
+    a few can land on one, so a size's latency is its fastest run's.
+
+    Attributes:
+        moved: The bytes a stream moves at each size.
+        runs: Each size's timed runs' latencies (us), in the order measured.
+        alike: Sizes under the line the others make that measured alike
+            again (``add``): the curve's own bend, never named off it.
+    """
+
+    moved: Sequence[int]
+    runs: list[list[float]]
+    alike: set[int] = dataclasses.field(default_factory=set)
+
+    @property
+    def latencies(self) -> list[float]:
+        """Each size's fastest run (us)."""
+        return [min(r) for r in self.runs]
+
+    def off(self) -> int | None:
+        """Return the size off the line the others make (``off_line``), or None."""
+        return off_line(self.moved, self.latencies, self.alike)
+
+    def add(self, k: int, runs: Sequence[float]) -> bool:
+        """Add ``runs``, size ``k`` measured again; return whether it is kept alike, the curve's own.
+
+        Kept where its fastest was under the line the other sizes make and
+        ``runs``' fastest is within ``AGREE`` of it: a bend. A size over the
+        line is never kept so, however alike: a slow level repeats.
+
+        Args:
+            k: The size measured again.
+            runs: Its new timed runs' latencies (us).
+        """
+        was = min(self.runs[k])
+        rest = [i for i in range(len(self.moved)) if i != k]
+        line = np.polyval(
+            np.polyfit(
+                [self.moved[i] for i in rest], [self.latencies[i] for i in rest], 1
+            ),
+            self.moved[k],
+        )
+        self.runs[k].extend(runs)
+        if 0 < was < line and abs(min(runs) - was) <= AGREE * was:
+            self.alike.add(k)
+        return k in self.alike
+
+    def rate(self, hz: float) -> float:
+        """Return the bytes a stream moves a cycle at ``hz``: the inverse slope of the latencies over ``moved``.
+
+        Raises:
+            ValueError: A size is off the line the others make (``off``);
+                names the latencies.
+        """
+        k = self.off()
+        if k is not None:
+            raise ValueError(
+                f"latencies (us) {[round(t, 1) for t in self.latencies]} at "
+                f"{list(self.moved)} B: {self.moved[k]} B stays off the line the "
+                f"others make (more than {OFF_LINE:.0%})"
+            )
+        slope, _ = np.polyfit(self.moved, [t * 1e-6 for t in self.latencies], 1)
+        return 1 / slope / hz
+
+
+def _runs_us(op: Operator, log: Callable[[str], object]) -> list[float]:
+    """Return ``RUNS`` separate timed runs' dispatch latencies of ``op`` in microseconds, each checked against its reference first.
 
     Each run's dispatch median (``time_call``'s "Dispatch latency", submit
     to completion): its fixed per-dispatch overhead falls in the slope's
@@ -178,7 +250,7 @@ def _median_us(op: Operator, log: Callable[[str], object]) -> float:
                 )
             continue
         runs.append(timed["Dispatch latency"])
-    return statistics.median(runs)
+    return runs
 
 
 def _per_stream(
@@ -186,45 +258,40 @@ def _per_stream(
 ) -> float:
     """Return the bytes a stream moves a cycle: the inverse slope of ``ops``' latencies over the bytes ``moved`` a stream, each.
 
-    Each latency the median of ``RUNS`` timed runs (``_median_us``); a size
-    off the line the others make (``off_line``) is measured again, up to
-    ``AGAIN`` times in all. One that measures alike again, within ``AGREE``
-    of its latency, is the curve's own shape and kept: a run slowed (or sped)
-    throughout reads otherwise the next time. The other sizes are checked
-    again past it, as a bend further off the line can hide a slow run.
+    Each size's latency the fastest of its runs (``Curve``); a size off the
+    line the others make (``off_line``) is measured again, its runs added,
+    up to ``AGAIN`` times in all. One under the line that measures alike
+    again is the curve's own bend and kept (``Curve.add``); the other sizes
+    are checked again past it, as a bend further off the line can hide a
+    slow run.
 
     Raises:
         RuntimeError: An output differs from its operator's reference, or a
-            size stays off the line, measured otherwise each time, or reads
+            size stays off the line, measured again ``AGAIN`` times, or reads
             no latency.
         CpuWaitRefused: The host kept a run waiting for a CPU, again and
             again.
     """
-    latencies = [_median_us(op, log) for op in ops]
-    alike: set[int] = set()
+    curve = Curve(moved, [_runs_us(op, log) for op in ops])
     for _ in range(AGAIN):
-        k = off_line(moved, latencies, alike)
+        k = curve.off()
         if k is None:
             break
         log(
-            f"  latencies (us) {[round(t, 1) for t in latencies]} at {list(moved)} B: "
-            f"{moved[k]} B off the line, measured again"
+            f"  latencies (us) {[round(t, 1) for t in curve.latencies]} at {list(moved)} B: "
+            f"{moved[k]} B off the line (runs {[round(t, 1) for t in curve.runs[k]]}), "
+            f"measured again"
         )
-        again = _median_us(ops[k], log)
-        if latencies[k] > 0 and abs(again - latencies[k]) <= AGREE * latencies[k]:
-            alike.add(k)
-            log(f"  {moved[k]} B alike again ({again:.1f} us): the curve's own")
-        latencies[k] = again
-    k = off_line(moved, latencies, alike)
-    if k is not None:
-        raise RuntimeError(
-            f"{ops[0]!r}: latencies (us) {[round(t, 1) for t in latencies]} at "
-            f"{list(moved)} B: {moved[k]} B stays off the line the others make "
-            f"(more than {OFF_LINE:.0%}) after {AGAIN} more measurements"
-        )
-    slope, _ = np.polyfit(moved, [t * 1e-6 for t in latencies], 1)
-    log(f"  latencies (us) {[round(t, 1) for t in latencies]} at {list(moved)} B")
-    return 1 / slope / hz
+        if curve.add(k, _runs_us(ops[k], log)):
+            log(
+                f"  {moved[k]} B alike again ({curve.latencies[k]:.1f} us): the curve's own"
+            )
+    try:
+        rate = curve.rate(hz)
+    except ValueError as e:
+        raise RuntimeError(f"{ops[0]!r}: {e} after {AGAIN} more measurements") from e
+    log(f"  latencies (us) {[round(t, 1) for t in curve.latencies]} at {list(moved)} B")
+    return rate
 
 
 def read_gemv(rows: int, columns: int, channels: int, device) -> GEMV:
