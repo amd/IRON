@@ -881,6 +881,30 @@ def test_a_lane_read_beside_its_writer_still_shares_its_other_reader_s_end(devic
     assert verdict.ok, verdict.why
 
 
+def test_two_steps_reading_one_output_on_its_core_wait_naming_them(device):
+    """A SiLU read by a ReLU and a Tanh on its own core: the build waits naming them, at either transport, and fit waits on it.
+
+    An acquire names a fifo, not one of its ends, so a core reads a fifo
+    through one end; a second end there would never drain.
+    """
+    recording, region = toys.fan_out_on_one_core("fan_out_on_one_core", 4096)
+    profile = Profile()
+    profile.add_entry(Entry(root=region))
+    _, fused = composed(recording, profile)
+    (fusion,) = [f for f in fused if len(f.steps) > 1]
+    designs = [OperatorDesign(recording.steps[s].op.resolved()) for s in fusion.steps]
+    both = "steps 1 and 2 read lane 0 of step 0's y on one core"
+    for packets in (False, True):
+        with pytest.raises(NotImplementedError, match=both):
+            fused_configuration(
+                "fan_out_on_one_core",
+                dataclasses.replace(fusion, packets=packets),
+                designs,
+            )
+    with pytest.raises(NotImplementedError, match=both):
+        fit(profile, [Timed(recording)], device)
+
+
 def test_a_consumer_of_two_producers_on_one_worker_counts_all_three_on_its_core(
     device,
 ):

@@ -2800,7 +2800,7 @@ class Staging:
                     if self.cores is not None
                     else self.source.reader(lane)
                 )
-                self._shares(end, tile, distributes=True)
+                self._shares(end, lane, tile, distributes=True)
                 for piece, fifo in zip(pieces, made):
                     # The leading piece a sink lane reads alone, of a rank-1
                     # pool, or one its reader reads on a homed link's tile; a
@@ -2863,7 +2863,7 @@ class Staging:
                 if (
                     at == 0 or (homed and source_tiles[k] is tile)
                 ) and lane not in self.beside:
-                    self._shares(end, tile, distributes=False)
+                    self._shares(end, k, tile, distributes=False)
                 ends.append(end)
             # A link's pool holds one object type: a lone end delivered in
             # objects of its own moves into it by DMA.
@@ -2884,22 +2884,42 @@ class Staging:
                 [],
             )
 
-    def _shares(self, end: Any, tile: Any, distributes: bool) -> None:
+    def _shares(self, end: Any, lane: int, tile: Any, distributes: bool) -> None:
         """Keep ``end``'s fifo's objects in ``tile``'s memory where it can share a link's pool: rank 1, read as written (``in_place``).
 
         A lane read elsewhere too shares only a distribute's pool, each other
         reader draining a whole-object segment of it there (mlir-aie's
-        ``linkedInPlace``).
+        ``linkedInPlace``), and only filled in whole objects: the dialect
+        fills an object in pieces in place for one reader alone.
+
+        Raises:
+            NotImplementedError: ``lane`` is filled in pieces and read
+                elsewhere too.
         """
         fifo = end.object_fifo
-        if (
+        if not (
             len(fifo.shape) == 1
             and end.from_stream is None
             and in_place(fifo)
             and (distributes or len(self.source.feeds) == 1)
             and not self.source.keeps_host
         ):
-            fifo.delegate_tile = tile
+            return
+        if fifo.consumer_obj_type != fifo.obj_type and len(self.source.feeds) > 1:
+            (piece,), (whole,) = (
+                np_ndarray_type_get_shape(t)
+                for t in (fifo.obj_type, fifo.consumer_obj_type)
+            )
+            readers = [f"{type(f.op).__name__}.{f.name}" for f in self.source.feeds]
+            raise NotImplementedError(
+                f"lane {lane} of {type(self.source.op).__name__}."
+                f"{self.source.name}, filled {piece} elements a piece into the "
+                f"{whole}-element objects its readers {readers} take, held in "
+                f"place for one of them, is not built yet: the dialect fills an "
+                f"object in pieces in place for one reader only "
+                f"(objectfifo.allocate, 1-to-1)"
+            )
+        fifo.delegate_tile = tile
 
     def split(self, end: Any, given: list[int]) -> list[ObjectFifo]:
         """Return a memtile split of ``end``'s objects, a fifo a slot of ``given`` in turn, each of ``sink``'s ``obj_type``.
@@ -3227,7 +3247,7 @@ class Slicing(Staging):
         self.links = []
         tile = source_tiles[lane]
         end = self.source.reader(lane)
-        self._shares(end, tile, distributes=False)
+        self._shares(end, lane, tile, distributes=False)
         for fifo in fifos:
             fifo.delegate_tile = tile
         ObjectFifoLink(

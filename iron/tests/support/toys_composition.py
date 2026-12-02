@@ -778,6 +778,25 @@ def kept_outputs_on_one_core(
     return recording, region
 
 
+def fan_out_on_one_core(name: str, size: int) -> tuple[Recording, Region]:
+    """Return a ``SiLU`` read by a ``ReLU`` and a ``Tanh``, the three on one worker: one output read twice on its own core."""
+    silu = SiLU(size=size, tile_size=1024, num_aie_columns=1)
+    relu = ReLU(size=size, tile_size=1024, num_aie_columns=1)
+    tanh = Tanh(size=size, tile_size=1024, num_aie_columns=1)
+    recording = Recording.of_steps(
+        name,
+        sequences.steps((silu, "x", "y"), (relu, "y", "z"), (tanh, "y", "w")),
+        ["x"],
+        ["z", "w"],
+    )
+    region = Region(
+        (member(silu), member(relu), member(tanh)),
+        (CompositionEdge(0, "y", 1, "x"), CompositionEdge(0, "y", 2, "x")),
+        workers=((0, 1, 2),),
+    )
+    return recording, region
+
+
 # ----------------------------------------------------------------- region shape and schedule
 
 
