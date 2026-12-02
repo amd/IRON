@@ -910,10 +910,14 @@ def placement(
     tile's own DMA (``core_shortfall``) or an out-of-order channel no core
     replenishes (``unreplenished``); any other moves to the next placer. A transport whose refusal proves no placer
     places it (``past_device_budget``) is refused so under every later
-    placer, which is not run on it. Fit (``fusions.group_fit_verdict``) and the
-    build (``placer_and_transport``) both choose so, so neither takes a placement the
-    other does not. Refused by several, each placer's refusal is named whole:
-    the sequential placer's names the annealing one as a way out, which was
+    placer, which is not run on it. A longer run of host fills
+    (``Fusion.fills``) is tried only where the placer refuses the run half
+    as long, at the same packets and drains, for a shim's channels: joining
+    fills frees a shim's sending channels and nothing else. Fit
+    (``fusions.group_fit_verdict``) and the build (``placer_and_transport``)
+    both choose so, so neither takes a placement the other does not.
+    Refused by several, each placer's refusal is named whole: the
+    sequential placer's names the annealing one as a way out, which was
     tried too.
     """
     tried = list(tries)
@@ -921,10 +925,17 @@ def placement(
     beyond: dict[tuple[bool, int, int], str] = {}
     for placer in placers:
         refused = None
-        for transport in tried:
+        shim_short: set[tuple[bool, int, int]] = set()
+        for packets, drains, fills in tried:
+            shorter = (packets, drains, fills // 2)
+            if fills > 1 and shorter in tried and shorter not in shim_short:
+                continue
+            transport = (packets, drains, fills)
             refused = beyond.get(transport) or refusal(placer, *transport)
             if refused is None:
                 return placer, *transport
+            if SHIM_SHORT in refused and "ShimNOCTile" in refused:
+                shim_short.add(transport)
             if past_device_budget(refused):
                 beyond[transport] = refused
             # Another transport may move fewer ends by a core tile's own DMA,
