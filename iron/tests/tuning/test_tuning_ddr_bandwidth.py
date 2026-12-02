@@ -15,7 +15,7 @@ from iron.common.graph.sdf import analyze
 from iron.common.testing import run_test, vectors
 from iron.tests.support import toys_dataflow as toys
 from iron.tune.costmodel import CostModel
-from iron.tune.ddr import PER_STREAM, Ceiling, off_line, read_gemv
+from iron.tune.ddr import PER_STREAM, Ceiling, off_line, read_gemv, read_gemvs
 from iron.tune.measure import platform
 
 # (columns, channels) requested per nominal stream count; ``read_gemv`` takes
@@ -82,6 +82,17 @@ def test_a_size_off_the_line_the_others_make_is_found_and_a_clean_curve_passes()
     # The smallest size slow, or a middle one.
     assert off_line(moved, [400.0, 292.3, 563.2, 1130.7]) == 0
     assert off_line(moved, [148.8, 292.3, 900.0, 1130.7]) == 2
+
+
+def test_a_read_width_the_device_does_not_place_is_not_measured(device):
+    """npu1 places 4 columns: its 8-column read width is skipped, not timed at 4 and kept as a second 4-stream figure; npu2 places 8."""
+    four = read_gemvs(4, 1, device)
+    assert four is not None and {op.num_aie_columns for op in four} == {4}
+    eight = read_gemvs(8, 1, device)
+    if device.name == "npu1":
+        assert eight is None
+    else:
+        assert eight is not None and {op.num_aie_columns for op in eight} == {8}
 
 
 @pytest.mark.parametrize("rates", [None, {}], ids=["unmeasured", "empty"])

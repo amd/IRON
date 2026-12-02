@@ -186,6 +186,20 @@ def read_gemv(rows: int, columns: int, channels: int, device) -> GEMV:
             columns -= 1
 
 
+def read_gemvs(columns: int, channels: int, device) -> list[GEMV] | None:
+    """Return the weight-bound GEMVs reading each of ``READ_ROWS`` a lane at ``columns`` columns of ``channels`` lanes.
+
+    None where ``device`` places fewer columns.
+
+    Args:
+        columns: The columns asked for.
+        channels: The lanes a column.
+        device: The device they resolve for.
+    """
+    ops = [read_gemv(r, columns, channels, device) for r in READ_ROWS]
+    return ops if ops[0].num_aie_columns == columns else None
+
+
 def step_bytes(call: Timed, fused: Sequence[Fusion] = ()) -> list[tuple[float, float]]:
     """Return the bytes each step of ``call`` reads from DDR and writes to it, weighted over its points.
 
@@ -261,7 +275,7 @@ class Ceiling:
         objects: Against an object's elements, at ``OBJECT_CHANNELS``
             pass-throughs.
         read: Against the streams running at once, all reading (a GEMV lane
-            each).
+            each); a count the device does not place is not measured.
     """
 
     core_mhz: float
@@ -299,8 +313,14 @@ class Ceiling:
             if channels == OBJECT_CHANNELS:
                 objects[tile] = rate
         for columns, channels in READ_WIDTHS:
-            ops = [read_gemv(r, columns, channels, device) for r in READ_ROWS]
-            streams = ops[0].num_aie_columns * ops[0].num_channels
+            ops = read_gemvs(columns, channels, device)
+            streams = columns * channels
+            if ops is None:
+                log(
+                    f"GEMV, {streams} streams reading: skipped, {device.name} does "
+                    f"not place {columns} columns"
+                )
+                continue
             read[streams] = _per_stream(
                 ops, [r * READ_K * item for r in READ_ROWS], hz, log
             )
