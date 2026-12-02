@@ -663,6 +663,14 @@ def test_a_lane_delivering_its_slot_out_of_order_lands_an_object_a_descriptor(de
         re.M,
     )
     assert len(pieced) == 8, pieced
+    # Both joins land each lane on their tile's shared channel 0.
+    ports = re.findall(
+        r"objectfifo @\w+\(%\w+, \{%\w+, %\w+\}, [^)]*\) \{cons_ports = \[([^\]]*)\]"
+        r"[^\n]*out_of_order = true[^\n]*\} : !aie\.objectfifo<memref<96xbf16>> *$",
+        text,
+        re.M,
+    )
+    assert ports == ["#aie.end_port<DMA : 0>, #aie.end_port<DMA : 0>"] * 8, ports
     # Each lane sends from as many buffers as the RMSNorm join receives into:
     # its pool's depth, two descriptors a slot.
     (joined,) = re.findall(

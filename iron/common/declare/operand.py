@@ -1092,6 +1092,7 @@ class Operand:
         depth: int | None = None,
         exact: bool = False,
         least: int | None = None,
+        port: Port | None = None,
     ) -> Any:
         """Return a consumer end of output lane ``lane`` for an on-chip reader.
 
@@ -1105,7 +1106,9 @@ class Operand:
         it is: a composition's chosen depth, which the dataflow analysis has held
         free of that deadlock. ``least``, the analysis's least for this end where
         none is chosen, stands for the call's objects: the end is as deep as the
-        deeper of it and ``depth``.
+        deeper of it and ``depth``. ``port`` pins a new end's channel (a join
+        taking the lane out of order on its channel 0); the bound end keeps
+        its own.
 
         An input's lane is read by its own cores already: another reader
         (an inflow's) is a later reader of the host's stream.
@@ -1128,12 +1131,13 @@ class Operand:
         if exact:
             # A lane its core pushes onto a shared channel lands a call deep.
             return fifo.cons(
-                depth if self.shared_depths is None else max(depth or 1, whole)
+                depth if self.shared_depths is None else max(depth or 1, whole),
+                port=port,
             )
         own = fifo.depth if depth is None else depth
         if least is not None:
-            return fifo.cons(max(least, own or 1))
-        return fifo.cons(max(whole, own or 1))
+            return fifo.cons(max(least, own or 1), port=port)
+        return fifo.cons(max(whole, own or 1), port=port)
 
     @property
     def on_chip(self) -> bool:
@@ -2727,7 +2731,12 @@ class Staging:
                 end = (
                     self.source_fifos[k].cons(self.depth, from_stream=placed)
                     if self.cores is not None
-                    else self.source.reader(k)
+                    else self.source.reader(
+                        k,
+                        port=(
+                            Port.dma(0) if k in self.source.out_of_order_lanes else None
+                        ),
+                    )
                 )
                 if at == 0 and lane not in self.beside:
                     self._shares(end, tile, distributes=False)
