@@ -2799,6 +2799,8 @@ def share(
         id(w): {id(w)} for j in group for w in arrays[j].workers
     }
     restaged = False
+    # Each producer lane's readers of the lane itself, by the fifo's id.
+    readers: dict[int, list[tuple[Edge, int, Worker]]] = {}
     for e in edges:
         (made,) = [b for b in arrays[e.producer].op.buffers if b.name == e.output]
         (taken,) = [b for b in arrays[e.consumer].op.buffers if b.name == e.input]
@@ -2845,6 +2847,18 @@ def share(
             merged = joined[id(ends[0][0])] | joined[id(ends[1][0])]
             for w in merged:
                 joined[w] = merged
+            if read is fifo:
+                readers.setdefault(id(fifo), []).extend((e, lane, w) for w in ends[1])
+    for reading in readers.values():
+        for (e, lane, w), (f, _, v) in itertools.combinations(reading, 2):
+            # An acquire names the fifo, not the end, so a core reads one end.
+            if e.consumer != f.consumer and id(v) in joined[id(w)]:
+                raise NotImplementedError(
+                    f"one core for steps {tuple(group)} is not built yet: steps "
+                    f"{e.consumer} and {f.consumer} read lane {lane} of step "
+                    f"{e.producer}'s {e.output} on one core, through one end of "
+                    f"its fifo"
+                )
     workers = {id(w): (j, w) for j in group for w in arrays[j].workers}
     if not restaged and len(workers) != len(group) * len(arrays[group[0]].workers):
         raise NotImplementedError(
