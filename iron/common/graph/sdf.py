@@ -221,31 +221,41 @@ class Flow:
 
     def runs(self, depths: Mapping[int, int]) -> str | None:
         """Return why the call deadlocks with each edge ``depths`` deep, or None where it completes."""
+        return self._replay(depths)[0]
+
+    def _replay(self, depths: Mapping[int, int]) -> tuple[str | None, list[int]]:
+        """Return why the call deadlocks with each edge ``depths`` deep (None where it completes), and the most objects each edge's writer took room for.
+
+        At that most, the edge alone shallower, the call replays as it did.
+        """
+        room = [0] * len(self.channels)
         filled = [c.initial for c in self.channels]
         totals = self._written
         phase_of = [c.phase for c in self.channels]
         written = [0] * len(self.channels)
         at = [0] * len(self.programs)
+        # Per phase, its edges not yet written all a call writes: the least
+        # phase holding one is open, each sweep.
+        unwritten = Counter(phase_of[e] for e, total in enumerate(totals) if total > 0)
+        last = max(phase_of, default=0)
         while True:
-            open_phase = min(
-                (
-                    c.phase
-                    for e, c in enumerate(self.channels)
-                    if written[e] < totals[e]
-                ),
-                default=max((c.phase for c in self.channels), default=0),
-            )
+            open_phase = min((q for q, n in unwritten.items() if n), default=last)
             ran = False
             for a, program in enumerate(self._steps):
                 n, length = at[a], len(program)
                 while n < length:
                     e, producer, acquire, count = program[n]
                     if producer and acquire:
-                        if depths[e] - filled[e] < count:
+                        need = filled[e] + count
+                        if need > depths[e]:
                             break
+                        if need > room[e]:
+                            room[e] = need
                     elif producer:
                         filled[e] += count
                         written[e] += count
+                        if totals[e] <= written[e] < totals[e] + count:
+                            unwritten[phase_of[e]] -= 1
                     elif acquire:
                         if filled[e] < count or phase_of[e] > open_phase:
                             break
@@ -256,28 +266,23 @@ class Flow:
                     at[a] = n
                     ran = True
             if all(n == len(p) for n, p in zip(at, self.programs)):
-                return None
+                return None, room
             if not ran:
                 waiting = [
                     f"actor {a} at access {n} of {len(p)}"
                     for a, (n, p) in enumerate(zip(at, self.programs))
                     if n < len(p)
                 ]
-                return "deadlocks: " + ", ".join(waiting)
+                return "deadlocks: " + ", ".join(waiting), room
 
     def _holds(self) -> dict[int, int]:
-        return {
-            e: max(
-                [c.initial, 1]
-                + [
-                    ev.count
-                    for program in self.programs
-                    for ev in program
-                    if ev.channel == e and ev.acquire
-                ]
-            )
-            for e, c in enumerate(self.channels)
-        }
+        """Return each edge's most objects an access holds, its initial ones, or one."""
+        most = [max(c.initial, 1) for c in self.channels]
+        for program in self._steps:
+            for e, _, acquire, count in program:
+                if acquire and count > most[e]:
+                    most[e] = count
+        return dict(enumerate(most))
 
     def ceiling(self, fixed: Mapping[int, int] | None = None) -> dict[int, int]:
         """Return each edge's depth past which more cannot matter: all a call writes on it, and what it starts with and holds; ``fixed`` edges at theirs."""
@@ -393,19 +398,23 @@ class Flow:
         fixed = dict(fixed or {})
         holds = self._holds()
         ceiling = self.ceiling(fixed)
-        why = self.runs(ceiling)
+        why, room = self._replay(ceiling)
         if why is not None:
             return {}, why
         depths = {}
         for e in range(len(self.channels)):
             if e in fixed:
                 continue
-            low, high = holds[e], ceiling[e]
-            # Most edges run at the least they hold: one replay, not a search.
+            # The room its writer took at the ceiling runs too (``_replay``).
+            low, high = holds[e], max(holds[e], room[e])
+            # Most edges run at the least they hold, or need all that room:
+            # a replay or two, not a search.
             if low < high and self.runs({**ceiling, e: low}) is None:
                 high = low
             elif low < high:
                 low += 1
+                if low < high and self.runs({**ceiling, e: high - 1}) is not None:
+                    low = high
             while low < high:
                 middle = (low + high) // 2
                 if self.runs({**ceiling, e: middle}) is None:
