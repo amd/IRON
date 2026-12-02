@@ -148,6 +148,7 @@ _BUILT_COMBOS = {
         ),
         (HandOff.SPLIT, "skip", "l1", "min", "same", "recorded"),
         (HandOff.LAYOUT, "through_memory", "l1", "knee", "different", "smaller"),
+        (HandOff.BROADCAST, "skip", "l1", "knee", "same", "recorded"),
     },
     "npu2": {
         (HandOff.RATIO, "chain", "memtile", "min_minus_one", "same", "recorded"),
@@ -258,16 +259,8 @@ _REFUSED_COMBOS = {
 
 # Each device's combos within fit's counts, a lower bound, whose placement
 # every placer fit may try refuses, and what the placers name: fit waits on
-# the placers it does not try. The broadcast held in L1 across the skip on
-# npu1: its restage's locks, as AIE2 groups them, past every core tile's.
-_PLACED_PAST = {
-    "npu1": {
-        (HandOff.BROADCAST, "skip", "l1", "knee", "same", "recorded"): (
-            "lock capacity unsatisfiable"
-        ),
-    },
-    "npu2": {},
-}
+# the placers it does not try.
+_PLACED_PAST = {"npu1": {}, "npu2": {}}
 
 
 # Combos fit refuses at the analysis whatever their depth, on every device,

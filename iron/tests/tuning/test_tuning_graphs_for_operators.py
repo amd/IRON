@@ -519,7 +519,6 @@ def test_prefill_scores_staged_into_the_mask_add_are_bit_identical(device):
     assert result.ok, result.why
 
 
-@pytest.mark.parametrize("device", _GEMM_COMPOSED, indirect=True)
 @pytest.mark.supported_devices("npu1", "npu2")
 def test_prefill_graph_is_no_worse_than_its_own_untuned_build(device):
     qk, add_mask, softmax, pv = toys.prefill_attention_ops(SEQ, KV_LEN, HEAD_DIM)
