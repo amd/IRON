@@ -231,17 +231,17 @@ _PAST_A_CORE = {
 # placed, and the count it names: a core's own ends past its channels, or a
 # restage held in L1 on a core past a core tile's locks, a pair a segment a
 # DMA there fills or drains.
+# Five inputs on the diamond's one core: a fill sharing a channel holds its
+# call of a GEMV's weights on a memtile, past its memory.
+_DIAMOND_PAST_A_CORE = {
+    (HandOff.EQUAL, "diamond", "later_phase", "knee", "same", "recorded")
+}
 _REFUSED_COMBOS = {
-    "npu1": dict.fromkeys(_PAST_A_CORE, "input channels"),
+    "npu1": dict.fromkeys(_PAST_A_CORE | _DIAMOND_PAST_A_CORE, "input channels"),
     "npu2": {
-        **dict.fromkeys(_PAST_A_CORE, "input channels"),
+        **dict.fromkeys(_PAST_A_CORE | _DIAMOND_PAST_A_CORE, "input channels"),
         (HandOff.SPLIT, "chain", "later_phase", "more", "same", "recorded"): (
             "takes 20 locks"
-        ),
-        # Five inputs on the diamond's one core: a fill sharing a channel holds
-        # its call of a GEMV's weights on a memtile, past its memory.
-        (HandOff.EQUAL, "diamond", "later_phase", "knee", "same", "recorded"): (
-            "input channels"
         ),
     },
 }
@@ -389,6 +389,26 @@ def test_each_toy_round_trips_and_is_reached_by_candidate_edits(
     assert loaded.entries() == [entry]
     reached = reached_by_candidates(region, [Timed(recording)], device)
     assert reached.entries() == [entry]
+
+
+@pytest.mark.parametrize(
+    "device", [pytest.param("npu1", id="device_npu1")], indirect=True
+)
+def test_the_diamond_past_a_core_is_refused_at_counts_on_npu1(device):
+    """diamond equal later_phase knee on npu1, as on npu2: fit refuses it at counts, its core past a core tile's input channels, before any composition."""
+    (combo,) = _DIAMOND_PAST_A_CORE
+    _, recording, region, _ = combination_toy(device, *combo)
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    call = Timed(
+        recording,
+        values={
+            v.name: limit.hi - 1 for v, limit in zip(recording.values, recording.limits)
+        },
+    )
+    verdict = fit(profile, [call], device)
+    assert not verdict.ok and verdict.stage == "counts", verdict
+    assert "input channels" in (verdict.why or ""), verdict.why
 
 
 @pytest.mark.parametrize(
