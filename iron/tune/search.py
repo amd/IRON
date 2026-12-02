@@ -1154,9 +1154,13 @@ def candidates(
                             )
                             trial = Profile()
                             trial.add_entry(prefetched)
+                            # Hoisting reads no least depth, so the analyses
+                            # holding them run only where a trial hoists.
                             try:
                                 with set_current_device(device):
-                                    _, fused = composed(built, trial, device)
+                                    _, fused = composed(built, trial)
+                                    if any(f.hoisted for f in fused):
+                                        _, fused = composed(built, trial, device)
                             except (
                                 NotImplementedError,
                                 ValueError,
