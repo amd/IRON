@@ -495,6 +495,12 @@ class GEMV(Finishing):
     # B's copy vectors and the kernel's, a few of them.
     K_SPLITS: ClassVar[int] = 3
 
+    def rereads(self, name: str) -> int:
+        """Return its batches for ``A`` where they share its one matrix, each reading it whole; else one."""
+        if name == "A" and self.num_matrices == 1:
+            return self.num_batches or 1
+        return 1
+
     def equivalents(self) -> dict[str, bool]:
         """GEMM where batches share one matrix; where a core cannot hold K, K split into windows whose float32 partials sum, rounded once.
 

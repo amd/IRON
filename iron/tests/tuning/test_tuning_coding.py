@@ -14,14 +14,16 @@ import iron
 from iron.common.declare import Profile
 from iron.common.declare.composition import (
     Configuration,
-    Edge as CompositionEdge,
-    EdgeWaits,
     Entry,
     Member,
     Refinement,
     Region,
 )
+from iron.common.declare.composition import (
+    Edge as CompositionEdge,
+)
 from iron.common.graph.compiled import apply_profile, image_recording
+from iron.common.graph.fusion import composed
 from iron.common.graph.record import Recording
 from iron.common.graph.sdf import Derivation
 from iron.common.image.step import Edge, HandOff
@@ -177,6 +179,60 @@ def test_coded_weights_are_bit_identical_to_plain(workers, columns, device):
     assert result.ok, result.why
 
 
+def test_a_weight_read_again_each_batch_takes_its_decode_run_once_a_read(device):
+    """A GEMV reading its one A whole in each of 8 batches, fed on-chip by Decode: the decode runs once a read.
+
+    Their lanes meet only with the decode run 8 times a call
+    (``Operator.run_again``), which the composer gives it; fit holds the
+    region.
+    """
+    weight = small_integer_weight((256, 512), 0)
+    recording = coded_consumer_recording_with_weight(
+        rows=1, num_aie_columns=4, weight=weight, num_batches=8
+    )
+    once = Decode(M=256, K=512, rows=1, num_aie_columns=4).resolved(device)
+    passed = once._with_tunables(**once.run_again(8)).resolved(device)
+    gemv = GEMV(
+        M=256,
+        K=512,
+        num_aie_columns=4,
+        tile_size_input=1,
+        tile_size_output=64,
+        num_batches=8,
+        repeat=8,
+        feed_b=True,
+    ).resolved(device)
+    assert gemv.rereads("A") == 8
+    assert "8 times" in (gemv.A.mismatch(once.out, device) or "")
+    assert gemv.A.mismatch(passed.out, device) is None
+    profile = Profile()
+    profile.add_entry(
+        Entry(root=_coded_region(M=256, K=512, rows=1, num_aie_columns=4, workers=()))
+    )
+    tunables, _ = composed(recording, profile)
+    assert tunables[0]["passes"] == 8
+    verdict = fit(profile, [Timed(recording)], device)
+    assert verdict.ok, verdict.why
+
+
+@pytest.mark.extensive
+@pytest.mark.supported_devices("npu2")
+def test_a_decode_run_once_a_read_into_a_batched_gemv_is_bit_identical(device):
+    """The coded region over a GEMV re-reading its weight in each of 256 batches: bit-identical to the steps apart."""
+    weight = small_integer_weight((2048, 8192), 0)
+    recording = coded_consumer_recording_with_weight(
+        rows=1, num_aie_columns=4, weight=weight, num_batches=256
+    )
+    profile = Profile()
+    profile.add_entry(
+        Entry(root=_coded_region(M=2048, K=8192, rows=1, num_aie_columns=4, workers=()))
+    )
+    result = check(
+        profile, Profile(), [Timed(recording)], device, refinement=Refinement.EXACT
+    )
+    assert result.ok, result.why
+
+
 @pytest.mark.extensive
 @unbuilt
 @pytest.mark.supported_devices("npu1", "npu2")
@@ -284,25 +340,6 @@ def test_a_gemv_a_decode_feeds_streams_its_vector_on_its_own(device):
     """Fed on its A, a ``GEMV`` takes its vector on a stream of its own (``feed_b``): unstreamed, B rides A's stream from the host."""
     region = _coded_region(M=128, K=128, rows=1, num_aie_columns=1)
     assert region.step_tunables()[1]["feed_b"] is True
-
-
-def test_a_decode_into_a_gemv_reading_its_weight_once_a_batch_waits_naming_the_reads(
-    device,
-):
-    """A ``Decode`` fed on chip into a batched ``GEMV``, which reads its A once a batch, waits naming how often: its producer would run once a read.
-
-    Nothing rides A's lanes (``feed_b``), so the extra objects are A's own.
-    """
-    weight = small_integer_weight((128, 128), 0)
-    recording = coded_consumer_recording_with_weight(
-        rows=1, num_aie_columns=1, weight=weight, num_batches=4
-    )
-    profile = Profile()
-    profile.add_entry(
-        Entry(root=_coded_region(M=128, K=128, rows=1, num_aie_columns=1, workers=()))
-    )
-    with pytest.raises(EdgeWaits, match="A is read 4 times a call"):
-        fit(profile, [Timed(recording)], device)
 
 
 def test_lossy_coding_is_never_proposed(device):

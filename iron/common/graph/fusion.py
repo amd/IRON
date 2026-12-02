@@ -607,6 +607,27 @@ def in_turn(
     return region, tuple(turns)
 
 
+def run_again(region: Region, ops: Sequence[Operator]) -> dict[int, dict[str, Any]]:
+    """Return, by place in ``region``, the tunables running each producer once a read.
+
+    Of an on-chip edge into an input ``ops``' consumer reads whole several
+    times a call (``Operator.rereads``), as the producer gives them
+    (``Operator.run_again``); one not built to is left as it is, for the
+    analysis to refuse.
+    """
+    found: dict[int, dict[str, Any]] = {}
+    for e in region.edges:
+        if e.across_calls or e.kind is EdgeKind.DDR:
+            continue
+        reads = ops[e.consumer].rereads(e.input)
+        if reads == 1:
+            continue
+        again = ops[e.producer].run_again(reads)
+        if again is not None:
+            found[e.producer] = again
+    return found
+
+
 def composed(
     recording: Recording, profile: Profile, device: Device | None = None
 ) -> tuple[dict[int, dict[str, Any]], tuple[Fusion, ...]]:
@@ -845,7 +866,7 @@ def composed(
             through_memory = [
                 e for e in region.edges if not e.across_calls and e.kind is EdgeKind.DDR
             ]
-            given = region.step_tunables()
+            given = list(region.step_tunables())
             # Each step as the build makes it: its shape's entries, then the region's.
             tuned = [
                 recording.steps[s].op._with_tunables(
@@ -855,6 +876,9 @@ def composed(
                 )
                 for k, s in enumerate(match)
             ]
+            for k, again in run_again(region, [op.resolved() for op in tuned]).items():
+                tuned[k] = tuned[k]._with_tunables(**again)
+                given[k] = {**given[k], **again}
             # Its steps as they run, which an order may have moved from recorded.
             running = tuple(sorted(match))
             if running != tuple(range(running[0], running[-1] + 1)):

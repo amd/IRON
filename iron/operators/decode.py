@@ -1,7 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (C) 2026 Advanced Micro Devices, Inc. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+from typing import Any
+
 import numpy as np
+from aie.helpers.taplib import TensorAccessPattern
 from aie.iron import In, Out, Worker
 from aie.iron.controlflow import range_
 from aie.iron.kernels import datamovement
@@ -10,6 +13,7 @@ from aie.utils.verify import Tolerance
 from ml_dtypes import bfloat16
 
 from iron.common import Built, Operator, Rtp, Unresolvable
+from iron.common.declare.operator import LaneTransfers
 from iron.common.testing import Case, Testing
 
 
@@ -51,7 +55,12 @@ class Decode(Operator):
         capacity=datamovement.CODED_CAPACITY,
     )
     out = Out(M, K, obj_shape=(rows, K), per=(num_aie_columns,))
-    tiles = per_call(derive=lambda op: op.M // (op.num_aie_columns * op.rows))
+    # Decodes a call: its coded rows read again and decoded again a pass, set
+    # where an edge feeds a consumer reading the weight that many times.
+    passes: int = tunable(default=1)
+    tiles = per_call(
+        derive=lambda op: op.passes * op.M // (op.num_aie_columns * op.rows)
+    )
 
     def validate(self) -> None:
         if self.K % 64:
@@ -96,6 +105,25 @@ class Decode(Operator):
                 f"Decode: M ({self.M}) must divide into {self.num_aie_columns} "
                 f"columns of {self.rows}-row tiles"
             )
+
+    def rereads(self, name: str) -> int:
+        """Return its passes for ``A``, read whole each."""
+        return self.passes if name == "A" else 1
+
+    def run_again(self, reads: int) -> dict[str, Any] | None:
+        """Return ``reads`` passes."""
+        return {"passes": reads}
+
+    def lane_transfers(self, operand, dev) -> LaneTransfers | None:
+        """Return each lane's block of rows walked once a pass, where it takes several; else None (derived)."""
+        if self.passes == 1:
+            return None
+        parts = TensorAccessPattern.full(tuple(operand.shape)).partition(
+            operand.lanes, operand.batch_axes
+        )
+        return [
+            (i, part.repeat(self.passes), None, None) for i, part in enumerate(parts)
+        ]
 
     def build(self) -> Built:
         rows = self.rows

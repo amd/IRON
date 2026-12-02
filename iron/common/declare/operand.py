@@ -1006,19 +1006,24 @@ class Operand:
             ]
             for transfers in (self.transfers(dev), source.transfers(dev))
         )
-        # Each lane's walks in turn as tensor indices, a padded place -1.
+        # Each lane's walks in turn as tensor indices, a padded place -1; this
+        # input's once a read, where its operator reads it whole again.
+        reads = self.op.rereads(self.name)
         walks = [
             [
-                np.concatenate(
-                    [np.empty(0, np.int64)]
-                    + [
-                        tap.gather(np.arange(math.prod(tap.tensor_dims)), -1)
-                        for tap in taps
-                    ]
+                np.tile(
+                    np.concatenate(
+                        [np.empty(0, np.int64)]
+                        + [
+                            tap.gather(np.arange(math.prod(tap.tensor_dims)), -1)
+                            for tap in taps
+                        ]
+                    ),
+                    count,
                 )
                 for taps in side
             ]
-            for side in (mine, theirs)
+            for side, count in ((mine, reads), (theirs, 1))
         ]
         lane = next(
             (
@@ -1033,7 +1038,7 @@ class Operand:
         return (
             f"{self.name} and {source.name} disagree on lane {lane}'s host access "
             f"order: {source.name} visits {theirs[lane]}, {self.name} visits "
-            f"{mine[lane]}"
+            f"{mine[lane]}" + (f", {reads} times" if reads > 1 else "")
         )
 
     def cascade_to(self, sink: Operand) -> list[tuple[Any, Any]]:

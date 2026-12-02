@@ -49,7 +49,7 @@ from ..image import compose
 from ..image.compose import Spliced, cascade_cores, splice, spliceable
 from ..image.step import BufferRef, Edge, EdgeKind, HandOff, unread
 from .clock import kernel_cycles
-from .fusion import bypasses, composed, dissolves, keeps
+from .fusion import bypasses, composed, dissolves, keeps, run_again
 from .record import Recording
 
 # The most values of a per-call value a region is analysed at to hold its
@@ -949,7 +949,18 @@ class Derivation:
         # Per step, the graph expression each of its per-call values is bound
         # to, and its extents at this call.
         bindings: list[tuple[dict[str, Any], dict[str, int]]] = []
-        for i, (s, given) in enumerate(zip(self.match, region.step_tunables())):
+        # Each step's tunables, a producer fed into an input read whole again
+        # run once a read, as the composer builds it.
+        stepped = list(region.step_tunables())
+        for k, again in run_again(
+            flat,
+            [
+                recording.steps[s].op._with_tunables(**g)
+                for s, g in zip(self.match, stepped)
+            ],
+        ).items():
+            stepped[k] = {**stepped[k], **again}
+        for i, (s, given) in enumerate(zip(self.match, stepped)):
             step = recording.steps[s]
             op = step.op
             bound = {
@@ -2571,6 +2582,17 @@ class Derivation:
                 walk.flags.writeable = False
                 self.walks[key] = walk
             stream = self.walks[key]
+            # A buffer its own sequence reads whole again a call moves its walk
+            # once a read.
+            reads = operand.op.rereads(operand.name)
+            if (
+                reads > 1
+                and isinstance(handle, ObjectFifoHandle)
+                and self.objects.get(handle.object_fifo, 0)
+                * math.prod(handle.object_fifo.shape)
+                == reads * len(stream)
+            ):
+                stream = np.tile(stream, reads)
             # A lane pinned to a shim channel or a route moves its walk whole.
             if whole or not isinstance(handle, ObjectFifoHandle):
                 streams.append(stream)
@@ -3231,10 +3253,25 @@ class Derivation:
                 if all(f in self.objects for f in ins)
                 else None
             )
+            # Read whole again a call, it takes its producer run once a read.
+            again = self.ops[c].rereads(edge.input)
+            made_lanes = self.lanes[p].get(edge.output, [])
+            passed = (
+                sum(self.objects[f] for f in made_lanes)
+                if made_lanes and all(f in self.objects for f in made_lanes)
+                else None
+            )
             if (
                 sizes[1] is not None
                 and moved is not None
                 and moved > sink.elements // sizes[1]
+                and not (
+                    again > 1
+                    and moved * sizes[1] == again * sink.elements
+                    and passed is not None
+                    and sizes[0] is not None
+                    and passed * sizes[0] == moved * sizes[1]
+                )
             ):
                 riders = [
                     b.name
