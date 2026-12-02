@@ -82,6 +82,9 @@ def test_a_size_off_the_line_the_others_make_is_found_and_a_clean_curve_passes()
     # The smallest size slow, or a middle one.
     assert off_line(moved, [400.0, 292.3, 563.2, 1130.7]) == 0
     assert off_line(moved, [148.8, 292.3, 900.0, 1130.7]) == 2
+    # npu2's one-stream GEMV read, three times alike: its largest size under
+    # the line is the curve, not a slow run.
+    assert off_line(moved, [25.6, 49.6, 98.0, 167.2]) is None
 
 
 def test_a_read_width_the_device_does_not_place_is_not_measured(device):
