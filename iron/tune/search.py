@@ -26,6 +26,7 @@ import time
 from collections import Counter
 from collections.abc import Hashable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
+from enum import Enum
 from fractions import Fraction
 from pathlib import Path
 from typing import Any, Literal, Protocol
@@ -8767,14 +8768,10 @@ def search(
     # What exact takes match bit for bit: start, until a NO_WORSE take moves
     # the outputs off it.
     moved = running
-    tried: set[str] = set()
+    tried = Tried()
     if hung is not None and hung.exists():
-        tried.update(json.loads(line) for line in hung.read_text().splitlines())
+        tried.edits.update(json.loads(line) for line in hung.read_text().splitlines())
     held = _Held(calls, device)
-    # Each version's least change a pricing has told from its noise so far.
-    floors: dict[Version, float] = {}
-    # Each version's call time as a pricing last measured its base.
-    called: dict[Version, float] = {}
     # What the tune spends on builds and timing, where it counts them; the
     # edit being handled, from when it was taken up.
     spent = SPENT.get() or Spent()
@@ -8878,28 +8875,26 @@ def search(
                 surviving.sort(key=lambda s: (-s[0], s[1]))
                 released = [e for _, _, e in surviving[:settings_a_round]]
                 for _, _, e in surviving[settings_a_round:]:
-                    tried.discard(repr(e))
+                    tried.edits.discard(repr(e))
                     later[str(survived)] += 1
                 surviving = []
                 waiting = edit
                 continue
             if edit is None:
                 break
-            # Entry is unhashable, so an edit is known by its repr.
-            if not screened:
-                if repr(edit) in tried:
-                    continue
-                tried.add(repr(edit))
-            if headroom is not None and headroom.out_of_reach(edit, floors, called):
+            passed = tried.passes(edit, headroom, stalls, screened, stone)
+            if passed is Passed.OUT_OF_REACH:
                 out_of_reach += 1
-                continue
-            if stalls.passes_over(edit, stone):
-                # Not priced: the next round prices it afresh.
-                tried.discard(repr(edit))
+            if passed is not None:
                 continue
             handling = _Handling.of(kind_of(edit), len(edit.touches), graph, spent)
             judged = Alone(None)
-            if by_share and alone is not None and alone not in tried and not screened:
+            if (
+                by_share
+                and alone is not None
+                and alone not in tried.edits
+                and not screened
+            ):
                 try:
                     judged = (
                         _alone(
@@ -8927,7 +8922,7 @@ def search(
                 logger.info("search: %s is no faster alone: passed over", edit)
                 continue
             if judged.later:
-                tried.discard(repr(edit))
+                tried.edits.discard(repr(edit))
                 later[alone] += 1
                 continue
             if (
@@ -9020,13 +9015,7 @@ def search(
                 edit,
                 _per_call(measured),
             )
-            for c in measured.calls:
-                if c.noise_us is not None:
-                    floors[c.version] = min(
-                        floors.get(c.version, math.inf), CONFIDENCE * c.noise_us
-                    )
-                if c.base_us:
-                    called[c.version] = c.base_us
+            tried.priced(measured)
             stalls.priced(edit, measured.gains)
             if (
                 not stone
@@ -9607,6 +9596,82 @@ class Stalls:
             return False
         self.stalled[key] += 1
         return True
+
+
+class Passed(Enum):
+    """Why a search takes up an edit and does not price it (``Tried.passes``)."""
+
+    TRIED = "tried"
+    OUT_OF_REACH = "out of reach"
+    STALLED = "stalled"
+
+
+@dataclass
+class Tried:
+    """What a search has taken up over its rounds, and what its pricings have told: which edits it prices.
+
+    Attributes:
+        edits: Each edit taken up, by its repr (an ``Entry`` is
+            unhashable), and what hung the device (``search``'s ``hung``).
+        floors: Each version's least change a pricing has told from its
+            noise so far (``CONFIDENCE`` standard errors).
+        called: Each version's call time as a pricing last measured its
+            base.
+    """
+
+    edits: set[str] = field(default_factory=set)
+    floors: dict[Version, float] = field(default_factory=dict)
+    called: dict[Version, float] = field(default_factory=dict)
+
+    def passes(
+        self,
+        edit: Edit,
+        headroom: Headroom | None,
+        stalls: Stalls,
+        screened: bool = False,
+        stone: bool = False,
+    ) -> Passed | None:
+        """Return why ``edit`` is not priced now, taking it up; None where it is priced.
+
+        One taken up before is not priced again, but a setting its screen
+        released (``screened``). One that saves less in every call than a
+        pricing can tell from its noise (``Headroom.out_of_reach``, where
+        the round is surveyed) or whose kind ``stalls`` has stalled
+        (``Stalls.passes_over``) is passed over and not kept as taken up: a
+        later round, its floors lower or its kind priced afresh, takes it up
+        again.
+
+        Args:
+            edit: The edit.
+            headroom: The round's headroom; None where it is not surveyed.
+            stalls: The round's stalls.
+            screened: Its screen released it, so it was taken up before.
+            stone: A stepping stone, which never stalls.
+        """
+        known = repr(edit)
+        if not screened:
+            if known in self.edits:
+                return Passed.TRIED
+            self.edits.add(known)
+        if headroom is not None and headroom.out_of_reach(
+            edit, self.floors, self.called
+        ):
+            self.edits.discard(known)
+            return Passed.OUT_OF_REACH
+        if stalls.passes_over(edit, stone):
+            self.edits.discard(known)
+            return Passed.STALLED
+        return None
+
+    def priced(self, measured: Measured) -> None:
+        """Take what a pricing told: each call's noise floor where it is the least yet, and its base's time."""
+        for c in measured.calls:
+            if c.noise_us is not None:
+                self.floors[c.version] = min(
+                    self.floors.get(c.version, math.inf), CONFIDENCE * c.noise_us
+                )
+            if c.base_us:
+                self.called[c.version] = c.base_us
 
 
 @dataclass

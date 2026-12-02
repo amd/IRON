@@ -6,10 +6,13 @@
 Each figure is the slope of a call's latency over the bytes each stream
 moves, fitted across four sizes of one design, so a call's fixed cost
 drops out; every timed run is first checked against its operator's
-reference. Read and write together are ``Copy``'s memtile pass-throughs,
-each channel a stream in and a stream out; read alone is a weight-bound
-``GEMV``'s ``A``, a lane a stream, at the widths the bandwidth tests
-request.
+reference. A size's latency is the median of ``RUNS`` separate timed runs,
+and one off the line the other sizes make (``off_line``: a run that came
+out slow throughout) is measured again, the curve refused with its numbers
+where it stays off. Read and write together are ``Copy``'s memtile
+pass-throughs, each channel a stream in and a stream out; read alone is a
+weight-bound ``GEMV``'s ``A``, a lane a stream, at the widths the bandwidth
+tests request.
 
 ``python -m iron.tune.ddr`` measures the attached NPU and writes its curves,
 under its part and power mode, to the cost store (``CostModel.ddr``). They
@@ -25,6 +28,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import math
+import statistics
 import subprocess
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
@@ -59,18 +63,56 @@ READ_WIDTHS = ((1, 1), (2, 1), (4, 1), (8, 1), (8, 2))
 READ_K, READ_ROWS = 2048, (64, 128, 256, 512)
 FIELDS = ("mixed", "objects", "read")
 TIMED_ITERS = 50
+# Separate timed runs, each TIMED_ITERS runs' median, a size's latency is the median of.
+RUNS = 3
+# A size this far off the line the others make, as a share of the line's rise across the sizes, is off it.
+OFF_LINE = 0.1
+# How many times sizes off the line are measured again before the curve is refused.
+AGAIN = 3
 
 
-def _per_stream(
-    ops: Sequence[Operator], moved: Sequence[int], hz: float, log: Callable
-) -> float:
-    """Return the bytes a stream moves a cycle: the inverse slope of ``ops``' latencies over the bytes ``moved`` a stream, each.
+def off_line(moved: Sequence[float], latencies: Sequence[float]) -> int | None:
+    """Return the size whose latency is off the line the other sizes make; None where every size is on it.
+
+    The line is fitted to every size but one: the one whose leaving out
+    fits the rest best, so one far-off latency does not drag the line
+    toward itself. A size is off it by its distance from it as a share of
+    the line's rise across the sizes, which the slope is read from; one
+    more than ``OFF_LINE`` off is off, and so is the best fit's left-out
+    size where the fit itself leaves another so far off (two sizes off).
+
+    Args:
+        moved: The bytes a stream moves at each size; four or more.
+        latencies: The latency at each, in any one unit.
+    """
+    span = max(moved) - min(moved)
+    best: tuple[float, int, float] | None = None
+    for k in range(len(moved)):
+        rest = [i for i in range(len(moved)) if i != k]
+        slope, intercept = np.polyfit(
+            [moved[i] for i in rest], [latencies[i] for i in rest], 1
+        )
+        rise = slope * span
+        off = [
+            abs(t - (slope * m + intercept)) / rise if rise > 0 else math.inf
+            for m, t in zip(moved, latencies)
+        ]
+        fit = max(off[i] for i in rest)
+        if best is None or fit < best[0]:
+            best = (fit, k, off[k])
+    assert best is not None, "four or more sizes"
+    fit, k, own = best
+    return k if max(fit, own) > OFF_LINE else None
+
+
+def _median_us(op: Operator) -> float:
+    """Return ``op``'s latency in microseconds: the median of ``RUNS`` separate timed runs, each checked against its reference first.
 
     Raises:
         RuntimeError: An output differs from its operator's reference.
     """
-    latencies = []
-    for op in ops:
+    runs = []
+    for _ in range(RUNS):
         timed: dict[str, float] = {}
         errors = run_test(
             op,
@@ -83,9 +125,42 @@ def _per_stream(
             raise RuntimeError(
                 f"{op!r}: {', '.join(f'{n}: {v.detail}' for n, v in errors.items())}"
             )
-        latencies.append(timed["Latency"] * 1e-6)
-    slope, _ = np.polyfit(moved, latencies, 1)
-    log(f"  latencies (us) {[round(t * 1e6, 1) for t in latencies]} at {list(moved)} B")
+        runs.append(timed["Latency"])
+    return statistics.median(runs)
+
+
+def _per_stream(
+    ops: Sequence[Operator], moved: Sequence[int], hz: float, log: Callable
+) -> float:
+    """Return the bytes a stream moves a cycle: the inverse slope of ``ops``' latencies over the bytes ``moved`` a stream, each.
+
+    Each latency the median of ``RUNS`` timed runs (``_median_us``); a size
+    off the line the others make (``off_line``) is measured again, up to
+    ``AGAIN`` times in all.
+
+    Raises:
+        RuntimeError: An output differs from its operator's reference, or a
+            size stays off the line.
+    """
+    latencies = [_median_us(op) for op in ops]
+    for _ in range(AGAIN):
+        k = off_line(moved, latencies)
+        if k is None:
+            break
+        log(
+            f"  latencies (us) {[round(t, 1) for t in latencies]} at {list(moved)} B: "
+            f"{moved[k]} B off the line, measured again"
+        )
+        latencies[k] = _median_us(ops[k])
+    k = off_line(moved, latencies)
+    if k is not None:
+        raise RuntimeError(
+            f"{ops[0]!r}: latencies (us) {[round(t, 1) for t in latencies]} at "
+            f"{list(moved)} B: {moved[k]} B stays off the line the others make "
+            f"(more than {OFF_LINE:.0%}) after {AGAIN} more measurements"
+        )
+    slope, _ = np.polyfit(moved, [t * 1e-6 for t in latencies], 1)
+    log(f"  latencies (us) {[round(t, 1) for t in latencies]} at {list(moved)} B")
     return 1 / slope / hz
 
 
