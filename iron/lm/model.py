@@ -27,6 +27,7 @@ from aie.iron.device import Device
 
 import iron
 from iron.common.declare import Profile
+from iron.common.declare.composition import Switch
 from iron.common.image.packaging import require_device
 from iron.tune.autotune import Timed
 from iron.tune.plan import Coding
@@ -310,16 +311,20 @@ class Model(iron.Graph):
         random_weights: int | None = None,
         max_seq_len: int | None = None,
         full_elf: bool | None = None,
+        switch: Switch | None = None,
     ) -> Self:
         """``from_checkpoint``'s model compiled and loaded, weights uploaded.
 
-        ``full_elf`` is every version's packaging (``load_versions``).
+        ``full_elf`` is every version's packaging and ``switch`` how a call
+        enters each of its configurations (``load_versions``).
         """
         model = cls.from_checkpoint(
             path, random_weights=random_weights, max_seq_len=max_seq_len
         )
         assert model.checkpoint is not None, "from_checkpoint gives it one"
-        return model.load_versions(release=model.checkpoint.release, full_elf=full_elf)
+        return model.load_versions(
+            release=model.checkpoint.release, full_elf=full_elf, switch=switch
+        )
 
     @classmethod
     def from_checkpoint(
@@ -674,6 +679,7 @@ class Model(iron.Graph):
         *,
         release: Callable[[np.ndarray], None] | None = None,
         full_elf: bool | None = None,
+        switch: Switch | None = None,
         dev: Device | None = None,
     ) -> Self:
         """Compile every version, then load each, in one arena, and hand them to ``loaded``.
@@ -684,6 +690,8 @@ class Model(iron.Graph):
         Args:
             release: Given each piece of each weight once it is on the device.
             full_elf: Each version's packaging (``Graph.compile``).
+            switch: How a call enters each version's configurations, whatever
+                its profile names (``Graph.compile``).
             dev: The device every version compiles for, else the current one.
         """
         if dev is None:
@@ -692,7 +700,11 @@ class Model(iron.Graph):
         for shapes in self.shapes():
             prompt = "ids" in shapes or "placed" in shapes
             version = self.compile(
-                dev=dev, feeds=decode if prompt else None, full_elf=full_elf, **shapes
+                dev=dev,
+                feeds=decode if prompt else None,
+                full_elf=full_elf,
+                switch=switch,
+                **shapes,
             )
             if not shapes and version.emit is not None:
                 decode = version
@@ -756,7 +768,9 @@ class OnHost:
         logits, carry = self.reference(*tensors, **values)
         return _HostOutput(logits), carry
 
-    def load_versions(self, *, release=None, full_elf=None, dev=None) -> Self:
+    def load_versions(
+        self, *, release=None, full_elf=None, switch=None, dev=None
+    ) -> Self:
         return self
 
 
