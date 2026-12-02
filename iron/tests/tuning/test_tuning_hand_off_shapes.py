@@ -553,7 +553,33 @@ def test_a_join_between_two_cores_is_homed_where_the_counts_fit(device, depth):
     assert (homes == {other}) == (depth == 13), (depth, homes, other)
     model = get_target_model(device.resolve())
     row = next(r for r in range(model.rows()) if model.is_core_tile(0, r))
-    assert all(c.bds <= model.get_num_bds(0, row) for c in core_counts(module).values())
+    assert all(
+        c.bds <= model.get_num_bds(0, row) for c in core_counts(module, device).values()
+    )
+
+
+def test_a_join_past_its_cores_memory_alone_is_homed_on_the_other_lanes_core(device):
+    """Two lanes of 2048 joined into one held in L1 six deep: the joining core's locks and descriptors fit, its memory does not, so the join's pool goes to the other lane's core.
+
+    Kept on the joining core, the pool and that core's own fifos take 74760
+    bytes, past 65536; homed, the other lane's core takes 58372.
+    """
+    recording, region = held_in_l1(*join_rows_into_one(size=2048), depth=6)
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    verdict = fit(profile, [Timed(recording)], device)
+    assert verdict.ok, verdict.why
+    _, (fusion,) = composed(recording, profile)
+    designs = [OperatorDesign(recording.steps[s].op.resolved()) for s in fusion.steps]
+    configured, _ = fused_configuration("l1", fusion, designs)
+    module = Program.compose(
+        [configured], entry=configured.runtimes[0]
+    ).resolve_program()
+    text = str(module)
+    (other,) = re.findall(r"aie\.objectfifo @made_4\((%\w+),", text)
+    assert set(re.findall(r"aie\.objectfifo\.allocate @\w+\((%\w+)\)", text)) == {other}
+    memory = get_target_model(device.resolve()).get_local_memory_size()
+    assert all(c.bytes <= memory for c in core_counts(module, device).values())
 
 
 def test_core_counts_agree_with_the_split_pools_of_a_join_kept_on_its_core(device):
@@ -574,7 +600,9 @@ def test_core_counts_agree_with_the_split_pools_of_a_join_kept_on_its_core(devic
     ).resolve_program()
     assert re.search(r"aie\.objectfifo @made_4\([^\n]*\[0 : i32", str(module))
     assert split_core_counts(str(module)) == sorted(
-        (c.locks, c.bds) for c in core_counts(module).values() if c.locks or c.bds
+        (c.locks, c.bds)
+        for c in core_counts(module, device).values()
+        if c.locks or c.bds
     )
 
 

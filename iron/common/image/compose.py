@@ -432,6 +432,7 @@ class CoreCount:
         between_locks: Of ``locks``, those of ends whose other ends are all cores.
         between_bds: Of ``bds``, those of the same ends.
         fifos: The fifos counted, by name.
+        bytes: The memory its pools, buffers and its core's stack take.
     """
 
     locks: int
@@ -439,16 +440,41 @@ class CoreCount:
     between_locks: int
     between_bds: int
     fifos: tuple[str, ...]
+    bytes: int
 
 
-def core_counts(module: ir.Module) -> dict[str, CoreCount]:
-    """Return each core tile of ``module``'s count for its own DMA, by the tile's name, as ``core_shortfall`` reads it."""
+def _memref_bytes(text: str) -> int:
+    """Return the bytes of the first memref ``text`` names, its element's width the digits ending its type's name."""
+    found = re.search(r"memref<(?:([\dx]+)x)?[a-z]+?(\d+)[,>]", text)
+    assert found is not None, f"a memref: {text}"
+    shape = found.group(1).split("x") if found.group(1) else []
+    return math.prod(int(n) for n in shape) * int(found.group(2)) // 8
+
+
+def core_counts(module: ir.Module, dev: Device) -> dict[str, CoreCount]:
+    """Return each core tile of ``module``'s count for its own DMA and its memory, by the tile's name, as ``core_shortfall`` and ``choose_homes`` read it.
+
+    A link's pool sits on its tile; an end moving by DMA off its link's tile
+    keeps a pool of its own there; a fifo met in place keeps one pool, as
+    deep as its deeper end and of its larger end's objects, on the tile an
+    allocate names or the one tile its ends share. A pool two cores share
+    with no allocate goes on either as placed, so neither counts it.
+
+    Args:
+        module: The composed module.
+        dev: The device whose core stack a core without its own takes.
+    """
+    model = get_target_model(dev.resolve())
     fifos: dict[str, ir.Operation] = {}
-    # Each fifo's depth at each end, producer first, and elements an object.
+    # Each fifo's depth at each end, producer first, and elements and bytes an
+    # object at each end.
     depths: dict[str, list[int]] = {}
     elements: dict[str, int] = {}
+    sizes: dict[str, list[int]] = {}
     links: list[ir.Operation] = []
-    allocated: set[str] = set()
+    allocated: dict[str, str] = {}
+    held_bytes: dict[str, int] = {}
+    core_tiles: set[str] = set()
     # The fifos given a depth at each end, and each core's largest acquire of
     # a fifo, by fifo, the core's tile and port (0 producing).
     per_end: set[str] = set()
@@ -458,6 +484,17 @@ def core_counts(module: ir.Module) -> dict[str, CoreCount]:
         operation, core = stack.pop()
         if operation.name == "aie.core":
             core = operation.operands[0].get_name()
+            core_tiles.add(core)
+            held_bytes[core] = held_bytes.get(core, 0) + (
+                ir.IntegerAttr(operation.attributes["stack_size"]).value
+                if "stack_size" in operation.attributes
+                else model.get_default_core_stack_size()
+            )
+        elif operation.name == "aie.buffer":
+            at = operation.operands[0].get_name()
+            held_bytes[at] = held_bytes.get(at, 0) + _memref_bytes(
+                str(operation.results[0].type)
+            )
         elif operation.name == "aie.objectfifo.acquire" and core is not None:
             key = (
                 ir.FlatSymbolRefAttr(operation.attributes["objFifo_name"]).value,
@@ -481,12 +518,26 @@ def core_counts(module: ir.Module) -> dict[str, CoreCount]:
             )
             assert shape is not None, "an objectfifo of a memref"
             elements[name] = math.prod(int(n) for n in shape.group(1).split("x"))
+            core_tiles.update(
+                v.get_name()
+                for v in operation.operands
+                if v.owner.opview.is_core_tile()
+            )
+            made = _memref_bytes(str(operation.attributes["elemType"]))
+            taken_as = (
+                _memref_bytes(str(operation.attributes["consumerElemType"]))
+                if "consumerElemType" in operation.attributes
+                else made
+            )
+            sizes[name] = [made] + [taken_as] * (len(operation.operands) - 1)
         elif operation.name == "aie.objectfifo.link":
             links.append(operation)
         elif operation.name == "aie.objectfifo.allocate":
-            allocated.add(
+            allocated[
                 ir.FlatSymbolRefAttr(operation.attributes["objFifo_name"]).value
-            )
+            ] = operation.operands[0].get_name()
+            if operation.operands[0].owner.opview.is_core_tile():
+                core_tiles.add(operation.operands[0].get_name())
         stack += [
             (inner.operation, core)
             for region in operation.regions
@@ -514,6 +565,7 @@ def core_counts(module: ir.Module) -> dict[str, CoreCount]:
             for v, d in zip(fifos[pool].operands, depths[pool], strict=True)
             if v.get_name() == tile
         )
+        held_bytes[tile] = held_bytes.get(tile, 0) + held * max(sizes[pool])
         offsets = [
             ir.IntegerAttr(o).value
             for o in ir.ArrayAttr(link.attributes["src_offsets"])
@@ -575,6 +627,8 @@ def core_counts(module: ir.Module) -> dict[str, CoreCount]:
             # dmaDepth), one where no core acquires it.
             if depth == 0 and name in per_end:
                 depth = acquired.get((name, at, int(side > 0)), 0) + 1
+            if linked is None:
+                held_bytes[at] = held_bytes.get(at, 0) + depth * sizes[name][side]
             descriptors = depth if linked is None else linked[1] * linked[2]
             cores = all(t.is_core_tile() for i, t in enumerate(tiles) if i != side)
             counts = taken.setdefault(at, [0, 0, 0, 0])
@@ -584,8 +638,20 @@ def core_counts(module: ir.Module) -> dict[str, CoreCount]:
                 counts[2] += 0 if unlocked else 2
                 counts[3] += descriptors
             names.setdefault(at, []).append(name)
+        ends = [v.get_name() for v in fifo.operands]
+        if not dma and not any((name, side) in on_link for side in range(len(ends))):
+            home = allocated.get(name, ends[0] if len(set(ends)) == 1 else None)
+            if home is not None:
+                held_bytes[home] = held_bytes.get(home, 0) + max(depths[name]) * max(
+                    sizes[name]
+                )
     return {
-        at: CoreCount(*counts, tuple(sorted(names[at]))) for at, counts in taken.items()
+        at: CoreCount(
+            *taken.get(at, [0, 0, 0, 0]),
+            tuple(sorted(names.get(at, ()))),
+            held_bytes.get(at, 0),
+        )
+        for at in {*taken, *held_bytes} & core_tiles
     }
 
 
@@ -599,13 +665,13 @@ def choose_homes(
     ],
     dev: Device,
 ) -> Mapping[tuple[int, str], Mapping[tuple[str, int], int]]:
-    """Return the homes of the variant whose touched core tiles fit their locks and descriptors best: where each held link between two cores goes.
+    """Return the homes of the variant whose touched core tiles fit their locks, descriptors and memory best: where each held link between two cores goes.
 
     A link's pool keeps a lock pair a segment on the tile that holds it, and
     each piece crossing between the two cores a DMA end on each, so where it
-    sits decides both cores' counts (``core_counts``, as ``core_shortfall``
-    reads them). The touched tiles are those whose count differs between
-    the variants. Where they all fit with every link on its own side (its
+    sits decides both cores' counts and memory (``core_counts``). The
+    touched tiles are those whose count or memory differs between the
+    variants. Where they all fit with every link on its own side (its
     source lane's core for a distribute, its sink lane's for a join), none
     moves: a link homed on the other core ties the two cores as neighbours,
     which the placer must then meet. Otherwise a variant all of whose
@@ -624,13 +690,18 @@ def choose_homes(
     model = get_target_model(dev.resolve())
     row = next(r for r in range(model.rows()) if model.is_core_tile(0, r))
     most = (model.get_num_locks(0, row), model.get_num_bds(0, row))
+    memory = model.get_local_memory_size()
     tiles = {t for _, counts in variants for t in counts}
     touched = {
         t
         for t in tiles
         if len(
             {
-                (counts[t].locks, counts[t].bds) if t in counts else (0, 0)
+                (
+                    (counts[t].locks, counts[t].bds, counts[t].bytes)
+                    if t in counts
+                    else (0, 0, 0)
+                )
                 for _, counts in variants
             }
         )
@@ -646,16 +717,17 @@ def choose_homes(
             )
             for t in touched
         ]
+        fit = all(r >= 0 for r in rooms) and all(
+            counts[t].bytes <= memory for t in touched if t in counts
+        )
         fewer = sum(
             (link in moved.get(edge, {})) == other_fewer
             for edge, links in candidates.items()
             for link, (_, other_fewer) in links.items()
         )
-        if not moved and all(r >= 0 for r in rooms):
+        if not moved and fit:
             return moved
-        scored.append(
-            ((all(r >= 0 for r in rooms), min(rooms, default=min(most)), fewer), moved)
-        )
+        scored.append(((fit, min(rooms, default=min(most)), fewer), moved))
     return max(scored, key=lambda pair: pair[0])[1]
 
 
@@ -689,7 +761,7 @@ def core_shortfall(module: ir.Module, dev: Device) -> str | None:
     }
     # A tile past them however its ends between cores move is named first.
     waits = []
-    for at, count in core_counts(module).items():
+    for at, count in core_counts(module, dev).items():
         locks, bds = count.locks, count.bds
         over = [
             (what, n, between)
@@ -1744,7 +1816,8 @@ def fused_configuration(
                     core_counts(
                         Program.compose(
                             [configured], entry=configured.runtimes[0]
-                        ).resolve_program()
+                        ).resolve_program(),
+                        next(iter(designs)).op.dev,
                     ),
                 )
             )

@@ -941,7 +941,7 @@ def test_skip_join_s_links_between_core_0_and_core_3_are_homed_on_core_3(device)
         assert "transport" not in line, line
     assert len(homed) == 6 and len(set(homed.values())) == 1, homed
     (core_3,) = set(homed.values())
-    counts = core_counts(module)
+    counts = core_counts(module, device)
     assert (counts["%logical_core"].locks, counts["%logical_core"].bds) == (14, 16)
     assert (counts[core_3].locks, counts[core_3].bds) == (16, 10)
 
@@ -971,7 +971,9 @@ def test_fit_s_core_counts_agree_with_the_split_pools_of_skip_join_one_deep(devi
     ).resolve_program()
     assert re.search(r"objectfifo\.link \[", str(module))
     assert split_core_counts(str(module), seconds=1200) == sorted(
-        (c.locks, c.bds) for c in core_counts(module).values() if c.locks or c.bds
+        (c.locks, c.bds)
+        for c in core_counts(module, device).values()
+        if c.locks or c.bds
     )
 
 
