@@ -611,7 +611,7 @@ def run_again(region: Region, ops: Sequence[Operator]) -> dict[int, dict[str, An
     """Return, by place in ``region``, the tunables running each producer once a read.
 
     Of an on-chip edge into an input ``ops``' consumer reads whole several
-    times a call (``Operator.rereads``), as the producer gives them
+    times a call (``Operator.whole_passes``), as the producer gives them
     (``Operator.run_again``); one not built to is left as it is, for the
     analysis to refuse.
     """
@@ -619,7 +619,7 @@ def run_again(region: Region, ops: Sequence[Operator]) -> dict[int, dict[str, An
     for e in region.edges:
         if e.across_calls or e.kind is EdgeKind.DDR:
             continue
-        reads = ops[e.consumer].rereads(e.input)
+        reads = ops[e.consumer].whole_passes(e.input)
         if reads == 1:
             continue
         again = ops[e.producer].run_again(reads)

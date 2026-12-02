@@ -495,7 +495,7 @@ class GEMV(Finishing):
     # B's copy vectors and the kernel's, a few of them.
     K_SPLITS: ClassVar[int] = 3
 
-    def rereads(self, name: str) -> int:
+    def whole_passes(self, name: str) -> int:
         """Return its batches for ``A`` where they share its one matrix, each reading it whole; else one."""
         if name == "A" and self.num_matrices == 1:
             return self.num_batches or 1

@@ -8,6 +8,7 @@ import dataclasses
 import aie.utils as aie_utils
 import numpy as np
 import pytest
+from aie.iron.kernels.datamovement import CODED_CAPACITY
 from ml_dtypes import bfloat16
 
 import iron
@@ -26,7 +27,7 @@ from iron.common.graph.compiled import apply_profile, image_recording
 from iron.common.graph.fusion import composed
 from iron.common.graph.record import Recording
 from iron.common.graph.sdf import Derivation
-from iron.common.image.step import Edge, HandOff
+from iron.common.image.step import Edge, EdgeKind, HandOff
 from iron.operators.decode import Decode
 from iron.operators.gemv import GEMV
 from iron.operators.silu import SiLU
@@ -38,7 +39,6 @@ from iron.tests.support.toys_settings import (
     coded_consumer_recording_with_weight,
     small_integer_weight,
 )
-from iron.tests.support.tuning import unbuilt
 from iron.tune.autotune import Timed
 from iron.tune.search import candidates, check, fit, measure, search
 
@@ -50,6 +50,15 @@ def _wide_weight(M: int, K: int) -> np.ndarray:
     vals = [((-1) ** i) * 2.0 ** (i % 64 - 32) for i in range(K)]
     row = np.array(vals, dtype=np.float32).astype(bfloat16)
     return np.tile(row, (M, 1))
+
+
+def _full_weight(M: int, K: int) -> np.ndarray:
+    """Return ``small_integer_weight`` with ``CODED_CAPACITY`` zeros in every row: each an exception, so every row decodes at full capacity."""
+    weight = small_integer_weight((M, K), 0)
+    rng = np.random.default_rng(1)
+    for row in weight:
+        row[rng.choice(K, CODED_CAPACITY, replace=False)] = 0
+    return weight
 
 
 def _coded_region(
@@ -202,13 +211,60 @@ def test_a_weight_read_again_each_batch_takes_its_decode_run_once_a_read(device)
         repeat=8,
         feed_b=True,
     ).resolved(device)
-    assert gemv.rereads("A") == 8
+    assert gemv.whole_passes("A") == 8
     assert "8 times" in (gemv.A.mismatch(once.out, device) or "")
     assert gemv.A.mismatch(passed.out, device) is None
     profile = Profile()
     profile.add_entry(
         Entry(root=_coded_region(M=256, K=512, rows=1, num_aie_columns=4, workers=()))
     )
+    tunables, _ = composed(recording, profile)
+    assert tunables[0]["passes"] == 8
+    verdict = fit(profile, [Timed(recording)], device)
+    assert verdict.ok, verdict.why
+
+
+def _decode_bound_region(M: int, K: int, decode_columns: int) -> Region:
+    """Return ``Decode`` on ``decode_columns`` columns into the ``GEMV`` on 4 its weight feeds, staged: each decoded lane split between GEMV lanes."""
+    return Region(
+        parts=(
+            Member(
+                cls=Decode,
+                dims=dict(M=M, K=K),
+                tunables=dict(rows=1, num_aie_columns=decode_columns),
+            ),
+            Member(
+                cls=GEMV,
+                dims=dict(M=M, K=K),
+                tunables=dict(
+                    num_aie_columns=4,
+                    num_channels=1,
+                    tile_size_input=1,
+                    tile_size_output=M // 4,
+                ),
+            ),
+        ),
+        edges=(Edge(0, "out", 1, "A", kind=EdgeKind.STAGED),),
+        workers=(),
+    )
+
+
+def test_a_weight_read_again_is_restaged_once_a_pass(device):
+    """Decode on 2 columns into a GEMV on 4 reading its one A in each of 8 batches: the staged edge restages each pass as the first.
+
+    Its lanes split each decoded lane between two GEMV lanes; every pass of
+    the weight (``Operator.whole_passes``) is the same restage, so fit holds
+    the region with the decode run 8 times a call.
+    """
+    weight = small_integer_weight((512, 512), 0)
+    recording = coded_consumer_recording_with_weight(
+        rows=1, num_aie_columns=4, weight=weight, num_batches=8
+    )
+    region = _decode_bound_region(M=512, K=512, decode_columns=2)
+    analysis = Derivation(region, recording, device).analysis()
+    assert analysis.hand_off[region.edges[0]] is HandOff.SPLIT
+    profile = Profile()
+    profile.add_entry(Entry(root=region))
     tunables, _ = composed(recording, profile)
     assert tunables[0]["passes"] == 8
     verdict = fit(profile, [Timed(recording)], device)
@@ -234,32 +290,40 @@ def test_a_decode_run_once_a_read_into_a_batched_gemv_is_bit_identical(device):
 
 
 @pytest.mark.extensive
-@unbuilt
 @pytest.mark.supported_devices("npu1", "npu2")
 def test_coding_is_kept_only_where_ddr_bytes_saved_beat_the_decode_cost(device):
     """The tuner keeps coding on a weight-bound decode ``GEMV`` and drops it on a compute-bound one.
 
-    Both calls run the same ``Decode`` into ``GEMV`` toy and the same real weight
-    (``coded_consumer_recording_with_weight``), so the same ``_coded_region`` Region is
-    held to each: only ``num_batches`` differs, amortizing the one decoded weight over
-    more of the ``GEMV``'s compute (a prompt chunk) rather than a single row. The decode
-    runs on cores of its own: on its consumer's, a core would hold its call's 512 rows.
+    Both calls run a real ``Decode`` into the ``GEMV`` its weight feeds
+    (``coded_consumer_recording_with_weight``), and the same ``_coded_region``
+    is held to each, the decode on cores of its own: on its consumer's, a core
+    would hold its call's 512 rows. The weight-bound call reads one row
+    against a 2048x8192 weight whose rows sit well inside capacity. The
+    compute-bound call reads 256 rows against a 512x512 weight its ``GEMV``
+    reads again each batch, so fused, its decode runs once a batch; every row
+    is at capacity (``_full_weight``), so each decode patches 15 exceptions
+    into a row of 512 for the same bytes saved.
     """
-    weight = small_integer_weight((2048, 8192), 0)
     weight_bound = coded_consumer_recording_with_weight(
-        rows=1, num_aie_columns=4, weight=weight
+        rows=1, num_aie_columns=4, weight=small_integer_weight((2048, 8192), 0)
     )
     compute_bound = coded_consumer_recording_with_weight(
-        rows=1, num_aie_columns=4, weight=weight, num_batches=256
+        rows=1, num_aie_columns=4, weight=_full_weight(512, 512), num_batches=256
     )
     start = Profile()
-    with_entry = Profile()
-    with_entry.add_entry(
+    weight_bound_entry = Profile()
+    weight_bound_entry.add_entry(
         Entry(root=_coded_region(M=2048, K=8192, rows=1, num_aie_columns=4, workers=()))
+    )
+    compute_bound_entry = Profile()
+    compute_bound_entry.add_entry(
+        Entry(root=_coded_region(M=512, K=512, rows=1, num_aie_columns=4, workers=()))
     )
 
     weight_bound_calls = [Timed(weight_bound)]
-    weight_bound_ratio = measure(with_entry, start, weight_bound_calls, device).ratio
+    weight_bound_ratio = measure(
+        weight_bound_entry, start, weight_bound_calls, device
+    ).ratio
     assert weight_bound_ratio < 0.95
     weight_bound_tuned = search(weight_bound_calls, start, device, budget_s=5.0)
     assert any(
@@ -268,7 +332,9 @@ def test_coding_is_kept_only_where_ddr_bytes_saved_beat_the_decode_cost(device):
     )
 
     compute_bound_calls = [Timed(compute_bound)]
-    compute_bound_ratio = measure(with_entry, start, compute_bound_calls, device).ratio
+    compute_bound_ratio = measure(
+        compute_bound_entry, start, compute_bound_calls, device
+    ).ratio
     assert compute_bound_ratio > 1.05
     compute_bound_tuned = search(compute_bound_calls, start, device, budget_s=5.0)
     assert not any(

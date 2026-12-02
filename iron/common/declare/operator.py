@@ -582,12 +582,13 @@ class Operator(jit.Operator, library=True):
         """
         return None
 
-    def rereads(self, name: str) -> int:
-        """Return how many times a call reads its input ``name`` whole, one read after another.
+    def whole_passes(self, name: str) -> int:
+        """Return how many times a call moves its buffer ``name`` whole, one pass after another.
 
-        One, unless its sequence reads the buffer again (GEMV's batches over
-        one matrix): an on-chip edge into it then needs its producer run once
-        a read (``run_again``).
+        One, unless its sequence reads an input again (GEMV's batches over one
+        matrix), or writes an output again (a ``Decode`` run once a read): an
+        on-chip edge into such an input needs its producer run once a read
+        (``run_again``), and each pass is the buffer's own.
         """
         return 1
 
@@ -595,7 +596,7 @@ class Operator(jit.Operator, library=True):
         """Return the tunables that run this operator ``reads`` times a call over the same inputs, each output pass after pass; None where it is not built to.
 
         What an on-chip edge's producer takes where its consumer reads the
-        edge's buffer whole ``reads`` times a call (``rereads``).
+        edge's buffer whole ``reads`` times a call (``whole_passes``).
         """
         return None
 
