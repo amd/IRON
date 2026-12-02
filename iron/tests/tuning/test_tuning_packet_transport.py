@@ -115,8 +115,9 @@ def test_a_fill_on_a_shared_shim_channel_is_awaited_before_its_descriptor_is_fre
 ):
     """Each host fill riding a packet flow that the sequence frees is awaited first: no drain's progress proves it done, its route having several sources.
 
-    A fill an operator's own sequence issues unmanaged (GEMV's A) is never
-    freed, so its descriptors are never reused.
+    A fill an operator's own sequence issues unmanaged (GEMV's A) on a
+    packet flow carries a token, awaited after its drains; on a circuit it is
+    freed once an awaited drain proves it done.
     """
     region, recording = _packet_window(device)
     profile = Profile()

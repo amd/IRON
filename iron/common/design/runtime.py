@@ -191,10 +191,13 @@ class OperatorRuntime(Runtime):
         self._tensors: dict[str, Any] = {}
         self._queues: dict[str, list[Task]] = {}
         self._deferred: list[Task] = []
-        # Its unmanaged fills issued unawaited, which an operator's own
-        # sequence may free once an awaited drain proves them done
-        # (``await_tasks``), and those frees a fused sequence defers.
+        # Its unmanaged fills not yet settled, which an operator's own
+        # sequence settles after its drains (``await_tasks``): circuit fills
+        # issued without a token, freed once an awaited drain proves them
+        # done, and fills issued with one, awaited; and the frees a fused
+        # sequence defers.
         self._unawaited: set[Task] = set()
+        self._tokened: set[Task] = set()
         self._freeing: list[tuple[list[Task], list[Task]]] = []
         self.group: TaskGroup | None = None
         # A phased fusion's phase awaits its fills too: its descriptors and shim
@@ -287,7 +290,7 @@ class OperatorRuntime(Runtime):
         buffers = self.host_buffers
         self._tensors = {b.name: a for b, a in zip(buffers, args)}
         self.on_channel, self.held, self._channel_of = {}, [], {}
-        self._unawaited, self._freeing = set(), []
+        self._unawaited, self._tokened, self._freeing = set(), set(), []
         for value, arg in zip(self.op.values, args[len(buffers) + 1 :]):
             if not value.in_scratchpad:
                 value.ssa = arg
@@ -306,27 +309,32 @@ class OperatorRuntime(Runtime):
         self._queues, self._deferred, self._freeing = {}, [], []
 
     def await_tasks(
-        self, tasks: Iterable[Task | None], freeing: Iterable[Task | None] = ()
+        self, tasks: Iterable[Task | None], fills: Sequence[Task | None] = ()
     ) -> None:
-        """Await a sequence's own ``tasks`` (a None emitted nothing), then free ``freeing``, in a fused sequence once every operator in it has issued.
+        """Await a sequence's own ``tasks`` (a None emitted nothing), then settle ``fills``, in a fused sequence once every operator in it has issued.
 
         Args:
             tasks: Its tasks to await.
-            freeing: Its unmanaged fills those tasks' completion proves done
-                (drains of outputs its cores compute from them). Each it
-                issued unawaited is freed after them, so a sequence after its
-                own on their channels (a merge's next member's) finds them
-                finished and may reuse their descriptors; one it awaited is
-                left.
+            fills: Its unmanaged fills, each done once those tasks are
+                (drains of outputs its cores compute from them), settled
+                after them so a sequence after its own on their channels (a
+                merge's next member's) finds them finished and may reuse
+                their descriptors: one issued with a token is awaited, one
+                issued on a circuit without is freed, the drains proving it
+                done. One riding a packet flow without a token is left
+                unfreed, as no drain proves it done with several sources on
+                its route, and so is one already awaited.
         """
         issued = [t for t in tasks if t is not None]
-        proven = [t for t in freeing if t in self._unawaited] if issued else []
+        tokened = [t for t in fills if t in self._tokened]
+        proven = [t for t in fills if t in self._unawaited] if issued else []
+        self._tokened.difference_update(tokened)
         self._unawaited.difference_update(proven)
         if self.group is not None:
-            self._deferred += issued
+            self._deferred += issued + tokened
             self._freeing.append((proven, issued))
             return
-        for task in issued:
+        for task in issued + tokened:
             task.await_()
             self.awaited(task)
         for task in proven:
@@ -784,7 +792,9 @@ class OperatorRuntime(Runtime):
                 queue.append(task)
             if settled:
                 self.await_tasks([task])
-            elif not managed and verb == "fill" and not common["wait"]:
+            elif not managed and verb == "fill" and common["wait"]:
+                self._tokened.add(task)
+            elif not managed and verb == "fill" and not operand.packeted:
                 self._unawaited.add(task)
             return task
         if dim is not None:
@@ -825,7 +835,9 @@ class OperatorRuntime(Runtime):
             queue.append(task)
         if settled:
             self.await_tasks([task])
-        elif not managed and verb == "fill" and not common["wait"]:
+        elif not managed and verb == "fill" and common["wait"]:
+            self._tokened.add(task)
+        elif not managed and verb == "fill" and not operand.packeted:
             self._unawaited.add(task)
         return task
 

@@ -791,7 +791,8 @@ class GEMV(Finishing):
             )
             for k, tap, word, unit in self.C.transfers(self.dev)
         ]
-        # Each fill, done once its C drains are: freed after them.
+        # Each fill, done once its C drains are, settled after them; one on a
+        # packet flow carries a token to be awaited.
         fills = []
         binary_finish = any(f.binary for f in self.finish)
         riding = binary_finish and self.rides
@@ -802,6 +803,7 @@ class GEMV(Finishing):
                     self.finish0.fill(
                         tap,
                         lane=k,
+                        wait=self.finish0.packeted,
                         length_parameter=word,
                         length_unit=unit,
                         managed=False,
@@ -848,6 +850,7 @@ class GEMV(Finishing):
                 fills.append(
                     self.B.fill(
                         row if self.b_view is None else viewed(self.b_view, row),
+                        wait=self.B.packeted,
                         managed=False,
                     )
                 )
@@ -877,7 +880,13 @@ class GEMV(Finishing):
                 if not self.feed_b:
                     for head, source in heads:
                         fills.append(
-                            self.A.fill(head, lane=k, source=source, managed=False)
+                            self.A.fill(
+                                head,
+                                lane=k,
+                                wait=self.A.packeted,
+                                source=source,
+                                managed=False,
+                            )
                         )
                 (offset,) = concrete((tap.offset,), tap)
                 matrix = TensorAccessPattern(
@@ -890,6 +899,7 @@ class GEMV(Finishing):
                     self.A.fill(
                         matrix,
                         lane=k,
+                        wait=self.A.packeted,
                         length_parameter=word,
                         length_unit=unit,
                         managed=False,
@@ -901,11 +911,12 @@ class GEMV(Finishing):
                         self.A.fill(
                             ride_taps[k].repeat(reads),
                             lane=k,
+                            wait=self.A.packeted,
                             source=self.finish0,
                             managed=False,
                         )
                     )
-        rt.await_tasks(drains, freeing=fills)
+        rt.await_tasks(drains, fills=fills)
 
     def ops(self) -> int:
         total = 2 * self.M * self.K * (self.num_batches or 1)
