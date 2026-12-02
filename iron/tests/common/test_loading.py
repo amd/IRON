@@ -5,10 +5,10 @@
 
 The model ``from_checkpoint`` builds with drawn weights or a real
 tokenizer (skipped without the real checkpoint's), the context ``fit``
-chooses, and the golden beside a checkpoint. No NPU (the fit tests record
-under a bound npu2, as Llama's profile is per device); the checkpoint is
-synthetic, of ``SMALL``'s shape, a concrete ``Config`` instance so no
-config.json is read.
+chooses, and the golden beside a checkpoint. No NPU but where no device is
+bound (the fit tests record under a bound npu2, as Llama's profile is per
+device); the checkpoint is synthetic, of ``SMALL``'s shape, a concrete
+``Config`` instance so no config.json is read.
 """
 
 import argparse
@@ -186,10 +186,13 @@ def test_from_checkpoint_fits_the_budget_it_is_given(npu2, tmp_path):
     assert model.config.max_seq_len == 512
 
 
+@pytest.mark.supported_devices("npu2")
 def test_a_model_fits_its_context_with_no_device_bound(tmp_path):
-    """``fit`` records the model, whose profile is per device.
+    """With no device bound, ``fit`` takes the attached NPU (``require_device``).
 
-    It measures what the model holds, which needs none.
+    It lays each build out on a device to measure what the build holds, so
+    without one bound it needs one attached; npu2, as Llama's profile is per
+    device.
     """
 
     class Native(Small):

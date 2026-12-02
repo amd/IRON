@@ -8,8 +8,10 @@ moves, fitted across four sizes of one design, so a call's fixed cost
 drops out; every timed run is first checked against its operator's
 reference. A size's latency is the median of ``RUNS`` separate timed runs,
 and one off the line the other sizes make (``off_line``: a run that came
-out slow, or fast, throughout), or no latency at all, is measured again,
-the curve refused with its numbers where it stays off. Latencies are
+out slow, or fast, throughout), or no latency at all, is measured again:
+kept where it measures alike (the curve's own shape), the curve refused
+with its numbers where it keeps moving; the others are checked again
+past one kept. Latencies are
 dispatch times, submit to completion, whose fixed overhead the slope
 drops. Read and write together are ``Copy``'s memtile
 pass-throughs, each channel a stream in and a stream out; read alone is a
@@ -20,6 +22,10 @@ tests request.
 under its part and power mode, to the cost store (``CostModel.ddr``). They
 are read back only on that part, in that mode, at the core clock they were
 measured at: another part (Strix, Krackan) waits until it is measured.
+Curves are stored only where they agree with what is kept
+(``Ceiling.moved``), or, where nothing kept vouches for them (a part's
+first, or ``--replace``), with themselves measured a second time
+(``Ceiling.confirmed``).
 
 The curves' best rates floor a call (``Ceiling.floor_us``): the bytes its
 steps move (``step_bytes``) take no less.
@@ -32,7 +38,7 @@ import dataclasses
 import math
 import statistics
 import subprocess
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from pathlib import Path
 
 import aie.utils as aie_utils
@@ -70,14 +76,22 @@ TIMED_ITERS = 50
 RUNS = 3
 # A size this far off the line the others make, as a share of the line's rise across the sizes, is off it.
 OFF_LINE = 0.1
-# How many times sizes off the line are measured again before the curve is refused.
-AGAIN = 3
-# A stored figure a new curve moves by more than this share is not replaced unless asked:
+# How many times sizes off the line are measured again before the curve is refused: once
+# each of a curve's four sizes, the bend kept alike and up to three slow runs past it.
+AGAIN = 4
+# A size off the line measured again within this share of its latency is the curve's own:
+# npu2's GEMV reads bend under the line at 2 MB alike each time (236.3, 237.1, 236.8 us),
+# where a run slowed throughout reads otherwise each time (969.8 then 222.8 us).
+AGREE = 0.02
+# A stored figure a new curve moves by more than this share is not replaced unless asked,
+# and a first store's two measurements apart by more are not stored:
 # npu2's re-measures moved its figures 5% at most, host 203's slow runs 34-191%.
 MOVED = 0.15
 
 
-def off_line(moved: Sequence[float], latencies: Sequence[float]) -> int | None:
+def off_line(
+    moved: Sequence[float], latencies: Sequence[float], alike: Collection[int] = ()
+) -> int | None:
     """Return the size whose latency is off the line the other sizes make, or is no latency at all; None where every size is on it.
 
     A latency of zero or less is no measurement: its size is off. Else the
@@ -85,14 +99,17 @@ def off_line(moved: Sequence[float], latencies: Sequence[float]) -> int | None:
     the rest best, so one far-off latency does not drag the line toward
     itself; a size's distance from it, either side, is a share of the
     line's rise across the sizes, which the slope is read from, and the
-    one furthest from it, where more than ``OFF_LINE``, is off.
+    one furthest from it, where more than ``OFF_LINE``, is off. A size of
+    ``alike`` is never named: it measured alike again, the curve's own
+    shape, and a slow size behind it is found past it.
 
     Args:
         moved: The bytes a stream moves at each size; four or more.
         latencies: The latency at each, in any one unit.
+        alike: Sizes measured alike again (``_per_stream``).
     """
     for k, t in enumerate(latencies):
-        if t <= 0:
+        if t <= 0 and k not in alike:
             return k
     span = max(moved) - min(moved)
     best: tuple[float, list[float]] | None = None
@@ -111,7 +128,10 @@ def off_line(moved: Sequence[float], latencies: Sequence[float]) -> int | None:
             best = (fit, off)
     assert best is not None, "four or more sizes"
     _, off = best
-    worst = max(range(len(moved)), key=lambda i: off[i])
+    named = [i for i in range(len(moved)) if i not in alike]
+    if not named:
+        return None
+    worst = max(named, key=lambda i: off[i])
     return worst if off[worst] > OFF_LINE else None
 
 
@@ -168,25 +188,34 @@ def _per_stream(
 
     Each latency the median of ``RUNS`` timed runs (``_median_us``); a size
     off the line the others make (``off_line``) is measured again, up to
-    ``AGAIN`` times in all.
+    ``AGAIN`` times in all. One that measures alike again, within ``AGREE``
+    of its latency, is the curve's own shape and kept: a run slowed (or sped)
+    throughout reads otherwise the next time. The other sizes are checked
+    again past it, as a bend further off the line can hide a slow run.
 
     Raises:
         RuntimeError: An output differs from its operator's reference, or a
-            size stays off the line or reads no latency.
+            size stays off the line, measured otherwise each time, or reads
+            no latency.
         CpuWaitRefused: The host kept a run waiting for a CPU, again and
             again.
     """
     latencies = [_median_us(op, log) for op in ops]
+    alike: set[int] = set()
     for _ in range(AGAIN):
-        k = off_line(moved, latencies)
+        k = off_line(moved, latencies, alike)
         if k is None:
             break
         log(
             f"  latencies (us) {[round(t, 1) for t in latencies]} at {list(moved)} B: "
             f"{moved[k]} B off the line, measured again"
         )
-        latencies[k] = _median_us(ops[k], log)
-    k = off_line(moved, latencies)
+        again = _median_us(ops[k], log)
+        if latencies[k] > 0 and abs(again - latencies[k]) <= AGREE * latencies[k]:
+            alike.add(k)
+            log(f"  {moved[k]} B alike again ({again:.1f} us): the curve's own")
+        latencies[k] = again
+    k = off_line(moved, latencies, alike)
     if k is not None:
         raise RuntimeError(
             f"{ops[0]!r}: latencies (us) {[round(t, 1) for t in latencies]} at "
@@ -442,6 +471,29 @@ class Ceiling:
                     )
         return out
 
+    def confirmed(self, again: Ceiling) -> Ceiling:
+        """Return ``again``, these curves measured a second time, to store where no kept curve vouches for them.
+
+        A run slowed throughout (a loaded host) or at one size (straightening
+        a bend, so no size is off the line) reads alike within itself; the
+        later measurement takes it otherwise. Each figure ``again`` moves by
+        more than ``MOVED`` (``moved``), or no longer has, is named.
+
+        Args:
+            again: The same curves measured after these, on the same part,
+                mode and clock.
+
+        Raises:
+            ValueError: The two measurements disagree; names each figure.
+        """
+        apart = again.moved(self)
+        if apart:
+            raise ValueError(
+                f"its two measurements disagree by more than {MOVED:.0%} (the "
+                f"first read as stored, the second as now):\n  " + "\n  ".join(apart)
+            )
+        return again
+
     def peaks(self) -> tuple[float, float]:
         """Return the most bytes a cycle the device was measured moving in all, reading and reading and writing together.
 
@@ -473,7 +525,8 @@ def main() -> None:
         "--replace",
         action="store_true",
         help=f"store the curves though they move a stored figure by more than "
-        f"{100 * MOVED:.0f}%% (Ceiling.moved)",
+        f"{100 * MOVED:.0f}%% (Ceiling.moved), once a second measurement "
+        f"confirms them (Ceiling.confirmed)",
     )
     args = parser.parse_args()
     device = require_device()
@@ -481,13 +534,24 @@ def main() -> None:
     ceiling = Ceiling.measure(device)
     report = platform()
     part, mode = report["Name"], report["Power Mode"]
+    model = CostModel.load(name) or CostModel()
+    kept = model.ddr.get(part, {}).get(mode)
+    if kept is None or args.replace:
+        print(
+            f"{'nothing stored' if kept is None else '--replace'} for {part} "
+            f"({mode}): measuring the curves again"
+        )
+        try:
+            ceiling = ceiling.confirmed(Ceiling.measure(device))
+        except ValueError as e:
+            raise SystemExit(
+                f"not stored: {part} ({mode}) {e}\nmeasure again with the host idle"
+            ) from e
     for field in FIELDS:
         curve = ", ".join(f"{k}: {v:.2f}" for k, v in vars(ceiling)[field].items())
         print(
             f"{part} ({mode}) {field}, bytes a stream a cycle at {ceiling.core_mhz:.0f} MHz: {curve}"
         )
-    model = CostModel.load(name) or CostModel()
-    kept = model.ddr.get(part, {}).get(mode)
     moved = [] if kept is None else ceiling.moved(Ceiling.from_json(kept))
     if moved and not args.replace:
         raise SystemExit(
