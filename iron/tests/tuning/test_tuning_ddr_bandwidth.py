@@ -15,7 +15,7 @@ from iron.common.graph.sdf import analyze
 from iron.common.testing import run_test, vectors
 from iron.tests.support import toys_dataflow as toys
 from iron.tune.costmodel import CostModel
-from iron.tune.ddr import Ceiling, read_gemv
+from iron.tune.ddr import PER_STREAM, Ceiling, off_line, read_gemv
 from iron.tune.measure import platform
 
 # (columns, channels) requested per nominal stream count; ``read_gemv`` takes
@@ -68,6 +68,20 @@ def test_weight_bound_toy_reports_its_share_of_the_ceiling(
     record_property("Ceiling bandwidth GB/s", ceiling["Bandwidth"])
     record_property("Toy bandwidth GB/s", toy["Bandwidth"])
     record_property("Toy share of ceiling", toy["Bandwidth"] / ceiling["Bandwidth"])
+
+
+def test_a_size_off_the_line_the_others_make_is_found_and_a_clean_curve_passes():
+    """Latencies host 203's npu1 measured (us, at ``PER_STREAM``'s bf16 a stream): a Copy's largest size 2.5x slow throughout, beside clean ones."""
+    moved = [2 * n for n in PER_STREAM]
+    assert off_line(moved, [157.6, 313.5, 543.4, 2678.4]) == 3
+    assert off_line(moved, [151.8, 284.5, 555.8, 1764.7]) == 3
+    assert off_line(moved, [148.8, 292.3, 563.2, 1130.7]) is None
+    # GEMV reading, 4 streams: its two runs' slopes 10% apart, each on its line.
+    assert off_line(moved, [106.0, 161.4, 304.0, 571.2]) is None
+    assert off_line(moved, [103.3, 163.2, 310.1, 618.7]) is None
+    # The smallest size slow, or a middle one.
+    assert off_line(moved, [400.0, 292.3, 563.2, 1130.7]) == 0
+    assert off_line(moved, [148.8, 292.3, 900.0, 1130.7]) == 2
 
 
 @pytest.mark.parametrize("rates", [None, {}], ids=["unmeasured", "empty"])
