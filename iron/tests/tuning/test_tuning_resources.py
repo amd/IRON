@@ -660,7 +660,8 @@ def test_a_fill_joined_past_a_memtile_s_channels_is_refused_and_fit_and_the_buil
 
     The placer refuses that run (a module-wide memtile count does not: it
     sums every memtile's channels), and fit and the build, trying the same
-    transports, both place the chain at a shorter one.
+    transports, both place the chain at a shorter one: packet fills each
+    lane on its own, or over circuits, fills joined two to a host lane.
     """
     add = ElementwiseAdd(size=8192, tile_size=256, num_aie_columns=8)
     then = ElementwiseAdd(size=8192, tile_size=256, num_aie_columns=8)
@@ -681,7 +682,10 @@ def test_a_fill_joined_past_a_memtile_s_channels_is_refused_and_fit_and_the_buil
     assert refused is not None and "1 input/8 output DMA channel(s) free" in refused
     assert memtile_shortfall(module, device) is None
     _, chosen, built = placer_and_transport(fusion, designs)
-    assert built is None and chosen.fills < 8, (built, chosen)
+    assert built is None and (chosen.packets, chosen.fills) == (True, 1), chosen
+    circuits = dataclasses.replace(fusion, packets=False)
+    _, chosen, built = placer_and_transport(circuits, designs)
+    assert built is None and (chosen.packets, chosen.fills) == (False, 2), chosen
     assert (
         group_fit_verdict(
             [recording.steps[s].op for s in fusion.steps],
