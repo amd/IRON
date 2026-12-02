@@ -817,7 +817,7 @@ def test_a_pieced_lane_read_first_outside_its_group_still_sends_from_d_k_buffers
     "device", [pytest.param("npu2", id="device_npu2")], indirect=True
 )
 def test_a_shared_output_s_lanes_joined_out_of_order_ride_out_of_order(device):
-    """fan_out join later_phase over packets: RMSNorm's lanes, sent on its cores' shared output channel, ride out of order wherever they land on a join's channel 0.
+    """fan_out join later_phase over packets: RMSNorm's lanes, sent on a shared channel, ride out of order wherever they land on a channel 0.
 
     Both of core 0's joins take each lane on channel 0; a lane landing there
     in order would share it with the out-of-order ones, which the dialect
@@ -854,7 +854,7 @@ def test_a_shared_output_s_lanes_joined_out_of_order_ride_out_of_order(device):
     "device", [pytest.param("npu2", id="device_npu2")], indirect=True
 )
 def test_skip_join_one_deep_waits_on_its_first_core_s_own_dma(device):
-    """skip_join one deep: core 0, running every step's first lane, holds 18 locks for its own DMA where a core tile has 16; 4 are the restage pieces to and from core 3.
+    """skip_join one deep: core 0, running every step's first lane, holds 18 locks for its own DMA, past 16; 4 are pieces to and from core 3.
 
     Fit counts each core tile of the module as composed, whatever steps
     share it: the pools its DMA fills or drains hold a lock pair each on
