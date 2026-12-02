@@ -15,26 +15,34 @@ request.
 under its part and power mode, to the cost store (``CostModel.ddr``). They
 are read back only on that part, in that mode, at the core clock they were
 measured at: another part (Strix, Krackan) waits until it is measured.
+
+The curves' best rates floor a call (``Ceiling.floor_us``): the bytes its
+steps move (``step_bytes``) take no less.
 """
 
 from __future__ import annotations
 
 import argparse
 import dataclasses
+import math
 import subprocess
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
 import aie.utils as aie_utils
 import numpy as np
+from aie.utils import bfp
 from ml_dtypes import bfloat16
 
 from iron.common.declare import Operator, Unresolvable
+from iron.common.declare.operand import concrete
 from iron.common.image.packaging import require_device
+from iron.common.image.step import EdgeKind, Fusion
 from iron.common.testing import run_test, vectors
 from iron.operators.copy import Copy
 from iron.operators.gemv import GEMV
 
+from .autotune import Point, Timed
 from .costmodel import REFITS, CostModel
 from .measure import platform
 
@@ -103,6 +111,61 @@ def read_gemv(rows: int, columns: int, channels: int, device) -> GEMV:
             columns -= 1
 
 
+def step_bytes(call: Timed, fused: Sequence[Fusion] = ()) -> list[tuple[float, float]]:
+    """Return the bytes each step of ``call`` reads from DDR and writes to it, weighted over its points.
+
+    Each operand's entries valid at a point (``Handle.valid_nbytes``), or,
+    fewer, those its walk visits where its step walks the buffer
+    (``Operand.views``: a copy's row of a table), once, but where it stays
+    on chip: an input a fusion of ``fused`` feeds on chip (an edge but a
+    ``DDR`` one) or from another member's fill (``Fusion.inflows``), or a
+    configuration keeps (``Operator.resident``), and an output a fusion
+    feeds on chip and does not keep for the host (``Fusion.kept``). The
+    least the step moves: a re-read (``flm.ProjectionGEMM``'s ``A``, once
+    per column block) or a transfer past the bound (``GEMM`` bounds its
+    compute, not its DMA) moves more.
+
+    Args:
+        call: The call, as a profile builds it (``Timed.under``).
+        fused: Its fusions, as the profile builds them.
+    """
+    unread = {
+        (s, name)
+        for s, step in enumerate(call.recording.steps)
+        for name, *_ in step.op.resident
+    }
+    unwritten = set()
+    for fusion in fused:
+        for e in fusion.edges:
+            if e.kind is not EdgeKind.DDR:
+                unread.add((e.consumer, e.input))
+                if (e.producer, e.output) not in fusion.kept:
+                    unwritten.add((e.producer, e.output))
+        unread.update((reader, name) for _, _, reader, name, _ in fusion.inflows)
+    out = []
+    for s, step in enumerate(call.recording.steps):
+        operands = list(zip(step.slots, step.op.buffers))
+        visited: list[float] = []
+        for h, b in operands:
+            elements = sum(math.prod(concrete(t.sizes, t)) for t in b.views)
+            visited.append(elements * bfp.itemsize(h.dtype) if b.views else math.inf)
+        read = written = 0.0
+        for point in call.points or [Point(1.0, {})]:
+            values = {
+                **dict.fromkeys(call.recording.addresses, 0),
+                **call.values,
+                **point.values,
+            }
+            for (h, b), most in zip(operands, visited):
+                moved = point.weight * min(h.valid_nbytes(values), most)
+                if b.fills and (s, b.name) not in unread:
+                    read += moved
+                if b.drains and (s, b.name) not in unwritten:
+                    written += moved
+        out.append((read, written))
+    return out
+
+
 @dataclasses.dataclass
 class Ceiling:
     """A device's measured DDR rates, each the bytes a stream moves a core cycle.
@@ -168,19 +231,31 @@ class Ceiling:
         measured at another core clock than the runtime's, or no part can be
         read (no XRT).
         """
-        model = CostModel.load(device, directory)
         runtime = aie_utils.DefaultNPURuntime
-        if model is None or not model.ddr or runtime is None:
+        if runtime is None:
+            return None
+        ceiling = cls.kept(device, directory)
+        if ceiling is None or ceiling.core_mhz != float(runtime.core_mhz):
+            return None
+        return ceiling
+
+    @classmethod
+    def kept(cls, device: str, directory: Path = REFITS) -> Ceiling | None:
+        """Return ``device``'s ceiling on the attached part in its present power mode, as the cost store keeps it.
+
+        At the clock it was measured at, whatever the runtime's: it opens no
+        NPU runtime. None where it is not measured on that part in that
+        mode, or no part can be read (no ``xrt-smi``).
+        """
+        model = CostModel.load(device, directory)
+        if model is None or not model.ddr:
             return None
         try:
             report = platform()
         except (OSError, subprocess.CalledProcessError, RuntimeError):
             return None
         kept = model.ddr.get(report["Name"], {}).get(report["Power Mode"])
-        if kept is None:
-            return None
-        ceiling = cls.from_json(kept)
-        return ceiling if ceiling.core_mhz == float(runtime.core_mhz) else None
+        return None if kept is None else cls.from_json(kept)
 
     @classmethod
     def from_json(cls, data: Mapping) -> Ceiling:
@@ -196,6 +271,26 @@ class Ceiling:
             "core_mhz": self.core_mhz,
             **{f: {str(k): v for k, v in vars(self)[f].items()} for f in FIELDS},
         }
+
+    def peaks(self) -> tuple[float, float]:
+        """Return the most bytes a cycle the device was measured moving in all, reading and reading and writing together.
+
+        Each curve's best: its streams times each one's rate, at the count
+        that moves the most (``read``'s, then ``mixed``'s).
+        """
+        return (
+            max(n * rate for n, rate in self.read.items()),
+            max(n * rate for n, rate in self.mixed.items()),
+        )
+
+    def floor_us(self, read: float, written: float) -> float:
+        """Return the least microseconds moving ``read`` bytes from DDR and ``written`` to it takes at ``peaks``.
+
+        A floor only as far as the curves reach: no stream count or mix of
+        reads and writes they did not measure is known to be faster.
+        """
+        reading, mixed = self.peaks()
+        return max(read / reading, (read + written) / mixed) / self.core_mhz
 
 
 def main() -> None:

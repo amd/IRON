@@ -328,14 +328,26 @@ class Operand:
         None for the operand as declared, and for an operator that copies
         views, whose operands are their buffers.
         """
-        cls = type(self.op)
-        if cls.copies_views:
+        if type(self.op).copies_views:
             return None
+        views = self.views
+        return views[0] if views else None
+
+    @property
+    def views(self) -> tuple[TensorAccessPattern, ...]:
+        """Each walk of its host buffer its step takes, where its operator accepts a view there.
+
+        A copy's too (``Operator.accept_views``); none for the whole buffer.
+        """
+        cls = type(self.op)
         names = [m.name for m in cls.declaration.operands]
         at = names.index(self.name)
-        if at >= len(cls.accept_views):
-            return None
-        return vars(self.op)[cls.accept_views[at][0]]
+        view = (
+            vars(self.op)[cls.accept_views[at][0]]
+            if at < len(cls.accept_views)
+            else None
+        )
+        return () if view is None else view if isinstance(view, tuple) else (view,)
 
     @property
     def shape(self) -> tuple[int, ...]:

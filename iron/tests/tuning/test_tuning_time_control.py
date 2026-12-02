@@ -6,15 +6,20 @@
 The most an edit can save (``Headroom``): what orders a round's edits and
 what passes over one no pricing could tell from its noise. What a search
 took over each kind of edit (``Pace``), and what a dry run sizes a round's
-time from (``cli.dry_run``). A kind a round stops pricing (``Stalls``).
+time from (``cli.dry_run``). A kind a round stops pricing (``Stalls``). The
+least time a call's bytes take at the device's DDR rates (``cli.roofline``).
 """
 
 import dataclasses
 import json
 from collections import Counter
 
+from aie.helpers.taplib import TensorAccessPattern
+
 from iron.common.declare import Profile
 from iron.common.declare.composition import Region
+from iron.common.graph.record import Recording
+from iron.operators.copy import Copy
 from iron.operators.elementwise_mul import ElementwiseMul
 from iron.operators.gemv import GEMV
 from iron.tests.support.fusable import (
@@ -24,7 +29,8 @@ from iron.tests.support.fusable import (
     silu_mul_recording,
 )
 from iron.tune.autotune import Timed
-from iron.tune.cli import dry_run
+from iron.tune.cli import dry_run, roofline
+from iron.tune.ddr import Ceiling, step_bytes
 from iron.tune.measure import Cache, Measurement
 from iron.tune.pace import Expected, Pace, Paced
 from iron.tune.search import (
@@ -316,3 +322,53 @@ def test_a_stone_is_never_stalled_since_no_later_round_proposes_it(device):
     # As proposed, the same region is passed over, which the next round
     # prices: a round that stalled a kind is not the search's last.
     assert stalls.passes_over(scoped) and stalls.stalled
+
+
+def test_a_roofline_floors_a_call_at_the_bytes_its_steps_move(device, tmp_path):
+    """GEMV 256x256 -> SiLU -> multiply in bf16: each operand's bytes once, an intermediate kept on chip none, a walk what it visits; at the best rates."""
+    recording, edits = _toy(device)
+    call = Timed(recording)
+    row = 256 * 2
+    assert step_bytes(call) == [(256 * row + row, row), (row, row), (2 * row, row)]
+    pair = next(
+        e
+        for e in edits
+        if isinstance(e, AddEntry)
+        and isinstance(e.entry.root, Region)
+        and not e.entry.root.workers
+        and e.within(recording) == {1, 2}
+    )
+    built, fused, _ = call.under(pair.apply(Profile()), device)
+    assert step_bytes(built, fused) == [
+        (256 * row + row, row),
+        (row, 0.0),
+        (row, row),
+    ]
+    # A copy of a table's row moves the row, not the table.
+    copy = Copy(
+        input_buffer_size=64 * 32,
+        src=TensorAccessPattern([64, 32], 0, [32], [1]),
+        output_buffer_size=32,
+        dst=TensorAccessPattern([1, 32], 0, [1, 32], [0, 1]),
+    ).resolved(device)
+    assert step_bytes(Timed(Recording.of_step(copy))) == [(64.0, 64.0)]
+    # 2 bytes a cycle reading (4 streams), 4 reading and writing (2 streams).
+    ceiling = Ceiling(1000.0, {2: 2.0}, {}, {1: 1.0, 4: 0.5})
+    read, written = 256 * row + 4 * row, 3 * row
+    assert ceiling.floor_us(read, written) == read / 2 / 1000
+    assert ceiling.floor_us(0, written) == written / 4 / 1000
+    cache = _cached(recording, device, tmp_path)
+    lines = roofline(
+        [call], Profile(), device, ceiling, cache, {recording.version: 200.0}
+    )
+    assert "reads at most 2.0 GB/s, reads and writes together 4.0 GB/s" in lines[0]
+    assert lines[1].endswith(
+        "0.133 MB read and 0.002 MB written a call, floor 66.6 us; "
+        "200.0 us measured, 3.00x the floor"
+    )
+    # The GEMV's floor is the largest, and the cache holds its 100 us alone.
+    assert lines[2].startswith("    GEMV ")
+    assert lines[2].endswith(
+        ": 1 step, 0.132 MB read and 0.001 MB written, floor 65.8 us; "
+        "100.0 us alone, 1.52x the floor"
+    )
