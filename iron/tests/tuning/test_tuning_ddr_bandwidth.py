@@ -280,7 +280,7 @@ def test_a_store_keeps_a_pass_only_where_an_earlier_one_agrees():
     row = [92.2, 119.5, 159.5, 233.5]
     straightened = row[:3] + [row[3] * 1.25]
     assert off_line(moved, straightened) is None
-    assert Curve(moved, [[t] for t in straightened]).off() == 3
+    assert Curve(moved, [[t] for t in straightened]).suspect() == 3
     rate = 7.350 * np.polyfit(moved, row, 1)[0] / np.polyfit(moved, straightened, 1)[0]
     low = dataclasses.replace(measured, read={**measured.read, 2: rate})
     assert Ceiling.agreed([low, measured]) is None
@@ -341,12 +341,12 @@ def test_npu1s_passes_store_once_two_agree_and_never_merge():
     assert Ceiling.agreed([a1p1, None, a1p2]) is None
 
 
-def test_a_fastest_run_over_its_line_of_the_others_is_a_level_off_the_line():
-    """npu1's run 13, Copy 3 channels at 2 MB a stream: its fastest run of 1464 us sat between the fast and slow levels; off_line's best line takes it as 1 MB's dip, over its own line of the others it is off."""
+def test_a_fastest_run_over_its_line_of_the_others_is_measured_again():
+    """npu1's run 13, Copy 3 channels at 2 MB a stream: its fastest run of 1464 us sat between the fast and slow levels; off_line's best line takes it as 1 MB's dip, over its own line of the others it is measured again."""
     moved = [2 * n for n in PER_STREAM]
     level = Curve(moved, [[259.0], [414.6], [665.3], [1464.0]])
-    assert off_line(moved, level.latencies) is None
-    assert level.off() == 3
+    assert level.off() is None
+    assert level.suspect() == 3
     assert level.over(3) > 0.25
     # Attempt 1's clean first pass, Copy at 1, 2, 3 and 4 channels: none over.
     for row in (
@@ -355,11 +355,16 @@ def test_a_fastest_run_over_its_line_of_the_others_is_a_level_off_the_line():
         [262.2, 396.4, 665.7, 1219.2],
         [273.2, 389.7, 667.0, 1178.4],
     ):
-        assert Curve(moved, [[t] for t in row]).off() is None
+        assert Curve(moved, [[t] for t in row]).suspect() is None
+    # npu2's 8-stream read over its line at 2 MB, its 256 KB raised by the
+    # dispatch floor (dev-lm_ddr_replace_scratch.log): measured again, never
+    # refused for it.
+    floor = Curve(moved, [[140.9], [159.8], [227.9], [375.0]])
+    assert floor.suspect() == 3 and floor.off() is None
     # Measured again (runs of the same Copy at 2 MB, run 10), a fast run among
     # the level's puts it on the line.
     assert not level.add(3, _NPU1_RUNS[3][3][3:6])
-    assert level.off() is None
+    assert level.suspect() is None
 
 
 @pytest.mark.parametrize("rates", [None, {}], ids=["unmeasured", "empty"])

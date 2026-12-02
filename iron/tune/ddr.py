@@ -202,8 +202,17 @@ class Curve:
         return k if k is not None and over[k] > OFF_LINE else None
 
     def off(self) -> int | None:
-        """Return a size off the line the others make (``off_line``), else one over its own line of the others (``above``), or None."""
-        k = off_line(self.moved, self.latencies, self.alike)
+        """Return the size off the line the others make (``off_line``), or None."""
+        return off_line(self.moved, self.latencies, self.alike)
+
+    def suspect(self) -> int | None:
+        """Return the size to measure again: one ``off``, else one ``above`` its line of the others, or None.
+
+        Over its line alone, a size is measured again but never refuses the
+        curve: npu2's 8-stream read sits 15% over at 2 MB run after run
+        (375.0 us, its 256 KB raised by the dispatch floor), its own shape.
+        """
+        k = self.off()
         return k if k is not None else self.above()
 
     def add(self, k: int, runs: Sequence[float]) -> bool:
@@ -311,7 +320,7 @@ def _per_stream(
     """
     curve = Curve(moved, [_runs_us(op, log) for op in ops])
     for _ in range(AGAIN):
-        k = curve.off()
+        k = curve.suspect()
         if k is None:
             break
         log(
