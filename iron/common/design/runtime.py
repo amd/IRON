@@ -413,30 +413,42 @@ class OperatorRuntime(Runtime):
             runtime.held = []
 
     def issue(self, tg: TaskGroup) -> None:
-        """Fill every host input and drain every host output in ``tg``.
+        """Fill every host input and drain every host output in ``tg``, each walk once a pass (``Operator.whole_passes``).
 
         The drains awaited when ``tg`` finishes; an on-chip operand's fill/drain emit
         nothing.
+
+        Raises:
+            NotImplementedError: A buffer moved whole again is bounded per call.
         """
-        for buf in self.op.inputs:
-            for lane, tap, word, unit in buf.transfers(self.op.dev):
-                buf.fill(
-                    tap,
-                    lane=lane,
-                    group=tg,
-                    length_parameter=word,
-                    length_unit=unit,
-                )
-        for buf in self.op.outputs:
-            for lane, tap, word, unit in buf.transfers(self.op.dev):
-                buf.drain(
-                    tap,
-                    lane=lane,
-                    group=tg,
-                    wait=True,
-                    length_parameter=word,
-                    length_unit=unit,
-                )
+        for verb, bufs in (("fill", self.op.inputs), ("drain", self.op.outputs)):
+            for buf in bufs:
+                passes = self.op.whole_passes(buf.name)
+                for lane, tap, word, unit in buf.transfers(self.op.dev):
+                    if passes > 1 and word is not None:
+                        raise NotImplementedError(
+                            f"{type(self.op).__name__}.{buf.name}: a buffer moved "
+                            f"whole {passes} times a call, bounded per call, is not "
+                            f"built yet"
+                        )
+                    walk = tap if passes == 1 else tap.repeat(passes)
+                    if verb == "fill":
+                        buf.fill(
+                            walk,
+                            lane=lane,
+                            group=tg,
+                            length_parameter=word,
+                            length_unit=unit,
+                        )
+                    else:
+                        buf.drain(
+                            walk,
+                            lane=lane,
+                            group=tg,
+                            wait=True,
+                            length_parameter=word,
+                            length_unit=unit,
+                        )
 
     def transfer(
         self,

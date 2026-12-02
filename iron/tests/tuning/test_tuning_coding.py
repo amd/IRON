@@ -26,7 +26,7 @@ from iron.common.graph.compiled import apply_profile, image_recording
 from iron.common.graph.fusion import composed
 from iron.common.graph.record import Recording
 from iron.common.graph.sdf import Derivation
-from iron.common.image.step import Edge, HandOff
+from iron.common.image.step import Edge, EdgeKind, HandOff
 from iron.operators.decode import Decode
 from iron.operators.gemv import GEMV
 from iron.operators.silu import SiLU
@@ -202,13 +202,60 @@ def test_a_weight_read_again_each_batch_takes_its_decode_run_once_a_read(device)
         repeat=8,
         feed_b=True,
     ).resolved(device)
-    assert gemv.rereads("A") == 8
+    assert gemv.whole_passes("A") == 8
     assert "8 times" in (gemv.A.mismatch(once.out, device) or "")
     assert gemv.A.mismatch(passed.out, device) is None
     profile = Profile()
     profile.add_entry(
         Entry(root=_coded_region(M=256, K=512, rows=1, num_aie_columns=4, workers=()))
     )
+    tunables, _ = composed(recording, profile)
+    assert tunables[0]["passes"] == 8
+    verdict = fit(profile, [Timed(recording)], device)
+    assert verdict.ok, verdict.why
+
+
+def _decode_bound_region(M: int, K: int, decode_columns: int) -> Region:
+    """Return ``Decode`` on ``decode_columns`` columns into the ``GEMV`` on 4 its weight feeds, staged: each decoded lane split between GEMV lanes."""
+    return Region(
+        parts=(
+            Member(
+                cls=Decode,
+                dims=dict(M=M, K=K),
+                tunables=dict(rows=1, num_aie_columns=decode_columns),
+            ),
+            Member(
+                cls=GEMV,
+                dims=dict(M=M, K=K),
+                tunables=dict(
+                    num_aie_columns=4,
+                    num_channels=1,
+                    tile_size_input=1,
+                    tile_size_output=M // 4,
+                ),
+            ),
+        ),
+        edges=(Edge(0, "out", 1, "A", kind=EdgeKind.STAGED),),
+        workers=(),
+    )
+
+
+def test_a_weight_read_again_is_restaged_once_a_pass(device):
+    """Decode on 2 columns into a GEMV on 4 reading its one A in each of 8 batches: the staged edge restages each pass as the first.
+
+    Its lanes split each decoded lane between two GEMV lanes; every pass of
+    the weight (``Operator.whole_passes``) is the same restage, so fit holds
+    the region with the decode run 8 times a call.
+    """
+    weight = small_integer_weight((512, 512), 0)
+    recording = coded_consumer_recording_with_weight(
+        rows=1, num_aie_columns=4, weight=weight, num_batches=8
+    )
+    region = _decode_bound_region(M=512, K=512, decode_columns=2)
+    analysis = Derivation(region, recording, device).analysis()
+    assert analysis.hand_off[region.edges[0]] is HandOff.SPLIT
+    profile = Profile()
+    profile.add_entry(Entry(root=region))
     tunables, _ = composed(recording, profile)
     assert tunables[0]["passes"] == 8
     verdict = fit(profile, [Timed(recording)], device)

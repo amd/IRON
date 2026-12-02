@@ -2510,6 +2510,9 @@ class Derivation:
     def _streams(self, operand: Any, whole: bool = False) -> list[np.ndarray]:
         """Return each of ``operand``'s lanes' elements this call, in the order the lane moves them.
 
+        Of a buffer moved whole again (``Operator.whole_passes``), one pass:
+        every pass alike.
+
         A lane its sequence moves in several transfers moves each in turn. A
         lane a per-call length shortens moves the first of its walk's
         elements, its objects this call's worth; ``whole`` takes every
@@ -2525,17 +2528,6 @@ class Derivation:
         for lane, handle in enumerate(operand.lane_handles):
             own = [(tap, length) for k, tap, length, _ in transfers if k == lane]
             stream = np.concatenate([tap.gather(index) for tap, _ in own])
-            # A buffer its own sequence reads whole again a call moves its walk
-            # once a read.
-            reads = operand.op.rereads(operand.name)
-            if (
-                reads > 1
-                and isinstance(handle, ObjectFifoHandle)
-                and self.objects.get(handle.object_fifo, 0)
-                * math.prod(handle.object_fifo.shape)
-                == reads * len(stream)
-            ):
-                stream = np.tile(stream, reads)
             # A lane pinned to a shim channel or a route moves its walk whole.
             if whole or not isinstance(handle, ObjectFifoHandle):
                 streams.append(stream)
@@ -2620,6 +2612,7 @@ class Derivation:
         phases: tuple[int, int],
         built: tuple,
         ends: tuple[dict[ObjectFifo, int], dict[ObjectFifo, list[int]]],
+        passes: int = 1,
     ) -> HandOff:
         """Model ``edge``'s memtile restaging, and return its hand-off.
 
@@ -2641,9 +2634,13 @@ class Derivation:
         producer writes in the producer's phase; only its channels into the
         consumer's cores wait for the consumer's.
 
+        ``streams`` are one pass of a buffer moved whole ``passes`` times a
+        call (``Operator.whole_passes``): every pass restages alike, so each
+        actor runs its pass's program once a pass.
+
         Raises:
             NotImplementedError: The producer's lanes move an element more
-                than once.
+                than once a pass.
         """
         programs, _, writes, reads, _ = built
         made_in, phase = phases
@@ -2690,7 +2687,7 @@ class Derivation:
                 events += [((edge, lane, j), True, True, 1) for j in gets]
                 events.append((out, False, False, 1))
                 events += [((edge, lane, j), True, False, 1) for j in gets]
-            programs.append(events)
+            programs.append(events * passes)
             e = self._channel(built, edge, writer[out], ingest, made_in, True)
             writes.setdefault(out, []).append(e)
             reads[(out, ingest)] = e
@@ -2737,7 +2734,7 @@ class Derivation:
                         events.append(((edge, lane, j), False, False, count))
                         released[lane] = keep
                 events.append(((edge, "emit", j), True, False, 1))
-            programs.append(events)
+            programs.append(events * passes)
             for lane in taken[j]:
                 e = self._channel(built, edge, ingests[lane], emit, made_in, False)
                 writes.setdefault((edge, lane, j), []).append(e)
@@ -3194,7 +3191,7 @@ class Derivation:
                 else None
             )
             # Read whole again a call, it takes its producer run once a read.
-            again = self.ops[c].rereads(edge.input)
+            again = self.ops[c].whole_passes(edge.input)
             made_lanes = self.lanes[p].get(edge.output, [])
             passed = (
                 sum(self.objects[f] for f in made_lanes)
@@ -3258,6 +3255,7 @@ class Derivation:
                     (chosen[p] if chosen else 0, phase),
                     (programs, channels, writes, reads, edge_channels),
                     (writer, readers),
+                    again,
                 )
                 continue
             shared = feeds[(p, edge.output)] > 1 or any(

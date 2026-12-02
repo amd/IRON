@@ -4,7 +4,6 @@
 from typing import Any
 
 import numpy as np
-from aie.helpers.taplib import TensorAccessPattern
 from aie.iron import In, Out, Worker
 from aie.iron.controlflow import range_
 from aie.iron.kernels import datamovement
@@ -13,7 +12,6 @@ from aie.utils.verify import Tolerance
 from ml_dtypes import bfloat16
 
 from iron.common import Built, Operator, Rtp, Unresolvable
-from iron.common.declare.operator import LaneTransfers
 from iron.common.testing import Case, Testing
 
 
@@ -106,24 +104,13 @@ class Decode(Operator):
                 f"columns of {self.rows}-row tiles"
             )
 
-    def rereads(self, name: str) -> int:
-        """Return its passes for ``A``, read whole each."""
-        return self.passes if name == "A" else 1
+    def whole_passes(self, name: str) -> int:
+        """Return its passes: ``A`` read and ``out`` written whole each."""
+        return self.passes
 
     def run_again(self, reads: int) -> dict[str, Any] | None:
         """Return ``reads`` passes."""
         return {"passes": reads}
-
-    def lane_transfers(self, operand, dev) -> LaneTransfers | None:
-        """Return each lane's block of rows walked once a pass, where it takes several; else None (derived)."""
-        if self.passes == 1:
-            return None
-        parts = TensorAccessPattern.full(tuple(operand.shape)).partition(
-            operand.lanes, operand.batch_axes
-        )
-        return [
-            (i, part.repeat(self.passes), None, None) for i, part in enumerate(parts)
-        ]
 
     def build(self) -> Built:
         rows = self.rows
