@@ -22,6 +22,7 @@ from iron.common.design import OperatorDesign
 from iron.common.graph.fusion import composed
 from iron.common.graph.record import Recording
 from iron.common.image.compose import (
+    _FIT_PIPELINE,
     ANNEALED,
     CHAINED,
     CROSSED,
@@ -34,6 +35,7 @@ from iron.common.image.compose import (
     placement,
     placer_and_transport,
     places,
+    run_placement,
     stamp_chains,
 )
 from iron.common.image.step import Edge, EdgeKind, HandOff
@@ -415,6 +417,120 @@ def test_chained_fills_a_per_call_value_bounds_are_bit_identical(device):
     assert verdict.ok, verdict.why
     result = check(profile, Profile(), [call], device, Refinement.EXACT)
     assert result.ok, result.why
+
+
+@pytest.mark.parametrize(
+    "device", [pytest.param("npu2", id="device_npu2")], indirect=True
+)
+def test_chained_fills_a_per_call_value_bounds_never_share_an_arbiter_off_two_channels(
+    device,
+):
+    """The bounded adds' chained fills, routed as fit places them: no switch arbiter takes one chain's lanes off two shim channels (COMPILER-FAILURES #29).
+
+    A packet holds its arbiter until its last word, so two lanes of one
+    chain off two channels on one arbiter wait on each other once a lane
+    outruns the buffers. The router keeps them apart only where it counts
+    each runtime length at its largest; counted at 0, it shared one, which
+    hung the device at n = 8192. Each fill is followed from its shim
+    channel through the routed switches, its arbiter at each packet rule.
+    """
+    recording = _TwoAddsBounded().record(x=(8192, 256), b=(8192, 256), c=(8192, 256))
+    region = Region(
+        parts=tuple(member(s.op) for s in recording.steps),
+        edges=(Edge(0, "y", 1, "a", kind=EdgeKind.STREAM),),
+    )
+    profile = Profile()
+    profile.add_entry(Entry(root=region))
+    _, (fusion,) = composed(recording, profile)
+    designs = [OperatorDesign(recording.steps[j].op.resolved()) for j in fusion.steps]
+    configured, fused = fused_configuration(
+        "two_adds", dataclasses.replace(fusion, packets=True), designs
+    )
+    module = Program.compose(
+        [configured], entry=configured.runtimes[0]
+    ).resolve_program()
+    stamp_chains(module, dict(zip(fusion.steps, fused, strict=True)))
+    assert CHAINED in str(module)
+    outcome, routed = run_placement(
+        str(module), _FIT_PIPELINE.format(placer=SEQUENTIAL, streams="false")
+    )
+    assert outcome == "fits", routed
+    (marked,) = re.findall(rf"{CHAINED} = \{{([^}}]*)\}}", routed)
+    chain = {name: int(c) for name, c in re.findall(r"(\w+) = (\d+) : i32", marked)}
+    device_text = next(
+        d for d in routed.split("aie.device(") if "shim_dma_allocation" in d
+    )
+    entered = {
+        (int(column), int(channel)): f"South : {port}"
+        for column, body in re.findall(
+            r"%shim_mux_(\d+)_0 = aie\.shim_mux\(%\w+\) \{(.*?)\n    \}",
+            device_text,
+            re.S,
+        )
+        for channel, port in re.findall(
+            r"aie\.connect<DMA : (\d+), North : (\d+)>", body
+        )
+    }
+    # Per switchbox, each rule: its slave port, mask, packet id, arbiter (none
+    # for a circuit) and master ports.
+    rules = {}
+    for column, row, body in re.findall(
+        r"%switchbox_(\d+)_(\d+) = aie\.switchbox\(%\w+\) \{(.*?)\n    \}",
+        device_text,
+        re.S,
+    ):
+        arbiter = dict(re.findall(r"(%\d+) = aie\.amsel<(\d+)>", body))
+        masters = {}
+        for port, amsels in re.findall(r"aie\.masterset\((\w+ : \d+), ([^)]*)\)", body):
+            for amsel in amsels.split(","):
+                masters.setdefault(amsel.strip(), []).append(port)
+        rules[(int(column), int(row))] = [
+            (slave, 0, 0, None, [master])
+            for slave, master in re.findall(
+                r"aie\.connect<(\w+ : \d+), (\w+ : \d+)>", body
+            )
+        ] + [
+            (slave, int(mask), int(pkt), arbiter[amsel], masters.get(amsel, []))
+            for slave, block in re.findall(
+                r"aie\.packet_rules\((\w+ : \d+)\) \{(.*?)\}", body, re.S
+            )
+            for mask, pkt, amsel in re.findall(
+                r"aie\.rule\((\d+), (\d+), (%\d+)\)", block
+            )
+        ]
+    onward = {
+        "North": (0, 1, "South"),
+        "South": (0, -1, "North"),
+        "East": (1, 0, "West"),
+        "West": (-1, 0, "East"),
+    }
+    # Each arbiter's chains, by the shim channels their lanes leave.
+    taken = {}
+    for name, column, channel, pkt in re.findall(
+        r"aie\.shim_dma_allocation @(\w+)__shim_alloc\(%\w+_(\d+)_0, MM2S, "
+        r"(\d+), <pkt_id = (\d+)>\)",
+        device_text,
+    ):
+        sent = (int(column), int(channel))
+        reach, seen = [((sent[0], 0), entered[sent])], set()
+        while reach:
+            at, slave = reach.pop()
+            if (at, slave) in seen:
+                continue
+            seen.add((at, slave))
+            for into, mask, rule, arbiter, ports in rules.get(at, []):
+                if into != slave or int(pkt) & mask != rule & mask:
+                    continue
+                if arbiter is not None and name in chain:
+                    taken.setdefault((at, arbiter, chain[name]), set()).add(sent)
+                for port in ports:
+                    bundle, number = port.split(" : ")
+                    if bundle in onward:
+                        dx, dy, back = onward[bundle]
+                        reach.append(((at[0] + dx, at[1] + dy), f"{back} : {number}"))
+    assert taken
+    shared = {key: sorted(off) for key, off in taken.items() if len(off) > 1}
+    assert not shared, shared
 
 
 def test_a_chained_fill_whose_s2mm_takes_another_packet_flow_is_refused():
