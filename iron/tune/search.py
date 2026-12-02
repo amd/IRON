@@ -1278,6 +1278,9 @@ def candidates(
                 shares,
             )
         kinds: dict[tuple[int, str, int, str], EdgeKind | None] = {}
+        # Each pair's kind by its region's repr: given no match, its analysis
+        # reads its first, so each layer's pair of one shape is one analysis.
+        pair_kinds: dict[str, EdgeKind | None] = {}
         columns = []
         recorded = []
         for step in steps:
@@ -1339,41 +1342,43 @@ def candidates(
                         if pair not in kinds:
                             loop = p == c
                             edge = Edge(0, source.name, int(not loop), sink.name)
-                            try:
-                                pair_of = Derivation(
-                                    Region(
-                                        (
-                                            (members[p],)
-                                            if loop
-                                            else (members[p], members[c])
+                            region = Region(
+                                (members[p],) if loop else (members[p], members[c]),
+                                (edge,),
+                            )
+                            key = repr(region)
+                            if key not in pair_kinds:
+                                try:
+                                    pair_of = Derivation(
+                                        region,
+                                        recording,
+                                        device,
+                                        timed.values,
+                                        designs=designed,
+                                    )
+                                    shape = pair_of.analysis().hand_off[edge]
+                                except PinnedLane:
+                                    # No fifo carries a lane its build pins
+                                    # to shim channels: host memory does.
+                                    pair_kinds[key] = EdgeKind.DDR
+                                except NotImplementedError:
+                                    pair_kinds[key] = EdgeKind.STAGED
+                                except (Unresolvable, Unschedulable):
+                                    pair_kinds[key] = None
+                                else:
+                                    sizes = (
+                                        pair_of.obj_elements[0].get(source.name),
+                                        pair_of.obj_elements[int(not loop)].get(
+                                            sink.name
                                         ),
-                                        (edge,),
-                                    ),
-                                    recording,
-                                    device,
-                                    timed.values,
-                                    designs=designed,
-                                )
-                                shape = pair_of.analysis().hand_off[edge]
-                            except PinnedLane:
-                                # No fifo carries a lane its build pins
-                                # to shim channels: host memory does.
-                                kinds[pair] = EdgeKind.DDR
-                            except NotImplementedError:
-                                kinds[pair] = EdgeKind.STAGED
-                            except (Unresolvable, Unschedulable):
-                                kinds[pair] = None
-                            else:
-                                sizes = (
-                                    pair_of.obj_elements[0].get(source.name),
-                                    pair_of.obj_elements[int(not loop)].get(sink.name),
-                                )
-                                kinds[pair] = (
-                                    EdgeKind.STREAM
-                                    if shape in (HandOff.EQUAL, HandOff.BROADCAST)
-                                    and sizes[0] == sizes[1]
-                                    else EdgeKind.STAGED
-                                )
+                                    )
+                                    pair_kinds[key] = (
+                                        EdgeKind.STREAM
+                                        if shape in (HandOff.EQUAL, HandOff.BROADCAST)
+                                        and sizes[0] == sizes[1]
+                                        else EdgeKind.STAGED
+                                    )
+                            kinds[pair] = pair_kinds[key]
                         if kinds[pair] is not None:
                             edges.append(
                                 Edge(
