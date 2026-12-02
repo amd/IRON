@@ -687,6 +687,41 @@ class Operand:
                     ]
                 )
                 return [f.prod(port=Port.dma(0)) for f in made]
+            if self.fills and self.fill_join > 1:
+                # Each run's host lane lands in a memtile pool a call deep, which
+                # splits it out of order onto each lane's core input channel 0.
+                elements = math.prod(self.obj_shape)
+                hosts, made = [], []
+                for run in self.joined_fills():
+                    deep = max(held[k] for k in run)
+                    host = ObjectFifo(
+                        np.ndarray[(len(run) * elements,), np.dtype[self.dtype]],
+                        depth=deep,
+                    )
+                    lanes = [
+                        ObjectFifo(
+                            types[k],
+                            depth=deep,
+                            transport=Transport.dma(packet=Packet(), out_of_order=True),
+                        )
+                        for k in run
+                    ]
+                    ObjectFifoLink(
+                        host.cons(),
+                        [f.prod() for f in lanes],
+                        AnyMemTile,
+                        [],
+                        [i * elements for i in range(len(run))],
+                    )
+                    hosts.append(host)
+                    made += lanes
+                self.lane_fifos = made
+                self.lane_handles = [host.prod() for host in hosts]
+                if readers is None:
+                    return [f.cons(port=Port.dma(0)) for f in made]
+                return [
+                    [f.cons(port=Port.dma(0)) for _ in range(readers)] for f in made
+                ]
             hops = [ObjectFifo(obj_type, depth=d, **objectfifo_kwargs) for d in held]
             self.lane_fifos = hops
             self.bind([hop.prod(port=port) for hop in hops])

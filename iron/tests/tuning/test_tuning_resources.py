@@ -23,9 +23,12 @@ from iron.common.graph.record import Recording
 from iron.common.image.compose import (
     CORE_NEIGHBOURS,
     CORE_PAST,
+    SHIM_SHORT,
     Composition,
     core_shortfall,
+    fits,
     fused_configuration,
+    placer_and_transport,
     places,
 )
 from iron.common.image.link import FullELF
@@ -41,7 +44,12 @@ from iron.tests.support import toys_dataflow as toys
 from iron.tests.support.fusable import gemv_add_recording
 from iron.tests.support.toys_edges import member
 from iron.tune.autotune import Timed
-from iron.tune.fusions import MEMTILE_PAST, compare_graphs, memtile_shortfall
+from iron.tune.fusions import (
+    MEMTILE_PAST,
+    compare_graphs,
+    group_fit_verdict,
+    memtile_shortfall,
+)
 from iron.tune.measure import Timing
 from iron.tune.search import check, fit
 
@@ -574,4 +582,179 @@ def test_a_fill_joined_is_bit_identical(device):
         chosen = plan(device, steps, True, step_words=_step_words(steps), fusions=fused)
         versions.append(CompiledGraph(steps, chosen, fusions=fused, packing=packing))
     assert joined == [2], joined
+    compare_graphs(call, *versions, timing=Timing(rounds=1, calls=1))
+
+
+def _two_adds_on_two_columns() -> tuple[Recording, Region]:
+    """Return two two-lane adds chained on a two-column npu2, held together: three inputs filled from the host, two lanes each."""
+    add = ElementwiseAdd(size=2048, tile_size=256, num_aie_columns=2)
+    then = ElementwiseAdd(size=2048, tile_size=256, num_aie_columns=2)
+    steps = sequences.steps((add, "a", "b", "y"), (then, "y", "c", "z"))
+    recording = Recording.of_steps("fills_joined", steps, ["a", "b", "c"], ["z"])
+    region = Region((member(add), member(then)), (Edge(0, "y", 1, "a"),))
+    return recording, region
+
+
+def test_a_fusion_on_circuits_past_the_shims_sending_channels_places_with_its_fills_joined():
+    """Two two-lane adds chained on a two-column npu2 place with their host fills joined two to a host lane.
+
+    On circuits their six host lanes are past the shims' four sending
+    channels; the three joined fills take three.
+    """
+    dev = NPU2Col2()
+    with aie_utils.set_current_device(dev):
+        recording, region = _two_adds_on_two_columns()
+        profile = Profile()
+        profile.add_entry(Entry(root=region))
+        _, (fusion,) = composed(recording, profile)
+        fusion = dataclasses.replace(fusion, packets=False)
+        designs = [
+            OperatorDesign(recording.steps[s].op.resolved(dev)) for s in fusion.steps
+        ]
+        apart = fits(
+            dict(zip((str(j) for j in fusion.steps), designs, strict=True)),
+            fusion=dataclasses.replace(fusion, drains=1, fills=1),
+        )
+        _, chosen, refused = placer_and_transport(fusion, designs)
+    assert apart is not None and SHIM_SHORT in apart, apart
+    assert refused is None, refused
+    assert (chosen.packets, chosen.drains, chosen.fills) == (False, 1, 2)
+
+
+@pytest.mark.parametrize(
+    "device", [pytest.param("npu2", id="device_npu2")], indirect=True
+)
+@pytest.mark.supported_devices("npu2")
+def test_a_fusion_with_its_fills_joined_on_two_columns_is_bit_identical(device):
+    """The two chained adds as the build places them on a two-column npu2, fills joined two to a host lane, are bit-identical to the steps run apart there."""
+    dev = NPU2Col2()
+    with aie_utils.set_current_device(dev):
+        recording, region = _two_adds_on_two_columns()
+        profile = Profile()
+        profile.add_entry(Entry(root=region))
+        call = Timed(recording)
+        versions = []
+        for given, joined in ((Profile(), False), (profile, True)):
+            steps, fused, packing = apply_profile(call.recording, given, dev)
+            if joined:
+                fused = tuple(
+                    dataclasses.replace(f, packets=False, drains=1, fills=2)
+                    for f in fused
+                )
+            chosen = plan(
+                dev, steps, True, step_words=_step_words(steps), fusions=fused
+            )
+            versions.append(
+                CompiledGraph(steps, chosen, fusions=fused, packing=packing)
+            )
+        compare_graphs(call, *versions, timing=Timing(rounds=1, calls=1))
+
+
+@pytest.mark.parametrize(
+    "device", [pytest.param("npu2", id="device_npu2")], indirect=True
+)
+def test_a_fill_joined_past_a_memtile_s_channels_is_refused_and_fit_and_the_build_take_a_shorter_run(
+    device, tmp_path
+):
+    """Two eight-lane adds chained on npu2: joined eight to a host lane, a memtile would split each fill into eight, past its six sending channels.
+
+    The placer refuses that run (a module-wide memtile count does not: it
+    sums every memtile's channels), and fit and the build, trying the same
+    transports, both place the chain at a shorter one.
+    """
+    add = ElementwiseAdd(size=8192, tile_size=256, num_aie_columns=8)
+    then = ElementwiseAdd(size=8192, tile_size=256, num_aie_columns=8)
+    steps = sequences.steps((add, "a", "b", "y"), (then, "y", "c", "z"))
+    recording = Recording.of_steps("fills_past", steps, ["a", "b", "c"], ["z"])
+    region = Region((member(add), member(then)), (Edge(0, "y", 1, "a"),))
+    profile = Profile()
+    profile.add_entry(Entry(root=region))
+    _, (fusion,) = composed(recording, profile)
+    designs = [OperatorDesign(recording.steps[s].op.resolved()) for s in fusion.steps]
+    members = dict(zip((str(j) for j in fusion.steps), designs, strict=True))
+    past = dataclasses.replace(fusion, packets=False, drains=1, fills=8)
+    configured, _ = fused_configuration("past", past, designs)
+    module = Program.compose(
+        [configured], entry=configured.runtimes[0]
+    ).resolve_program()
+    refused = fits(members, fusion=past)
+    assert refused is not None and "1 input/8 output DMA channel(s) free" in refused
+    assert memtile_shortfall(module, device) is None
+    _, chosen, built = placer_and_transport(fusion, designs)
+    assert built is None and chosen.fills < 8, (built, chosen)
+    assert (
+        group_fit_verdict(
+            [recording.steps[s].op for s in fusion.steps],
+            tmp_path,
+            kind=fusion.kind,
+            edges=fusion.edges,
+            workers=fusion.workers,
+        )
+        is None
+    )
+
+
+def _two_adds_on_one_worker() -> tuple[Recording, Region]:
+    """Return two two-lane adds chained on one worker: each core runs both, its three host fills past its two input channels."""
+    add = ElementwiseAdd(size=2048, tile_size=256, num_aie_columns=2)
+    then = ElementwiseAdd(size=2048, tile_size=256, num_aie_columns=2)
+    steps = sequences.steps((add, "a", "b", "y"), (then, "y", "c", "z"))
+    recording = Recording.of_steps("shared_joined", steps, ["a", "b", "c"], ["z"])
+    region = Region(
+        (member(add), member(then)), (Edge(0, "y", 1, "a"),), workers=((0, 1),)
+    )
+    return recording, region
+
+
+def test_fills_sharing_their_cores_channel_joined_split_in_a_memtile_out_of_order(
+    device,
+):
+    """Two adds on one worker over packets, fills joined two to a host lane: three shim fills, each split in a memtile, the shared ones arriving out of order.
+
+    Each core's three fills share its input channels (``short_channels``);
+    joined, a shared fill's host lane lands in a memtile pool a call deep
+    that splits it onto each lane's core channel 0.
+    """
+    recording, region = _two_adds_on_one_worker()
+    profile = Profile()
+    profile.add_entry(Entry(root=region))
+    _, (fusion,) = composed(recording, profile)
+    designs = [OperatorDesign(recording.steps[s].op.resolved()) for s in fusion.steps]
+    joined = dataclasses.replace(fusion, packets=True, drains=1, fills=2)
+    configured, _ = fused_configuration("joined", joined, designs)
+    text = str(
+        Program.compose([configured], entry=configured.runtimes[0]).resolve_program()
+    )
+    assert len(re.findall(r"aie\.objectfifo @\w+\(%logical_shim\w*, ", text)) == 3
+    assert (
+        len(re.findall(r"aie\.objectfifo\.link \[@\w+\] -> \[@\w+, @\w+\]", text)) == 3
+    )
+    assert "out_of_order = true" in text
+    members = dict(zip((str(j) for j in fusion.steps), designs, strict=True))
+    assert fits(members, fusion=joined) is None
+
+
+@pytest.mark.parametrize(
+    "device", [pytest.param("npu2", id="device_npu2")], indirect=True
+)
+@pytest.mark.supported_devices("npu2")
+def test_fills_sharing_their_cores_channel_joined_are_bit_identical(device):
+    """Two adds on one worker over packets, fills joined two to a host lane, are bit-identical to the steps run apart.
+
+    The fills sharing their cores' channel arrive out of order from their
+    memtile split.
+    """
+    recording, region = _two_adds_on_one_worker()
+    profile = Profile()
+    profile.add_entry(Entry(root=region))
+    call = Timed(recording)
+    versions = []
+    for given, joined in ((Profile(), False), (profile, True)):
+        steps, fused, packing = apply_profile(call.recording, given, device)
+        if joined:
+            fused = tuple(
+                dataclasses.replace(f, packets=True, drains=1, fills=2) for f in fused
+            )
+        chosen = plan(device, steps, True, step_words=_step_words(steps), fusions=fused)
+        versions.append(CompiledGraph(steps, chosen, fusions=fused, packing=packing))
     compare_graphs(call, *versions, timing=Timing(rounds=1, calls=1))
