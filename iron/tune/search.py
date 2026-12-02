@@ -112,6 +112,8 @@ from ..common.graph.sdf import (
     Unbounded,
 )
 from ..common.image.compose import (
+    CORE_NEIGHBOURS,
+    CORE_PAST,
     DISSOLVED_PER_CALL_ON_XCLBIN,
     PLACERS,
     SHIM_ADDRESS_ALIGNMENT,
@@ -5075,9 +5077,14 @@ def fit(
                         return Fit(False, "placer", f"composing it: {e}")
                 if refused is None:
                     continue
-                # More memtile ends than channels: no placer places it.
-                if MEMTILE_PAST in refused:
+                # More memtile ends than channels, or a core tile's own DMA past
+                # its locks or descriptors: no placer places it.
+                if MEMTILE_PAST in refused or CORE_PAST in refused:
                     return Fit(False, "counts", refused)
+                # Past them only with ends between two cores: a wait, naming them.
+                if CORE_NEIGHBOURS in refused:
+                    waiting.append(refused)
+                    continue
                 untried = [s for s in placements if s not in BUILT_PLACERS]
                 if untried:
                     waiting.append(

@@ -759,6 +759,32 @@ def test_a_core_reading_a_join_beside_it_shares_only_the_inputs_past_its_channel
     assert weights == [("logical_shim_noc", "logical_core", "2")], weights
 
 
+@pytest.mark.skipif(
+    not JOIN_PIECES,
+    reason="needs mlir-aie landing an out-of-order join source's slot of several "
+    "objects, one segment each (aie.objectfifo.segment locksOf, batch-8)",
+)
+@pytest.mark.parametrize(
+    "device", [pytest.param("npu2", id="device_npu2")], indirect=True
+)
+def test_skip_join_one_deep_waits_on_its_first_core_s_own_dma(device):
+    """skip_join one deep: core 0, running every step's first lane, holds 18 locks for its own DMA where a core tile has 16; 4 are the restage pieces to and from core 3.
+
+    Fit counts each core tile of the module as composed, whatever steps
+    share it: the pools its DMA fills or drains hold a lock pair each on
+    its own tile. Without the two pieces moving between cores, which
+    reading in a neighbour's memory would take off the DMA, 14 fit, so fit
+    waits on that rather than refusing.
+    """
+    _, recording, region, index = combination_toy(device, *_SKIP_JOIN)
+    profile = Profile()
+    profile.add_entry(Entry(with_resolved_depth(region, index, 1)))
+    with pytest.raises(NotImplementedError, match="in a neighbour's memory") as e:
+        fit(profile, [Timed(recording)], device)
+    assert "take 18 locks" in str(e.value), e.value
+    assert "4 of those locks are ends between two cores" in str(e.value), e.value
+
+
 @pytest.mark.parametrize(
     "device", [pytest.param("npu2", id="device_npu2")], indirect=True
 )

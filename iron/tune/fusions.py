@@ -57,6 +57,7 @@ from iron.common.image.compose import (
     CoResidenceError,
     KeptLane,
     Packing,
+    core_shortfall,
     crossed_ports,
     fused_configuration,
     hold,
@@ -532,7 +533,7 @@ def _fit_record(
         raise NotImplementedError(
             f"a restage Staging does not plan is not built yet: {e}"
         ) from e
-    short = memtile_shortfall(module, ops[0].dev)
+    short = memtile_shortfall(module, ops[0].dev) or core_shortfall(module, ops[0].dev)
     if short is not None:
         return short
     text = str(module)
