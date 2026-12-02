@@ -3,6 +3,7 @@
 
 """Resources a token pattern needs: locks, DMA buffer descriptors and memory banks, from the target model."""
 
+import dataclasses
 import re
 
 import aie.utils as aie_utils
@@ -15,6 +16,8 @@ from aie.iron.device import NPU2, NPU2Col1, NPU2Col2
 
 from iron.common.declare import Profile
 from iron.common.declare.composition import Entry, Member, Refinement, Region
+from iron.common.design import OperatorDesign
+from iron.common.graph.compiled import CompiledGraph, _step_words, apply_profile
 from iron.common.graph.fusion import composed
 from iron.common.graph.record import Recording
 from iron.common.image.compose import (
@@ -22,8 +25,11 @@ from iron.common.image.compose import (
     CORE_PAST,
     Composition,
     core_shortfall,
+    fused_configuration,
+    places,
 )
 from iron.common.image.link import FullELF
+from iron.common.image.packaging import plan
 from iron.common.image.sequence import Image
 from iron.common.image.step import Edge, EdgeKind
 from iron.operators.elementwise_add import ElementwiseAdd
@@ -35,7 +41,8 @@ from iron.tests.support import toys_dataflow as toys
 from iron.tests.support.fusable import gemv_add_recording
 from iron.tests.support.toys_edges import member
 from iron.tune.autotune import Timed
-from iron.tune.fusions import MEMTILE_PAST, memtile_shortfall
+from iron.tune.fusions import MEMTILE_PAST, compare_graphs, memtile_shortfall
+from iron.tune.measure import Timing
 from iron.tune.search import check, fit
 
 pytestmark = pytest.mark.usefixtures("device")
@@ -516,3 +523,55 @@ def test_packets_into_two_memtiles_share_a_channel_only_on_one(pinned):
     with ir.Context(), ir.Location.unknown():
         why = memtile_shortfall(ir.Module.parse(text), device)
     assert (MEMTILE_PAST in (why or "")) is pinned
+
+
+def _add_into_relu() -> tuple[Recording, Region]:
+    """Return a two-lane add streaming into a two-lane ReLU, held together: the add's two inputs filled from the host, two lanes each."""
+    add = ElementwiseAdd(size=2048, tile_size=256, num_aie_columns=2)
+    relu = ReLU(size=2048, tile_size=256, num_aie_columns=2)
+    steps = sequences.steps((add, "a", "b", "y"), (relu, "y", "z"))
+    recording = Recording.of_steps("fill_join", steps, ["a", "b"], ["z"])
+    region = Region((member(add), member(relu)), (Edge(0, "y", 1, "x"),))
+    return recording, region
+
+
+def test_a_fill_joined_takes_one_shim_lane_a_memtile_splits(device):
+    """Each of the add's two-lane inputs, its fills joined two to a host lane, is one shim fill a memtile splits into its lanes, an object of each a round."""
+    recording, region = _add_into_relu()
+    profile = Profile()
+    profile.add_entry(Entry(root=region))
+    _, (fusion,) = composed(recording, profile)
+    designs = [OperatorDesign(recording.steps[s].op.resolved()) for s in fusion.steps]
+    configured, _ = fused_configuration(
+        "joined", dataclasses.replace(fusion, fills=2), designs
+    )
+    module = Program.compose(
+        [configured], entry=configured.runtimes[0]
+    ).resolve_program()
+    text = str(module)
+    assert len(re.findall(r"aie\.objectfifo @\w+\(%logical_shim\w*, ", text)) == 2
+    splits = re.findall(r"aie\.objectfifo\.link \[@\w+\] -> \[@\w+, @\w+\]", text)
+    assert len(splits) == 2, splits
+    assert places(module) is None
+
+
+@pytest.mark.parametrize(
+    "device", [pytest.param("npu2", id="device_npu2")], indirect=True
+)
+@pytest.mark.supported_devices("npu2")
+def test_a_fill_joined_is_bit_identical(device):
+    """The add into the ReLU with the add's fills joined two to a host lane is bit-identical to the two steps run apart."""
+    recording, region = _add_into_relu()
+    profile = Profile()
+    profile.add_entry(Entry(root=region))
+    call = Timed(recording)
+    versions = []
+    joined = []
+    for given, fills in ((Profile(), None), (profile, 2)):
+        steps, fused, packing = apply_profile(call.recording, given, device)
+        fused = tuple(dataclasses.replace(f, fills=fills) for f in fused)
+        joined += [f.fills for f in fused]
+        chosen = plan(device, steps, True, step_words=_step_words(steps), fusions=fused)
+        versions.append(CompiledGraph(steps, chosen, fusions=fused, packing=packing))
+    assert joined == [2], joined
+    compare_graphs(call, *versions, timing=Timing(rounds=1, calls=1))

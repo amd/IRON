@@ -221,6 +221,8 @@ class BuiltArray:
             reads its cores' fifos instead of a stage (``Operand.restaged_by``).
         joined_drains: Output name -> the lanes each host lane joins in a
             memtile (``Operand.drain_join``).
+        joined_fills: Input name -> the lanes each host lane splits into in a
+            memtile (``Operand.fill_join``).
         delivers: Output name -> the object type its first on-chip reader
             takes, either a whole number of the other (``Operand.delivers``).
         out_of_order: Output name -> the lanes riding out-of-order packet
@@ -264,6 +266,7 @@ class BuiltArray:
         splices: Collection[str] = (),
         restaged_by: Mapping[str, Operand] | None = None,
         joined_drains: Mapping[str, int] | None = None,
+        joined_fills: Mapping[str, int] | None = None,
         delivers: Mapping[str, Any] | None = None,
         out_of_order: Mapping[str, Collection[int]] | None = None,
         rearmed: Collection[str] = (),
@@ -323,6 +326,7 @@ class BuiltArray:
             built.restaged_by = (restaged_by or {}).get(mine.name)
             built.as_host = mine
             mine.drain_join = built.drain_join = (joined_drains or {}).get(mine.name, 1)
+            mine.fill_join = built.fill_join = (joined_fills or {}).get(mine.name, 1)
             mine.delivers = built.delivers = (delivers or {}).get(mine.name)
             mine.out_of_order_lanes = built.out_of_order_lanes = frozenset(
                 (out_of_order or {}).get(mine.name, ())

@@ -2134,6 +2134,19 @@ def fused_configuration(
                 if fusion.drains is not None and fusion.drains > 1
                 else None
             ),
+            joined_fills=(
+                {
+                    b.name: fusion.fills
+                    for b in design.op.buffers
+                    if b.fills
+                    and (j, b.name) not in on_chip
+                    and b.name not in (shared or {}).get(j, ())
+                    and b.lanes > 1
+                    and b.lanes % fusion.fills == 0
+                }
+                if fusion.fills is not None and fusion.fills > 1
+                else None
+            ),
             delivers={o: t for (p, o), t in delivered.items() if p == j},
             out_of_order={o: k for (p, o), k in out_of_order.items() if p == j},
             # Its joins re-armed every call, an output's memtile joins of the

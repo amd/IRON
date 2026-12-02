@@ -144,7 +144,10 @@ class Fusion:
     joins each run of that many lanes of a member's output drained only to
     the host in a memtile into one host lane, taking fewer of the shim's
     receiving channels; 1 drains each lane on its own; None leaves it to
-    the placer, as ``packets``.
+    the placer, as ``packets``. ``fills`` above one takes each run of that
+    many lanes of a member's input filled only from the host off one host
+    lane a memtile splits, taking fewer of the shim's sending channels; None
+    or 1 fills each lane on its own.
     ``phases`` names each member's phase, in ``steps``' order, where they are
     chosen rather than derived (``compose.phases``). ``slices`` names each
     ``(consumer, input, at)`` of an edge whose consumer reads part of what its
@@ -187,6 +190,7 @@ class Fusion:
     packets: bool | None = None
     phases: tuple[int, ...] | None = None
     drains: int | None = None
+    fills: int | None = None
     slices: tuple[tuple[int, str, int], ...] = ()
     filled: tuple[tuple[int, str, int], ...] = ()
     inflows: tuple[tuple[int, str, int, str, int | None], ...] = ()
