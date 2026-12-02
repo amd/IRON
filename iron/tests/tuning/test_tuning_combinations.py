@@ -880,14 +880,15 @@ def test_skip_join_one_deep_waits_on_its_first_core_s_own_dma(device):
 
     Fit counts each core tile of the module as composed, whatever steps
     share it: the pools its DMA fills or drains hold a lock pair each on
-    its own tile. Without the two pieces moving between cores, which
-    reading in a neighbour's memory would take off the DMA, 14 fit, so fit
-    waits on that rather than refusing.
+    its own tile. Without the two pieces moving between cores, whose pools
+    homed on core 3's tile, core 0 writing or reading them there as a
+    neighbour, would take off core 0's DMA and locks, 14 fit, so fit waits
+    on that rather than refusing.
     """
     _, recording, region, index = combination_toy(device, *_SKIP_JOIN)
     profile = Profile()
     profile.add_entry(Entry(with_resolved_depth(region, index, 1)))
-    with pytest.raises(NotImplementedError, match="in a neighbour's memory") as e:
+    with pytest.raises(NotImplementedError, match="on the other core's tile") as e:
         fit(profile, [Timed(recording)], device)
     assert "take 18 locks" in str(e.value), e.value
     assert "4 of those locks are ends between two cores" in str(e.value), e.value
@@ -926,7 +927,7 @@ def test_skip_join_s_out_of_order_joins_with_no_core_of_their_own_wait_at_compos
     assert refused is not None and UNREPLENISHED in refused, refused
     with pytest.raises(NotImplementedError, match=UNREPLENISHED) as e:
         fit(profile, [Timed(recording)], device)
-    assert "in a neighbour's memory" in str(e.value), e.value
+    assert "on the other core's tile" in str(e.value), e.value
 
 
 @pytest.mark.parametrize(

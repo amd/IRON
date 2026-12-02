@@ -412,9 +412,13 @@ def core_short(diagnostic: str, dev: Device) -> bool:
 # A composition's refusal where a core tile's own DMA takes more locks or
 # buffer descriptors than the tile has: no placement takes it.
 CORE_PAST = "for its own DMA, past a core tile's"
-# Its wait where only the ends between two cores take it past them: reading
-# those in a neighbour's memory would take them off the DMA.
-CORE_NEIGHBOURS = "reading those in a neighbour's memory is not built yet"
+# Its wait where only the ends between two cores take it past them: their
+# pools homed on the other core's tile, written or read there as a
+# neighbour, would take them off this tile's DMA and locks.
+CORE_NEIGHBOURS = (
+    "homing those pools on the other core's tile, a neighbour writing or "
+    "reading them there, is not built yet"
+)
 
 
 def core_shortfall(module: ir.Module, dev: Device) -> str | None:
@@ -430,8 +434,10 @@ def core_shortfall(module: ir.Module, dev: Device) -> str | None:
     meeting another core with no transport asked may share its memory, so
     neither is counted: a lower bound. Past it only with the ends whose
     other ends are all cores, which move by DMA only as composed, it waits
-    on reading those in a neighbour's memory (``CORE_NEIGHBOURS``); past it
-    without them, no placement takes it (``CORE_PAST``).
+    on homing those pools on the other core's tile, written or read there as
+    a neighbour (``CORE_NEIGHBOURS``): read in place on this tile, a pool
+    keeps its segments' lock pairs here. Past it without them, no placement
+    takes it (``CORE_PAST``).
     """
     model = get_target_model(dev.resolve())
     row = next(r for r in range(model.rows()) if model.is_core_tile(0, r))
