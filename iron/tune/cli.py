@@ -189,7 +189,9 @@ def graph_arguments(parser: argparse.ArgumentParser, profiles: Path) -> None:
         help="log what the tune's first round would take on DEVICE (npu1 or "
         "npu2), from the edits it proposes and the seconds earlier tunes took "
         "over each kind (the pace records under $NPU_CACHE_HOME/iron/pace), "
-        "using no NPU and building, timing and writing nothing",
+        "using no NPU and building, timing and writing nothing; run it with "
+        "XRT sourced, as the tune runs, or the step times it caches are not "
+        "found",
     )
     start.add_argument(
         "--resume",
@@ -887,6 +889,11 @@ def dry_run(
     timed rather than refused before, the round's seconds, the edit by
     which a composition is expected timed, and how many edits the search's
     share of ``budget_s`` reaches.
+
+    Run it in the tune's own environment (XRT sourced, though it opens no
+    NPU): a process without XRT hashes each design's artifact otherwise
+    (``measure.Cache.key``), so it finds none of the step times the tune's
+    survey cached, and orders the round as proposed.
 
     Args:
         calls: The graph's calls, every version.
