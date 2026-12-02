@@ -1337,23 +1337,8 @@ def test_a_full_elf_schedule_is_refused_on_npu1():
     assert "no full-ELF dispatch" in (verdict.why or "")
 
 
-# npu1 builds GEMM on an array narrower than the device, which a
-# configuration beside another operator's does not take.
 _CONFIGURATION_PAYS = [
-    pytest.param(
-        name,
-        id=f"device_{name}",
-        marks=(
-            ()
-            if name == "npu2"
-            else pytest.mark.xfail(
-                strict=True,
-                raises=AssertionError,
-                reason="candidates does not propose configurations yet",
-            )
-        ),
-    )
-    for name in sorted(DEVICES)
+    pytest.param(name, id=f"device_{name}") for name in sorted(DEVICES)
 ]
 
 # The search on npu2 prices the configuration that pays 21 to 49 s in and

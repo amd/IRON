@@ -290,6 +290,7 @@ _BUILT_IN_L1: dict[str, set[str]] = {
         "join_rows_into_one",
         "ratio_two_into_three_rows",
         "split_into_rows",
+        "split_into_four_rows",
     },
     "npu2": {
         "halves_in_one_object",

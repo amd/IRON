@@ -146,6 +146,8 @@ _BUILT_COMBOS = {
                 (HandOff.EQUAL, "skip", "memtile"),
             )
         ),
+        (HandOff.SPLIT, "skip", "l1", "min", "same", "recorded"),
+        (HandOff.LAYOUT, "through_memory", "l1", "knee", "different", "smaller"),
     },
     "npu2": {
         (HandOff.RATIO, "chain", "memtile", "min_minus_one", "same", "recorded"),

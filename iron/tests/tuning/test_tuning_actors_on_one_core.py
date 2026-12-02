@@ -60,7 +60,7 @@ from iron.tests.support import sequences, toys_schedule
 from iron.tests.support import toys_composition as toys
 from iron.tests.support.tools import DEVICES
 from iron.tests.support.toys_edges import member
-from iron.tests.support.tuning import reached_by_candidates, unbuilt
+from iron.tests.support.tuning import reached_by_candidates
 from iron.tune.autotune import Timed
 from iron.tune.search import (
     BUILT_PLACERS,
@@ -243,13 +243,7 @@ def test_a_per_call_size_below_the_recorded_one_still_runs_on_one_core(device):
 @pytest.mark.parametrize(
     ("name", "device"),
     [
-        # Decode -> GEMV on one core built on npu2; npu1's waits on host 203.
-        pytest.param(
-            n,
-            d,
-            id=f"device_{d}-name_{n}",
-            marks=unbuilt if n == "decode_gemv" and d != "npu2" else (),
-        )
+        pytest.param(n, d, id=f"device_{d}-name_{n}")
         for n in toys.PAIR_TOYS
         for d in sorted(DEVICES)
     ],

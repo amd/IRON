@@ -5,7 +5,7 @@
 
 Every check calls the composition contract (``candidates``, ``fit``, ``check``,
 ``search``) before any compile, build or device use, so nothing here touches
-the NPU; a test is ``@unbuilt`` while what it calls raises ``NotImplementedError`` (not built yet).
+the NPU.
 """
 
 from __future__ import annotations
@@ -62,7 +62,6 @@ from iron.tests.support.toys_edges import (
     wide_mlp_window,
     window_with_outside_reader,
 )
-from iron.tests.support.tuning import unbuilt
 from iron.tune.autotune import Timed
 from iron.tune.search import (
     BUILT_PLACERS,
@@ -124,15 +123,9 @@ def test_window_entry_round_trips_through_the_profile(window, tmp_path, device):
 
 
 # SelectiveScan's lanes write ``y`` by head, the multiply reads it by row: a
-# round read off a memtile in the multiply's order. Its search on npu1 waits on
-# host 203.
+# round read off a memtile in the multiply's order.
 BUILT_WINDOWS = [
-    pytest.param(
-        name,
-        w,
-        id=f"device_{name}-window_{w}",
-        marks=unbuilt if w == "several_outputs" and name == "npu1" else (),
-    )
+    pytest.param(name, w, id=f"device_{name}-window_{w}")
     for name in sorted(DEVICES)
     for w in sorted(WINDOWS)
 ]
