@@ -1225,6 +1225,8 @@ def fused_configuration(
     # (``Staging.whole_joined``), as its distributed pieces do: one delivering
     # a slot of several objects gives them a segment each (``JOIN_PIECES``).
     out_of_order: dict[tuple[int, str], set[int]] = {}
+    # Each such output's joins and their pools' depths, in rounds.
+    pools: dict[tuple[int, str], dict[Edge, int]] = {}
     for e in fusion.edges if fusion.packets else ():
         if (
             e.kind is not EdgeKind.STREAM
@@ -1246,14 +1248,25 @@ def fused_configuration(
         if made.join is not None or taken.mismatch(made, taken.op.dev) is None:
             continue
         try:
-            lanes = Staging(
+            staging = Staging(
                 made,
                 taken,
                 held=True,
                 delivered=(e.producer, e.output) in slotted,
-            ).whole_joined
+            )
         except Unstageable:
             continue
+        lanes = staging.whole_joined
+        # As the dialect pools it: its rounds, its reader's chosen depth where
+        # the output delivers it none, and the depth its reader's end keeps.
+        if lanes:
+            pools.setdefault((e.producer, e.output), {})[e] = max(
+                [
+                    0 if (e.producer, e.output) in delivered else chosen.get(e, 0),
+                    *staging.rounds,
+                    taken.l1_depth,
+                ]
+            )
         if lanes and (e.producer, e.output) in slotted and not JOIN_PIECES:
             raise OutOfOrderSlots(
                 f"{e}: a held restage's lanes {sorted(lanes)} joined out of order, "
@@ -1262,6 +1275,23 @@ def fused_configuration(
             )
         if lanes:
             out_of_order.setdefault((e.producer, e.output), set()).update(lanes)
+    # A lane landing its slot as k of its objects (``JOIN_PIECES``) names one
+    # receiving descriptor an object at every join it reaches, so each join's
+    # pool is the deepest's, D rounds, and the lane sends from D * k buffers.
+    pieced: dict[tuple[int, str], int] = {}
+    pooled: dict[Edge, int] = {}
+    for made_by, joins in pools.items() if JOIN_PIECES else ():
+        if made_by not in slotted:
+            continue
+        (made,) = [
+            b
+            for b in designs[fusion.steps.index(made_by[0])].op.buffers
+            if b.name == made_by[1]
+        ]
+        deepest = max(joins.values())
+        pooled.update(dict.fromkeys(joins, deepest))
+        slot = math.prod(np_ndarray_type_get_shape(delivered[made_by]))
+        pieced[made_by] = deepest * (slot // math.prod(made.obj_shape))
     arrays: dict[int, BuiltArray] = {}
     scalars = [None] * len(designs) if dispatch is None else dispatch
     # A member's buffers on-chip edges carry stay circuits: fed inputs, and
@@ -1386,7 +1416,7 @@ def fused_configuration(
             later=[e.input for e in later if e.consumer == j],
             depths={
                 **{
-                    e.output: chosen[e]
+                    e.output: pieced.get((p, e.output), chosen[e])
                     for (p, _), e in first_reader.items()
                     if p == j and e in chosen and (p, e.output) not in kept
                 },
@@ -1403,6 +1433,8 @@ def fused_configuration(
                     for e in incoming.get(j, ())
                     if e in chosen and (e.producer, e.output) not in delivered
                 },
+                # A join of pieced out-of-order lanes pools the deepest's rounds.
+                **{e.input: d for e, d in pooled.items() if e.consumer == j},
                 # A DDR edge's reader fills its input from host memory at the
                 # edge's chosen depth.
                 **{name: depth for s, name, depth in fusion.filled if s == j},
@@ -1533,22 +1565,6 @@ def fused_configuration(
         chained = sorted(
             {(j, operand) for p in pieces if len(p) > 1 for j, operand, _ in p}
         )
-        # Chains in a dispatch any member of which takes a per-call value have
-        # not run on the device: they wait until they have.
-        per_call = False
-        for j, array in arrays.items():
-            per_call = per_call or bool(array.op.values)
-            for b in array.op.buffers:
-                try:
-                    per_call = per_call or b.bounded is not None
-                except ValueError:  # bounded with no word: still per call
-                    per_call = True
-        if chained and per_call:
-            raise CoupledPacketFills(
-                f"{why}: their lanes share shim channels in chains, and a fused "
-                f"dispatch of chains where a member takes a per-call value is not "
-                f"proven on the device"
-            )
         # A chained lane relayed through a memtile has a second leg no route
         # check follows yet.
         for j, operand in chained:
@@ -1721,6 +1737,20 @@ def fused_configuration(
         ]
         if fifo.delegate_tile is not None and len(owning) > 1:
             fifo.delegate_tile = None
+        if fifo.delegate_tile is None or owning:
+            continue
+        # A link's output allocated to a tile of its own shares that pool with
+        # one reader: the dialect's allocate is 1-to-1 off its producer's tile.
+        producer, *readers = next(
+            h for w in cores for h in w.fifos if h.object_fifo is fifo
+        ).all_of_endpoints()
+        if isinstance(producer, ObjectFifoLink) and len(readers) > 1:
+            raise NotImplementedError(
+                f"a link's pool {len(readers)} readers take, allocated to a tile "
+                f"of its own, is not built yet: the dialect "
+                f"allocates a pool to one reader only, off its producer's tile "
+                f"(objectfifo.allocate, 1-to-1)"
+            )
     if fusion.packets and shared is None:
         short = short_channels(
             {j: arrays[j] for j in fusion.steps},

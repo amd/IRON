@@ -45,7 +45,6 @@ from iron.tests.support.busy_host import BusyHost, in_child
 from iron.tests.support.fusable import gemv_silu_mul, gemv_silu_mul_recording
 from iron.tests.support.toys_composition import prefill_attention_operator_recording
 from iron.tests.support.toys_edges import member
-from iron.tests.support.tuning import unbuilt
 from iron.tune.autotune import Point, Timed, shapes
 from iron.tune.cli import additions, confirmed, preflight
 from iron.tune.costmodel import PRIOR, CostModel
@@ -147,10 +146,6 @@ def test_a_shape_setting_scoped_to_one_version_is_timed_there_alone(device):
     assert (untimed.base_us, untimed.delta_us) == (0.0, 0.0)
 
 
-@unbuilt.with_args(
-    reason="sharing a shim channel among coupled lanes in one common chain order is "
-    "not built yet"
-)
 def test_a_fusion_of_steps_a_context_sizes_is_timed_at_every_point(device):
     """A stream region over two adds of the first ``n`` rows, priced cheaply: timed at both of its points, not the shortest alone, its base their weighted mean as each point timed on its own gives it."""
     recording = _TwoBound().record(x=(8192, 256), b=(8192, 256), c=(8192, 256))

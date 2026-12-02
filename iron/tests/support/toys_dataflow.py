@@ -179,10 +179,13 @@ class BoundedRows(iron.Graph):
 
     Args:
         tile_m: The GEMM's rows a tile.
+        tile_n: The GEMM's columns a tile, 64: ``b`` of 128 columns is two
+            column tiles a lane.
     """
 
-    def __init__(self, tile_m: int) -> None:
+    def __init__(self, tile_m: int, tile_n: int = 64) -> None:
         self.tile_m = tile_m
+        self.tile_n = tile_n
 
     def body(self, a, b, *, n: Scratchpad[np.int32]):
         rows = GEMM.step(
@@ -191,6 +194,7 @@ class BoundedRows(iron.Graph):
             precision=Precision.MEDIUM,
             num_aie_columns=1,
             tile_m=self.tile_m,
+            tile_n=self.tile_n,
         )
         return RMSNorm.step(rows, num_aie_columns=1)
 

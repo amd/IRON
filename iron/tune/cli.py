@@ -31,7 +31,7 @@ import logging
 import math
 import time
 from collections import Counter
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Hashable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -55,6 +55,7 @@ from iron.common.graph.record import Recording
 from iron.common.image.packaging import require_device
 
 from .autotune import Point, Shape, Timed, kernel_cycles, time_shape
+from .ddr import Ceiling, step_bytes
 from .failures import Ledger
 from .fusions import NotBitIdentical
 from .measure import (
@@ -189,7 +190,9 @@ def graph_arguments(parser: argparse.ArgumentParser, profiles: Path) -> None:
         help="log what the tune's first round would take on DEVICE (npu1 or "
         "npu2), from the edits it proposes and the seconds earlier tunes took "
         "over each kind (the pace records under $NPU_CACHE_HOME/iron/pace), "
-        "using no NPU and building, timing and writing nothing",
+        "using no NPU and building, timing and writing nothing; run it with "
+        "XRT sourced, as the tune runs, or the step times it caches are not "
+        "found",
     )
     start.add_argument(
         "--resume",
@@ -740,8 +743,15 @@ def tune(
                         else shipped
                     )
                 )
+                calls = record(start)
+                ceiling = Ceiling.kept(dev.name)
+                floors = [f"roofline: no DDR rates measured on {dev.name}'s part"]
+                if ceiling is not None:
+                    floors = roofline(calls, start, dev, ceiling, Cache.here())
+                for line in floors:
+                    log(line)
                 for line in dry_run(
-                    record(start),
+                    calls,
                     start,
                     dev,
                     Cache.here(),
@@ -813,12 +823,34 @@ def tune(
         path.parent.mkdir(parents=True, exist_ok=True)
         found.save(found_path)
         log(f"wrote {found_path}")
+        ceiling = Ceiling.stored(dev.name)
+        floors = [f"no DDR rates measured on {dev.name}'s part in its power mode"]
+        if ceiling is not None:
+            floors = []
+            for name, profile, measured in (
+                ("seed", seed, {c.version: c.base_us for c in final}),
+                ("found", found, {c.version: c.base_us + c.delta_us for c in final}),
+            ):
+                floors += [
+                    f"{name}:",
+                    *roofline(
+                        calls,
+                        partition(profile, calls, dev)[0],
+                        dev,
+                        ceiling,
+                        Cache.here(),
+                        measured,
+                    ),
+                ]
+        for line in floors:
+            log(line)
         report = {
             "profile": str(path),
             "start": "blank" if args.blank else "resumed" if args.resume else "shipped",
             "added": sorted(lines(found) - lines(shipped)),
             "dropped": sorted(lines(shipped) - lines(found)),
             "against the seed": [repr(c) for c in final],
+            "roofline": floors,
             "seconds": time.perf_counter() - begun,
             "budget": args.budget,
         }
@@ -859,6 +891,8 @@ def tune(
                 + [f"  {line}" for line in report["dropped"]]
                 + ["against the seed, each version:"]
                 + [f"  {line}" for line in report["against the seed"]]
+                + ["DDR floor, each version and shape:"]
+                + [f"  {line}" for line in report["roofline"]]
                 + [f"{report['seconds']:.0f} s, budget {report['budget']}"]
             )
             + "\n"
@@ -887,6 +921,11 @@ def dry_run(
     timed rather than refused before, the round's seconds, the edit by
     which a composition is expected timed, and how many edits the search's
     share of ``budget_s`` reaches.
+
+    Run it in the tune's own environment (XRT sourced, though it opens no
+    NPU): a process without XRT hashes each design's artifact otherwise
+    (``measure.Cache.key``), so it finds none of the step times the tune's
+    survey cached, and orders the round as proposed.
 
     Args:
         calls: The graph's calls, every version.
@@ -929,11 +968,13 @@ def dry_run(
             f"by kind: " + ", ".join(f"{k} {n}" for k, n in kinds.most_common())
         )
         return lines
+    graph = "/".join(sorted({c.recording.name for c in calls}))
     lines.append(
         f"pace: {len(pace.records)} records "
         + ("from the seed, none on this host yet" if pace.seeded else "on this host")
+        + f", {sum(r.graph == graph for r in pace.records)} of them {graph}'s"
     )
-    expected = [pace.expected(kind_of(e), len(e.touches)) for e in ordered]
+    expected = [pace.expected(kind_of(e), len(e.touches), graph) for e in ordered]
     assert all(x is not None for x in expected), "records exist"
     for kind, n in kinds.most_common():
         mine = [x for e, x in zip(ordered, expected) if kind_of(e) == kind]
@@ -976,6 +1017,90 @@ def dry_run(
             f"({100 * RESERVE_SHARE:.0f}% kept back) reaches about {reached} of "
             f"{len(ordered)} edits"
         )
+    return lines
+
+
+def roofline(
+    calls: Sequence[Timed],
+    profile: Profile,
+    device: Device,
+    ceiling: Ceiling,
+    cache: Cache,
+    measured: Mapping[Version, float] | None = None,
+) -> list[str]:
+    """Return each call's DDR floor under ``profile`` beside its time, and each shape's beside its steps' times alone where ``cache`` holds them.
+
+    A floor is the least time the bytes the steps move as ``profile``
+    builds them (``ddr.step_bytes``) take at the device's best measured
+    rates (``Ceiling.floor_us``): how far a version, or a shape's steps,
+    could still come down by moving bytes faster, and how near a modest
+    win already is.
+
+    Args:
+        calls: The graph's calls, every version.
+        profile: The profile they are built under.
+        device: The device.
+        ceiling: The device's measured DDR rates.
+        cache: The cost cache the search's survey reads (``Headroom.cached``).
+        measured: Each version's time a call under ``profile``, where
+            measured.
+    """
+    runs_us = Headroom.cached(calls, profile, device, cache).runs_us
+    reading, mixed = ceiling.peaks()
+    gb_s = ceiling.core_mhz * 1e-3
+    lines = [
+        f"roofline: reads at most {reading * gb_s:.1f} GB/s, reads and writes "
+        f"together {mixed * gb_s:.1f} GB/s (the measured DDR curves' best, at "
+        f"{ceiling.core_mhz:.0f} MHz)"
+    ]
+    for call, runs in zip(calls, runs_us, strict=True):
+        with aie_utils.set_current_device(device):
+            built, fused, _ = call.under(profile, device)
+        recording = built.recording
+        moved = step_bytes(built, fused)
+        read = sum(r for r, _ in moved)
+        written = sum(w for _, w in moved)
+        floor = ceiling.floor_us(read, written)
+        version = recording.version
+        line = (
+            f"  {', '.join(f'{n} {shape}' for n, shape, _ in version) or 'no inputs'}"
+            f": {read / 1e6:.3f} MB read and {written / 1e6:.3f} MB written a call, "
+            f"floor {floor:.1f} us"
+        )
+        if measured is not None and version in measured and floor:
+            line += (
+                f"; {measured[version]:.1f} us measured, "
+                f"{measured[version] / floor:.2f}x the floor"
+            )
+        lines.append(line)
+        shapes: dict[Hashable, tuple[Shape, list[int]]] = {}
+        for k, step in enumerate(recording.steps):
+            shape = Shape(step.op)
+            shapes.setdefault(shape.key, (shape, []))[1].append(k)
+        floors = []
+        for shape, steps in shapes.values():
+            read = sum(moved[k][0] for k in steps)
+            written = sum(moved[k][1] for k in steps)
+            floors.append(
+                (
+                    ceiling.floor_us(read, written),
+                    f"    {shape.cls.__name__} "
+                    + " ".join(f"{n}={v}" for n, v in shape.dims.items())
+                    + f": {len(steps)} step{'s' if len(steps) > 1 else ''}, "
+                    f"{read / 1e6:.3f} MB read and "
+                    f"{written / 1e6:.3f} MB written",
+                    sum(runs[k] for k in steps),
+                )
+            )
+        for floor, named, alone in sorted(floors, key=lambda f: -f[0]):
+            lines.append(
+                f"{named}, floor {floor:.1f} us"
+                + (
+                    ""
+                    if math.isnan(alone) or not floor
+                    else f"; {alone:.1f} us alone, {alone / floor:.2f}x the floor"
+                )
+            )
     return lines
 
 

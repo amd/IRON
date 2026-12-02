@@ -558,6 +558,22 @@ def test_a_toy_the_table_holds_below_its_least_depth_is_bit_identical_at_it(
     assert result.ok, result.why
 
 
+def test_a_join_s_pool_two_readers_take_off_its_own_tile_waits_on_the_dialect():
+    """JOIN fan_out held in L1 on npu1, at its least depth: the join's pool, on a tile of its own, is read by the core and a memtile restage, and fit waits naming the dialect's 1-to-1 allocate."""
+    device = DEVICES["npu1"]()
+    combo = (HandOff.JOIN, "fan_out", "l1", "min_minus_one", "same", "recorded")
+    with aie_utils.set_current_device(device):
+        _, recording, region, index = combination_toy(device, *combo)
+        call = Timed(recording)
+        least = analyze(region, recording, device, call.values, None).min_depth[
+            region.edges[index]
+        ]
+        profile = Profile()
+        profile.add_entry(Entry(with_resolved_depth(region, index, least)))
+        with pytest.raises(NotImplementedError, match="allocates a pool to one reader"):
+            fit(profile, [call], device)
+
+
 _SKIP_JOIN = (HandOff.JOIN, "skip", "later_phase", "more", "different", "recorded")
 
 
@@ -657,12 +673,21 @@ def test_a_lane_delivering_its_slot_out_of_order_lands_an_object_a_descriptor(de
         Program.compose([configured], entry=configured.runtimes[0]).resolve_program()
     )
     pieced = re.findall(
-        r"objectfifo @\w+\(%\w+, \{%\w+, %\w+\}, [^)]*\) \{[^\n]*out_of_order = "
-        r"true[^\n]*\} : !aie\.objectfifo<memref<96xbf16>> *$",
+        r"objectfifo @\w+\(%\w+, \{%\w+, %\w+\}, \[(\d+) : i32[^)]*\) \{[^\n]*"
+        r"out_of_order = true[^\n]*\} : !aie\.objectfifo<memref<96xbf16>> *$",
         text,
         re.M,
     )
     assert len(pieced) == 8, pieced
+    # Each lane sends from as many buffers as the RMSNorm join receives into:
+    # its pool's depth, two descriptors a slot.
+    (joined,) = re.findall(
+        r"objectfifo\.link \[(?:@\w+, ){7}@\w+\] -> \[@(\w+)\]", text
+    )
+    (pool,) = re.findall(
+        rf"objectfifo @{joined}\(%\w+, \{{%\w+\}}, \[(\d+) : i32, (\d+) : i32\]\)", text
+    )
+    assert {int(d) for d in pieced} == {2 * max(map(int, pool))}, (pieced, pool)
     model = get_target_model(device.resolve())
     joins = {}
     for depth in (1, 2, 3):

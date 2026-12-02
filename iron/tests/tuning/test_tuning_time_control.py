@@ -6,19 +6,34 @@
 The most an edit can save (``Headroom``): what orders a round's edits and
 what passes over one no pricing could tell from its noise. What a search
 took over each kind of edit (``Pace``), and what a dry run sizes a round's
-time from (``cli.dry_run``). A kind a round stops pricing (``Stalls``).
+time from (``cli.dry_run``). A kind a round stops pricing (``Stalls``). The
+least time a call's bytes take at the device's DDR rates (``cli.roofline``).
 """
 
 import dataclasses
+import json
 from collections import Counter
+
+import numpy as np
+from aie.helpers.taplib import TensorAccessPattern
+from ml_dtypes import bfloat16
 
 from iron.common.declare import Profile
 from iron.common.declare.composition import Region
+from iron.common.graph.record import Recording
+from iron.operators.copy import Copy
 from iron.operators.elementwise_mul import ElementwiseMul
 from iron.operators.gemv import GEMV
-from iron.tests.support.fusable import gemv_silu_mul, gemv_silu_mul_recording
+from iron.tests.support.fusable import (
+    gemv_silu_mul,
+    gemv_silu_mul_recording,
+    silu_mul,
+    silu_mul_recording,
+)
+from iron.tests.support.toys_base_operators import Lookup
 from iron.tune.autotune import Timed
-from iron.tune.cli import dry_run
+from iron.tune.cli import dry_run, roofline
+from iron.tune.ddr import Ceiling, step_bytes
 from iron.tune.measure import Cache, Measurement
 from iron.tune.pace import Expected, Pace, Paced
 from iron.tune.search import (
@@ -76,6 +91,11 @@ def test_an_edit_saves_at_most_the_runs_and_switches_of_the_steps_it_can_change(
     assert headroom.saved_us(gemv) == {recording.version: 105.0}
     assert headroom.saved_us(mul) == {recording.version: 15.0}
     assert headroom.saved_us(pair) == {recording.version: 30.0}
+    # In a 150 us call, its runs' 20 us and the 30 us no step runs; the switch
+    # bounds (15 us) are not subtracted.
+    assert headroom.saved_us(pair, {recording.version: 150.0}) == {
+        recording.version: 50.0
+    }
     assert headroom.saved_us(halves) == {recording.version: 105.0}
     # A schedule can change any step of its version.
     assert headroom.saved_us(schedule) is None
@@ -109,11 +129,40 @@ def test_an_edit_saving_less_than_the_noise_floor_in_every_call_is_out_of_reach(
     )
     schedule = next(e for e in edits if isinstance(e, ScheduleVersion))
     version = recording.version
-    assert headroom.out_of_reach(mul, {version: 16.0})
-    assert not headroom.out_of_reach(mul, {version: 15.0})
+    assert headroom.out_of_reach(mul, {version: 16.0}, {version: 135.0})
+    assert not headroom.out_of_reach(mul, {version: 15.0}, {version: 135.0})
     # No pricing has told a change from its noise yet: any edit may gain.
-    assert not headroom.out_of_reach(mul, {})
-    assert not headroom.out_of_reach(schedule, {version: 1e9})
+    assert not headroom.out_of_reach(mul, {}, {})
+    assert not headroom.out_of_reach(schedule, {version: 1e9}, {version: 135.0})
+
+
+def test_a_fusion_saving_mostly_the_gap_between_its_steps_is_never_passed_over(
+    device,
+):
+    """Two steps of 5 us each and a 1 us switch into each, in a call measured at 212 us: 200 us no step owns.
+
+    Fused, they can save that gap, so the pair is in reach of a 50 us floor
+    its steps' own 12 us is under. One step's setting saves no gap and is
+    out of reach, and with no call time measured nothing is.
+    """
+    silu, mul = silu_mul(2048, 1024)
+    recording = silu_mul_recording("gap", silu.resolved(device), mul.resolved(device))
+    edits = list(candidates([Timed(recording)], Profile(), device))
+    headroom = Headroom((recording,), ((5.0, 5.0),), ((1.0, 1.0),), {})
+    version = recording.version
+    pair = next(
+        e
+        for e in edits
+        if isinstance(e, AddEntry)
+        and isinstance(e.entry.root, Region)
+        and e.within(recording) == {0, 1}
+    )
+    setting = next(e for e in edits if isinstance(e, SetTunables))
+    assert headroom.saved_us(pair) == {version: 12.0}
+    assert headroom.saved_us(pair, {version: 212.0}) == {version: 212.0}
+    assert headroom.out_of_reach(pair, {version: 50.0}, {}) is False
+    assert not headroom.out_of_reach(pair, {version: 50.0}, {version: 212.0})
+    assert headroom.out_of_reach(setting, {version: 50.0}, {version: 212.0})
 
 
 def _cached(recording, device, root) -> Cache:
@@ -155,22 +204,65 @@ def test_pace_round_trips_and_expects_an_edit_from_the_records_most_like_it(
     tmp_path,
 ):
     pace = Pace("toy")
-    pace.add(Paced("AddEntry/Region", 2, 10.0, 1.0, 6.0, 3.0), root=tmp_path)
-    pace.add(Paced("AddEntry/Region", 2, 20.0, 3.0, 12.0, 0.0), root=tmp_path)
-    pace.add(Paced("AddEntry/Region", 9, 0.5, 0.5, 0.0, 0.0), root=tmp_path)
-    pace.add(Paced("SetTunables", 1, 4.0, 0.5, 0.0, 2.0), root=tmp_path)
+    pace.add(Paced("AddEntry/Region", 2, 10.0, 1.0, 6.0, 3.0, "T"), root=tmp_path)
+    pace.add(Paced("AddEntry/Region", 2, 20.0, 3.0, 12.0, 0.0, "T"), root=tmp_path)
+    pace.add(Paced("AddEntry/Region", 9, 0.5, 0.5, 0.0, 0.0, "T"), root=tmp_path)
+    pace.add(Paced("SetTunables", 1, 4.0, 0.5, 0.0, 2.0, "T"), root=tmp_path)
     loaded = Pace.load("toy", root=tmp_path)
     assert loaded.records == pace.records and not loaded.seeded
-    assert loaded.expected("AddEntry/Region", 2) == Expected(
+    # Another graph's calls, so none of its own.
+    assert loaded.expected("AddEntry/Region", 2, "U") == Expected(
         15.0, 2.0, 9.0, 1.5, 0.5, "kind and steps"
     )
-    assert loaded.expected("AddEntry/Region", 3) == Expected(
+    assert loaded.expected("AddEntry/Region", 3, "U") == Expected(
         30.5 / 3, 1.5, 6.0, 1.0, 1 / 3, "kind"
     )
-    assert loaded.expected("Retile", 1) == Expected(
+    assert loaded.expected("Retile", 1, "U") == Expected(
         8.625, 1.25, 4.5, 1.25, 0.5, "every kind"
     )
-    assert Pace("none").expected("SetTunables", 1) is None
+    assert Pace("none").expected("SetTunables", 1, "U") is None
+
+
+def test_pace_expects_an_edit_from_its_own_graph_s_records_first(tmp_path):
+    """A record from before graphs were named loads as no graph's."""
+    pace = Pace("toy")
+    for steps, wall, graph in (
+        (2, 10.0, "Small"),
+        (2, 30.0, "toy"),
+        (4, 50.0, "Small"),
+    ):
+        pace.add(Paced("AddEntry/Region", steps, wall, 0.0, 0.0, 0.0, graph), tmp_path)
+    unnamed = {"format": 1, "kind": "SetTunables", "steps": 1, "wall_s": 4.0}
+    with open(tmp_path / "toy.jsonl", "a") as f:
+        f.write(json.dumps(unnamed | {"plan_s": 0.0, "build_s": 0.0, "timing_s": 0.0}))
+    loaded = Pace.load("toy", root=tmp_path)
+    assert loaded.records[-1].graph == ""
+    for steps, graph, wall, alike in (
+        (2, "Small", 10.0, "graph, kind and steps"),
+        (3, "Small", 30.0, "graph and kind"),
+        (2, "Llama", 20.0, "kind and steps"),
+    ):
+        expected = loaded.expected("AddEntry/Region", steps, graph)
+        assert expected is not None
+        assert (expected.wall_s, expected.alike) == (wall, alike)
+
+
+def test_pace_reads_formats_1_and_2_and_skips_any_other_counting_them(tmp_path, caplog):
+    """A format-1 line (no graph) loads beside a format-2 one; a line of format 3, or of none (no ``plan_s``), is skipped and counted, never a TypeError."""
+    seconds = {"wall_s": 4.0, "plan_s": 0.5, "build_s": 0.0, "timing_s": 2.0}
+    lines = [
+        {"kind": "SetTunables", "steps": 1, "wall_s": 4.0, "timing_s": 2.0},
+        {"format": 1, "kind": "SetTunables", "steps": 1, **seconds},
+        {"format": 3, "kind": "SetTunables", "steps": 1, "graph": "T", **seconds},
+    ]
+    (tmp_path / "toy.jsonl").write_text("".join(json.dumps(x) + "\n" for x in lines))
+    pace = Pace("toy")
+    pace.add(Paced("AddEntry/Region", 2, 10.0, 1.0, 6.0, 3.0, "T"), root=tmp_path)
+    with caplog.at_level("WARNING"):
+        loaded = Pace.load("toy", root=tmp_path).records
+    assert loaded == [Paced("SetTunables", 1, 4.0, 0.5, 0.0, 2.0, ""), *pace.records]
+    (message,) = [r.getMessage() for r in caplog.records]
+    assert "skipped 2 of 4 records" in message
 
 
 def test_a_dry_run_sizes_the_first_round_from_its_edits_and_pace(device, tmp_path):
@@ -178,7 +270,7 @@ def test_a_dry_run_sizes_the_first_round_from_its_edits_and_pace(device, tmp_pat
     recording, edits = _toy(device)
     pace = Pace(device.name)
     for kind, wall in (("AddEntry/Region", 10.0), ("SetTunables", 2.0)):
-        pace.add(Paced(kind, 1, wall, wall / 4, wall / 2, wall / 4), root=tmp_path)
+        pace.add(Paced(kind, 1, wall, wall / 4, wall / 2, wall / 4, ""), root=tmp_path)
     lines = dry_run(
         [Timed(recording)],
         Profile(),
@@ -196,7 +288,9 @@ def test_a_dry_run_sizes_the_first_round_from_its_edits_and_pace(device, tmp_pat
         f"  SetTunables: {n} edits, about 2.0 s each (fitting 0.5 s), {2 * n} s in all"
         in report
     )
-    total = sum(pace.expected(kind_of(e), len(e.touches)).wall_s for e in edits)
+    total = sum(
+        pace.expected(kind_of(e), len(e.touches), recording.name).wall_s for e in edits
+    )
     assert f"round 1: about {total:.0f} s in all" in report
     assert "its first composition timed by about edit 1, at about 10 s" in report
     assert "--budget 100 s: about 60 s searching" in lines[-1]
@@ -260,3 +354,57 @@ def test_a_stone_is_never_stalled_since_no_later_round_proposes_it(device):
     # As proposed, the same region is passed over, which the next round
     # prices: a round that stalled a kind is not the search's last.
     assert stalls.passes_over(scoped) and stalls.stalled
+
+
+def test_a_roofline_floors_a_call_at_the_bytes_its_steps_move(device, tmp_path):
+    """GEMV 256x256 -> SiLU -> multiply in bf16: each operand's bytes once, a fused intermediate none, a walk or gather what it visits; at the best rates."""
+    recording, edits = _toy(device)
+    call = Timed(recording)
+    row = 256 * 2
+    assert step_bytes(call) == [(256 * row + row, row), (row, row), (2 * row, row)]
+    pair = next(
+        e
+        for e in edits
+        if isinstance(e, AddEntry)
+        and isinstance(e.entry.root, Region)
+        and not e.entry.root.workers
+        and e.within(recording) == {1, 2}
+    )
+    built, fused, _ = call.under(pair.apply(Profile()), device)
+    assert step_bytes(built, fused) == [
+        (256 * row + row, row),
+        (row, 0.0),
+        (row, row),
+    ]
+    # A copy of a table's row moves the row, not the table.
+    copy = Copy(
+        input_buffer_size=64 * 32,
+        src=TensorAccessPattern([64, 32], 0, [32], [1]),
+        output_buffer_size=32,
+        dst=TensorAccessPattern([1, 32], 0, [1, 32], [0, 1]),
+    ).resolved(device)
+    assert step_bytes(Timed(Recording.of_step(copy))) == [(64.0, 64.0)]
+    # A gather reads the rows its ids name, not its table.
+    lookup = Lookup(np.zeros((1024, 256), dtype=bfloat16)).record(ids=((8,), np.int32))
+    control = lookup.steps[0].slots[1].nbytes
+    assert step_bytes(Timed(lookup)) == [(8 * row + control, 8 * row)]
+    # 2 bytes a cycle reading (4 streams), 4 reading and writing (2 streams).
+    ceiling = Ceiling(1000.0, {2: 2.0}, {}, {1: 1.0, 4: 0.5})
+    read, written = 256 * row + 4 * row, 3 * row
+    assert ceiling.floor_us(read, written) == read / 2 / 1000
+    assert ceiling.floor_us(0, written) == written / 4 / 1000
+    cache = _cached(recording, device, tmp_path)
+    lines = roofline(
+        [call], Profile(), device, ceiling, cache, {recording.version: 200.0}
+    )
+    assert "reads at most 2.0 GB/s, reads and writes together 4.0 GB/s" in lines[0]
+    assert lines[1].endswith(
+        "0.133 MB read and 0.002 MB written a call, floor 66.6 us; "
+        "200.0 us measured, 3.00x the floor"
+    )
+    # The GEMV's floor is the largest, and the cache holds its 100 us alone.
+    assert lines[2].startswith("    GEMV ")
+    assert lines[2].endswith(
+        ": 1 step, 0.132 MB read and 0.001 MB written, floor 65.8 us; "
+        "100.0 us alone, 1.52x the floor"
+    )
