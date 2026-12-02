@@ -8,8 +8,9 @@ moves, fitted across four sizes of one design, so a call's fixed cost
 drops out; every timed run is first checked against its operator's
 reference. A size's latency is the median of ``RUNS`` separate timed runs,
 and one off the line the other sizes make (``off_line``: a run that came
-out slow, or fast, throughout), or no latency at all, is measured again,
-the curve refused with its numbers where it stays off. Latencies are
+out slow, or fast, throughout), or no latency at all, is measured again:
+kept where it measures alike (the curve's own shape), the curve refused
+with its numbers where it keeps moving. Latencies are
 dispatch times, submit to completion, whose fixed overhead the slope
 drops. Read and write together are ``Copy``'s memtile
 pass-throughs, each channel a stream in and a stream out; read alone is a
@@ -72,6 +73,10 @@ RUNS = 3
 OFF_LINE = 0.1
 # How many times sizes off the line are measured again before the curve is refused.
 AGAIN = 3
+# A size off the line measured again within this share of its latency is the curve's own:
+# npu2's GEMV reads bend under the line at 2 MB alike each time (236.3, 237.1, 236.8 us),
+# where a run slowed throughout reads otherwise each time (969.8 then 222.8 us).
+AGREE = 0.02
 # A stored figure a new curve moves by more than this share is not replaced unless asked:
 # npu2's re-measures moved its figures 5% at most, host 203's slow runs 34-191%.
 MOVED = 0.15
@@ -168,26 +173,34 @@ def _per_stream(
 
     Each latency the median of ``RUNS`` timed runs (``_median_us``); a size
     off the line the others make (``off_line``) is measured again, up to
-    ``AGAIN`` times in all.
+    ``AGAIN`` times in all. One that measures alike again, within ``AGREE``
+    of its latency, is the curve's own shape and kept: a run slowed (or sped)
+    throughout reads otherwise the next time.
 
     Raises:
         RuntimeError: An output differs from its operator's reference, or a
-            size stays off the line or reads no latency.
+            size stays off the line, measured otherwise each time, or reads
+            no latency.
         CpuWaitRefused: The host kept a run waiting for a CPU, again and
             again.
     """
     latencies = [_median_us(op, log) for op in ops]
+    alike: set[int] = set()
     for _ in range(AGAIN):
         k = off_line(moved, latencies)
-        if k is None:
+        if k is None or k in alike:
             break
         log(
             f"  latencies (us) {[round(t, 1) for t in latencies]} at {list(moved)} B: "
             f"{moved[k]} B off the line, measured again"
         )
-        latencies[k] = _median_us(ops[k], log)
+        again = _median_us(ops[k], log)
+        if latencies[k] > 0 and abs(again - latencies[k]) <= AGREE * latencies[k]:
+            alike.add(k)
+            log(f"  {moved[k]} B alike again ({again:.1f} us): the curve's own")
+        latencies[k] = again
     k = off_line(moved, latencies)
-    if k is not None:
+    if k is not None and k not in alike:
         raise RuntimeError(
             f"{ops[0]!r}: latencies (us) {[round(t, 1) for t in latencies]} at "
             f"{list(moved)} B: {moved[k]} B stays off the line the others make "
