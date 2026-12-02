@@ -875,23 +875,23 @@ def test_a_shared_output_s_lanes_joined_out_of_order_ride_out_of_order(device):
 @pytest.mark.parametrize(
     "device", [pytest.param("npu2", id="device_npu2")], indirect=True
 )
-def test_skip_join_one_deep_waits_on_its_first_core_s_own_dma(device):
-    """skip_join one deep: core 0, running every step's first lane, holds 18 locks for its own DMA, past 16; 4 are pieces to and from core 3.
+def test_skip_join_one_deep_is_refused_at_counts_on_its_beside_join(device):
+    """skip_join one deep: the free core tile beside RMSNorm's core, joining y's 8 lanes, takes 32 descriptors, past 16, whatever moves between cores.
 
     Fit counts each core tile of the module as composed, whatever steps
-    share it: the pools its DMA fills or drains hold a lock pair each on
-    its own tile. Without the two pieces moving between cores, whose pools
-    homed on core 3's tile, core 0 writing or reading them there as a
-    neighbour, would take off core 0's DMA and locks, 14 fit, so fit waits
-    on that rather than refusing.
+    share it: each lane lands its two-object slot in a pool two rounds deep
+    there, four descriptors a lane. Core 0, running every step's first lane,
+    is past its locks too, but only with ends between two cores, which
+    would wait; a tile past without them refuses first.
     """
     _, recording, region, index = combination_toy(device, *_SKIP_JOIN)
     profile = Profile()
     profile.add_entry(Entry(with_resolved_depth(region, index, 1)))
-    with pytest.raises(NotImplementedError, match="on the other core's tile") as e:
-        fit(profile, [Timed(recording)], device)
-    assert "take 18 locks" in str(e.value), e.value
-    assert "4 of those locks are ends between two cores" in str(e.value), e.value
+    verdict = fit(profile, [Timed(recording)], device)
+    assert not verdict.ok and verdict.stage == "counts", verdict
+    assert "32 buffer descriptors for its own DMA, past" in (
+        verdict.why or ""
+    ), verdict.why
 
 
 @pytest.mark.skipif(
@@ -905,12 +905,12 @@ def test_skip_join_one_deep_waits_on_its_first_core_s_own_dma(device):
 def test_skip_join_s_out_of_order_joins_with_no_core_of_their_own_wait_at_compose(
     device,
 ):
-    """skip_join over packets: y's lanes land out of order where no core replenishes the channel; the build refuses that transport before placing, and fit waits.
+    """skip_join over packets: y's lanes land out of order where no core replenishes the channel; the build refuses that transport before placing, and fit names it.
 
     RMSNorm's join sits on a free core tile beside its core, and the later
     Add's joins on memtiles: none has a core of its own to push the
-    channel's tasks again as it releases them. Fit names it with core 0's
-    own DMA, which also waits.
+    channel's tasks again as it releases them. Fit names it beside the
+    beside join's own DMA, past a core tile's descriptors.
     """
     _, recording, region, index = combination_toy(device, *_SKIP_JOIN)
     region = with_resolved_depth(region, index, 1)
@@ -925,9 +925,8 @@ def test_skip_join_s_out_of_order_joins_with_no_core_of_their_own_wait_at_compos
         designs, fusion=dataclasses.replace(fusion, packets=True), placer=SEQUENTIAL
     )
     assert refused is not None and UNREPLENISHED in refused, refused
-    with pytest.raises(NotImplementedError, match=UNREPLENISHED) as e:
-        fit(profile, [Timed(recording)], device)
-    assert "on the other core's tile" in str(e.value), e.value
+    verdict = fit(profile, [Timed(recording)], device)
+    assert not verdict.ok and UNREPLENISHED in (verdict.why or ""), verdict.why
 
 
 @pytest.mark.parametrize(

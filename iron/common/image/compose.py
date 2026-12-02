@@ -541,6 +541,8 @@ def core_shortfall(module: ir.Module, dev: Device) -> str | None:
                 counts[2] += 0 if unlocked else 2
                 counts[3] += descriptors
             names.setdefault(at, []).append(name)
+    # A tile past them however its ends between cores move is named first.
+    waits = []
     for at, (locks, bds, between_locks, between_bds) in taken.items():
         over = [
             (what, n, between)
@@ -561,11 +563,11 @@ def core_shortfall(module: ir.Module, dev: Device) -> str | None:
             what, n = hard[0]
             return f"{took} {CORE_PAST} {most[what]} {what}"
         what, n, between = over[0]
-        return (
+        waits.append(
             f"{took}, past a core tile's {most[what]} {what}; {between} of those "
             f"{what} are ends between two cores, and {CORE_NEIGHBOURS}"
         )
-    return None
+    return waits[0] if waits else None
 
 
 # A composition's wait where an out-of-order receiving channel has no core
