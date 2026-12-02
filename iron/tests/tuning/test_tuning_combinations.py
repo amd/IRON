@@ -38,6 +38,7 @@ from iron.tests.support.toys_edges import (
     all_combinations,
     combination_toy,
     depth_from_bounds,
+    racing_skip,
     with_resolved_depth,
 )
 from iron.tests.support.tuning import reached_by_candidates, unbuilt
@@ -755,6 +756,45 @@ def test_a_core_reading_a_join_beside_it_shares_only_the_inputs_past_its_channel
         text,
     )
     assert weights == [("logical_shim_noc", "logical_core", "2")], weights
+
+
+@pytest.mark.parametrize(
+    "device", [pytest.param("npu2", id="device_npu2")], indirect=True
+)
+def test_a_memtile_join_lanes_race_into_out_of_order_holds_a_call_s_rounds(device):
+    """Three of each four lanes racing out of order into a memtile join pool a call's rounds there, as in Mul's join they reach too; past a memtile, it waits.
+
+    Bounded, each SiLU lane moves eight tiles a call round-robin, so each
+    join takes eight rounds a call. On their shared channel, a lane a round
+    ahead into a full slot stalls the others' packets behind it
+    (COMPILER-FAILURES #30): Add's memtile join, chosen one deep, pools all
+    eight, as Mul's join on its core does.
+    """
+    for rounds, fits in ((8, True), (300, False)):
+        recording, region = racing_skip(rounds)
+        profile = Profile()
+        profile.add_entry(Entry(region))
+        _, fused = composed(recording, profile)
+        (fusion,) = [f for f in fused if len(f.steps) > 1]
+        designs = [
+            OperatorDesign(recording.steps[s].op.resolved()) for s in fusion.steps
+        ]
+        packeted = dataclasses.replace(fusion, packets=True)
+        if not fits:
+            with pytest.raises(NotImplementedError, match="COMPILER-FAILURES #30"):
+                fused_configuration("racing_skip", packeted, designs)
+            continue
+        configured, _ = fused_configuration("racing_skip", packeted, designs)
+        text = str(
+            Program.compose(
+                [configured], entry=configured.runtimes[0]
+            ).resolve_program()
+        )
+        pools = re.findall(
+            r"objectfifo @\w+\(%logical_mem\w*, \{%logical_core\w*\}, \[(\d+) : i32",
+            text,
+        )
+        assert pools == [str(rounds)] * 2, pools
 
 
 @pytest.mark.extensive

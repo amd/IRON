@@ -743,6 +743,35 @@ def scan_bounded(rows=8, block_rows=2) -> tuple[Recording, Region]:
     return recording, Region((member(scan),))
 
 
+def racing_skip(rounds: int, tile: int = 256) -> tuple[Recording, Region]:
+    """Return SiLU's eight lanes, bounded per call, held in L1 into Mul's two and restaged through memtiles, one deep, into Add's two.
+
+    Bounded, each lane moves its ``rounds`` tiles of ``tile`` round-robin, so
+    each four-lane join takes ``rounds`` rounds a call. Over packets, three
+    lanes of each ride out of order into Mul's join, and so into Add's
+    memtile join too.
+    """
+    size = 8 * tile * rounds
+
+    class _RacingSkip(iron.Graph):
+        def body(self, x, up, *, n: Scratchpad[np.int32]):
+            y = SiLU.step(x[:n], tile_size=tile, num_aie_columns=8)
+            m = ElementwiseMul.step(y, up, tile_size=4 * tile, num_aie_columns=2)
+            return ElementwiseAdd.step(m, y, tile_size=4 * tile, num_aie_columns=2)
+
+    recording = _RacingSkip().record(x=(size,), up=(size,))
+    region = Region(
+        (Member(SiLU, {}), Member(ElementwiseMul, {}), Member(ElementwiseAdd, {})),
+        (
+            Edge(0, "y", 1, "a"),
+            Edge(0, "y", 2, "b", kind=EdgeKind.STAGED, depth=1),
+            Edge(1, "y", 2, "a"),
+        ),
+        workers=((0, 1, 2),),
+    )
+    return recording, region
+
+
 def sample_token_cycle(
     size=256, vocab=256, positions=4
 ) -> tuple[Recording, tuple[Member, ...], tuple[Edge, ...]]:

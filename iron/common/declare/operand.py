@@ -2815,12 +2815,19 @@ class Staging:
         Two where two rounds fit a memtile, else one: a round is a slot of
         whole objects from each lane it joins, so ``depth`` objects a lane
         take as many rounds as hold them, where that is more. ``later``, a
-        call's rounds at least. A ``direct`` split's lane end holds
-        ``depth`` as it is.
+        call's rounds at least, as is a join two or more of whose lanes ride
+        out of order (``Operand.out_of_order_lanes``): on their shared
+        channel, a lane a round ahead into a full slot stalls the others'
+        packets behind it. A ``direct`` split's lane end holds ``depth`` as
+        it is.
+
+        Raises:
+            NotImplementedError: A join two or more lanes ride out of order
+                into cannot hold a call's rounds on a memtile.
         """
         produce = math.prod(self.source.obj_shape)
         pools = []
-        for group, ((_, taken, _, _), rounds) in enumerate(
+        for group, ((ins, taken, _, _), rounds) in enumerate(
             zip(self.groups, self.rounds, strict=True)
         ):
             if depth is not None and self.direct(group):
@@ -2829,7 +2836,18 @@ class Staging:
             pool = self.least(sum(taken))
             if depth is not None:
                 pool = max(pool, *(-(-depth * produce // slot) for slot in taken))
-            pools.append(max(pool, rounds) if self.later else pool)
+            racing = [k for k in ins if k in self.source.out_of_order_lanes]
+            if len(racing) > 1 and rounds * sum(taken) * self.item > self.capacity:
+                raise NotImplementedError(
+                    f"{type(self.source.op).__name__}.{self.source.name} -> "
+                    f"{type(self.sink.op).__name__}.{self.sink.name}: lanes "
+                    f"{racing} ride out of order into one memtile pool, which "
+                    f"holds a call's {rounds} rounds of {sum(taken)} elements only "
+                    f"past {self.holder}'s {self.capacity} bytes; a shallower pool "
+                    f"deadlocks their shared channel (COMPILER-FAILURES #30), and "
+                    f"a sender-side round barrier is not built yet"
+                )
+            pools.append(max(pool, rounds) if self.later or len(racing) > 1 else pool)
         return pools
 
     def joined(
