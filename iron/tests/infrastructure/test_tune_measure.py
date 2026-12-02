@@ -3,7 +3,6 @@
 
 """``iron.tune.measure``'s device lock, its cache and the pairing of a setting with its default, device-free."""
 
-import functools
 import json
 import math
 import subprocess
@@ -94,13 +93,30 @@ def test_the_default_is_never_stopped_after_one_round():
 
 
 def test_a_cap_trims_a_round_s_calls_then_refuses_a_timing_past_it():
-    """A run of about 10 ms: ten calls a round uncapped, six in 0.215 s, none in 40 ms."""
-    runs = [functools.partial(time.sleep, 0.01)]
+    """A run of 20 ms: ten calls a round uncapped, two in 0.19 s, none in 80 ms.
+
+    A capped round's calls are the most whose two warm-up calls and three
+    rounds fit the cap at the round time ``sized`` measured, which lies
+    between the run's own time and the whole call's. A loaded host that
+    stretches the call by more than 3.75 ms makes one call fit; less, the
+    bounds hold two and only two.
+    """
+    took: list[float] = []
+
+    def run() -> None:
+        begun = time.perf_counter()
+        time.sleep(0.02)
+        took.append((time.perf_counter() - begun) * 1e6)
+
     timing = Timing(rounds=3, calls=10)
-    assert sized(timing, runs).calls == 10
-    assert sized(timing, runs, cap_us=2.15e5).calls == 6
+    assert sized(timing, [run]).calls == 10
+    cap_us = 1.9e5
+    begun = time.perf_counter()
+    calls = sized(timing, [run], cap_us=cap_us).calls
+    whole_us = (time.perf_counter() - begun) * 1e6
+    assert (2 + 3 * calls) * took[-1] <= cap_us < (2 + 3 * (calls + 1)) * whole_us
     with pytest.raises(CheckTooLong):
-        sized(timing, runs, cap_us=4e4)
+        sized(timing, [run], cap_us=8e4)
 
 
 def test_a_cached_measurement_names_the_operator_it_timed(tmp_path, npu2):
