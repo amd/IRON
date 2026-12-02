@@ -39,10 +39,14 @@ from iron.tune.pace import Expected, Pace, Paced
 from iron.tune.search import (
     STALL_AFTER,
     AddEntry,
+    CallTime,
     Headroom,
+    Measured,
+    Passed,
     ScheduleVersion,
     SetTunables,
     Stalls,
+    Tried,
     _Held,
     candidates,
     kind_of,
@@ -163,6 +167,28 @@ def test_a_fusion_saving_mostly_the_gap_between_its_steps_is_never_passed_over(
     assert headroom.out_of_reach(pair, {version: 50.0}, {}) is False
     assert not headroom.out_of_reach(pair, {version: 50.0}, {version: 212.0})
     assert headroom.out_of_reach(setting, {version: 50.0}, {version: 212.0})
+
+
+def test_an_edit_passed_over_out_of_reach_is_priced_once_a_later_round_s_floor_falls(
+    device,
+):
+    """Round 1's floor, a model-scale call's noise, passes over the multiply's setting; round 2's, fallen, prices it; what round 1 priced, never again."""
+    recording, edits = _toy(device)
+    headroom = _headroom(recording)
+    version = recording.version
+    ordered = headroom.order(edits)
+    mul = next(
+        e for e in edits if isinstance(e, SetTunables) and e.cls is ElementwiseMul
+    )
+    tried = Tried()
+    # 40 us of noise: nothing saving under 80 us in the call is told from it.
+    tried.priced(Measured(1.0, 0.035, 0.035, (CallTime(version, 35e3, 0.0, 40.0),)))
+    first = [tried.passes(e, headroom, Stalls(STALL_AFTER)) for e in ordered]
+    assert first[ordered.index(mul)] is Passed.OUT_OF_REACH
+    tried.priced(Measured(1.0, 135e-6, 135e-6, (CallTime(version, 135.0, 0.0, 5.0),)))
+    second = [tried.passes(e, headroom, Stalls(STALL_AFTER)) for e in ordered]
+    assert second[ordered.index(mul)] is None
+    assert all(then is Passed.TRIED for now, then in zip(first, second) if now is None)
 
 
 def _cached(recording, device, root) -> Cache:
