@@ -298,7 +298,13 @@ def test_a_shape_s_settings_fastest_alone_are_priced_first_the_rest_next_round(
 def test_a_search_capped_a_round_keeps_what_one_uncapped_keeps_or_one_within_noise(
     device,
 ):
-    """One SiLU held to half the columns, searched by share with no budget twice: two settings priced a round and one batch screened a round, or every setting at once. The first keeps what the second keeps, or a setting neither faster nor slower than it in place."""
+    """One SiLU held to half the columns, searched by share with no budget twice: two settings priced a round and one batch screened a round, or every setting at once. The first keeps what the second keeps, or a setting neither faster nor slower than it in place.
+
+    Two schedules (four calls a command, or merged four times) gain alike
+    on it, so which each search keeps is a draw; a timing run slow
+    throughout on the device can read one 1.7x slower once. A difference
+    is one both orders of the pairing show, each the other's mirror.
+    """
     calls, start = _silu_held_narrow()
     capped = search(
         calls, start, device, budget_s=3600, by_share=True, screen_share=1e-9
@@ -307,12 +313,11 @@ def test_a_search_capped_a_round_keeps_what_one_uncapped_keeps_or_one_within_noi
         calls, start, device, by_share=True, settings_a_round=None, screen_share=None
     )
     if capped.dumps() != whole.dumps():
-        measured = measure(capped, whole, calls, device, timing=PRICING)
-        assert not measured.gains and not any(c.loses for c in measured.calls), (
-            capped.dumps(),
-            whole.dumps(),
-            measured,
-        )
+        one = measure(capped, whole, calls, device, timing=PRICING)
+        other = measure(whole, capped, calls, device, timing=PRICING)
+        slower = any(c.loses for c in one.calls) and other.gains
+        faster = one.gains and any(c.loses for c in other.calls)
+        assert not slower and not faster, (capped.dumps(), whole.dumps(), one, other)
 
 
 def test_a_change_of_configurations_refits_the_cost_model(tmp_path, device):
