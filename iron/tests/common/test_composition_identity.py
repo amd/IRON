@@ -13,7 +13,9 @@ from pathlib import Path
 
 import aie.utils as aie_utils
 import pytest
+from aie import ir
 from aie.iron.device import from_name
+from aie.utils.compile.jit.context import compile_context
 
 from iron.common.design import OperatorDesign
 from iron.common.graph.record import Recording
@@ -32,7 +34,7 @@ def _bind_npu2():
 pytestmark = pytest.mark.usefixtures("npu2")  # a bound device, restored
 
 
-def _sequence(shapes):
+def _sequence(shapes, *, commands=()):
     """One GEMV per ``(M, K)``, each on its own buffers."""
     steps = [
         SequenceStep(GEMV(M=m, K=k), tuple(map(BufferRef, (f"w{i}", f"x{i}", f"y{i}"))))
@@ -45,7 +47,7 @@ def _sequence(shapes):
             [f"{b}{i}" for i in range(len(shapes)) for b in "wx"],
             [f"y{i}" for i in range(len(shapes))],
         ),
-        FullELF(),
+        FullELF(commands=commands),
     )
     seq._prepare()
     return seq
@@ -100,6 +102,64 @@ def test_identity_is_what_the_text_is_a_function_of():
     assert _identity(SHAPES) == _identity(SHAPES)
     assert _identity(SHAPES) != _identity([(512, 1024), (256, 1024), (512, 4096)])
     assert _identity(SHAPES) != _identity(SHAPES[::-1])
+
+
+def test_control_packets_select_a_separate_composition():
+    sequence = _sequence(SHAPES)
+    expanded = Composition(sequence)
+    with compile_context(iron_control_packets=True):
+        packets = Composition(sequence)
+    assert expanded.expands
+    assert packets.control_packets and not packets.expands
+    assert expanded.identity != packets.identity
+    assert "iron.expand_load_pdis = true" in expanded.text()
+    assert "iron.expand_load_pdis" not in packets.text()
+
+
+@pytest.mark.parametrize("control_packets", [False, True])
+@pytest.mark.parametrize(
+    "shapes,commands",
+    [(SHAPES[:1], ()), (SHAPES, ()), (SHAPES, (1,))],
+    ids=["one_design", "one_command", "two_commands"],
+)
+def test_each_pdi_command_ends_with_an_unexpanded_controller_reset(
+    shapes, commands, control_packets
+):
+    with compile_context(iron_control_packets=control_packets):
+        composition = Composition(_sequence(shapes, commands=commands))
+        with ir.Context():
+            module = ir.Module.parse(composition.text())
+            controller = next(
+                device
+                for device in module.body.operations
+                if device.operation.name == "aie.device"
+                and ir.StringAttr(device.attributes["sym_name"]).value
+                == composition.device
+            )
+            entries = [
+                operation
+                for operation in controller.regions[0].blocks[0].operations
+                if operation.operation.name == "aie.runtime_sequence"
+            ]
+            assert len(entries) == len(commands) + 1
+            for entry in entries:
+                operations = list(entry.regions[0].blocks[0].operations)
+                resets = [
+                    operation
+                    for operation in operations
+                    if operation.operation.name == "aiex.npu.load_pdi"
+                ]
+                if control_packets:
+                    assert not resets
+                    continue
+                assert len(resets) == 1
+                reset = resets[0]
+                assert reset.operation == operations[-1].operation
+                assert (
+                    ir.FlatSymbolRefAttr(reset.attributes["device_ref"]).value
+                    == composition.device
+                )
+                assert ir.IntegerAttr(reset.attributes["expand_mode"]).value == 0
 
 
 def test_two_designs_whose_device_names_collide_are_refused():
