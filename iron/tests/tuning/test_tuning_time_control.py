@@ -262,7 +262,15 @@ def test_pace_reads_formats_1_and_2_and_skips_any_other_counting_them(tmp_path, 
         loaded = Pace.load("toy", root=tmp_path).records
     assert loaded == [Paced("SetTunables", 1, 4.0, 0.5, 0.0, 2.0, ""), *pace.records]
     (message,) = [r.getMessage() for r in caplog.records]
-    assert "skipped 2 of 4 records" in message
+    assert "skipped 2 of 4 lines" in message
+    # A last line cut short (the disk full mid-write) is skipped too.
+    with open(tmp_path / "toy.jsonl", "a") as f:
+        f.write('{"format": 2, "kind": "Set')
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        assert len(Pace.load("toy", root=tmp_path).records) == 2
+    (message,) = [r.getMessage() for r in caplog.records]
+    assert "skipped 3 of 5 lines" in message
 
 
 def test_a_dry_run_sizes_the_first_round_from_its_edits_and_pace(device, tmp_path):
