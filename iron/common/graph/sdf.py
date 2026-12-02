@@ -3332,7 +3332,7 @@ class Derivation:
         if grouped is not None and (self.rates is not None or any(grouped)):
             # The region's own host transfers: a fill into a fifo no edge
             # feeds, a drain from one no edge reads.
-            for _, recorded in self.recorded:
+            for i, (_, recorded) in enumerate(self.recorded):
                 for transfer in recorded.transfers:
                     fifo = transfer.fifo
                     if transfer.kind == "fill":
@@ -3345,6 +3345,8 @@ class Derivation:
                     if taken or fifo not in self.objects:
                         continue
                     hosted[len(programs)] = fifo
+                    # A fifo only host streams touch is the transferring step's.
+                    step_of.setdefault(fifo, i)
                     if transfer.kind == "fill":
                         writer[fifo] = len(programs)
                     else:
