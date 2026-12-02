@@ -207,7 +207,8 @@ def split_core_counts(module: str, seconds: float = 600) -> list[tuple[int, int]
     """Return each core tile's locks and descriptors for its own DMA in ``module`` placed by the annealing placer and split into pools, sorted.
 
     The split makes a lock pair a pool segment, on the tile of a core's DMA
-    using it, else on the pool's where the pool has several segments; each
+    using it, else on the pool's where the pool has several segments and two
+    cores meet the segment there (one core's alone may go elsewhere); each
     DMA end takes its pool's depth in descriptors a segment it selects. A
     pool one core touches outside a link, and a barrier, are left out, as
     ``compose.core_counts`` leaves them: the allocator may home them on
@@ -252,7 +253,10 @@ def split_core_counts(module: str, seconds: float = 600) -> list[tuple[int, int]
                 and (owner is None or "segments" not in e[4] or f"@{owner}" in e[4])
             ]
             dma = {e[2] for e in users if e[0] == "dma" and not e[2].startswith("mem")}
-            for at in dma or ({tile} if len(segments) > 1 else set()):
+            cores = {e[2] for e in users if e[0] == "core"}
+            for at in dma or (
+                {tile} if len(segments) > 1 and len(cores) > 1 else set()
+            ):
                 locks[at] += 2
         for kind, _, at, _, attrs in (e for e in ends if e[3] == name):
             if kind == "dma" and not at.startswith("mem"):
