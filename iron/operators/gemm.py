@@ -103,6 +103,13 @@ def _cases(cls, dev: Device):
             lower=True,
         )
     )
+    # A small M at the default tile_n, which doubles to 128 there.
+    out.append(
+        Case(
+            dict(M=64, K=2048, N=8192, b_col_maj=True, precision=Precision.MEDIUM),
+            id="M_64-K_2048-N_8192-default_tile_n",
+        )
+    )
     # flm/gemm's README compares flm.ProjectionGEMM and the shipped overlay
     # with this, in the same emulated mode, on the eight-column NPU2.
     if dev.arch is AIEArch.AIE2p and dev.cols == 8:
