@@ -1548,7 +1548,7 @@ def fused_configuration(
     slicings: dict[tuple[int, str], Slicing] = {}
     for design, j, own in zip(designs, fusion.steps, scalars, strict=True):
         if j in through.values():
-            arrays[j] = DissolvedArray(design, words, own)
+            arrays[j] = DissolvedArray(design, words)
             continue
         into = [
             e

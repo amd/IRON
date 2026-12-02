@@ -525,23 +525,21 @@ class DissolvedArray(BuiltArray):
 
     It builds nothing and runs no sequence: each of its operands is
     ``dissolved``, the neighbour's transfer moving the step's other buffer,
-    at the per-call offset its own value gives where it has one.
+    at the per-call offset its own value gives where it has one. On an
+    xclbin its values take no parameter: no sequence of its own would bind
+    one, and an offset its neighbour reads is refused there
+    (``DISSOLVED_PER_CALL_ON_XCLBIN``).
 
     Args:
         design: The step's design.
         words: On a full ELF, design symbol -> the scratchpad word it shares.
-        dispatch: On an xclbin, each per-call value's dispatch-time scalar.
     """
 
-    def __init__(
-        self,
-        design: OperatorDesign,
-        words: Mapping[str, str] | None = None,
-        dispatch: Mapping[str, object] | None = None,
-    ):
-        self._words, self._dispatch = words or {}, dispatch or {}
+    def __init__(self, design: OperatorDesign, words: Mapping[str, str] | None = None):
+        self._words, self._dispatch = words or {}, {}
         op = design.op.copy()
-        _parameters(op, design.full_elf, self._words, self._dispatch)
+        if design.full_elf:
+            _parameters(op, design.full_elf, self._words, self._dispatch)
         for b in op.buffers:
             b.dissolved = True
         self.built = Built([])

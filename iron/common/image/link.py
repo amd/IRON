@@ -209,9 +209,13 @@ class FusedDesign:
         self.designs = [OperatorDesign(op, full_elf=False) for op in ops]
         # A dispatch parameter is bound by one runtime, so each member takes its
         # own, named by its place in the fusion, written from the shared symbol.
+        # A dissolved member runs no sequence to bind one: it takes none.
+        dissolved = set(fusion.dissolved(ops).values())
         self.symbols: dict[str, str] = {}
         dtypes: dict[str, object] = {}
-        for pos, design in enumerate(self.designs):
+        for pos, (step, design) in enumerate(zip(fusion.steps, self.designs)):
+            if step in dissolved:
+                continue
             for v in design.op.values:
                 self.symbols[f"{v.symbol}_{pos}"] = v.symbol
                 dtypes[f"{v.symbol}_{pos}"] = v.dtype
@@ -248,7 +252,11 @@ class FusedDesign:
             fusion,
             self.designs,
             dispatch=[
-                {v.symbol: dispatch[f"{v.symbol}_{pos}"] for v in design.op.values}
+                {
+                    v.symbol: dispatch[f"{v.symbol}_{pos}"]
+                    for v in design.op.values
+                    if f"{v.symbol}_{pos}" in self.symbols
+                }
                 for pos, design in enumerate(self.designs)
             ],
         )

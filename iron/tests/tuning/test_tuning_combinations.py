@@ -1185,6 +1185,67 @@ def test_an_xclbin_build_places_its_fusion_as_fit_chose(device):
     assert places(module, SEQUENTIAL) is None
 
 
+@pytest.mark.supported_devices("npu2")
+def test_a_bounded_fusion_dissolving_its_memory_steps_runs_as_an_xclbin_per_step(
+    device,
+):
+    """LAYOUT through_memory l1 knee, phased and bounded by n, an xclbin per step: bit-identical to the steps apart at its knee.
+
+    Its write to memory and read back are dissolved into their neighbours'
+    DMA, each moved by its neighbour's own bound.
+    """
+    combo = (HandOff.LAYOUT, "through_memory", "l1", "knee", "different", "smaller")
+    _, recording, region, index = combination_toy(device, *combo)
+    call = Timed(
+        recording,
+        values={
+            v.name: limit.hi - 1 for v, limit in zip(recording.values, recording.limits)
+        },
+    )
+    ceiling = Ceiling.stored(device.name)
+    knee = analyze(
+        region,
+        recording,
+        device,
+        call.values,
+        None if ceiling is None else ceiling.mixed,
+    ).knee_depth[region.edges[index]]
+    profile, base = Profile(), Profile()
+    profile.add_entry(Entry(with_resolved_depth(region, index, knee)))
+    for p in (profile, base):
+        p.add_schedule(Schedule(version=recording.version, packaging="xclbin"))
+    verdict = fit(profile, [call], device)
+    assert verdict.ok, verdict.why
+    result = check(profile, base, [call], device, Refinement.EXACT)
+    assert result.ok, result.why
+
+
+@pytest.mark.parametrize(
+    "device", [pytest.param("npu2", id="device_npu2")], indirect=True
+)
+def test_an_xclbin_fusion_takes_no_dispatch_parameter_for_a_dissolved_step(device):
+    """LAYOUT through_memory l1 knee, its cache write and read dissolved into their neighbours' DMA, generates as an xclbin.
+
+    A dissolved step runs no sequence, so no runtime binds a dispatch
+    parameter of its per-call bound (its neighbour's own bound moves it):
+    the fused design declares none for it.
+    """
+    combo = (HandOff.LAYOUT, "through_memory", "l1", "knee", "different", "smaller")
+    _, recording, region, index = combination_toy(device, *combo)
+    least = analyze(region, recording, device).min_depth[region.edges[index]]
+    profile = Profile()
+    profile.add_entry(Entry(with_resolved_depth(region, index, least)))
+    _, (fusion,) = composed(recording, profile)
+    ops = [recording.steps[s].op.resolved() for s in fusion.steps]
+    at = [fusion.steps.index(j) for j in fusion.dissolved(ops).values()]
+    assert at and any(ops[pos].values for pos in at)
+    design = FusedDesign(fusion, ops)
+    design.compilable().generate_mlir()
+    assert not {f"{v.symbol}_{pos}" for pos in at for v in ops[pos].values} & set(
+        design.symbols
+    )
+
+
 @pytest.mark.parametrize(
     "device", [pytest.param("npu2", id="device_npu2")], indirect=True
 )
