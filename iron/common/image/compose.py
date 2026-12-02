@@ -2057,7 +2057,8 @@ def fused_configuration(
                     b for b in arrays[source_step].op.buffers if b.name == source_input
                 )
         # Its host fills joined in runs of ``Fusion.fills``, each run's host lane
-        # split in a memtile, a circuit (``Operand.fill_join``).
+        # split in a memtile, a circuit (``Operand.fill_join``); a fill sharing
+        # its core's channel arrives from the split out of order.
         joined_fills = (
             {
                 b.name: fusion.fills
@@ -2065,7 +2066,6 @@ def fused_configuration(
                 if b.fills
                 and b.streamed
                 and (j, b.name) not in on_chip
-                and b.name not in (shared or {}).get(j, ())
                 and b.lanes > 1
                 and b.lanes % fusion.fills == 0
             }

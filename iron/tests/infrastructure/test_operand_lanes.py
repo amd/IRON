@@ -128,6 +128,21 @@ def test_fifos_broadcasts_a_lane_sharing_its_readers_channels_out_of_order():
     assert first.object_fifo.transport.out_of_order
 
 
+def test_fifos_splits_a_joined_fill_sharing_its_cores_channel_out_of_order():
+    """Two lanes sharing their cores' channels a call deep, their fills joined two to a host lane: one host lane a memtile splits, each lane arriving out of order onto its core's input channel 0."""
+    op = Clamp(
+        size=4096, num_aie_columns=2, tile_size=2048, low=0.0, high=1.0
+    ).resolved()
+    x = op.layout().x
+    x.shared_depths = [1, 1]
+    x.fill_join = 2
+    ends = x.fifos()
+    assert len(ends) == 2 and len(x.handles) == 1
+    assert all(e.port == Port.dma(0) for e in ends)
+    assert all(e.object_fifo.transport.out_of_order for e in ends)
+    assert x.handles[0].object_fifo.transport is None
+
+
 def test_fifos_refuses_a_tiles_length_mismatch():
     op = DepthwiseConv1d(rows=32, channels=96, num_aie_columns=8).resolved()
     with pytest.raises(ValueError, match="lanes; tiles has"):
