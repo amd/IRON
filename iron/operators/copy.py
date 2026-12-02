@@ -1172,7 +1172,13 @@ class Copy(Operator):
             for i, (_, c, fill, tap) in enumerate(issued):
                 if fill:
                     fills.append(
-                        self.x.fill(tap, lane=c, offset_parameter=in_off, managed=False)
+                        self.x.fill(
+                            tap,
+                            lane=c,
+                            wait=self.x.packeted,
+                            offset_parameter=in_off,
+                            managed=False,
+                        )
                     )
                     continue
                 task = self.y.drain(
@@ -1184,8 +1190,9 @@ class Copy(Operator):
                 )
                 if last[c] == i:
                     tokens.append(task)
-            # Every element filled is drained: the last drains prove the fills.
-            rt.await_tasks(tokens, freeing=fills)
+            # Every element filled is drained: the last drains prove a circuit's
+            # fills done; a packet flow's carry a token to be awaited.
+            rt.await_tasks(tokens, fills=fills)
             return
 
         ins = self._taps(self.src, self.src_bound, self.x, self.dev)
