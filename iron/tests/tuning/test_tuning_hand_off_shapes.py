@@ -71,7 +71,7 @@ from iron.tests.support.toys_edges import (
     split_into_rows_read_elsewhere,
     strided_state_written_then_read,
 )
-from iron.tests.support.tuning import unbuilt
+from iron.tests.support.tuning import split_core_counts, unbuilt
 from iron.tune.autotune import Timed
 from iron.tune.search import candidates, check, fit, search
 
@@ -554,6 +554,28 @@ def test_a_join_between_two_cores_is_homed_where_the_counts_fit(device, depth):
     model = get_target_model(device.resolve())
     row = next(r for r in range(model.rows()) if model.is_core_tile(0, r))
     assert all(c.bds <= model.get_num_bds(0, row) for c in core_counts(module).values())
+
+
+def test_core_counts_agree_with_the_split_pools_of_a_join_kept_on_its_core(device):
+    """Two lanes joined into one held in L1 three deep, kept on the joining core: each core's DMA locks and descriptors are the split's (``split_core_counts``).
+
+    The other lane's piece, given no depth at its writer and linked through
+    the joining core's DMA, is a pool of the writer's largest acquire and one
+    more there.
+    """
+    recording, region = held_in_l1(*join_rows_into_one(size=64), depth=3)
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    _, (fusion,) = composed(recording, profile)
+    designs = [OperatorDesign(recording.steps[s].op.resolved()) for s in fusion.steps]
+    configured, _ = fused_configuration("l1", fusion, designs)
+    module = Program.compose(
+        [configured], entry=configured.runtimes[0]
+    ).resolve_program()
+    assert re.search(r"aie\.objectfifo @made_4\([^\n]*\[0 : i32", str(module))
+    assert split_core_counts(str(module)) == sorted(
+        (c.locks, c.bds) for c in core_counts(module).values() if c.locks or c.bds
+    )
 
 
 @pytest.mark.supported_devices("npu1", "npu2")

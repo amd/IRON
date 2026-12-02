@@ -10,7 +10,6 @@ import os
 import re
 import subprocess
 import sys
-from collections import Counter
 
 import aie.utils as aie_utils
 import pytest
@@ -34,7 +33,6 @@ from iron.common.image.compose import (
     fused_configuration,
     placer_and_transport,
     places,
-    run_placement,
 )
 from iron.common.image.link import FusedDesign
 from iron.common.image.step import EdgeKind, FusionKind, HandOff
@@ -47,7 +45,11 @@ from iron.tests.support.toys_edges import (
     racing_skip,
     with_resolved_depth,
 )
-from iron.tests.support.tuning import reached_by_candidates, unbuilt
+from iron.tests.support.tuning import (
+    reached_by_candidates,
+    split_core_counts,
+    unbuilt,
+)
 from iron.tune.autotune import Timed
 from iron.tune.ddr import Ceiling
 from iron.tune.fusions import _composed_module
@@ -954,13 +956,7 @@ def test_skip_join_s_links_between_core_0_and_core_3_are_homed_on_core_3(device)
     "device", [pytest.param("npu2", id="device_npu2")], indirect=True
 )
 def test_fit_s_core_counts_agree_with_the_split_pools_of_skip_join_one_deep(device):
-    """skip_join one deep, placed and split into pools: each core's DMA and link-segment locks and descriptors are fit's counts.
-
-    The split makes a lock pair a pool segment, on the tile of a core's DMA
-    using it, else on the pool's; a link's pool met in place keeps its
-    segments' pairs on its tile. Pools only one core touches outside a link
-    (and the barriers) may be homed elsewhere: neither side counts them.
-    """
+    """skip_join one deep, placed and split into pools: each core's DMA and link-segment locks and descriptors are fit's counts (``split_core_counts``)."""
     _, recording, region, index = combination_toy(device, *_SKIP_JOIN)
     profile = Profile()
     profile.add_entry(Entry(with_resolved_depth(region, index, 1)))
@@ -973,54 +969,10 @@ def test_fit_s_core_counts_agree_with_the_split_pools_of_skip_join_one_deep(devi
     module = Program.compose(
         [configured], entry=configured.runtimes[0]
     ).resolve_program()
-    counts = core_counts(module)
-    outcome, split = run_placement(
-        str(module),
-        "builtin.module(aie-place-tiles{placer=sa_placer},"
-        "aie.device(aie-objectfifo-split))",
-        seconds=1200,
+    assert re.search(r"objectfifo\.link \[", str(module))
+    assert split_core_counts(str(module), seconds=1200) == sorted(
+        (c.locks, c.bds) for c in core_counts(module).values() if c.locks or c.bds
     )
-    assert outcome == "fits", split
-    pools = {
-        name: (tile, int(depth), re.findall(r"segment @(\w+) \{([^}]*)\}", body))
-        for name, tile, depth, body in re.findall(
-            r"objectfifo\.pool @(\w+)\(%(\w+)\) \{depth = (\d+)[^}]*\}[^{]*\{(.*?)\n    \}",
-            split,
-            re.S,
-        )
-    }
-    ends = re.findall(
-        r"objectfifo\.(core|dma)_endpoint @(\w+)\(%(\w+)\) (?:fills|drains) @(\w+)"
-        r"([^\n]*)",
-        split,
-    )
-    linked = set(re.findall(r"objectfifo\.link \[[^\]]*\] -> \[[^\]]*\]", str(module)))
-    locks: Counter[str] = Counter()
-    bds: Counter[str] = Counter()
-    for name, (tile, depth, segments) in pools.items():
-        owners = [s for s, attrs in segments if "locksOf" not in attrs] or [None]
-        for owner in owners:
-            users = [
-                e
-                for e in ends
-                if e[3] == name
-                and (owner is None or "segments" not in e[4] or f"@{owner}" in e[4])
-            ]
-            dma = {e[2] for e in users if e[0] == "dma" and not e[2].startswith("mem")}
-            for at in dma or ({tile} if len(segments) > 1 else set()):
-                locks[at] += 2
-        for kind, _, at, _, attrs in (e for e in ends if e[3] == name):
-            if kind == "dma" and not at.startswith("mem"):
-                bds[at] += depth * max(1, attrs.count("@s"))
-    assert linked
-    split_cores = sorted(
-        (locks[at], bds[at])
-        for at in set(locks) | set(bds)
-        if at.startswith("tile_") and (locks[at] or bds[at])
-    )
-    assert split_cores == sorted(
-        (c.locks, c.bds) for c in counts.values() if c.locks or c.bds
-    ), split_cores
 
 
 @pytest.mark.skipif(

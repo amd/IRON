@@ -449,13 +449,28 @@ def core_counts(module: ir.Module) -> dict[str, CoreCount]:
     elements: dict[str, int] = {}
     links: list[ir.Operation] = []
     allocated: set[str] = set()
-    stack = [module.operation]
+    # The fifos given a depth at each end, and each core's largest acquire of
+    # a fifo, by fifo, the core's tile and port (0 producing).
+    per_end: set[str] = set()
+    acquired: dict[tuple[str, str, int], int] = {}
+    stack: list[tuple[ir.Operation, str | None]] = [(module.operation, None)]
     while stack:
-        operation = stack.pop()
-        if operation.name == "aie.objectfifo":
+        operation, core = stack.pop()
+        if operation.name == "aie.core":
+            core = operation.operands[0].get_name()
+        elif operation.name == "aie.objectfifo.acquire" and core is not None:
+            key = (
+                ir.FlatSymbolRefAttr(operation.attributes["objFifo_name"]).value,
+                core,
+                ir.IntegerAttr(operation.attributes["port"]).value,
+            )
+            acquired[key] = max(acquired.get(key, 0), len(operation.results))
+        elif operation.name == "aie.objectfifo":
             name = ir.StringAttr(operation.attributes["sym_name"]).value
             fifos[name] = operation
             number = operation.attributes["elemNumber"]
+            if isinstance(number, ir.ArrayAttr):
+                per_end.add(name)
             depths[name] = (
                 [ir.IntegerAttr(d).value for d in ir.ArrayAttr(number)]
                 if isinstance(number, ir.ArrayAttr)
@@ -473,7 +488,7 @@ def core_counts(module: ir.Module) -> dict[str, CoreCount]:
                 ir.FlatSymbolRefAttr(operation.attributes["objFifo_name"]).value
             )
         stack += [
-            inner.operation
+            (inner.operation, core)
             for region in operation.regions
             for block in region.blocks
             for inner in block.operations
@@ -555,6 +570,11 @@ def core_counts(module: ir.Module) -> dict[str, CoreCount]:
             if not dma or not tile.is_core_tile() or name in names.get(at, ()):
                 continue
             linked = on_link.get((name, side))
+            # An end given no depth of its own that moves by DMA holds its
+            # core's largest acquire there and one more (the dialect's
+            # dmaDepth), one where no core acquires it.
+            if depth == 0 and name in per_end:
+                depth = acquired.get((name, at, int(side > 0)), 0) + 1
             descriptors = depth if linked is None else linked[1] * linked[2]
             cores = all(t.is_core_tile() for i, t in enumerate(tiles) if i != side)
             counts = taken.setdefault(at, [0, 0, 0, 0])
