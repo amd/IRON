@@ -100,9 +100,9 @@ class Pace:
     def load(cls, device: str, root: Path = RECORDS) -> Pace:
         """Return what ``root`` holds for ``device``, else its seed, else nothing.
 
-        A line of ``FORMAT`` or of format 1 (no graph's) is read; any other
-        is skipped, and the count skipped logged. A file holding none read
-        is as no file.
+        A line of ``FORMAT`` or of format 1 (no graph's) is read; any other,
+        or one that is no JSON (a write cut short), is skipped, and the count
+        skipped logged. A file holding none read is as no file.
         """
         for path, seeded in (
             (root / f"{device}.jsonl", False),
@@ -110,7 +110,13 @@ class Pace:
         ):
             if not path.exists():
                 continue
-            lines = [json.loads(line) for line in path.read_text().splitlines() if line]
+            texts = [text for text in path.read_text().splitlines() if text]
+            lines = []
+            for text in texts:
+                try:
+                    lines.append(json.loads(text))
+                except json.JSONDecodeError:
+                    continue
             records = [
                 Paced(
                     **{k: v for k, v in {"graph": "", **line}.items() if k != "format"}
@@ -118,11 +124,11 @@ class Pace:
                 for line in lines
                 if line.get("format") in (1, FORMAT)
             ]
-            if len(records) < len(lines):
+            if len(records) < len(texts):
                 logger.warning(
-                    "pace: skipped %d of %d records in %s, not of format 1 or %d",
-                    len(lines) - len(records),
-                    len(lines),
+                    "pace: skipped %d of %d lines in %s, no record of format 1 or %d",
+                    len(texts) - len(records),
+                    len(texts),
                     path,
                     FORMAT,
                 )

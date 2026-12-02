@@ -409,17 +409,239 @@ def core_short(diagnostic: str, dev: Device) -> bool:
     return get_target_model(dev.resolve()).is_core_tile(col, row)
 
 
-def past_device_budget(refused: str) -> bool:
-    """Return whether ``refused`` proves no placer places the design: past its one packet id space, or a tile type's channels counted whole.
+# A composition's refusal where a core tile's own DMA takes more locks or
+# buffer descriptors than the tile has: no placement takes it.
+CORE_PAST = "for its own DMA, past a core tile's"
+# Its wait where only the ends between two cores take it past them: their
+# pools homed on the other core's tile, written or read there as a
+# neighbour, would take them off this tile's DMA and locks.
+CORE_NEIGHBOURS = (
+    "homing those pools on the other core's tile, a neighbour writing or "
+    "reading them there, is not built yet"
+)
 
-    The sequential placer's tally of a tile type's channels (``no ... has
+
+def core_shortfall(module: ir.Module, dev: Device) -> str | None:
+    """Return why a core tile of ``module`` holds more locks or buffer descriptors for its own DMA than ``dev``'s core tiles have; None where each fits.
+
+    Every core tile counted, whatever steps share it. A fifo end on a core
+    tile moves by DMA where its fifo asks for a DMA transport or another of
+    its ends is a shim or a memtile. Its pool holds a lock pair on that tile
+    (a core tile's DMA uses only its own locks) and a buffer descriptor an
+    object: the end's depth or, landing in or drained from a link's pool on
+    the tile, that pool's depth for each of the end's objects a slot. A pool
+    only cores reach may hold its pair on any tile they reach, and an end
+    meeting another core with no transport asked may share its memory, so
+    neither is counted: a lower bound. Past it only with the ends whose
+    other ends are all cores, which move by DMA only as composed, it waits
+    on homing those pools on the other core's tile, written or read there as
+    a neighbour (``CORE_NEIGHBOURS``): read in place on this tile, a pool
+    keeps its segments' lock pairs here. Past it without them, no placement
+    takes it (``CORE_PAST``).
+    """
+    model = get_target_model(dev.resolve())
+    row = next(r for r in range(model.rows()) if model.is_core_tile(0, r))
+    most = {
+        "locks": model.get_num_locks(0, row),
+        "buffer descriptors": model.get_num_bds(0, row),
+    }
+    fifos: dict[str, ir.Operation] = {}
+    # Each fifo's depth at each end, producer first, and elements an object.
+    depths: dict[str, list[int]] = {}
+    elements: dict[str, int] = {}
+    links: list[ir.Operation] = []
+    stack = [module.operation]
+    while stack:
+        operation = stack.pop()
+        if operation.name == "aie.objectfifo":
+            name = ir.StringAttr(operation.attributes["sym_name"]).value
+            fifos[name] = operation
+            number = operation.attributes["elemNumber"]
+            depths[name] = (
+                [ir.IntegerAttr(d).value for d in ir.ArrayAttr(number)]
+                if isinstance(number, ir.ArrayAttr)
+                else [ir.IntegerAttr(number).value] * len(operation.operands)
+            )
+            shape = re.search(
+                r"memref<([\dx]+)x\w+>", str(operation.attributes["elemType"])
+            )
+            assert shape is not None, "an objectfifo of a memref"
+            elements[name] = math.prod(int(n) for n in shape.group(1).split("x"))
+        elif operation.name == "aie.objectfifo.link":
+            links.append(operation)
+        stack += [
+            inner.operation
+            for region in operation.regions
+            for block in region.blocks
+            for inner in block.operations
+        ]
+
+    # Per link: its tile, its pool's depth there, and each end it moves on
+    # that tile, by fifo and side, with its objects a slot.
+    on_link: dict[tuple[str, int], tuple[str, int, int]] = {}
+    for link in links:
+        ins, outs = (
+            [ir.FlatSymbolRefAttr(n).value for n in ir.ArrayAttr(link.attributes[s])]
+            for s in ("fifoIns", "fifoOuts")
+        )
+        pool = outs[0] if len(ins) > 1 else ins[0]
+        tile = fifos[outs[0]].operands[0].get_name()
+        held = max(
+            d
+            for v, d in zip(fifos[pool].operands, depths[pool], strict=True)
+            if v.get_name() == tile
+        )
+        offsets = [
+            ir.IntegerAttr(o).value
+            for o in ir.ArrayAttr(link.attributes["src_offsets"])
+        ]
+        for k, name in enumerate(ins):
+            slot = (
+                (offsets[k + 1] if k + 1 < len(offsets) else elements[pool])
+                - offsets[k]
+                if offsets
+                else elements[name]
+            )
+            ends = [v.get_name() for v in fifos[name].operands]
+            for side in range(1, len(ends)):
+                if ends[side] == tile:
+                    on_link[(name, side)] = (
+                        tile,
+                        held,
+                        max(1, slot // elements[name]),
+                    )
+        for name in outs:
+            on_link[(name, 0)] = (tile, held, 1)
+    # Per core tile, its locks and descriptors, and those of ends between cores.
+    taken: dict[str, list[int]] = {}
+    names: dict[str, list[str]] = {}
+    for name, fifo in fifos.items():
+        tiles = [v.owner.opview for v in fifo.operands]
+        dma = (
+            "transport" in fifo.attributes
+            and "dma" in str(fifo.attributes["transport"])
+        ) or any(t.is_mem_tile() or t.is_shim_tile() for t in tiles)
+        if not dma:
+            continue
+        unlocked = "true" in str(fifo.attributes["disable_synchronization"])
+        for side, (value, tile, depth) in enumerate(
+            zip(fifo.operands, tiles, depths[name], strict=True)
+        ):
+            at = value.get_name()
+            # Two ends on one tile share one pool there.
+            if not tile.is_core_tile() or name in names.get(at, ()):
+                continue
+            linked = on_link.get((name, side))
+            descriptors = depth if linked is None else linked[1] * linked[2]
+            cores = all(t.is_core_tile() for i, t in enumerate(tiles) if i != side)
+            counts = taken.setdefault(at, [0, 0, 0, 0])
+            counts[0] += 0 if unlocked else 2
+            counts[1] += descriptors
+            if cores:
+                counts[2] += 0 if unlocked else 2
+                counts[3] += descriptors
+            names.setdefault(at, []).append(name)
+    # A tile past them however its ends between cores move is named first.
+    waits = []
+    for at, (locks, bds, between_locks, between_bds) in taken.items():
+        over = [
+            (what, n, between)
+            for what, n, between in (
+                ("locks", locks, between_locks),
+                ("buffer descriptors", bds, between_bds),
+            )
+            if n > most[what]
+        ]
+        if not over:
+            continue
+        took = (
+            f"the core tile {at}'s DMA ends ({', '.join(sorted(names[at]))}) take "
+            f"{locks} locks, a pair a pool, and {bds} buffer descriptors"
+        )
+        hard = [(what, n) for what, n, between in over if n - between > most[what]]
+        if hard:
+            what, n = hard[0]
+            return f"{took} {CORE_PAST} {most[what]} {what}"
+        what, n, between = over[0]
+        waits.append(
+            f"{took}, past a core tile's {most[what]} {what}; {between} of those "
+            f"{what} are ends between two cores, and {CORE_NEIGHBOURS}"
+        )
+    return waits[0] if waits else None
+
+
+# A composition's wait where an out-of-order receiving channel has no core
+# on its tile to replenish its tasks (a memtile, or a core tile beside).
+UNREPLENISHED = "no core of its own to replenish it"
+
+
+def unreplenished(module: ir.Module) -> str | None:
+    """Return why an out-of-order receiving channel of ``module`` has no core of its own to replenish it; None where every one has.
+
+    mlir-aie pushes an unbounded out-of-order receiving channel's tasks
+    again from the release of a core on the channel's own tile; a memtile
+    has none, nor a free core tile a join sits on beside the core reading
+    its pool in place (``Staging.beside``). Bounding each fifo sharing the
+    channel (``iter_count``) would hold the channel to one configuration's
+    passes, which only a reload every call renews.
+    """
+    fifos: list[ir.Operation] = []
+    cored: set[str] = set()
+    stack = [module.operation]
+    while stack:
+        operation = stack.pop()
+        if operation.name == "aie.objectfifo":
+            fifos.append(operation)
+        elif operation.name == "aie.core":
+            cored.add(operation.operands[0].get_name())
+        stack += [
+            inner.operation
+            for region in operation.regions
+            for block in region.blocks
+            for inner in block.operations
+        ]
+    landing: dict[str, list[str]] = {}
+    for fifo in fifos:
+        if (
+            "transport" not in fifo.attributes
+            or "out_of_order = true" not in str(fifo.attributes["transport"])
+            or "iter_count" in fifo.attributes
+        ):
+            continue
+        for value in list(fifo.operands)[1:]:
+            tile = value.owner.opview
+            if tile.is_mem_tile() or value.get_name() not in cored:
+                landing.setdefault(value.get_name(), []).append(
+                    ir.StringAttr(fifo.attributes["sym_name"]).value
+                )
+    if not landing:
+        return None
+    at, names = next(iter(sorted(landing.items())))
+    return (
+        f"{', '.join(sorted(names))} land out of order on {at}, a channel with "
+        f"{UNREPLENISHED} (mlir-aie pushes its tasks again from a local core's "
+        f"release, or bounds every fifo sharing it with iter_count): iter_count "
+        f"with a reload every call, or the per-call control code pushing its "
+        f"tasks, is not built yet"
+    )
+
+
+def past_device_budget(refused: str) -> bool:
+    """Return whether ``refused`` proves no placer places the design: past its packet id space, a tile type's channels, or a core tile's own DMA.
+
+    A core tile's own DMA counted on the composed module (``core_shortfall``),
+    or an out-of-order channel no core replenishes there (``unreplenished``),
+    proves it whatever the placer. The sequential placer's tally of a tile type's channels (``no ... has
     X input/Y output DMA channel(s) free: all N ... are at a/b input, c/d
     output``) proves it only where the channels the type's tiles use, with
     those the tile still needs, exceed the type's whole: short after its own
     greedy assignments only, another placer may pack the ends otherwise
     (a shim shared, a logical tile of several ends).
     """
-    if PACKET_IDS_PAST in refused:
+    if any(
+        past in refused
+        for past in (PACKET_IDS_PAST, CORE_PAST, CORE_NEIGHBOURS, UNREPLENISHED)
+    ):
         return True
     tally = _CHANNELS_LEFT.search(refused)
     if tally is None:
@@ -439,8 +661,9 @@ def placement(
     Under each of ``placers`` in turn, each of ``tries`` (``transports``)
     in turn, ``refusal`` returning why the placer refuses that transport,
     or None: the next try is taken only where the refusal is the channels
-    (a shim's, ``SHIM_SHORT``, or a core tile's, ``core_short``); any other
-    moves to the next placer. A transport whose refusal proves no placer
+    (a shim's, ``SHIM_SHORT``, or a core tile's, ``core_short``), a core
+    tile's own DMA (``core_shortfall``) or an out-of-order channel no core
+    replenishes (``unreplenished``); any other moves to the next placer. A transport whose refusal proves no placer
     places it (``past_device_budget``) is refused so under every later
     placer, which is not run on it. Fit (``fusions.group_fit_verdict``) and the
     build (``placer_and_transport``) both choose so, so neither takes a placement the
@@ -459,7 +682,15 @@ def placement(
                 return placer, packets, drains
             if past_device_budget(refused):
                 beyond[(packets, drains)] = refused
-            if SHIM_SHORT not in refused and not core_short(refused, dev):
+            # Another transport may move fewer ends by a core tile's own DMA,
+            # or land none out of order where no core replenishes it.
+            if (
+                SHIM_SHORT not in refused
+                and not core_short(refused, dev)
+                and CORE_PAST not in refused
+                and CORE_NEIGHBOURS not in refused
+                and UNREPLENISHED not in refused
+            ):
                 break
         assert refused is not None, "every placer tries at least one transport"
         refusals.append((placer, refused))
@@ -1416,10 +1647,13 @@ def fused_configuration(
             later=[e.input for e in later if e.consumer == j],
             depths={
                 **{
-                    e.output: pieced.get((p, e.output), chosen[e])
+                    e.output: chosen[e]
                     for (p, _), e in first_reader.items()
                     if p == j and e in chosen and (p, e.output) not in kept
                 },
+                # A pieced lane sends from D * k buffers whatever its first
+                # reader chose, or where it chose none.
+                **{o: d for (p, o), d in pieced.items() if p == j},
                 # A dissolved read's chosen depth is its reader's fill's.
                 **{
                     e.input: e.depth
@@ -2381,6 +2615,7 @@ def short_channels(
         for h in core.fifos
         if isinstance(h, ObjectFifoHandle)
     )
+    worked = {id(core.tile) for core, _ in joined.values()}
     # The fifos each step reads beside their writer, on its writer's core.
     beside: dict[int, set[int]] = {}
     for core, steps in joined.values():
@@ -2459,12 +2694,21 @@ def short_channels(
                 isinstance(e, ObjectFifoLink) and e.tile is tile for e in others
             )
             # Short of channels, a core's input from another core is not
-            # taken to meet it in a neighbour's memory.
+            # taken to meet it in a neighbour's memory; a join's pool on a free
+            # core tile beside it (``Staging.beside``) is read there in place.
             if (
                 apart
                 or any(
                     not isinstance(e, (Worker, ObjectFifoLink))
-                    or (isinstance(e, ObjectFifoLink) and e.tile is not tile)
+                    or (
+                        isinstance(e, ObjectFifoLink)
+                        and e.tile is not tile
+                        and not (
+                            h.object_fifo.delegate_tile is e.tile
+                            and e.tile.tile_type == AIETileType.CoreTile
+                            and id(e.tile) not in worked
+                        )
+                    )
                     for e in others
                 )
                 or (isinstance(writer, Worker) and writer.tile is not tile)
@@ -2802,7 +3046,7 @@ def fits(
         ir.MLIRError,
     ) as e:
         return str(e)
-    return places(module, placer, streams)
+    return unreplenished(module) or places(module, placer, streams)
 
 
 class Composition:

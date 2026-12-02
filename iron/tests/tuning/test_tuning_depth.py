@@ -738,8 +738,11 @@ def test_a_chosen_depth_names_its_own_edge_in_what_fit_places(device):
         module = _composed_module(
             designs,
             FusionKind.STAGED,
-            edges=[(0, "y", 1, "x"), (0, "y", 2, "b"), (1, "y", 2, "a")],
-            depths={(0, "y", 1, "x"): 2},
+            edges=[
+                Edge(0, "y", 1, "x", kind=EdgeKind.STAGED, depth=2),
+                Edge(0, "y", 2, "b"),
+                Edge(1, "y", 2, "a", kind=EdgeKind.STAGED),
+            ],
             least={(0, "y", 2, "b"): 4},
         )
     # The memtile's end, chosen, then the skip's, at its least.
