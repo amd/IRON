@@ -87,15 +87,21 @@ def test_a_size_off_the_line_the_others_make_is_found_and_a_clean_curve_passes()
     assert off_line(moved, [25.6, 49.6, 98.0, 167.2]) is None
 
 
-def test_a_read_width_the_device_does_not_place_is_not_measured(device):
-    """npu1 places 4 columns: its 8-column read width is skipped, not timed at 4 and kept as a second 4-stream figure; npu2 places 8."""
-    four = read_gemvs(4, 1, device)
-    assert four is not None and {op.num_aie_columns for op in four} == {4}
-    eight = read_gemvs(8, 1, device)
+def test_a_read_width_is_measured_under_the_streams_it_places_and_a_duplicate_is_skipped(
+    device,
+):
+    """npu1 places 4 columns: 8x1 places at 4x1, measured already, so skipped; 8x2 places at 3x2, kept as 6 streams. npu2 places 8x2 at 7x2, 14 streams."""
+    skipped: list[str] = []
+    placed = read_gemvs(device, skipped.append)
+    want = {"npu1": [1, 2, 4, 6], "npu2": [1, 2, 4, 8, 14]}[device.name]
+    assert sorted(placed) == want
+    for streams, ops in placed.items():
+        assert {op.num_aie_columns * op.num_channels for op in ops} == {streams}
     if device.name == "npu1":
-        assert eight is None
+        (line,) = skipped
+        assert "placed at 4x1, whose 4 streams are measured" in line
     else:
-        assert eight is not None and {op.num_aie_columns for op in eight} == {8}
+        assert not skipped
 
 
 @pytest.mark.parametrize("rates", [None, {}], ids=["unmeasured", "empty"])

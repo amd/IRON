@@ -189,18 +189,37 @@ def read_gemv(rows: int, columns: int, channels: int, device) -> GEMV:
             columns -= 1
 
 
-def read_gemvs(columns: int, channels: int, device) -> list[GEMV] | None:
-    """Return the weight-bound GEMVs reading each of ``READ_ROWS`` a lane at ``columns`` columns of ``channels`` lanes.
+def read_gemvs(device, log: Callable[[str], object] = print) -> dict[int, list[GEMV]]:
+    """Return, by the streams each places, the weight-bound GEMVs each of ``READ_WIDTHS`` places on ``device``, one at each of ``READ_ROWS``.
 
-    None where ``device`` places fewer columns.
+    A width is placed as ``read_gemv`` places it, the widest up to the
+    columns asked, so a count is the one it ran, never the one asked for.
+    One whose sizes place at other widths, or that places a count another
+    already placed, is skipped and logged.
 
     Args:
-        columns: The columns asked for.
-        channels: The lanes a column.
         device: The device they resolve for.
+        log: Called with each width skipped.
     """
-    ops = [read_gemv(r, columns, channels, device) for r in READ_ROWS]
-    return ops if ops[0].num_aie_columns == columns else None
+    out: dict[int, list[GEMV]] = {}
+    for columns, channels in READ_WIDTHS:
+        ops = [read_gemv(r, columns, channels, device) for r in READ_ROWS]
+        widths = sorted({(op.num_aie_columns, op.num_channels) for op in ops})
+        if len(widths) > 1:
+            log(
+                f"GEMV {columns}x{channels} reading: skipped, its sizes place at "
+                f"{', '.join(f'{c}x{n}' for c, n in widths)}"
+            )
+            continue
+        ((placed, lanes),) = widths
+        if placed * lanes in out:
+            log(
+                f"GEMV {columns}x{channels} reading: skipped, placed at "
+                f"{placed}x{lanes}, whose {placed * lanes} streams are measured"
+            )
+            continue
+        out[placed * lanes] = ops
+    return out
 
 
 def step_bytes(call: Timed, fused: Sequence[Fusion] = ()) -> list[tuple[float, float]]:
@@ -278,7 +297,7 @@ class Ceiling:
         objects: Against an object's elements, at ``OBJECT_CHANNELS``
             pass-throughs.
         read: Against the streams running at once, all reading (a GEMV lane
-            each); a count the device does not place is not measured.
+            each), by the count each width placed (``read_gemvs``).
     """
 
     core_mhz: float
@@ -315,15 +334,7 @@ class Ceiling:
                 mixed[2 * channels] = rate
             if channels == OBJECT_CHANNELS:
                 objects[tile] = rate
-        for columns, channels in READ_WIDTHS:
-            ops = read_gemvs(columns, channels, device)
-            streams = columns * channels
-            if ops is None:
-                log(
-                    f"GEMV, {streams} streams reading: skipped, {device.name} does "
-                    f"not place {columns} columns"
-                )
-                continue
+        for streams, ops in read_gemvs(device, log).items():
             read[streams] = _per_stream(
                 ops, [r * READ_K * item for r in READ_ROWS], hz, log
             )
