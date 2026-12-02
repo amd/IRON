@@ -105,7 +105,7 @@ def off_line(
     shape, and a slow size behind it is found past it.
 
     Args:
-        moved: The bytes a stream moves at each size.
+        moved: The bytes a stream moves at each size; four or more.
         latencies: The latency at each, in any one unit.
         alike: Sizes measured alike again (``_per_stream``).
     """
