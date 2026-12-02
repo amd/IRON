@@ -191,6 +191,11 @@ class OperatorRuntime(Runtime):
         self._tensors: dict[str, Any] = {}
         self._queues: dict[str, list[Task]] = {}
         self._deferred: list[Task] = []
+        # Its unmanaged fills issued unawaited, which an operator's own
+        # sequence may free once an awaited drain proves them done
+        # (``await_tasks``), and those frees a fused sequence defers.
+        self._unawaited: set[Task] = set()
+        self._freeing: list[tuple[list[Task], list[Task]]] = []
         self.group: TaskGroup | None = None
         # A phased fusion's phase awaits its fills too: its descriptors and shim
         # channels are reused by the next phase's sequence only once they complete.
@@ -282,27 +287,50 @@ class OperatorRuntime(Runtime):
         buffers = self.host_buffers
         self._tensors = {b.name: a for b, a in zip(buffers, args)}
         self.on_channel, self.held, self._channel_of = {}, [], {}
+        self._unawaited, self._freeing = set(), []
         for value, arg in zip(self.op.values, args[len(buffers) + 1 :]):
             if not value.in_scratchpad:
                 value.ssa = arg
 
     def await_queues(self) -> None:
-        """Await every managed transfer still in flight, and every await a fused sequence deferred."""
+        """Await every managed transfer still in flight, and every await a fused sequence deferred, then free what it deferred freeing."""
         for queue in self._queues.values():
             for task in queue:
                 task.await_()
         for task in self._deferred:
             task.await_()
-        self._queues, self._deferred = {}, []
+        for proven, after in self._freeing:
+            for task in proven:
+                task.free(after=after)
+                self.awaited(task)
+        self._queues, self._deferred, self._freeing = {}, [], []
 
-    def await_tasks(self, tasks: Iterable[Task | None]) -> None:
-        """Await a sequence's own ``tasks`` (a None emitted nothing), in a fused sequence once every operator in it has issued."""
+    def await_tasks(
+        self, tasks: Iterable[Task | None], freeing: Iterable[Task | None] = ()
+    ) -> None:
+        """Await a sequence's own ``tasks`` (a None emitted nothing), then free ``freeing``, in a fused sequence once every operator in it has issued.
+
+        Args:
+            tasks: Its tasks to await.
+            freeing: Its unmanaged fills those tasks' completion proves done
+                (drains of outputs its cores compute from them). Each it
+                issued unawaited is freed after them, so a sequence after its
+                own on their channels (a merge's next member's) finds them
+                finished and may reuse their descriptors; one it awaited is
+                left.
+        """
         issued = [t for t in tasks if t is not None]
+        proven = [t for t in freeing if t in self._unawaited] if issued else []
+        self._unawaited.difference_update(proven)
         if self.group is not None:
             self._deferred += issued
+            self._freeing.append((proven, issued))
             return
         for task in issued:
             task.await_()
+            self.awaited(task)
+        for task in proven:
+            task.free(after=issued)
             self.awaited(task)
 
     def awaited(self, task: Task) -> None:
@@ -756,6 +784,8 @@ class OperatorRuntime(Runtime):
                 queue.append(task)
             if settled:
                 self.await_tasks([task])
+            elif not managed and verb == "fill" and not common["wait"]:
+                self._unawaited.add(task)
             return task
         if dim is not None:
             # dim is set only inside the length_parameter is not None branch above.
@@ -795,6 +825,8 @@ class OperatorRuntime(Runtime):
             queue.append(task)
         if settled:
             self.await_tasks([task])
+        elif not managed and verb == "fill" and not common["wait"]:
+            self._unawaited.add(task)
         return task
 
     def data(self, buffer: Operand):

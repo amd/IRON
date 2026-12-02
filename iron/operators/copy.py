@@ -1168,10 +1168,12 @@ class Copy(Operator):
             issued.sort(key=lambda t: t[:3])
             # A channel's drains finish in order, so its last one is the copy's.
             last = {c: i for i, (_, c, fill, _) in enumerate(issued) if not fill}
-            tokens = []
+            tokens, fills = [], []
             for i, (_, c, fill, tap) in enumerate(issued):
                 if fill:
-                    self.x.fill(tap, lane=c, offset_parameter=in_off, managed=False)
+                    fills.append(
+                        self.x.fill(tap, lane=c, offset_parameter=in_off, managed=False)
+                    )
                     continue
                 task = self.y.drain(
                     tap,
@@ -1182,7 +1184,8 @@ class Copy(Operator):
                 )
                 if last[c] == i:
                     tokens.append(task)
-            rt.await_tasks(tokens)
+            # Every element filled is drained: the last drains prove the fills.
+            rt.await_tasks(tokens, freeing=fills)
             return
 
         ins = self._taps(self.src, self.src_bound, self.x, self.dev)
