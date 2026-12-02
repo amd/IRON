@@ -797,21 +797,13 @@ class GEMV(Finishing):
             )
             for k, tap, word, unit in self.C.transfers(self.dev)
         ]
-        # Each fill, done once its C drains are: freed after them.
-        fills = []
         binary_finish = any(f.binary for f in self.finish)
         riding = binary_finish and self.rides
         if binary_finish and not self.rides:
             # finish0's shape matches C's, so the same per-lane walk fills it.
             for k, tap, word, unit in self.finish0.transfers(self.dev):
-                fills.append(
-                    self.finish0.fill(
-                        tap,
-                        lane=k,
-                        length_parameter=word,
-                        length_unit=unit,
-                        managed=False,
-                    )
+                self.finish0.fill(
+                    tap, lane=k, length_parameter=word, length_unit=unit, managed=False
                 )
         ride_taps = (
             {k: tap for k, tap, _, _ in self.C.transfers(self.dev)} if riding else {}
@@ -851,11 +843,9 @@ class GEMV(Finishing):
         for b in range(self.num_batches or 1):
             if self.feed_b:
                 row = TensorAccessPattern(logical_b, b * K, [1, K], [0, 1])
-                fills.append(
-                    self.B.fill(
-                        row if self.b_view is None else viewed(self.b_view, row),
-                        managed=False,
-                    )
+                self.B.fill(
+                    row if self.b_view is None else viewed(self.b_view, row),
+                    managed=False,
                 )
             elif self.coded_a:
                 # B, then the rest of its last head tile, unread: A's first
@@ -882,9 +872,7 @@ class GEMV(Finishing):
             for k, tap, word, unit in rows:
                 if not self.feed_b:
                     for head, source in heads:
-                        fills.append(
-                            self.A.fill(head, lane=k, source=source, managed=False)
-                        )
+                        self.A.fill(head, lane=k, source=source, managed=False)
                 (offset,) = concrete((tap.offset,), tap)
                 matrix = TensorAccessPattern(
                     tap.tensor_dims,
@@ -892,26 +880,22 @@ class GEMV(Finishing):
                     tap.sizes,
                     tap.strides,
                 )
-                fills.append(
-                    self.A.fill(
-                        matrix,
-                        lane=k,
-                        length_parameter=word,
-                        length_unit=unit,
-                        managed=False,
-                    )
+                self.A.fill(
+                    matrix,
+                    lane=k,
+                    length_parameter=word,
+                    length_unit=unit,
+                    managed=False,
                 )
                 if riding:
                     # The finish's row, re-read to fill one of A's tiles.
-                    fills.append(
-                        self.A.fill(
-                            ride_taps[k].repeat(reads),
-                            lane=k,
-                            source=self.finish0,
-                            managed=False,
-                        )
+                    self.A.fill(
+                        ride_taps[k].repeat(reads),
+                        lane=k,
+                        source=self.finish0,
+                        managed=False,
                     )
-        rt.await_tasks(drains, freeing=fills)
+        rt.await_tasks(drains)
 
     def ops(self) -> int:
         total = 2 * self.M * self.K * (self.num_batches or 1)

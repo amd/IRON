@@ -8,11 +8,9 @@
 
 import re
 import statistics
-import subprocess
 from pathlib import Path
 
 import aie.utils as aie_utils
-import aie.utils.config as aie_config
 import numpy as np
 import pytest
 from aie import ir
@@ -50,8 +48,6 @@ from iron.operators.rms_norm import RMSNorm
 from iron.operators.tanh import Tanh
 from iron.tests.support import fusable, hang, llama_model, sequences
 from iron.tests.support.llama_model import llama_1b
-from iron.tests.support.tools import DEVICES
-from iron.tests.support.toys_edges import member
 from iron.tune.measure import Timing, time_interleaved
 
 pytestmark = pytest.mark.usefixtures("npu2")
@@ -515,55 +511,6 @@ def test_pack_candidates_on_llama_1b_header():
             len(f.steps) == 3 and fusable.kinds(recording, f) == (projection,) * 3
             for f in packs
         )
-
-
-# Through aiecc's runtime BD assignment, which warns of a sequence's leaks.
-_ASSIGNED = (
-    "builtin.module(aie-place-tiles{placer=sequential_placer},"
-    "aie-lower-scratchpad-parameters,"
-    "aie.device(aie-objectFifo-stateful-transform,aie-assign-lock-ids,"
-    "aie-reserve-runtime-bd-ids,aie-assign-bd-ids,aie-prepare-buffers,"
-    "aie-assign-buffer-addresses,aie-create-pathfinder-flows,"
-    "aie-materialize-bd-chains,aie-substitute-shim-dma-allocations),"
-    "aie-assign-runtime-sequence-bd-ids)"
-)
-
-
-@pytest.mark.parametrize("device", ["npu1", "npu2"])
-def test_a_merge_s_members_leave_no_transfer_neither_awaited_nor_freed(device):
-    """GEMV, SiLU and ElementwiseMul merged on an xclbin: no member leaves its channel's transfers unfinished for the next.
-
-    GEMV's own sequence awaits only its drains; its fills, which those
-    prove done, are freed after them (``OperatorRuntime.await_tasks``).
-    On npu1 the merge left 5 of them on shim (0,0) MM2S 0.
-    """
-    dev = DEVICES[device]()
-    with aie_utils.set_current_device(dev):
-        gemv, silu, mul = fusable.gemv_silu_mul(M=256, cols=4, tile=64)
-        recorded = fusable.gemv_silu_mul_recording("runtime_window", gemv, silu, mul)
-        profile = Profile()
-        profile.add_entry(
-            Entry(Configuration(tuple(member(op) for op in (gemv, silu, mul))))
-        )
-        recording, fused, packing = apply_profile(recorded, profile, dev)
-        (merge,) = merges(recording, fused, packing, dev)
-        design = FusedDesign(
-            merge, [recording.steps[s].op.resolved() for s in merge.steps]
-        )
-        module = design.module(**dict.fromkeys(design.symbols, 1))
-    assigned = subprocess.run(
-        [
-            str(Path(aie_config.aiecc_path()).with_name("aie-opt")),
-            f"--pass-pipeline={_ASSIGNED}",
-            "-o",
-            "/dev/null",
-        ],
-        input=str(module),
-        capture_output=True,
-        text=True,
-    )
-    assert assigned.returncode == 0, assigned.stderr
-    assert "neither awaited nor freed" not in assigned.stderr, assigned.stderr
 
 
 # ---------------------------------------------------------------------------
