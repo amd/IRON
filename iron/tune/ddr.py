@@ -21,10 +21,11 @@ tests request.
 ``python -m iron.tune.ddr`` measures the attached NPU and writes its curves,
 under its part and power mode, to the cost store (``CostModel.ddr``). They
 are read back only on that part, in that mode, at the core clock they were
-measured at: another part (Strix, Krackan) waits until it is measured. A
-part's first curves are measured twice and stored only where the two agree
-(``Ceiling.confirmed``); later ones only where they agree with what is kept
-(``Ceiling.moved``).
+measured at: another part (Strix, Krackan) waits until it is measured.
+Curves are stored only where they agree with what is kept
+(``Ceiling.moved``), or, where nothing kept vouches for them (a part's
+first, or ``--replace``), with themselves measured a second time
+(``Ceiling.confirmed``).
 
 The curves' best rates floor a call (``Ceiling.floor_us``): the bytes its
 steps move (``step_bytes``) take no less.
@@ -471,7 +472,7 @@ class Ceiling:
         return out
 
     def confirmed(self, again: Ceiling) -> Ceiling:
-        """Return ``again``, these curves measured a second time, to store where nothing is stored to compare them with.
+        """Return ``again``, these curves measured a second time, to store where no kept curve vouches for them.
 
         A run slowed throughout (a loaded host) or at one size (straightening
         a bend, so no size is off the line) reads alike within itself; the
@@ -524,7 +525,8 @@ def main() -> None:
         "--replace",
         action="store_true",
         help=f"store the curves though they move a stored figure by more than "
-        f"{100 * MOVED:.0f}%% (Ceiling.moved)",
+        f"{100 * MOVED:.0f}%% (Ceiling.moved), once a second measurement "
+        f"confirms them (Ceiling.confirmed)",
     )
     args = parser.parse_args()
     device = require_device()
@@ -534,8 +536,11 @@ def main() -> None:
     part, mode = report["Name"], report["Power Mode"]
     model = CostModel.load(name) or CostModel()
     kept = model.ddr.get(part, {}).get(mode)
-    if kept is None:
-        print(f"nothing stored for {part} ({mode}): measuring the curves again")
+    if kept is None or args.replace:
+        print(
+            f"{'nothing stored' if kept is None else '--replace'} for {part} "
+            f"({mode}): measuring the curves again"
+        )
         try:
             ceiling = ceiling.confirmed(Ceiling.measure(device))
         except ValueError as e:
