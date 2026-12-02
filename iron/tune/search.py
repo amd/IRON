@@ -5024,28 +5024,16 @@ def fit(
                             [placed_ops[k] for k in running],
                             kind=placed_as,
                             # A carry across calls is filled and drained
-                            # around the call, as the composer builds it.
+                            # around the call, as the composer builds it; the
+                            # rest keep their kinds and depths, as the build's.
                             edges=[
-                                (to[e.producer], e.output, to[e.consumer], e.input)
-                                for e in region.edges
-                                if e.kind in (EdgeKind.STREAM, EdgeKind.STAGED)
-                                and not e.across_calls
-                            ],
-                            cascades=[
-                                (to[e.producer], e.output, to[e.consumer], e.input)
-                                for e in region.edges
-                                if e.kind is EdgeKind.CASCADE and not e.across_calls
-                            ],
-                            kept=[(to[p], output) for p, output in kept],
-                            depths={
-                                (to[e.producer], e.output, to[e.consumer], e.input): (
-                                    e.depth
+                                dataclasses.replace(
+                                    e, producer=to[e.producer], consumer=to[e.consumer]
                                 )
                                 for e in region.edges
-                                if e.depth is not None
-                                and e.kind is not EdgeKind.DDR
-                                and not e.across_calls
-                            },
+                                if e.kind is not EdgeKind.DDR and not e.across_calls
+                            ],
+                            kept=[(to[p], output) for p, output in kept],
                             waits=[
                                 *(
                                     (to[e.producer], to[e.consumer])

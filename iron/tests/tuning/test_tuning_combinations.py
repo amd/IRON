@@ -32,7 +32,7 @@ from iron.common.image.compose import (
     places,
 )
 from iron.common.image.link import FusedDesign
-from iron.common.image.step import EdgeKind, HandOff
+from iron.common.image.step import EdgeKind, FusionKind, HandOff
 from iron.tests.support.tools import DEVICES
 from iron.tests.support.toys_edges import (
     all_combinations,
@@ -44,6 +44,7 @@ from iron.tests.support.toys_edges import (
 from iron.tests.support.tuning import reached_by_candidates, unbuilt
 from iron.tune.autotune import Timed
 from iron.tune.ddr import Ceiling
+from iron.tune.fusions import _composed_module
 from iron.tune.search import _restaged_on_cores, check, fit, search
 
 COMBOS = all_combinations()
@@ -756,6 +757,51 @@ def test_a_core_reading_a_join_beside_it_shares_only_the_inputs_past_its_channel
         text,
     )
     assert weights == [("logical_shim_noc", "logical_core", "2")], weights
+
+
+@pytest.mark.parametrize(
+    "device", [pytest.param("npu2", id="device_npu2")], indirect=True
+)
+def test_fit_composes_a_staged_edge_within_a_worker_group_as_the_build_does(device):
+    """skip_join one deep: fit's module, its region's edges passed as they are, is the build's, the staged edge restaged through memtiles.
+
+    Between steps of one worker group a stream whose lanes do not meet is
+    held in L1; a staged edge is restaged through memtiles. Fit composes the
+    region's own edges, kinds and depths, as ``composed`` gives the build.
+    """
+    _, recording, region, index = combination_toy(device, *_SKIP_JOIN)
+    region = with_resolved_depth(region, index, 1)
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    _, fused = composed(recording, profile)
+    (fusion,) = [f for f in fused if len(f.steps) > 1]
+    ops = [recording.steps[s].op.resolved() for s in fusion.steps]
+    for packets in (False, True):
+        configured, _ = fused_configuration(
+            "fused",
+            dataclasses.replace(fusion, packets=packets, drains=1),
+            [OperatorDesign(op) for op in ops],
+        )
+        built = str(
+            Program.compose(
+                [configured], entry=configured.runtimes[0]
+            ).resolve_program()
+        )
+        fitted = str(
+            _composed_module(
+                {str(k): OperatorDesign(op) for k, op in enumerate(ops)},
+                FusionKind.STAGED,
+                edges=[e for e in region.edges if not e.across_calls],
+                workers=region.workers,
+                packets=packets,
+                phases=fusion.phases,
+            )
+        )
+        assert fitted == built
+        # The later Add's half of y joins on a memtile.
+        assert re.search(
+            r"objectfifo\.link \[(?:@\w+, ){3}@\w+\] -> \[@(\w+)\]", fitted
+        ), fitted
 
 
 @pytest.mark.parametrize(
