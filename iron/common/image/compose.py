@@ -1949,6 +1949,27 @@ def fused_configuration(
             for b in designs[fusion.steps.index(made_by[0])].op.buffers
             if b.name == made_by[1]
         ]
+        # Only a join lands a lane's pieces a segment each: a reader taking a
+        # lane alone, restaged whole or read as it is, receives its slot.
+        for e in staged_readers.get(made_by, ()):
+            (later_input,) = [
+                b
+                for b in designs[fusion.steps.index(e.consumer)].op.buffers
+                if b.name == e.input
+            ]
+            alone = out_of_order[made_by] & {
+                ins[0]
+                for ins, *_ in Staging(
+                    made, later_input, reading=delivered[made_by]
+                ).groups
+                if len(ins) == 1
+            }
+            if alone:
+                raise OutOfOrderSlots(
+                    f"{e}: lanes {sorted(alone)} go out of order in pieces, which "
+                    f"only a join lands; a reader taking each alone, as its "
+                    f"slot, is not built yet"
+                )
         deepest = max(joins.values())
         pooled.update(dict.fromkeys(joins, deepest))
         slot = math.prod(np_ndarray_type_get_shape(delivered[made_by]))
