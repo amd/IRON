@@ -129,6 +129,8 @@ def _cases(cls, dev: Device):
 STACK_BYTES = 0xD00
 # The depth of each core-side fifo of A, B and C.
 FIFO_DEPTH = 2
+# The widest tile_n GEMM resolves N's columns at; a wider one only where they still split it.
+BASE_TILE_N = 64
 
 
 class GEMMPlacement(StrEnum):
@@ -173,8 +175,10 @@ class GEMM(Operator):
             else ()
         ),
     )
+    # None: the widest of 64, 32, 16 splitting N over the most columns, then
+    # twice that where those columns still split N and a core holds it at
+    # the same tile_m.
     tile_n: int = tunable(
-        default=64,
         domain=lambda op, dev, t: divisors(t, of=op.N, step=op.mac_block(dev)[2]),
     )
     # None: the most columns the shim budget allows that split N into tiles.
@@ -277,7 +281,7 @@ class GEMM(Operator):
                 f"GEMM: tile_k ({self.tile_k}) must be a multiple of {min_tile_k} "
                 f"(aie_kernels/linalg/mm_aie2p.h requires k % s == 0)"
             )
-        if self.tile_n % min_tile_n != 0:
+        if self.tile_n is not None and self.tile_n % min_tile_n != 0:
             raise ValueError(
                 f"GEMM: tile_n ({self.tile_n}) must be a multiple of {min_tile_n} "
                 f"(aie_kernels/linalg/mm_aie2p.h requires n % (2*t) == 0)"
@@ -334,6 +338,36 @@ class GEMM(Operator):
             raise Unresolvable(
                 "GEMM: the rows of cores are the device's; none is bound"
             )
+        if self.tile_n is None:
+            # The columns 64 (or the widest narrower tile) splits N over, then a
+            # B object twice as wide where those columns still split N and a
+            # core holds it at the same tile_m: a column broadcasts half as
+            # many objects.
+            *wider, narrowest = [
+                n
+                for n in (BASE_TILE_N, BASE_TILE_N // 2, BASE_TILE_N // 4)
+                if n % self.mac_block(dev)[2] == 0
+            ]
+            base = None
+            for n in wider:
+                try:
+                    base = self.replace(tile_n=n).resolve(dev)
+                    base.compatible()
+                    break
+                except Unresolvable:
+                    base = None
+            if base is None:
+                return self.replace(tile_n=narrowest).resolve(dev)
+            # Only where the rows a core takes stay: a narrower tile_m would
+            # trade the broadcast's objects for fewer MACs a loaded element.
+            try:
+                doubled = self.replace(
+                    tile_n=2 * base.tile_n, num_aie_columns=base.num_aie_columns
+                ).resolve(dev)
+                doubled.compatible()
+            except Unresolvable:
+                return base
+            return doubled if doubled.tile_m == base.tile_m else base
         rows = len(dev.core_rows)
         cols = self.resolve_columns(
             dev,
