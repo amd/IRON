@@ -222,19 +222,23 @@ def time_call(
         warmup: Untimed runs before the ``iters`` timed ones.
         iters: The timed runs the median latency is taken over.
         record: A test's ``record_property``: latency, its median absolute
-            deviation over the timed runs, bandwidth and throughput.
+            deviation over the timed runs, the dispatch's median latency
+            (submit to completion, its fixed overhead included), bandwidth
+            and throughput.
         **kwargs: Passed to ``fn`` on every run.
 
     Raises:
         RuntimeError: ``fn`` did not report NPU execution time.
     """
     benchmark = run_iters(fn, *args, warmup=warmup, iters=iters, **kwargs)
-    if benchmark.npu is None:
+    if benchmark.npu is None or benchmark.dispatch is None:
         raise RuntimeError("the callable did not report NPU execution time")
     latency_us = benchmark.npu.median_us
     if record is not None:
         record("Latency", latency_us)
         record("Latency MAD", benchmark.npu.mad_us)
+        # Not less the empty dispatch's median: what a slope over sizes reads.
+        record("Dispatch latency", benchmark.dispatch.median_us)
         if bytes_moved:
             record("Bandwidth", bytes_moved / (latency_us * 1e-6) / 1e9)
         if ops:

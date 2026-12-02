@@ -8,8 +8,10 @@ moves, fitted across four sizes of one design, so a call's fixed cost
 drops out; every timed run is first checked against its operator's
 reference. A size's latency is the median of ``RUNS`` separate timed runs,
 and one off the line the other sizes make (``off_line``: a run that came
-out slow throughout) is measured again, the curve refused with its numbers
-where it stays off. Read and write together are ``Copy``'s memtile
+out slow, or fast, throughout), or no latency at all, is measured again,
+the curve refused with its numbers where it stays off. Latencies are
+dispatch times, submit to completion, whose fixed overhead the slope
+drops. Read and write together are ``Copy``'s memtile
 pass-throughs, each channel a stream in and a stream out; read alone is a
 weight-bound ``GEMV``'s ``A``, a lane a stream, at the widths the bandwidth
 tests request.
@@ -72,21 +74,24 @@ AGAIN = 3
 
 
 def off_line(moved: Sequence[float], latencies: Sequence[float]) -> int | None:
-    """Return the size whose latency is off the line the other sizes make; None where every size is on it.
+    """Return the size whose latency is off the line the other sizes make, or is no latency at all; None where every size is on it.
 
-    The line is fitted to every size but one: the one whose leaving out
-    fits the rest best, so one far-off latency does not drag the line
-    toward itself. A size is off it by its distance from it as a share of
-    the line's rise across the sizes, which the slope is read from; one
-    more than ``OFF_LINE`` off is off, and so is the best fit's left-out
-    size where the fit itself leaves another so far off (two sizes off).
+    A latency of zero or less is no measurement: its size is off. Else the
+    line is fitted to every size but one, the one whose leaving out fits
+    the rest best, so one far-off latency does not drag the line toward
+    itself; a size's distance from it, either side, is a share of the
+    line's rise across the sizes, which the slope is read from, and the
+    one furthest from it, where more than ``OFF_LINE``, is off.
 
     Args:
         moved: The bytes a stream moves at each size; four or more.
         latencies: The latency at each, in any one unit.
     """
+    for k, t in enumerate(latencies):
+        if t <= 0:
+            return k
     span = max(moved) - min(moved)
-    best: tuple[float, int, float] | None = None
+    best: tuple[float, list[float]] | None = None
     for k in range(len(moved)):
         rest = [i for i in range(len(moved)) if i != k]
         slope, intercept = np.polyfit(
@@ -99,14 +104,20 @@ def off_line(moved: Sequence[float], latencies: Sequence[float]) -> int | None:
         ]
         fit = max(off[i] for i in rest)
         if best is None or fit < best[0]:
-            best = (fit, k, off[k])
+            best = (fit, off)
     assert best is not None, "four or more sizes"
-    fit, k, own = best
-    return k if max(fit, own) > OFF_LINE else None
+    _, off = best
+    worst = max(range(len(moved)), key=lambda i: off[i])
+    return worst if off[worst] > OFF_LINE else None
 
 
 def _median_us(op: Operator) -> float:
-    """Return ``op``'s latency in microseconds: the median of ``RUNS`` separate timed runs, each checked against its reference first.
+    """Return ``op``'s dispatch latency in microseconds: the median of ``RUNS`` separate timed runs, each checked against its reference first.
+
+    Each run's dispatch median (``time_call``'s "Dispatch latency", submit
+    to completion): its fixed per-dispatch overhead falls in the slope's
+    intercept, and no separately timed empty dispatch's median is taken
+    from it, as the "Latency" figure takes one.
 
     Raises:
         RuntimeError: An output differs from its operator's reference.
@@ -125,7 +136,7 @@ def _median_us(op: Operator) -> float:
             raise RuntimeError(
                 f"{op!r}: {', '.join(f'{n}: {v.detail}' for n, v in errors.items())}"
             )
-        runs.append(timed["Latency"])
+        runs.append(timed["Dispatch latency"])
     return statistics.median(runs)
 
 
@@ -140,7 +151,7 @@ def _per_stream(
 
     Raises:
         RuntimeError: An output differs from its operator's reference, or a
-            size stays off the line.
+            size stays off the line or reads no latency.
     """
     latencies = [_median_us(op) for op in ops]
     for _ in range(AGAIN):
@@ -184,6 +195,39 @@ def read_gemv(rows: int, columns: int, channels: int, device) -> GEMV:
             ).resolved(device)
         except Unresolvable:
             columns -= 1
+
+
+def read_gemvs(device, log: Callable[[str], object] = print) -> dict[int, list[GEMV]]:
+    """Return, by the streams each places, the weight-bound GEMVs each of ``READ_WIDTHS`` places on ``device``, one at each of ``READ_ROWS``.
+
+    A width is placed as ``read_gemv`` places it, the widest up to the
+    columns asked, so a count is the one it ran, never the one asked for.
+    One whose sizes place at other widths, or that places a count another
+    already placed, is skipped and logged.
+
+    Args:
+        device: The device they resolve for.
+        log: Called with each width skipped.
+    """
+    out: dict[int, list[GEMV]] = {}
+    for columns, channels in READ_WIDTHS:
+        ops = [read_gemv(r, columns, channels, device) for r in READ_ROWS]
+        widths = sorted({(op.num_aie_columns, op.num_channels) for op in ops})
+        if len(widths) > 1:
+            log(
+                f"GEMV {columns}x{channels} reading: skipped, its sizes place at "
+                f"{', '.join(f'{c}x{n}' for c, n in widths)}"
+            )
+            continue
+        ((placed, lanes),) = widths
+        if placed * lanes in out:
+            log(
+                f"GEMV {columns}x{channels} reading: skipped, placed at "
+                f"{placed}x{lanes}, whose {placed * lanes} streams are measured"
+            )
+            continue
+        out[placed * lanes] = ops
+    return out
 
 
 def step_bytes(call: Timed, fused: Sequence[Fusion] = ()) -> list[tuple[float, float]]:
@@ -261,7 +305,7 @@ class Ceiling:
         objects: Against an object's elements, at ``OBJECT_CHANNELS``
             pass-throughs.
         read: Against the streams running at once, all reading (a GEMV lane
-            each).
+            each), by the count each width placed (``read_gemvs``).
     """
 
     core_mhz: float
@@ -298,9 +342,7 @@ class Ceiling:
                 mixed[2 * channels] = rate
             if channels == OBJECT_CHANNELS:
                 objects[tile] = rate
-        for columns, channels in READ_WIDTHS:
-            ops = [read_gemv(r, columns, channels, device) for r in READ_ROWS]
-            streams = ops[0].num_aie_columns * ops[0].num_channels
+        for streams, ops in read_gemvs(device, log).items():
             read[streams] = _per_stream(
                 ops, [r * READ_K * item for r in READ_ROWS], hz, log
             )

@@ -15,7 +15,7 @@ from iron.common.graph.sdf import analyze
 from iron.common.testing import run_test, vectors
 from iron.tests.support import toys_dataflow as toys
 from iron.tune.costmodel import CostModel
-from iron.tune.ddr import PER_STREAM, Ceiling, off_line, read_gemv
+from iron.tune.ddr import PER_STREAM, Ceiling, off_line, read_gemv, read_gemvs
 from iron.tune.measure import platform
 
 # (columns, channels) requested per nominal stream count; ``read_gemv`` takes
@@ -82,6 +82,29 @@ def test_a_size_off_the_line_the_others_make_is_found_and_a_clean_curve_passes()
     # The smallest size slow, or a middle one.
     assert off_line(moved, [400.0, 292.3, 563.2, 1130.7]) == 0
     assert off_line(moved, [148.8, 292.3, 900.0, 1130.7]) == 2
+    # npu2's "Latency" (each dispatch less the empty dispatch's median) at
+    # 350d9824: a run whose empty dispatches came out slow reads low, even
+    # below zero, so a size under the line is off it too.
+    assert off_line(moved, [25.6, 49.6, 98.0, 167.2]) == 3
+    assert off_line(moved, [26.3, 49.1, 93.3, -21.6]) == 3
+    assert off_line(moved, [65.3, -21.4, 173.3, 318.8]) == 1
+
+
+def test_a_read_width_is_measured_under_the_streams_it_places_and_a_duplicate_is_skipped(
+    device,
+):
+    """npu1 places 4 columns: 8x1 places at 4x1, measured already, so skipped; 8x2 places at 3x2, kept as 6 streams. npu2 places 8x2 at 7x2, 14 streams."""
+    skipped: list[str] = []
+    placed = read_gemvs(device, skipped.append)
+    want = {"npu1": [1, 2, 4, 6], "npu2": [1, 2, 4, 8, 14]}[device.name]
+    assert sorted(placed) == want
+    for streams, ops in placed.items():
+        assert {op.num_aie_columns * op.num_channels for op in ops} == {streams}
+    if device.name == "npu1":
+        (line,) = skipped
+        assert "placed at 4x1, whose 4 streams are measured" in line
+    else:
+        assert not skipped
 
 
 @pytest.mark.parametrize("rates", [None, {}], ids=["unmeasured", "empty"])
