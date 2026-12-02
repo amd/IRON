@@ -23,7 +23,7 @@ from iron.common.declare.composition import Entry, Refinement, Schedule
 from iron.common.declare.operand import JOIN_PIECES
 from iron.common.design import OperatorDesign
 from iron.common.graph.fusion import composed
-from iron.common.graph.sdf import Derivation, analyze
+from iron.common.graph.sdf import Derivation, analyze, least_depths
 from iron.common.image.compose import (
     ANNEALED,
     SEQUENTIAL,
@@ -357,6 +357,55 @@ def test_each_toys_region_matches_its_own_recording(combo, device):
     """Each toy's region matches exactly one run of its own recording's steps, so a test of it tests the steps it names."""
     _, recording, region, _ = combination_toy(device, *combo)
     assert len(recording.occurrences(Entry(region))) == 1
+
+
+# A memtile hold whose copy reads straight from the host: a fifo only host
+# streams touch, no core's.
+_HOST_ONLY = (HandOff.BROADCAST, "through_memory", "memtile", "more", "same", "smaller")
+
+
+def test_a_fifo_only_host_streams_touch_runs_in_its_step_s_phase(device):
+    """The analysis gives a fifo only host streams touch its transferring step's phase.
+
+    So the toy's least depths are read and fit holds it, where it raised
+    KeyError.
+    """
+    _, recording, region, _ = combination_toy(device, *_HOST_ONLY)
+    assert set(least_depths(region, recording, device)) == set(region.edges)
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    verdict = fit(profile, [Timed(recording)], device)
+    assert verdict.ok, verdict.why
+
+
+@pytest.mark.supported_devices("npu2")
+def test_a_fifo_only_host_streams_touch_is_bit_identical_past_its_knee(device):
+    """That toy at the depth "more" names (its knee and one): bit-identical to the steps apart."""
+    _, recording, region, index = combination_toy(device, *_HOST_ONLY)
+    call = Timed(
+        recording,
+        values={
+            v.name: limit.hi - 1 for v, limit in zip(recording.values, recording.limits)
+        },
+    )
+    ceiling = Ceiling.stored(device.name)
+    analysis = analyze(
+        region,
+        recording,
+        device,
+        call.values,
+        None if ceiling is None else ceiling.mixed,
+    )
+    edge = region.edges[index]
+    depth = depth_from_bounds(
+        "more", analysis.min_depth[edge], analysis.knee_depth[edge]
+    )
+    profile = Profile()
+    profile.add_entry(Entry(with_resolved_depth(region, index, depth)))
+    verdict = fit(profile, [call], device)
+    assert verdict.ok, verdict.why
+    result = check(profile, Profile(), [call], device, Refinement.EXACT)
+    assert result.ok, result.why
 
 
 @pytest.mark.parametrize("combo", COMBOS, ids=_combo_id)
