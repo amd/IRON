@@ -22,6 +22,7 @@ import math
 import struct
 import tracemalloc
 
+import aie.utils as aie_utils
 import numpy as np
 import pytest
 from ml_dtypes import bfloat16
@@ -43,6 +44,7 @@ from iron.operators.elementwise_add import ElementwiseAdd
 from iron.operators.rope import RoPE
 from iron.tests.support.llama_model import PROFILE, SMALL, checkpoint, shapes
 from iron.tests.support.llama_reference import Decoder, OnHost
+from iron.tests.support.tools import DEVICES
 
 pytestmark = pytest.mark.usefixtures("npu2")  # MHA decode on any host
 
@@ -346,7 +348,10 @@ def toy(cpu, tmp_path_factory):
     _repository(directory, cpu.weights)
     settings = {"chat_template": CHATML}
     (directory / "tokenizer_config.json").write_text(json.dumps(settings))
-    return OnHost.load(directory)
+    # Built before the function-scoped npu2 fixture binds it: SMALL's profile
+    # resolves for npu2, not for whatever NPU (or none) the host has.
+    with aie_utils.set_current_device(DEVICES["npu2"]()):
+        return OnHost.load(directory)
 
 
 def test_generate_gives_text_for_text_and_ids_for_ids(toy):
