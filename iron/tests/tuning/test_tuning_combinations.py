@@ -397,7 +397,7 @@ def test_each_toy_round_trips_and_is_reached_by_candidate_edits(
     "device", [pytest.param("npu1", id="device_npu1")], indirect=True
 )
 def test_the_diamond_past_a_core_is_refused_at_counts_on_npu1(device):
-    """diamond equal later_phase knee on npu1, as on npu2: fit refuses it at counts, its core past a core tile's input channels, before any composition."""
+    """The diamond equal later_phase knee on npu1, as on npu2: fit refuses it at counts, its core past a core tile's input channels, before any composition."""
     (combo,) = _DIAMOND_PAST_A_CORE
     _, recording, region, _ = combination_toy(device, *combo)
     profile = Profile()
@@ -905,7 +905,7 @@ def test_skip_join_one_deep_is_refused_at_counts_on_its_beside_join(device):
 def test_skip_join_s_out_of_order_joins_with_no_core_of_their_own_wait_at_compose(
     device,
 ):
-    """skip_join over packets: y's lanes land out of order where no core replenishes the channel; the build refuses that transport before placing, and fit names it.
+    """skip_join over packets: y's lanes land out of order where no core replenishes the channel; build and fit refuse it.
 
     RMSNorm's join sits on a free core tile beside its core, and the later
     Add's joins on memtiles: none has a core of its own to push the
@@ -986,7 +986,7 @@ def test_a_memtile_join_lanes_race_into_out_of_order_holds_a_call_s_rounds(devic
     (COMPILER-FAILURES #30): Add's memtile join, chosen one deep, pools all
     eight, as Mul's join on its core does.
     """
-    for rounds, fits in ((8, True), (300, False)):
+    for rounds, within in ((8, True), (300, False)):
         recording, region = racing_skip(rounds)
         profile = Profile()
         profile.add_entry(Entry(region))
@@ -996,7 +996,7 @@ def test_a_memtile_join_lanes_race_into_out_of_order_holds_a_call_s_rounds(devic
             OperatorDesign(recording.steps[s].op.resolved()) for s in fusion.steps
         ]
         packeted = dataclasses.replace(fusion, packets=True)
-        if not fits:
+        if not within:
             with pytest.raises(NotImplementedError, match="COMPILER-FAILURES #30"):
                 fused_configuration("racing_skip", packeted, designs)
             continue
