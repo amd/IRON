@@ -654,14 +654,26 @@ class Operand:
                     ObjectFifo(
                         obj_type,
                         depth=d,
-                        transport=Transport.dma(packet=Packet()),
+                        transport=Transport.dma(
+                            packet=Packet(),
+                            out_of_order=lane in self.out_of_order_lanes,
+                        ),
                         **objectfifo_kwargs,
                     )
-                    for d in held
+                    for lane, d in enumerate(held)
                 ]
                 self.lane_fifos = made
+                # A lane its reader joins out of order lands on its channel 0.
                 self.bind(
-                    [f.cons(max(d, self.chosen_depth or 0)) for f, d in zip(made, held)]
+                    [
+                        f.cons(
+                            max(d, self.chosen_depth or 0),
+                            port=(
+                                Port.dma(0) if lane in self.out_of_order_lanes else None
+                            ),
+                        )
+                        for lane, (f, d) in enumerate(zip(made, held))
+                    ]
                 )
                 return [f.prod(port=Port.dma(0)) for f in made]
             hops = [ObjectFifo(obj_type, depth=d, **objectfifo_kwargs) for d in held]
@@ -1104,6 +1116,7 @@ class Operand:
         depth: int | None = None,
         exact: bool = False,
         least: int | None = None,
+        port: Port | None = None,
     ) -> Any:
         """Return a consumer end of output lane ``lane`` for an on-chip reader.
 
@@ -1117,7 +1130,9 @@ class Operand:
         it is: a composition's chosen depth, which the dataflow analysis has held
         free of that deadlock. ``least``, the analysis's least for this end where
         none is chosen, stands for the call's objects: the end is as deep as the
-        deeper of it and ``depth``.
+        deeper of it and ``depth``. ``port`` pins a new end's channel (a join
+        taking the lane out of order on its channel 0); the bound end keeps
+        its own.
 
         An input's lane is read by its own cores already: another reader
         (an inflow's) is a later reader of the host's stream.
@@ -1140,12 +1155,13 @@ class Operand:
         if exact:
             # A lane its core pushes onto a shared channel lands a call deep.
             return fifo.cons(
-                depth if self.shared_depths is None else max(depth or 1, whole)
+                depth if self.shared_depths is None else max(depth or 1, whole),
+                port=port,
             )
         own = fifo.depth if depth is None else depth
         if least is not None:
-            return fifo.cons(max(least, own or 1))
-        return fifo.cons(max(whole, own or 1))
+            return fifo.cons(max(least, own or 1), port=port)
+        return fifo.cons(max(whole, own or 1), port=port)
 
     @property
     def on_chip(self) -> bool:
@@ -2739,7 +2755,12 @@ class Staging:
                 end = (
                     self.source_fifos[k].cons(self.depth, from_stream=placed)
                     if self.cores is not None
-                    else self.source.reader(k)
+                    else self.source.reader(
+                        k,
+                        port=(
+                            Port.dma(0) if k in self.source.out_of_order_lanes else None
+                        ),
+                    )
                 )
                 if at == 0 and lane not in self.beside:
                     self._shares(end, tile, distributes=False)
@@ -2818,12 +2839,19 @@ class Staging:
         Two where two rounds fit a memtile, else one: a round is a slot of
         whole objects from each lane it joins, so ``depth`` objects a lane
         take as many rounds as hold them, where that is more. ``later``, a
-        call's rounds at least. A ``direct`` split's lane end holds
-        ``depth`` as it is.
+        call's rounds at least, as is a join two or more of whose lanes ride
+        out of order (``Operand.out_of_order_lanes``): on their shared
+        channel, a lane a round ahead into a full slot stalls the others'
+        packets behind it. A ``direct`` split's lane end holds ``depth`` as
+        it is.
+
+        Raises:
+            NotImplementedError: A join two or more lanes ride out of order
+                into cannot hold a call's rounds on a memtile.
         """
         produce = math.prod(self.source.obj_shape)
         pools = []
-        for group, ((_, taken, _, _), rounds) in enumerate(
+        for group, ((ins, taken, _, _), rounds) in enumerate(
             zip(self.groups, self.rounds, strict=True)
         ):
             if depth is not None and self.direct(group):
@@ -2832,7 +2860,18 @@ class Staging:
             pool = self.least(sum(taken))
             if depth is not None:
                 pool = max(pool, *(-(-depth * produce // slot) for slot in taken))
-            pools.append(max(pool, rounds) if self.later else pool)
+            racing = [k for k in ins if k in self.source.out_of_order_lanes]
+            if len(racing) > 1 and rounds * sum(taken) * self.item > self.capacity:
+                raise NotImplementedError(
+                    f"{type(self.source.op).__name__}.{self.source.name} -> "
+                    f"{type(self.sink.op).__name__}.{self.sink.name}: lanes "
+                    f"{racing} ride out of order into one memtile pool, which "
+                    f"holds a call's {rounds} rounds of {sum(taken)} elements only "
+                    f"past {self.holder}'s {self.capacity} bytes; a shallower pool "
+                    f"deadlocks their shared channel (COMPILER-FAILURES #30), and "
+                    f"a sender-side round barrier is not built yet"
+                )
+            pools.append(max(pool, rounds) if self.later or len(racing) > 1 else pool)
         return pools
 
     def joined(

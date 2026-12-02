@@ -112,9 +112,12 @@ from ..common.graph.sdf import (
     Unbounded,
 )
 from ..common.image.compose import (
+    CORE_NEIGHBOURS,
+    CORE_PAST,
     DISSOLVED_PER_CALL_ON_XCLBIN,
     PLACERS,
     SHIM_ADDRESS_ALIGNMENT,
+    UNREPLENISHED,
     KeptLane,
     call_ends,
     held_calls,
@@ -5024,28 +5027,16 @@ def fit(
                             [placed_ops[k] for k in running],
                             kind=placed_as,
                             # A carry across calls is filled and drained
-                            # around the call, as the composer builds it.
+                            # around the call, as the composer builds it; the
+                            # rest keep their kinds and depths, as the build's.
                             edges=[
-                                (to[e.producer], e.output, to[e.consumer], e.input)
-                                for e in region.edges
-                                if e.kind in (EdgeKind.STREAM, EdgeKind.STAGED)
-                                and not e.across_calls
-                            ],
-                            cascades=[
-                                (to[e.producer], e.output, to[e.consumer], e.input)
-                                for e in region.edges
-                                if e.kind is EdgeKind.CASCADE and not e.across_calls
-                            ],
-                            kept=[(to[p], output) for p, output in kept],
-                            depths={
-                                (to[e.producer], e.output, to[e.consumer], e.input): (
-                                    e.depth
+                                dataclasses.replace(
+                                    e, producer=to[e.producer], consumer=to[e.consumer]
                                 )
                                 for e in region.edges
-                                if e.depth is not None
-                                and e.kind is not EdgeKind.DDR
-                                and not e.across_calls
-                            },
+                                if e.kind is not EdgeKind.DDR and not e.across_calls
+                            ],
+                            kept=[(to[p], output) for p, output in kept],
                             waits=[
                                 *(
                                     (to[e.producer], to[e.consumer])
@@ -5087,9 +5078,15 @@ def fit(
                         return Fit(False, "placer", f"composing it: {e}")
                 if refused is None:
                     continue
-                # More memtile ends than channels: no placer places it.
-                if MEMTILE_PAST in refused:
+                # More memtile ends than channels, or a core tile's own DMA past
+                # its locks or descriptors: no placer places it.
+                if MEMTILE_PAST in refused or CORE_PAST in refused:
                     return Fit(False, "counts", refused)
+                # Past them only with ends between two cores, or an out-of-order
+                # channel no core replenishes: a wait, naming them.
+                if CORE_NEIGHBOURS in refused or UNREPLENISHED in refused:
+                    waiting.append(refused)
+                    continue
                 untried = [s for s in placements if s not in BUILT_PLACERS]
                 if untried:
                     waiting.append(
