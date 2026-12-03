@@ -28,7 +28,7 @@ from iron.common.image.link import FusedDesign, PerStep
 from iron.common.image.sequence import Image
 from iron.common.image.step import BufferRef, Edge, Fusion, FusionKind
 from iron.common.testing import vectors
-from iron.lm.testing import require
+from iron.lm.testing import require, weights_dir
 from iron.operators.copy import Copy
 from iron.operators.elementwise_mul import ElementwiseMul
 from iron.operators.gemv import GEMV
@@ -38,7 +38,7 @@ from iron.tests.support.graphs import Chain
 from iron.tests.support.llama_model import llama_1b
 from iron.tests.support.toys_edges import kv_write_then_read
 
-LLAMA_1B_WEIGHTS = Path("/scratch/ehunhoff/iron-next/weights-220/llama3.2-1b")
+LLAMA_1B_WEIGHTS = weights_dir("llama3.2-1b")
 
 
 def test_commands_in_flight_start_each_command_s_phases_in_turn():
@@ -544,11 +544,7 @@ def test_llama_1b_finds_its_fusion_candidates_on_npu1(npu1, record_property):
 
     Random weights drawn in the real checkpoint's shapes (only its header is read).
     """
-    require(
-        LLAMA_1B_WEIGHTS / "config.json",
-        LLAMA_1B_WEIGHTS / "model.safetensors",
-        staged=False,
-    )
+    require(LLAMA_1B_WEIGHTS / "config.json", LLAMA_1B_WEIGHTS / "model.safetensors")
 
     def load():
         model = Llama.from_checkpoint(str(LLAMA_1B_WEIGHTS), random_weights=0)
