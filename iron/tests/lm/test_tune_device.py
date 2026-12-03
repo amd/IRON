@@ -80,5 +80,13 @@ def test_a_tune_of_the_small_model_writes_its_progress_start_and_report(tmp_path
     assert (profiles / "npu2.found.start.json").read_text() == PROFILE.dumps()
     report = json.loads((profiles / "npu2.report.json").read_text())
     assert report["start"] == "shipped"
+    # Every kind tallied reached each stage no more often than the one before.
+    tallied = report["edits by kind"]
+    assert tallied
+    for counts in tallied.values():
+        reached = [
+            counts.get(s, 0) for s in ("proposed", "tried", "fit", "priced", "gained")
+        ]
+        assert reached == sorted(reached, reverse=True), counts
     # What it kept beyond its start is held by the battery; nothing kept, none.
     assert ("validate" in report) == bool(report["added"] or report["dropped"])

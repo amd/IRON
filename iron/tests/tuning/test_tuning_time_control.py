@@ -46,6 +46,7 @@ from iron.tune.search import (
     ScheduleVersion,
     SetTunables,
     Stalls,
+    Tally,
     Tried,
     _Held,
     candidates,
@@ -328,6 +329,38 @@ def test_a_dry_run_sizes_the_first_round_from_its_edits_and_pace(device, tmp_pat
     assert f"round 1: about {total:.0f} s in all" in report
     assert "its first composition timed by about edit 1, at about 10 s" in report
     assert "--budget 100 s: about 60 s searching" in lines[-1]
+
+
+def test_a_tally_counts_each_kind_at_each_stage_it_reached(device):
+    """The toy's edits tallied by kind: every one proposed, a region and a setting carried further, a table line a kind, the most proposed first."""
+    _, edits = _toy(device)
+    tally = Tally()
+    for edit in edits:
+        tally.add("proposed", edit)
+    region = next(e for e in edits if kind_of(e) == "AddEntry/Region")
+    setting = next(e for e in edits if isinstance(e, SetTunables))
+    for stage in ("tried", "fit", "priced", "gained", "kept"):
+        tally.add(stage, region)
+    for stage in ("tried", "fit", "priced"):
+        tally.add(stage, setting)
+    kinds = Counter(kind_of(e) for e in edits)
+    assert {k: c["proposed"] for k, c in tally.counts.items()} == kinds
+    header, *rows = tally.table()
+    assert header.split() == [
+        "kind",
+        "proposed",
+        "tried",
+        "fit",
+        "priced",
+        "gained",
+        "kept",
+    ]
+    assert [row.split()[0] for row in rows] == sorted(
+        kinds, key=lambda k: (-kinds[k], k)
+    )
+    by_kind = {row.split()[0]: [int(n) for n in row.split()[1:]] for row in rows}
+    assert by_kind["AddEntry/Region"] == [kinds["AddEntry/Region"], 1, 1, 1, 1, 1]
+    assert by_kind["SetTunables"] == [kinds["SetTunables"], 1, 1, 1, 0, 0]
 
 
 def test_a_kind_stalls_after_its_priced_edits_in_a_row_gain_nothing(device):
