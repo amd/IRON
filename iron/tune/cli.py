@@ -81,6 +81,7 @@ from .search import (
     CallTime,
     Edit,
     Headroom,
+    Tally,
     built_alike,
     candidates,
     check,
@@ -694,7 +695,8 @@ def tune(
     one the tune it resumes began from), or, where it kept a change held no
     worse (``Refinement.NO_WORSE``), no worse than that profile;
     ``<device>.report.txt`` (and ``.json``) says what it added to and
-    dropped from ``<device>.json`` and each version's time. The search's
+    dropped from ``<device>.json``, each version's time and the search's
+    edits by kind at each stage they reached (``Tally``). The search's
     lines go to stderr, each with its time, while it runs.
 
     Args:
@@ -791,6 +793,7 @@ def tune(
         )
         # Each edit's seconds on builds and timing, which its pace records.
         counted = SPENT.set(Spent())
+        tally = Tally()
         try:
             found = search(
                 calls,
@@ -805,6 +808,7 @@ def tune(
                 by_share=True,
                 hung=found_path.with_suffix(".hung.json"),
                 pace=Pace.load(dev.name),
+                tally=tally,
             )
         finally:
             SPENT.reset(counted)
@@ -851,6 +855,7 @@ def tune(
             "dropped": sorted(lines(shipped) - lines(found)),
             "against the seed": [repr(c) for c in final],
             "roofline": floors,
+            "edits by kind": {kind: dict(c) for kind, c in tally.counts.items()},
             "seconds": time.perf_counter() - begun,
             "budget": args.budget,
         }
@@ -893,6 +898,8 @@ def tune(
                 + [f"  {line}" for line in report["against the seed"]]
                 + ["DDR floor, each version and shape:"]
                 + [f"  {line}" for line in report["roofline"]]
+                + ["edits by kind, at each stage they reached:"]
+                + [f"  {line}" for line in tally.table()]
                 + [f"{report['seconds']:.0f} s, budget {report['budget']}"]
             )
             + "\n"

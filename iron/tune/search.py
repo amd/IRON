@@ -727,6 +727,9 @@ SCREEN_SHARE = 0.2
 # afresh on what that round kept.
 STALL_AFTER = 8
 
+# The stages a search's edits reach, in order (``Tally``).
+TALLY_STAGES = ("proposed", "tried", "fit", "priced", "gained", "kept")
+
 logger = logging.getLogger(__name__)
 
 # How an edit is priced: IRON's verify timing, lighter than measure's own.
@@ -8651,6 +8654,7 @@ def search(
     screen_share: float | None = SCREEN_SHARE,
     pace: Pace | None = None,
     stall_after: int | None = STALL_AFTER,
+    tally: Tally | None = None,
 ) -> Profile:
     """Return the fastest profile found from ``start`` that passes every check.
 
@@ -8759,6 +8763,9 @@ def search(
             graph (the calls' recordings' names) and its seconds, of them
             those the tune counts on builds and timing (``measure.SPENT``),
             a take as ``take <kind>``; none kept where None.
+        tally: Where each edit is counted by kind at each stage it reaches
+            (``Tally``): proposed, tried, fit, priced, gained and kept; none
+            counted where None.
 
     Raises:
         NotImplementedError: ``max_images`` is given (counting the images a
@@ -8838,6 +8845,8 @@ def search(
             try:
                 for proposed in edits:
                     found.append(proposed)
+                    if tally is not None:
+                        tally.add("proposed", proposed)
             except NotImplementedError as e:
                 logger.info("search: %s", e)
             ordered = headroom.order(found)
@@ -8859,6 +8868,8 @@ def search(
             edit: Edit | None
             if stone:
                 edit = stones.pop(0)
+                if tally is not None:
+                    tally.add("proposed", edit)
             elif released:
                 edit, screened = released.pop(0), True
             elif waiting is not None:
@@ -8866,6 +8877,8 @@ def search(
             else:
                 try:
                     edit = next(edits)
+                    if tally is not None and headroom is None:
+                        tally.add("proposed", edit)
                 except StopIteration:
                     edit = None
                 except NotImplementedError as e:
@@ -8896,6 +8909,9 @@ def search(
                 out_of_reach += 1
             if passed is not None:
                 continue
+            # A setting the screen passed comes back released: tried once.
+            if tally is not None and not screened:
+                tally.add("tried", edit)
             handling = _Handling.of(kind_of(edit), len(edit.touches), graph, spent)
             judged = Alone(None)
             if (
@@ -8968,6 +8984,8 @@ def search(
                 if not stone and fitted.held:
                     stones += held.forms(edit, base)
                 continue
+            if tally is not None:
+                tally.add("fit", edit)
             try:
                 planning = time.perf_counter()
                 alike = built_alike(edited, base, calls, device)
@@ -9026,6 +9044,10 @@ def search(
             )
             tried.priced(measured)
             stalls.priced(edit, measured.gains)
+            if tally is not None:
+                tally.add("priced", edit)
+                if measured.gains:
+                    tally.add("gained", edit)
             if (
                 not stone
                 and not measured.gains
@@ -9208,6 +9230,8 @@ def search(
             # What it displaces (a region whose steps it splits, folds or
             # runs again) composes nowhere now: the profile drops it.
             incumbent = pruned(edited, calls, device)
+            if tally is not None:
+                tally.add("kept", edit)
             if edit.refinement is not Refinement.EXACT:
                 moved = incumbent
             if progress is not None:
@@ -9563,6 +9587,39 @@ class Headroom:
             us == 0.0 or (version in floors and us < floors[version])
             for version, us in saved.items()
         )
+
+
+@dataclass
+class Tally:
+    """A search's edits by kind (``kind_of``), counted at each stage they reach (``TALLY_STAGES``).
+
+    Proposed is every edit a round's ``candidates`` yields and every stone
+    taken up; tried, one the search takes up rather than passes over; fit,
+    one ``fit`` admits; priced, one measured; gained, one measured to gain;
+    kept, one taken onto the profile.
+
+    Attributes:
+        counts: Each kind's count at each stage.
+    """
+
+    counts: dict[str, Counter[str]] = field(default_factory=dict)
+
+    def add(self, stage: str, edit: Edit) -> None:
+        """Count ``edit`` at ``stage``."""
+        self.counts.setdefault(kind_of(edit), Counter())[stage] += 1
+
+    def table(self) -> list[str]:
+        """Return the counts as text lines, a kind a line, the most proposed first."""
+        width = max([len("kind"), *map(len, self.counts)])
+        lines = [f"{'kind':<{width}}  " + "  ".join(f"{s:>8}" for s in TALLY_STAGES)]
+        for kind, counted in sorted(
+            self.counts.items(), key=lambda item: (-item[1]["proposed"], item[0])
+        ):
+            lines.append(
+                f"{kind:<{width}}  "
+                + "  ".join(f"{counted[s]:>8}" for s in TALLY_STAGES)
+            )
+        return lines
 
 
 @dataclass
