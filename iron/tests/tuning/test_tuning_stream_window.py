@@ -19,7 +19,7 @@ from aie.iron import Program
 from aie.utils import set_current_device
 from ml_dtypes import bfloat16
 
-from iron.common.declare import Profile
+from iron.common.declare import Precision, Profile
 from iron.common.declare.composition import Configuration, Entry, Refinement, Region
 from iron.common.design import OperatorDesign
 from iron.common.graph.record import Recording
@@ -376,8 +376,8 @@ def test_a_sequence_draining_its_own_lanes_waits_under_a_drain_join(device):
 
 
 def _small_prompt():
-    """Return the small model's prompt recording, at npu2's tune's widths."""
-    model = small()
+    """Return the small model's prompt recording, at npu2's tune's widths, its projections on flm.ProjectionGEMM (MEDIUM)."""
+    model = small(precision=Precision.MEDIUM)
     # Each device resolves its own widths: the small model's profile is npu2's tune.
     model.profile = Profile()
     _, prefill = model.shapes()
@@ -404,7 +404,7 @@ def test_a_prompt_projection_s_repeated_fills_count_each_iteration_s_run(rows, d
     above 1 at this chunk), so the whole walk once a repetition counts A
     twice.
     """
-    model = small(max_seq_len=512, prefill_chunk=512)
+    model = small(max_seq_len=512, prefill_chunk=512, precision=Precision.MEDIUM)
     model.profile = Profile()
     _, prefill = model.shapes()
     recording = model.record(**prefill)

@@ -72,24 +72,16 @@ class Llama3RopeScaling:
 class LlamaConfig(DecoderConfig):
     """``DecoderConfig``, with Llama 3's own ``rope_scaling``.
 
-    And every projection's ``precision``.
+    And every projection's ``precision``: ``HIGHEST`` (bf16 multiplies, f32
+    sums) unless given. ``MEDIUM``'s bfp16 multiplies are lossy, an explicit
+    opt-in: on npu2 the 1B prompt chunk takes 757 ms against HIGHEST's 2006,
+    at KL mean 0.00141 against 0.00063.
     """
 
     rope_scaling: Llama3RopeScaling | None = dataclasses.field(
         default=None, metadata={"convert": Llama3RopeScaling.from_dict}
     )
-    precision: Precision = lm.not_json(Precision.MEDIUM, kw_only=True)
-
-    @classmethod
-    def from_json(cls, data: dict, source="config.json") -> "LlamaConfig":
-        """Build like ``DecoderConfig.from_json``, at ``Precision.HIGH`` from 3B's width up.
-
-        Its accuracy needs bf16 macs on its projections.
-        """
-        config = super().from_json(data, source)
-        if config.hidden_size < 3072:
-            return config
-        return dataclasses.replace(config, precision=Precision.HIGH)
+    precision: Precision = lm.not_json(Precision.HIGHEST, kw_only=True)
 
 
 class Llama(CausalLM):

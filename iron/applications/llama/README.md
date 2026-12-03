@@ -33,10 +33,16 @@ or downloaded by the repository's id, `meta-llama/Llama-3.2-1B`:
 Llama 3.2 3B is the same model at another shape: its two shards, their
 `model.safetensors.index.json`, `config.json` and `tokenizer.json` from
 [`meta-llama/Llama-3.2-3B`](https://huggingface.co/meta-llama/Llama-3.2-3B),
-in its own directory. Its accuracy needs bf16 macs on its prompt chunk's
-projections rather than bfp16's: `LlamaConfig.from_json` sets
-`Precision.HIGH` from 3B's width up, on NPU1 and NPU2 alike. A decode step's
-projections are GEMVs, which sum in float32 at any precision.
+in its own directory.
+
+Every projection runs at `LlamaConfig.precision`, `Precision.HIGHEST` by
+default: bf16 multiplies summed in float32. `Precision.MEDIUM` rounds the
+prompt chunk's multiplies to bfp16, which is lossy, so it is an explicit opt-in
+(`LlamaConfig(..., precision=Precision.MEDIUM)`); the tuner never changes it.
+On NPU2, 1B's 2048-token prompt chunk takes 757 ms at MEDIUM against 2006 ms at
+HIGHEST, at a KL from the float32 reference of 0.00141 against 0.00063 (mean
+over four steps). A decode step's projections are GEMVs, which sum in float32
+at any precision, so decode runs the same either way.
 
 ## Running
 

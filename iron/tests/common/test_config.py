@@ -135,9 +135,11 @@ def test_head_dim_falls_back_and_max_seq_len_is_the_native_context(tmp_path):
     assert LlamaConfig.from_checkpoint(path).head_dim == 64
 
 
-def test_llama_projects_at_high_from_3b_s_width_unless_given():
+def test_llama_projects_at_highest_at_every_width_unless_given():
+    """Llama's projections are HIGHEST by default, 1B and 3B alike; MEDIUM only where given."""
     wide = LlamaConfig.from_json(REAL_1B.to_json() | {"hidden_size": 3072})
-    assert REAL_1B.precision is Precision.MEDIUM and wide.precision is Precision.HIGH
+    assert REAL_1B.precision is Precision.HIGHEST
+    assert wide.precision is Precision.HIGHEST
     given = dataclasses.replace(wide, precision=Precision.MEDIUM)
     assert given.precision is Precision.MEDIUM
 
@@ -147,7 +149,7 @@ def test_a_config_whose_application_states_no_precision_is_refused():
     data = REAL_1B.to_json() | {"rope_scaling": None}
     with pytest.raises(ValueError, match="DecoderConfig states no precision"):
         DecoderConfig.from_json(data)
-    assert LlamaConfig.from_json(data).precision is Precision.MEDIUM
+    assert LlamaConfig.from_json(data).precision is Precision.HIGHEST
 
 
 def test_from_checkpoint_names_the_keys_a_config_json_lacks(tmp_path):
