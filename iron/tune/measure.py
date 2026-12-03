@@ -43,6 +43,7 @@ from aie.utils.benchmark import Stats, cpu_wait_us, run_interleaved
 from aie.utils.compile import NPU_CACHE_HOME
 
 from iron.common.declare import Operand, Operator
+from iron.common.declare.composition import Switch
 from iron.common.declare.value import Value
 from iron.common.design import OperatorDesign
 from iron.common.graph.clock import kernel_cycles
@@ -191,6 +192,8 @@ class Standalone:
         packing: The designs a full ELF configures as one device.
         teardown: A full ELF undoes each configuration once done, in place of
             the reset before the next (``FullELF``'s ``teardown``).
+        switch: How a full ELF enters each configuration (``FullELF``'s
+            ``switch``); None expands each load into writes.
     """
 
     def __init__(
@@ -208,6 +211,7 @@ class Standalone:
         packing: Packing = Packing(),
         build_only: bool = False,
         teardown: bool = False,
+        switch: Switch | None = None,
     ):
         if any(f.edges for f in fusions) and not distinct:
             # An edge's buffer is named from its repeat-local producer and
@@ -249,7 +253,7 @@ class Standalone:
         # Configure the array every call, as a design beside others in a
         # model's image is, so one timed alone pays that too.
         packaging = (
-            FullELF(reconfigure=True, packing=packing, teardown=teardown)
+            FullELF(reconfigure=True, packing=packing, teardown=teardown, switch=switch)
             if full_elf
             else PerStep()
         )
@@ -829,11 +833,14 @@ class Cache:
         write(self.directory / f"{key}.json", text + "\n")
 
     @staticmethod
-    def switch_cost_key(dev, teardown: bool = False) -> str:
+    def switch_cost_key(
+        dev, teardown: bool = False, switch: Switch | None = None
+    ) -> str:
         """Return the entry a device-configuration switch's cost at ``dev`` is kept in.
 
         The probe designs ``switch_cost`` alternates, so editing how they are generated
-        misses rather than reusing a stale cost; a switch that tears down is its own.
+        misses rather than reusing a stale cost; a switch that tears down is its own,
+        as is each way of entering a configuration (``Switch``) but the default.
         """
         designs = [
             OperatorDesign(op.resolved(dev)).compilable()
@@ -842,6 +849,7 @@ class Cache:
         key = (
             *((d.recipe_hash, d.artifact_hash) for d in designs),
             *(["teardown"] if teardown else []),
+            *([switch.value] if switch is not None else []),
         )
         return hashlib.sha256(repr(key).encode()).hexdigest()[:32]
 
@@ -1110,6 +1118,7 @@ def switch_cost(
     log: Callable[[str], None] = print,
     lock: NpuLock | None = None,
     teardown: bool = False,
+    switch: Switch | None = None,
 ) -> tuple[float, float]:
     """Return the cost of a device-configuration switch at ``dev``.
 
@@ -1134,6 +1143,8 @@ def switch_cost(
             context; none taken where None.
         teardown: Each configuration is undone once done, in place of the
             reset before the next (``Standalone``'s ``teardown``).
+        switch: How each configuration is entered (``Standalone``'s
+            ``switch``); None expands each load into writes.
 
     Returns:
         ``(fixed_us, per_core_us)``.
@@ -1145,7 +1156,7 @@ def switch_cost(
         raise ValueError(f"the cost cache is for power mode {cache.mode}, not {mode}")
     key = None
     if cache is not None:
-        key = Cache.switch_cost_key(dev, teardown)
+        key = Cache.switch_cost_key(dev, teardown, switch)
         if not remeasure:
             cached = cache.get_switch_cost(key)
             if cached is not None:
@@ -1162,11 +1173,13 @@ def switch_cost(
             }
             for kind, steps in kinds.items():
                 runs[(cols, kind, n)] = Standalone(
-                    f"sw_{cols}_{kind}{n}{'_td' if teardown else ''}",
+                    f"sw_{cols}_{kind}{n}{'_td' if teardown else ''}"
+                    f"{'_' + switch.value if switch is not None else ''}",
                     steps,
                     full_elf=dev.can_dispatch_full_elf,
                     load=False,
                     teardown=teardown and dev.can_dispatch_full_elf,
+                    switch=switch if dev.can_dispatch_full_elf else None,
                 )
     keys = list(runs)
     building = time.perf_counter() - begun
