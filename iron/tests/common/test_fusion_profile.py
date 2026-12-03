@@ -17,6 +17,7 @@ from ml_dtypes import bfloat16
 import iron
 from iron import Profile, Scratchpad
 from iron.common.declare.composition import Configuration, Entry, Member, Region
+from iron.common.elementwise import FinishStep
 from iron.common.graph.compiled import _words, apply_profile
 from iron.common.graph.fusion import _hand_offs, admits, candidates
 from iron.common.image.step import Edge, Fusion, FusionKind
@@ -94,6 +95,26 @@ def test_a_tunable_entry_over_a_tuple_valued_dim_matches_after_save_and_load(tmp
     assert loaded.tunables_for(GEMV, dict(M=2048, K=2048, finish=gemv.finish)) == {
         "num_aie_columns": 8
     }
+
+
+def test_a_composition_naming_a_folded_finish_saves_and_loads_back_equal(tmp_path):
+    """A member whose producer runs a folded step on its cores (``finish``) saves its finish steps, their consumers by catalog name and their dtypes, and loads them back equal."""
+    silu = FinishStep.of(SiLU(size=64, tile_size=32), 0)
+    mul = FinishStep.of(ElementwiseMul(size=64, tile_size=32), 0)
+    assert mul.dims and mul.binary  # dtypes and a second input, both carried
+    members = (
+        Member(GEMV, dict(M=64, K=256, finish=(silu,))),
+        Member(GEMM, dict(M=64, K=256, N=64, finish=(mul,))),
+    )
+    p = Profile()
+    p.add_entry(Entry(Region(members, ())))
+    path = tmp_path / "profile.json"
+    p.save(path)
+    (loaded,) = Profile.load(path).entries()
+    assert loaded == p.entries()[0]
+    roundtrip = tmp_path / "roundtrip.json"
+    Profile.load(path).save(roundtrip)
+    assert roundtrip.read_text() == path.read_text()
 
 
 def test_a_profile_of_shape_entries_alone_saves_only_them(tmp_path):

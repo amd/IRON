@@ -139,7 +139,7 @@ def _composition_to_json(value: Any, hint: Any, names: Mapping[type, str]) -> An
     if origin is frozenset:
         return sorted(_composition_to_json(v, args[0], names) for v in value)
     if origin is dict:
-        return {k: _plain(v) for k, v in value.items()}
+        return {k: _plain(v, names) for k, v in value.items()}
     if isinstance(value, Enum):
         return value.value
     if dataclasses.is_dataclass(value):
@@ -156,16 +156,32 @@ def _composition_to_json(value: Any, hint: Any, names: Mapping[type, str]) -> An
     return value
 
 
-def _plain(value: Any) -> Any:
-    """Return a dim's or a tunable's ``value`` JSON-safe: an enum its value, a tuple a list, a numpy type or an access pattern an object naming it.
+def _plain(value: Any, names: Mapping[type, str]) -> Any:
+    """Return a dim's or a tunable's ``value`` JSON-safe: an enum its value, a tuple a list, a numpy type, access pattern or finish step an object naming it.
 
     Raises:
-        ValueError: An access pattern whose sizes are symbolic.
+        ValueError: An access pattern whose sizes are symbolic, or a finish
+            step whose consumer is not in the catalog (``names``).
     """
+    from ..elementwise import FinishStep  # elementwise imports this package
+
     if isinstance(value, Enum):
         return value.value
     if isinstance(value, tuple):
-        return [_plain(v) for v in value]
+        return [_plain(v, names) for v in value]
+    if isinstance(value, FinishStep):
+        if value.consumer not in names:
+            raise ValueError(
+                f"{value.consumer.__qualname__} is not in iron.operators.CATALOG"
+            )
+        return {
+            "FinishStep": {
+                "consumer": names[value.consumer],
+                "dims": [[n, _plain(v, names)] for n, v in value.dims],
+                "at": value.at,
+                "binary": value.binary,
+            }
+        }
     if isinstance(value, type) and issubclass(value, np.generic):
         return {"dtype": np.dtype(value).name}
     if isinstance(value, TensorAccessPattern):
@@ -182,10 +198,26 @@ def _plain(value: Any) -> Any:
     return value
 
 
-def _live(value: Any) -> Any:
-    """Return a dim or a tunable as ``_plain`` wrote it, live: a list a tuple, a dtype's or an access pattern's object the type or the pattern."""
+def _live(value: Any, catalog: Mapping[str, type]) -> Any:
+    """Return a dim or a tunable as ``_plain`` wrote it, live: a list a tuple, and a dtype's, access pattern's or finish step's object the thing it names.
+
+    Raises:
+        ValueError: A finish step's consumer not in ``catalog``.
+    """
+    from ..elementwise import FinishStep  # elementwise imports this package
+
     if isinstance(value, list):
-        return tuple(_live(v) for v in value)
+        return tuple(_live(v, catalog) for v in value)
+    if isinstance(value, dict) and set(value) == {"FinishStep"}:
+        step = value["FinishStep"]
+        if step["consumer"] not in catalog:
+            raise ValueError(f"no operator {step['consumer']!r} in iron.operators")
+        return FinishStep(
+            catalog[step["consumer"]],
+            tuple((n, _live(v, catalog)) for n, v in step["dims"]),
+            step["at"],
+            step["binary"],
+        )
     if isinstance(value, dict) and set(value) == {"dtype"}:
         return np.dtype(value["dtype"]).type
     if isinstance(value, dict) and set(value) == {"TensorAccessPattern"}:
@@ -225,7 +257,7 @@ def _composition_from_json(data: Any, hint: Any, catalog: Mapping[str, type]) ->
     if origin is frozenset:
         return frozenset(_composition_from_json(d, args[0], catalog) for d in data)
     if origin is dict:
-        return {k: _live(v) for k, v in data.items()}
+        return {k: _live(v, catalog) for k, v in data.items()}
     if origin is Literal:
         return data
     if isinstance(hint, type) and issubclass(hint, Enum):
