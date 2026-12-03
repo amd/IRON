@@ -34,6 +34,7 @@ class AttentionPrefillFused(Graph):
         embedding_dim: int,
         seq_len: int,
         causal_mask: bool = True,
+        precision: Precision = Precision.HIGHEST,
     ):
         if num_heads <= 0 or num_kv_groups <= 0 or num_heads % num_kv_groups:
             raise ValueError("num_kv_groups must be positive and divide num_heads")
@@ -50,6 +51,7 @@ class AttentionPrefillFused(Graph):
             seq_len,
         )
         self.causal_mask = causal_mask
+        self.precision = precision
         self.block_rows = seq_len if seq_len <= 1024 else math.gcd(seq_len, 512)
         self.scale = param(np.full((256,), 1 / math.sqrt(head_dim), dtype=bfloat16))
         self.mask = (
@@ -98,7 +100,7 @@ class AttentionPrefillFused(Graph):
                     keys[group, :end],
                     scores[head],
                     b_col_maj=True,
-                    precision=Precision.MEDIUM,
+                    precision=self.precision,
                 )
             # Short rows keep the broadcast scale within L1.
             short_rows = scores.reshape(h * self.block_rows * end // 256, 256)
@@ -123,7 +125,7 @@ class AttentionPrefillFused(Graph):
                     scores[head],
                     values[group, :end],
                     self.attn_context[head, start:stop],
-                    precision=Precision.MEDIUM,
+                    precision=self.precision,
                     accumulate_f32=True,
                 )
         return Copy.step(self.attn_context)
@@ -145,9 +147,16 @@ class AttentionPrefillProjectedFused(Graph):
         embedding_dim: int,
         seq_len: int,
         causal_mask: bool = True,
+        precision: Precision = Precision.HIGHEST,
     ):
         self.attention = AttentionPrefillFused(
-            num_heads, num_kv_groups, head_dim, embedding_dim, seq_len, causal_mask
+            num_heads,
+            num_kv_groups,
+            head_dim,
+            embedding_dim,
+            seq_len,
+            causal_mask,
+            precision,
         )
 
     def body(self, x, rope_angles, w_query, w_key, w_value, w_output):
@@ -165,16 +174,16 @@ class AttentionPrefillProjectedFused(Graph):
         )
         if actual != expected:
             raise ValueError(f"expected input shapes {expected}, got {actual}")
-        q = GEMM.step(x, w_query, precision=Precision.MEDIUM)
+        q = GEMM.step(x, w_query, precision=a.precision)
         q = RoPE.step(q.reshape(s * h, d), rope_angles)
-        k = GEMM.step(x, w_key, precision=Precision.MEDIUM)
+        k = GEMM.step(x, w_key, precision=a.precision)
         k = RoPE.step(k.reshape(s * g, d), rope_angles)
-        v = GEMM.step(x, w_value, precision=Precision.MEDIUM)
+        v = GEMM.step(x, w_value, precision=a.precision)
         q = Copy.step(q.reshape(s, h, d).transpose(1, 0, 2))
         k = Copy.step(k.reshape(s, g, d).transpose(1, 0, 2))
         v = Copy.step(v.reshape(s, g, d).transpose(1, 0, 2))
         context = self.attention(q, k, v)
         interleaved = Copy.step(context.transpose(1, 0, 2)).reshape(s, h * d)
         return GEMM.step(
-            interleaved, w_output, precision=Precision.MEDIUM, accumulate_f32=True
+            interleaved, w_output, precision=a.precision, accumulate_f32=True
         )

@@ -65,9 +65,10 @@ def golden(golden):
         for layer in weights.model.layers:
             if "mamba" in vars(layer):
                 m, H = layer.mamba, config.mamba_n_heads
-                m.A_log[:] = np.log(rng.uniform(1, 16, H))
+                # Through float32: ml_dtypes 0.7 rounds float64 to bfloat16 directly, 0.6 through it.
+                m.A_log[:] = np.log(rng.uniform(1, 16, H)).astype(np.float32)
                 dt = np.exp(rng.uniform(np.log(1e-3), np.log(1e-1), H))
-                m.dt_bias[:] = dt + np.log(-np.expm1(-dt))
+                m.dt_bias[:] = (dt + np.log(-np.expm1(-dt))).astype(np.float32)
                 m.conv1d.bias[:] *= 10
         return golden(name, build, config, weights)
 

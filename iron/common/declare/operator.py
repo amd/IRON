@@ -22,9 +22,10 @@ from typing import TYPE_CHECKING, Any, Callable, ClassVar, Self, cast
 import aie.utils as aie_utils
 import numpy as np
 from aie.helpers.taplib import TensorAccessPattern
+from aie.iron import In
 from aie.utils.compile.jit import operator as jit
 from aie.utils.compile.jit.operator import Unresolvable
-from aie.utils.compile.jit.params import PerCallMember
+from aie.utils.compile.jit.params import OperatorParam, PerCallMember, Select
 from aie.utils.hostruntime.tensor_class import NpuTensor
 from aie.utils.trace import TraceConfig
 from aie.utils.verify import Tolerance, Verdict, compare
@@ -41,6 +42,7 @@ if TYPE_CHECKING:
     from ..graph.handle import Handle
     from ..image.artifacts import Artifacts
     from ..image.standalone import OperatorImage
+    from .composition import StateLayout
 
 graph_recorder: ContextVar[Any] = ContextVar("graph_recorder", default=None)
 # False while a graph's reference is recorded: a reference runs shapes no
@@ -59,7 +61,13 @@ def spelled(v: Any) -> str:
         # A gather's rows, one pattern each: too many to spell out.
         return f"{len(v)}p{hashlib.sha256(repr(v).encode()).hexdigest()[:8]}"
     if isinstance(v, (list, tuple)):
-        return "x".join(str(x) for x in v)
+        return "x".join(spelled(x) for x in v)
+    if isinstance(v, type):
+        return v.__name__
+    if dataclasses.is_dataclass(v):
+        return type(v).__name__ + "".join(
+            f"{f.name}{spelled(vars(v)[f.name])}" for f in dataclasses.fields(v)
+        )
     if isinstance(v, TensorAccessPattern):
         return (
             f"o{v.offset}s{'x'.join(map(str, v.sizes))}"
@@ -81,6 +89,11 @@ class Built:
     rtps: list[Rtp] = dataclasses.field(default_factory=list)
 
 
+# Each lane's ``(lane, tap, length_parameter, length_unit)``: what
+# ``Operand.transfers`` derives, or an operator writing its own sequence gives.
+LaneTransfers = list[tuple[int, TensorAccessPattern, Value | None, int | None]]
+
+
 class Operator(jit.Operator, library=True):
     """An operator, whose subclass body is its declaration.
 
@@ -91,22 +104,69 @@ class Operator(jit.Operator, library=True):
         bound_values: The graph expression bound to each per-call value, by name.
         pinned: The tunables its caller gave, which the tuner holds; it may
             move a profile's and ``resolve()``'s.
+        given: The dimensions (``param()`` fields) its caller gave a value,
+            which a profile entry matches on (``Profile.dims``); one that
+            ``replace`` resets to ``None`` is no longer given.
+        burst_length: The shim DMA burst length, in bytes, its sequence's
+            host transfers take; 0 for mlir-aie's own (the longest). Part of
+            its design, not its array.
+        transfer_bytes: The bytes each shim DMA task of its sequence's host
+            transfers moves, a transfer cut into that many tasks; 0 for one
+            task a transfer. Part of its design, not its array.
+        transfer_chunks: The tasks each of its sequence's host transfers is
+            cut into, each whole objects of its stream (``transfer_bytes``
+            cuts by size instead, and wins); 1 for one task a transfer. Part
+            of its design, not its array.
+        transfers_in_flight: The tasks its sequence keeps in flight on a
+            channel, the rest issued once every other transfer is, each after
+            its channel's oldest completes; 0 for the channel's queue depth.
+            Part of its design, not its array.
+        relaid: Each operand whose buffer, a state, is laid out otherwise
+            (``StateLayout``), with that layout and the buffer's shape: its
+            sequence walks the buffer so laid out. Part of its design.
+        resident: Each input read from a buffer kept on chip across
+            configurations (``Configuration.resident``), with the symbol its
+            lanes' data is kept by, each lane's elements a call, and the
+            column of the memtile each lane is pinned to (none: the placer's
+            choice): a memtile sends each lane what an earlier configuration
+            left there, which its sequence then does not fill. Part of its
+            design.
     """
 
     _external: ClassVar[Any] = None
     test: ClassVar[Testing | None] = None
     # True when sequence() calls rt.preamble() itself, behind its first fills.
     own_preamble: ClassVar[bool] = False
+    # True when sequence() writes its shims' buffer descriptors itself, by
+    # control packets, reserving their ids (aiex.reserve_bd_ids).
+    programs_shims: ClassVar[bool] = False
     # A full ELF lowers every operator's sequence under the union.
     aiecc_flags: ClassVar[tuple[str, ...]] = ()
+    # One resolved operator per construction (device, design key, pinned and
+    # given tunables), so equal operators resolve once a process.
+    _resolutions: ClassVar[dict[tuple, Operator]] = {}
     # Per leading operand that may be a view: the param holding its pattern
-    # and the per-call value a dynamic index binds.
-    accept_views: ClassVar[tuple[tuple[str, str], ...]] = ()
+    # and the per-call value a dynamic index binds (None: a static view only).
+    accept_views: ClassVar[tuple[tuple[str, str | None], ...]] = ()
+    # Its views carry their bounds and repeats as its own params, every
+    # leading operand a pattern, and its output takes the view's shape (a
+    # copy); else only a view is a pattern, and the rest stay as given.
+    copies_views: ClassVar[bool] = False
+    # Its outputs are discrete choices made from its inputs (a token drawn, a
+    # top-k), which an error upstream however small can flip.
+    selects: ClassVar[bool] = False
 
     trace: TraceConfig | None = None
     # Rebound, never updated: a copy shares its operator's dict.
     bound_values: dict[str, Affine | None] = {}
     pinned: frozenset[str] = frozenset()
+    given: frozenset[str] = frozenset()
+    burst_length: int = 0
+    transfer_bytes: int = 0
+    transfer_chunks: int = 1
+    transfers_in_flight: int = 0
+    relaid: tuple[tuple[str, StateLayout, tuple[int, ...]], ...] = ()
+    resident: tuple[tuple[str, str, tuple[int, ...], tuple[int, ...]], ...] = ()
     _image: OperatorImage | None = None
 
     def __init_subclass__(cls, image=None, **kwargs) -> None:
@@ -150,6 +210,12 @@ class Operator(jit.Operator, library=True):
                 n for n in self.declaration.tunables if given.get(n) is not None
             )
         self.pinned = pinned
+        params = self.declaration.params
+        self.given = frozenset(
+            n
+            for n, v in given.items()
+            if n in params and not params[n].tunable and v is not None
+        )
         self._check_complete()
 
     def _check_complete(self) -> None:
@@ -170,6 +236,80 @@ class Operator(jit.Operator, library=True):
         ``Value``s an ``Rtp``.
         """
         raise NotImplementedError(f"{type(self).__name__}.build() is not implemented")
+
+    def fold(self, consumer: Self, at: int) -> Self | None:
+        """Return this operator with ``consumer`` finishing its output tile in its own cores.
+
+        ``consumer``'s kernel runs there before the tile leaves L1; its other inputs
+        become new streams of this operator's.
+
+        Args:
+            consumer: The operator finished into this one's cores.
+            at: Which of ``consumer``'s inputs is this operator's output tile.
+
+        Returns:
+            None where this operator does not finish others, or not this one.
+        """
+        return None
+
+    def moved_through(
+        self, neighbour: Operand
+    ) -> tuple[TensorAccessPattern, Value | None] | None:
+        """Return where this operator moves ``neighbour``'s elements, where moving them is all it does; else None.
+
+        Its one output is its one input, element for element, ``neighbour``
+        moving just what it moves each call; held in L1 beside a step that
+        computes, it builds no core of its own, its neighbour's DMA moving
+        the data straight to or from its other buffer (``Fusion.dissolved``).
+
+        Args:
+            neighbour: The operand of the step beside it that its edge joins.
+
+        Returns:
+            The walk of its other buffer that ``neighbour``'s elements take in
+            order, and the per-call value offsetting it (None where fixed).
+        """
+        return None
+
+    def merged(self, calls: int, kept: frozenset[str]) -> Self:
+        """Return this operator over ``calls`` calls' data at once, each operand the calls' stacked along its leading axis but those ``kept``.
+
+        Args:
+            calls: The calls merged.
+            kept: The operands, by name, every call reads as one (a weight),
+                which are not stacked.
+
+        Raises:
+            NotImplementedError: It does not merge calls into one, or not with
+                those operands kept.
+        """
+        raise NotImplementedError(
+            f"{type(self).__name__}: {calls} calls merged into one call are not "
+            f"built yet"
+        )
+
+    def equivalents(self) -> dict[str, bool]:
+        """Return the graphs of other operators this operator may run as, by name.
+
+        Each is True where its results are bit-identical to this operator's,
+        False where it is held no worse against this operator's reference (a
+        sum regrouped). None is of lower precision. A graph its device cannot
+        build is the tuner's fit to refuse, not this.
+        """
+        return {}
+
+    def equivalent(self, name: str, operands: Mapping[str, Handle]) -> None:
+        """Record graph ``name`` of ``equivalents`` inside a graph's body, on this operator's operands.
+
+        Args:
+            name: The graph, as ``equivalents`` names it.
+            operands: This operator's buffers' handles by name, its outputs
+                among them: the graph writes its results there.
+
+        Raises:
+            ValueError: This operator declares no graph ``name``.
+        """
+        raise ValueError(f"{type(self).__name__} declares no equivalent graph {name!r}")
 
     def tolerance(self) -> Tolerance | None:
         """Return what each output of the resolved operator is judged by.
@@ -205,10 +345,11 @@ class Operator(jit.Operator, library=True):
     def shim_columns(
         cls, dev, num_channels: int = 1, flags: Mapping[str, Any] | None = None
     ) -> int:
-        """How many of ``dev``'s columns fit its streams in the shim DMA budget.
+        """How many of ``dev``'s columns fit the class's streams in the shim DMA budget.
 
-        A ``replicate`` stream costs once per channel, one with no ``per=``
-        once, and a ``when=`` flag ``flags`` leaves out is its default.
+        A ``replicate`` stream costs once per channel, one with no ``per=`` once, and a
+        ``when=`` flag, or an obj_shape ``Select``'s, ``flags`` leaves out is its
+        default.
 
         Raises:
             Unresolvable: Not even one column's streams fit.
@@ -217,7 +358,18 @@ class Operator(jit.Operator, library=True):
         streams = [
             m
             for m in cls.declaration.operands
-            if m.streamed and (m.when is None or flags.get(m.when.name, m.when.default))
+            if m.streamed
+            and (m.when is None or flags.get(m.when.name, m.when.default))
+            and not any(
+                isinstance(d, Select)
+                and (
+                    d.when_true
+                    if flags.get(d.flag.name, d.flag.default)
+                    else d.when_false
+                )
+                is None
+                for d in m.obj_dims or ()
+            )
         ]
         cols = dev.cols
         for drains, budget in (
@@ -293,13 +445,21 @@ class Operator(jit.Operator, library=True):
         return next((c for c in range(budget, 0, -1) if fits is None or fits(c)), 1)
 
     def addressed_inputs(
-        self, addresses: Mapping[str, int], rng: np.random.Generator
+        self,
+        addresses: Mapping[str, int],
+        rng: np.random.Generator,
+        values: Mapping[str, int],
     ) -> dict[str, np.ndarray]:
-        """Return the content of each input that names a device address.
+        """Return the content of each input that names a device address, for a run alone.
 
-        For a run alone: ``addresses`` is every buffer's device address, by
-        buffer name; random bytes there would steer the DMA anywhere. Other
-        inputs are filled at random.
+        Random bytes there would steer the DMA anywhere; other inputs are filled at
+        random.
+
+        Args:
+            addresses: Every buffer's device address, by buffer name.
+            rng: What fills the rest of such an input.
+            values: The call's per-call values by member name; an input built
+                from a bound (``valid_rows``) must follow it, as the call does.
         """
         return {}
 
@@ -379,18 +539,25 @@ class Operator(jit.Operator, library=True):
         unknown = [n for n in names if expected[n] is None]
         if unknown:
             raise ValueError(f"{type(self).__name__}: no expected result for {unknown}")
-        bound = None
+        bounds: tuple = (None,) * len(names)
         if tolerance.kind == "bound":
             assert tolerance.bound is not None, "kind == 'bound' iff bound is set"
             bound = tolerance.bound(*(inputs[b.name] for b in self.inputs))
+            # Several outputs' bounds come as a tuple, one each, in order.
+            bounds = bound if isinstance(bound, tuple) else (bound,) * len(names)
+            if len(bounds) != len(names):
+                raise ValueError(
+                    f"{type(self).__name__} writes {names}; its bound gives "
+                    f"{len(bounds)} bounds"
+                )
         return {
             n: compare(
                 np.reshape(written[n], np.shape(expected[n])),
                 expected[n],
                 tolerance,
-                bound=bound,
+                bound=b,
             )
-            for n in names
+            for n, b in zip(names, bounds)
         }
 
     def sequence(self, rt) -> None:
@@ -401,10 +568,52 @@ class Operator(jit.Operator, library=True):
     def has_sequence_override(cls) -> bool:
         return cls.sequence is not Operator.sequence
 
+    def lane_transfers(self, operand: Operand, dev: Device) -> LaneTransfers | None:
+        """Return ``operand``'s per-lane host access order, where ``sequence(rt)`` is hand-written and the derived order does not hold.
+
+        As ``dev``'s descriptors take it.
+
+        Returns:
+            ``Operand.transfers()``'s own ``(lane, tap, length_parameter, length_unit)``
+            tuples, one lane at a time. None where this operator does not describe
+            ``operand`` (``transfers()`` then falls back to the derived order, or
+            raises), including a lane whose bound start is not static or whose
+            ``length_parameter`` does not reach the round-robin axis.
+        """
+        return None
+
+    def whole_passes(self, name: str) -> int:
+        """Return how many times a call moves its buffer ``name`` whole, one pass after another.
+
+        One, unless its sequence reads an input again (GEMV's batches over one
+        matrix), or writes an output again (a ``Decode`` run once a read): an
+        on-chip edge into such an input needs its producer run once a read
+        (``run_again``), and each pass is the buffer's own.
+        """
+        return 1
+
+    def run_again(self, reads: int) -> dict[str, Any] | None:
+        """Return the tunables that run this operator ``reads`` times a call over the same inputs, each output pass after pass; None where it is not built to.
+
+        What an on-chip edge's producer takes where its consumer reads the
+        edge's buffer whole ``reads`` times a call (``whole_passes``).
+        """
+        return None
+
+    def repeated(self, operand: Operand) -> bool:
+        """Return whether ``sequence(rt)`` runs ``operand``'s walk a per-call count of times.
+
+        A ``fill``'s ``repeat_parameter`` makes a call move more than
+        ``Operand.transfers`` says.
+        """
+        return False
+
     def design_key(self):
         """Identity for sharing a build: equal keys generate byte-identical MLIR.
 
-        A graph's bound per-call values add their names.
+        A graph's bound per-call values add their names, a chosen burst
+        length, transfer size, chunk count or tasks in flight its number, its
+        operands' state layouts, and its inputs kept on chip.
         """
         cls, own = super().design_key()
         if self.bound_values:
@@ -412,27 +621,125 @@ class Operator(jit.Operator, library=True):
                 k: None if v is None else v.name for k, v in self.bound_values.items()
             }
             own += (("values", tuple(sorted(names.items()))),)
+        if self.burst_length:
+            own += (("burst_length", self.burst_length),)
+        if self.transfer_bytes:
+            own += (("transfer_bytes", self.transfer_bytes),)
+        if self.transfer_chunks != 1:
+            own += (("transfer_chunks", self.transfer_chunks),)
+        if self.transfers_in_flight:
+            own += (("transfers_in_flight", self.transfers_in_flight),)
+        if self.relaid:
+            own += (("relaid", self.relaid),)
+        if self.resident:
+            own += (("resident", self.resident),)
         return cls, own
 
+    def resident_settings(self, operand: str) -> dict[str, Any]:
+        """Return the tunables at which ``operand``'s lanes carry its own buffer alone.
+
+        So a memtile may keep it on chip (``Configuration.resident``); none
+        where they always do.
+        """
+        return {}
+
+    def array_key(self) -> tuple:
+        """Return the identity two operators share their cores by, its inputs kept on chip included: a memtile sends them."""
+        key = super().array_key()
+        return (*key, ("resident", self.resident)) if self.resident else key
+
     def resolved(self, dev: Device | None = None) -> Self:
-        """Return this operator resolved for ``dev``, the bound device unless given."""
+        """Return this operator resolved for ``dev``, the bound device unless given.
+
+        An equal operator resolved before in this process gives its result, copied.
+        """
         dev = self.dev if dev is None else dev
         if dev is None:
             raise Unresolvable(
                 f"{type(self).__name__}: resolved() needs a device; none is bound"
             )
-        return super().resolved(dev)
+        if self._resolved or self._unresolved is not self:
+            return super().resolved(dev)
+        key = (dev, self.design_key(), self.pinned, self.given)
+        found = Operator._resolutions.get(key)
+        if found is None:
+            resolved = super().resolved(dev)
+            Operator._resolutions[key] = resolved
+            return resolved
+        # The design key names the class. A copy owns its values, so nothing this
+        # operator later binds reaches another.
+        new = cast(Self, found).copy()
+        new.bound_values, new.pinned, new.given = (
+            self.bound_values,
+            self.pinned,
+            self.given,
+        )
+        new._unresolved = self
+        return new
 
     def replace(self, **changes: Any) -> Self:
         """Return a copy with ``changes``, checked against the device once complete.
 
-        ``changes`` may name any parameter, the ``bound_values`` or the
-        ``pinned`` tunables.
+        ``changes`` may name any parameter, the ``bound_values``, the
+        ``pinned`` tunables, the ``burst_length``, the ``transfer_bytes``,
+        the ``transfer_chunks``, the ``transfers_in_flight``, the ``relaid``
+        operands or the ``resident`` inputs.
         """
         bound_values = changes.pop("bound_values", self.bound_values)
         pinned = changes.pop("pinned", self.pinned)
+        burst_length = changes.pop("burst_length", self.burst_length)
+        transfer_bytes = changes.pop("transfer_bytes", self.transfer_bytes)
+        transfer_chunks = changes.pop("transfer_chunks", self.transfer_chunks)
+        transfers_in_flight = changes.pop(
+            "transfers_in_flight", self.transfers_in_flight
+        )
+        relaid = changes.pop("relaid", self.relaid)
+        resident = changes.pop("resident", self.resident)
         new = super().replace(**changes)
-        new.bound_values, new.pinned = bound_values, pinned
+        reset = {n for n, v in changes.items() if v is None}
+        new.bound_values, new.pinned, new.given = (
+            bound_values,
+            pinned,
+            self.given - reset,
+        )
+        new.burst_length, new.transfer_bytes = burst_length, transfer_bytes
+        new.transfer_chunks, new.transfers_in_flight = (
+            transfer_chunks,
+            transfers_in_flight,
+        )
+        new.relaid, new.resident = relaid, resident
+        extras = (
+            bound_values,
+            pinned,
+            burst_length,
+            transfer_bytes,
+            transfer_chunks,
+            transfers_in_flight,
+            relaid,
+            resident,
+        )
+        twin = new._unresolved
+        # ``resolved`` re-resolves a copy of a resolved operator from its twin.
+        if twin is not new and extras != (
+            twin.bound_values,
+            twin.pinned,
+            twin.burst_length,
+            twin.transfer_bytes,
+            twin.transfer_chunks,
+            twin.transfers_in_flight,
+            twin.relaid,
+            twin.resident,
+        ):
+            new._unresolved = twin.replace(
+                bound_values=bound_values,
+                pinned=pinned,
+                burst_length=burst_length,
+                transfer_bytes=transfer_bytes,
+                transfer_chunks=transfer_chunks,
+                transfers_in_flight=transfers_in_flight,
+                relaid=relaid,
+                resident=resident,
+            )
         new._check_complete()
         return new
 
@@ -723,6 +1030,17 @@ class Operator(jit.Operator, library=True):
             for m in self.declaration.operands
             if m.when is None or vars(self)[m.when.name]
         ]
+
+
+def coding_tunables(kind: type[Operator]) -> set[str]:
+    """Return the tunables of ``kind`` that make an input move as coded rows (``In(coded=)``), read off its declaration."""
+    return {
+        m.declared_coded.name
+        for m in kind.declaration.operands
+        if isinstance(m, In)
+        and isinstance(m.declared_coded, OperatorParam)
+        and m.declared_coded.tunable
+    }
 
 
 class _Reads(dict):

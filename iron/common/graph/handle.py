@@ -21,6 +21,7 @@ from ..declare.operator import graph_recorder
 from ..declare.precision import Precision
 from ..image.packaging import Kind
 from ..image.step import BufferRef
+from .coded import Source
 
 T = TypeVar("T")
 
@@ -28,6 +29,19 @@ Scratchpad = Annotated[T, Kind.SCRATCHPAD.value]
 """A per-call value patched into a DMA descriptor or read by a core: free per
 call, works under full ELF, cannot change a DMA size or stride; 30 bits at most.
 """
+
+
+@dataclasses.dataclass(frozen=True)
+class Range:
+    """The values a per-call value takes, ``lo`` to ``hi`` inclusive, marked on its annotation: ``Annotated[Scratchpad[np.int32], Range(1, 640)]``.
+
+    The recording holds every call to it (``Recording.check_limits``), and an
+    image is analysed over it (``Recording.value_range``).
+    """
+
+    lo: int
+    hi: int
+
 
 Carried = Annotated[T, Kind.CARRIED.value]
 """A scratchpad value a graph computes for its next call and returns last with
@@ -67,7 +81,7 @@ class Dense:
 
 @dataclasses.dataclass(frozen=True)
 class Strided:
-    """What ``tap`` walks of the buffer, which only a copy takes.
+    """What ``tap`` walks of the buffer, which a copy takes, or, static and unbounded, an operator walking it itself (``Operand.view``).
 
     Per call, ``offset`` moves it, ``repeat`` and ``length`` size its first
     two dimensions, and ``window`` holds ``x[s : s + W]``'s axis, ``s``,
@@ -122,6 +136,23 @@ class Handle:
         """Make a new buffer ``name`` of ``shape``, whole."""
         shape = tuple(int(s) for s in shape)
         return cls(Buffer(name, role, shape, dtype), shape, dtype)
+
+    def valid_index(self, values: Mapping[str, int]) -> tuple[slice, ...]:
+        """Return the index of the entries valid in a call with per-call ``values``.
+
+        Each bounded axis cut to its count, the others whole.
+        """
+        key = [slice(None)] * len(self.shape)
+        for axis, count in self.valid.items():
+            key[axis] = slice(count.evaluate(values))
+        return tuple(key)
+
+    def valid_nbytes(self, values: Mapping[str, int]) -> int:
+        """Return the bytes of the entries valid in a call with per-call ``values`` (``valid_index``)."""
+        return prod(
+            min(self.valid[axis].evaluate(values), n) if axis in self.valid else n
+            for axis, n in enumerate(self.shape)
+        ) * bfp.itemsize(self.dtype)
 
     @property
     def name(self) -> str:
@@ -444,7 +475,7 @@ class Handle:
             if (
                 walk.rank != 4
                 or dev is None
-                or not dev.dma_bd_fits(0, 0, walk, self.dtype)
+                or not dev.dma_bd_fits(0, 0, walk, self.dtype, iteration=True)
             ):
                 raise ValueError(
                     f"{walk} takes a per-call repeat or length as one shim "
@@ -741,6 +772,16 @@ class State(_Viewed):
 def state(shape, dtype=bfloat16, name=None) -> State:
     """Declare device-resident state a graph holds."""
     return State(shape, dtype, name)
+
+
+class _Param(np.ndarray):
+    """A ``param``.
+
+    An array a graph holds as a weight, and where in a file it was read from, if it was
+    (``source``).
+    """
+
+    source: Source | None = None
 
 
 class Weight(_Viewed):

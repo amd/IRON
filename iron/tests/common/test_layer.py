@@ -42,7 +42,10 @@ def module(rng, shape, names, dtype) -> SimpleNamespace:
         node = root
         for key in parents:
             node = vars(node).setdefault(key, SimpleNamespace())
-        vars(node)[leaf] = SimpleNamespace(weight=weight.astype(dtype))
+        # Through float32: ml_dtypes 0.7 rounds float64 to bfloat16 directly, 0.6 through it.
+        vars(node)[leaf] = SimpleNamespace(
+            weight=weight.astype(np.float32).astype(dtype)
+        )
     return root
 
 
@@ -242,8 +245,8 @@ def test_gemma_s_text_layer_through_its_operators_references_is_hugging_face_s(
     """
     rng = np.random.default_rng(12)
     w = gemma_layer(rng)
-    x = rng.standard_normal((ROWS, WIDTH)).astype(bfloat16)
-    ple = rng.standard_normal((ROWS, PLE)).astype(bfloat16)
+    x = rng.standard_normal((ROWS, WIDTH)).astype(np.float32).astype(bfloat16)
+    ple = rng.standard_normal((ROWS, PLE)).astype(np.float32).astype(bfloat16)
     got = np.asarray(Text(w).reference(x, ple), np.float32)
     reference = golden("gemma_layer", lambda: HuggingFaceGemma(w, x, ple), w, ple)
     want = reference.logits(x.view(np.uint16))

@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Any, Callable, Iterable, Mapping
 import aie.utils as aie_utils
 import numpy as np
 from aie.iron.device import Device
-from aie.utils.benchmark import run_iters
+from aie.utils.benchmark import cpu_wait_us, run_iters
 from aie.utils.verify import Tolerance, Verdict
 from ml_dtypes import bfloat16
 
@@ -101,7 +101,31 @@ def vectors(
     centered: Iterable[Operand] = (),
     given: Mapping[Operand, np.ndarray | tuple[int, ...]] | None = None,
 ) -> Vectors:
-    """Random inputs for ``op``'s declared buffers, and ``op.reference()``'s outputs.
+    """Random inputs for ``op``'s declared buffers (``draws``), and ``op.reference()``'s outputs.
+
+    Raises:
+        ValueError: An operand named is not one of ``op``'s inputs.
+    """
+    inputs = draws(
+        op, seed=seed, scale=scale, normal=normal, centered=centered, given=given
+    )
+    return Vectors(inputs, op._call_reference(inputs))
+
+
+def draws(
+    op: Operator,
+    *,
+    seed: int = 42,
+    scale: float = 4.0,
+    normal: Iterable[Operand] = (),
+    centered: Iterable[Operand] = (),
+    given: Mapping[Operand, np.ndarray | tuple[int, ...]] | None = None,
+) -> dict[str, np.ndarray]:
+    """Random inputs for ``op``'s declared buffers, by name: what ``op.test.draw`` asks for, its preconditions met.
+
+    An input that names a device address (``op.addressed_inputs``) is drawn
+    as it reads with every buffer at address 0, the form ``op.reference``
+    reads; ``run_test`` writes it at the buffers' own addresses.
 
     Args:
         op: The operator whose declared buffers are drawn for.
@@ -124,15 +148,21 @@ def vectors(
     if unknown:
         raise ValueError(f"{type(op).__name__} has no input {sorted(unknown)}")
     rng = np.random.default_rng(seed)
+    addressed = op.addressed_inputs({b.name: 0 for b in op.buffers}, rng, {})
     inputs = {}
     for b in op.inputs:
         value = given_names.get(b.name)
         if isinstance(value, np.ndarray):
             inputs[b.name] = value
             continue
-        shape = b.host_shape if value is None else tuple(value)
+        if b.name in addressed:
+            inputs[b.name] = np.asarray(addressed[b.name], b.host_dtype)
+            continue
+        # A coded operand is drawn as the logical tensor its reference reads.
+        drawn = b.logical_shape if b.coded else b.host_shape
+        shape = drawn if value is None else tuple(value)
         # A dtype that follows tuning is None until tuned; the unpacked operand is bf16.
-        dtype = np.dtype(bfloat16 if b.dtype is None else b.host_dtype)
+        dtype = np.dtype(bfloat16 if b.dtype is None or b.coded else b.host_dtype)
         if dtype.kind not in "fc" and dtype != bfloat16:
             t = rng.integers(0, int(scale) + 1, shape).astype(dtype)
         else:
@@ -141,7 +171,7 @@ def vectors(
             if b.name in centered_names:
                 t = (t.astype(np.float32) - scale / 2).astype(dtype)
         inputs[b.name] = t
-    return Vectors(inputs, op._call_reference(inputs))
+    return inputs
 
 
 def _report(buf_name: str, verdict: Verdict, tolerance: Tolerance) -> None:
@@ -192,19 +222,37 @@ def time_call(
         warmup: Untimed runs before the ``iters`` timed ones.
         iters: The timed runs the median latency is taken over.
         record: A test's ``record_property``: latency, its median absolute
-            deviation over the timed runs, bandwidth and throughput.
+            deviation over the timed runs, the dispatch's median latency
+            (submit to completion, its fixed overhead included), the median
+            timed call's CPU wait (the timing thread runnable and not running,
+            ``cpu_wait_us``, as a tune's timing guards a call; where the
+            kernel reports it), bandwidth and throughput.
         **kwargs: Passed to ``fn`` on every run.
 
     Raises:
         RuntimeError: ``fn`` did not report NPU execution time.
     """
-    benchmark = run_iters(fn, *args, warmup=warmup, iters=iters, **kwargs)
-    if benchmark.npu is None:
+    waits: list[float] = []
+
+    def waited(*call_args: Any, **call_kwargs: Any) -> Any:
+        before = cpu_wait_us()
+        out = fn(*call_args, **call_kwargs)
+        after = cpu_wait_us()
+        if before is not None and after is not None:
+            waits.append(after - before)
+        return out
+
+    benchmark = run_iters(waited, *args, warmup=warmup, iters=iters, **kwargs)
+    if benchmark.npu is None or benchmark.dispatch is None:
         raise RuntimeError("the callable did not report NPU execution time")
     latency_us = benchmark.npu.median_us
     if record is not None:
         record("Latency", latency_us)
         record("Latency MAD", benchmark.npu.mad_us)
+        # Not less the empty dispatch's median: what a slope over sizes reads.
+        record("Dispatch latency", benchmark.dispatch.median_us)
+        if waits[warmup:]:
+            record("CPU wait", float(np.median(waits[warmup:])))
         if bytes_moved:
             record("Bandwidth", bytes_moved / (latency_us * 1e-6) / 1e9)
         if ops:
@@ -233,7 +281,11 @@ def run_test(
     """Compile ``operator``, run it on the device, check its outputs, time it.
 
     The first run is the one checked, before a timed run rewrites an
-    ``inout`` buffer.
+    ``inout`` buffer. An input that names a device address
+    (``operator.addressed_inputs``) is drawn here, once the buffers have
+    theirs: the device reads it at them, and the outputs are judged against
+    ``operator.reference`` on it as drawn at address 0, in place of its
+    given value.
 
     Args:
         operator: The declared operator compiled and run.
@@ -250,10 +302,13 @@ def run_test(
 
     Raises:
         ValueError: ``inputs`` or ``outputs`` do not name the operator's
-            buffers, or an expected result is None.
+            buffers, an expected result is None, ``outputs`` is given for
+            an operator with an input it draws, or a buffer it addresses
+            has no device binding.
     """
     from .declare import Operator  # which imports this module
 
+    given_outputs = outputs
     if isinstance(inputs, Vectors):
         inputs, outputs = inputs.inputs, inputs.outputs
     if not isinstance(operator, Operator):
@@ -270,13 +325,36 @@ def run_test(
     args, produced, total_bytes = [], {}, 0
     for b in operator.buffers:
         if b.fills:
-            buf = tensor_class(inputs[b.name])
+            buf = tensor_class(b.device_form(inputs[b.name]))
         else:
             buf = tensor_class(b.host_shape, dtype=b.host_dtype)
         if b.drains:
             produced[b.name] = buf
         args.append(buf)
         total_bytes += _nbytes(buf)
+    # One seed for both: the same draw at address 0 and at the buffers' own.
+    seed = 0
+    drawn = operator.addressed_inputs(
+        {b.name: 0 for b in operator.buffers}, np.random.default_rng(seed), {}
+    )
+    if drawn:
+        if given_outputs is not None:
+            raise ValueError(
+                f"{type(operator).__name__}: run_test draws {sorted(drawn)} at "
+                f"its buffers' device addresses, so judges by its reference "
+                f"and takes no outputs"
+            )
+        addresses = {}
+        for b, buf in zip(operator.buffers, args, strict=True):
+            root = buf.storage.binding_handle(0, buf.storage.nbytes)
+            if root is None:
+                raise ValueError(f"{b.name} has no device binding to address")
+            addresses[b.name] = root.address() + buf.storage_offset
+        placed = operator.addressed_inputs(addresses, np.random.default_rng(seed), {})
+        for b, buf in zip(operator.buffers, args, strict=True):
+            if b.name in placed:
+                buf.numpy_view()[...] = np.asarray(placed[b.name], b.host_dtype)
+        inputs, outputs = {**inputs, **drawn}, None
 
     operator(*args)
     written = {name: buf.numpy() for name, buf in produced.items()}

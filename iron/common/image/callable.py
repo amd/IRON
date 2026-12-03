@@ -8,20 +8,22 @@ from __future__ import annotations
 import logging
 import time
 import weakref
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Collection, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import aie.utils as aie_utils
 import ml_dtypes
 import numpy as np
+from aie.utils.benchmark import CPU_WAIT_US
+from aie.utils.hostruntime.tensor_class import TensorRegion
 from aie.utils.npukernel import NPUKernel
 from aie.utils.trace import get_trace_buffer
 
 from ..declare import Operator
 from .allocator import ALIGNMENT, BANK, ArenaPlan, Pool
 from .compose import Composition
-from .step import BufferRef
+from .step import BufferRef, Fusion
 
 if TYPE_CHECKING:
     import pyxrt  # pyright: ignore[reportMissingImports]
@@ -146,6 +148,8 @@ class FullELFRun:
         self._params: list[ParameterScratchpad] | None = None
         # Bound to or from another run's scratchpad: a loop holds it.
         self.wired = False
+        # The argument kinds this run holds a buffer of its own for.
+        self.owned: dict[str, XRTTensor] = {}
 
     def bind(self, index: int, bo: pyxrt.bo | None) -> None:
         """Run with ``bo`` as argument ``index``, refusing a released tensor's None."""
@@ -237,6 +241,15 @@ class FullELFRun:
                 raise RuntimeError(f"{self.name}: the run ended in {state}")
 
 
+def _on_host(argument: XRTTensor | TensorRegion) -> np.ndarray:
+    """Return a step argument's data on the host: a region's read through its buffer."""
+    if isinstance(argument, TensorRegion):
+        start = argument.storage_offset - argument.tensor.storage_offset
+        whole = argument.tensor.numpy().view(np.uint8)
+        return whole[start : start + argument.nbytes].view(argument.dtype)
+    return argument.numpy()
+
+
 def _line_view(parent: XRTTensor, offset: int, length: int, dtype) -> XRTTensor:
     """Return ``length`` bytes of ``parent`` at ``offset`` as ``dtype``.
 
@@ -245,6 +258,9 @@ def _line_view(parent: XRTTensor, offset: int, length: int, dtype) -> XRTTensor:
     """
     stop = min(Pool(ALIGNMENT).align(offset + length), parent.nbytes)
     return parent.subview(offset, ((stop - offset) // dtype.itemsize,), dtype)
+
+
+WAIT_PER_DISPATCH_US = 2.0
 
 
 class ImageCallable:
@@ -281,6 +297,16 @@ class ImageCallable:
         (``aie.utils.benchmark``), or None, and the call's result.
         """
         raise NotImplementedError
+
+    @property
+    def dispatches(self) -> int:
+        """Return the commands a call issues from the host: one for a full ELF."""
+        return 1
+
+    def cpu_wait_cap_us(self) -> float:
+        """Return the most CPU wait a call's timing may show before it is refused as host contention."""
+        # An idle host still wakes about 1 us a dispatch (Phoenix, ~1100-dispatch steps).
+        return CPU_WAIT_US + WAIT_PER_DISPATCH_US * self.dispatches
 
     def _arena_grew(self) -> bool:
         """Whether the arena grew since the views were made, now made again."""
@@ -386,9 +412,28 @@ class FullELFCallable(ImageCallable):
         FullELFCallable._holding[id(self)] = self
         return self._run
 
-    def new_run(self) -> FullELFRun:
-        """Another run over this callable's buffers; each holds a copy of the ctrlcode."""
-        return self._make_run()
+    def new_run(self, owned: Collection[str] = ()) -> FullELFRun:
+        """Another run over this callable's buffers; each holds a copy of the ctrlcode.
+
+        Args:
+            owned: The argument kinds (``"input"``, ``"output"``) the run takes
+                a buffer of its own for, so runs in flight do not share the
+                host's; the scratch banks stay shared, as commands on one
+                context run in turn.
+        """
+        made = self._make_run()
+        shared = self._arguments()
+        for kind in owned:
+            tensor = XRTTensor(tuple(shared[kind].shape), dtype=shared[kind].dtype)
+            made.owned[kind] = tensor
+            made.bind(self._argument_index[kind], tensor.buffer_object())
+        return made
+
+    @classmethod
+    def release_all(cls) -> None:
+        """Free every callable's run and unload its image (``release(force=True)``), however long the callables live on: a later call loads it again."""
+        for held in list(cls._holding.values()):
+            held.release(force=True)
 
     def release(self, *, force: bool = False) -> bool:
         """Free ``run`` and unload the image, returning True unless it is in use.
@@ -483,34 +528,42 @@ class FullELFCallable(ImageCallable):
             )
         return path
 
-    def get_buffer(self, ref: BufferRef):
+    def get_buffer(self, ref: BufferRef, run: FullELFRun | None = None):
         """Return the bytes ``ref`` names, and the rest of their last coherence line.
 
+        In ``run``'s own buffer where it holds one for their argument (``new_run``).
         See ``_line_view``.
         """
         self._follow_arena()
-        if ref not in self._buffer_cache:
+        key = (ref, None if run is None else id(run))
+        if key not in self._buffer_cache:
             kind, offset, length = ref.place(self.op.layout)
             if kind == "scratch":
                 kind, offset = self.op.buffer_sizes.scratch_argument(offset, length)
             dtype = self.op.buffer_dtype(ref)
-            self._buffer_cache[ref] = _line_view(
-                self._arguments()[kind], offset, length, dtype
+            owned = {} if run is None else run.owned
+            self._buffer_cache[key] = _line_view(
+                owned.get(kind, self._arguments()[kind]), offset, length, dtype
             )
-        return self._buffer_cache[ref]
+        return self._buffer_cache[key]
 
-    def get_storage(self, root: str):
-        """Return the buffer and the rest of its last coherence line (``_line_view``)."""
+    def get_storage(self, root: str, run: FullELFRun | None = None):
+        """Return the buffer and the rest of its last coherence line (``_line_view``).
+
+        In ``run``'s own buffer where it holds one for its argument (``new_run``).
+        """
         self._follow_arena()
-        if root not in self._storage_cache:
+        key = (root, None if run is None else id(run))
+        if key not in self._storage_cache:
             kind, offset, length = self.op.layout[root]
             if kind == "scratch":
                 kind, offset = self.op.buffer_sizes.scratch_argument(offset, length)
             dtype = self.op.buffer_dtype(BufferRef(root))
-            self._storage_cache[root] = _line_view(
-                self._arguments()[kind], offset, length, dtype
+            owned = {} if run is None else run.owned
+            self._storage_cache[key] = _line_view(
+                owned.get(kind, self._arguments()[kind]), offset, length, dtype
             )
-        return self._storage_cache[root]
+        return self._storage_cache[key]
 
     def _follow_arena(self) -> None:
         if not self._arena_grew():
@@ -539,6 +592,8 @@ class FullELFCallable(ImageCallable):
         """
         self._sync_inputs()
         for run in runs:
+            for tensor in run.owned.values():
+                tensor.to("npu")
             run.start(idle)
 
     def wait(self, *runs: FullELFRun) -> None:
@@ -584,6 +639,129 @@ class FullELFCallable(ImageCallable):
         return self.handle, XRTKernelResult(completed, round(self.last_elapsed * 1e9))
 
 
+class PerStepSlot:
+    """One command's own buffers and runs on an xclbin per step, for commands in flight.
+
+    A copy of every buffer of the image but those every slot shares
+    (``PerStepCallable.shared_by_slots``), and a run of each kernel of each
+    dispatch bound to them; ``values`` are the command's per-call values,
+    and ``idle`` the dispatches its call leaves without work (``Plan.idle``).
+    """
+
+    def __init__(
+        self,
+        storage: dict[str, XRTTensor],
+        banks: list[XRTTensor],
+        kernels: list[list[NPUKernel]],
+    ):
+        self.storage = storage
+        self.buffers: dict[BufferRef, XRTTensor] = {
+            BufferRef(root): tensor for root, tensor in storage.items()
+        }
+        self._banks = banks
+        self.values: dict[str, np.generic] = {}
+        self.idle: frozenset[int] = frozenset()
+        self._kernels = kernels
+        # Each dispatch's runs, a kernel each, made on the kernels the shared
+        # runtime holds; made again where it evicted one.
+        self._made: list[list[pyxrt.kernel]] = []
+        self.runs: list[list[pyxrt.run]] = []
+        # Each run's instructions, by dispatch and kernel, alive while it is.
+        self._instructions: dict[tuple[int, int], XRTTensor] = {}
+
+    def write_values(self, values: Mapping[str, np.generic]) -> None:
+        self.values = dict(values)
+
+    def bind(self, arguments: list[list[XRTTensor | TensorRegion]]) -> None:
+        """Bind each dispatch's runs, each kernel's, to its buffer arguments ``arguments``'s, made again where the runtime loaded a kernel anew.
+
+        Bound on every command, as a resident's storage moves where the
+        arena re-views it.
+        """
+        loaded = [
+            [aie_utils.DefaultNPURuntime.load(k) for k in dispatch]
+            for dispatch in self._kernels
+        ]
+        made = [[h.kernel for h in dispatch] for dispatch in loaded]
+        if made != self._made:
+            self._made = made
+            self.runs = []
+            for d, dispatch in enumerate(loaded):
+                runs = []
+                for k, handle in enumerate(dispatch):
+                    run = pyxrt.run(handle.kernel)
+                    run.set_arg(0, 3)
+                    # An ELF module carries its own instructions; per-call
+                    # ones are bound as the run starts.
+                    if isinstance(handle.insts, pyxrt.module):
+                        run.set_arg(2, 0)
+                    elif handle.insts is not None:
+                        instructions = XRTTensor(
+                            handle.insts,
+                            flags=pyxrt.bo.cacheable,
+                            group_id=handle.kernel.group_id(1),
+                        )
+                        self._instructions[(d, k)] = instructions
+                        run.set_arg(1, instructions.buffer_object())
+                        run.set_arg(2, handle.insts.nbytes)
+                    runs.append(run)
+                self.runs.append(runs)
+        for runs, args in zip(self.runs, arguments, strict=True):
+            for run in runs:
+                for i, arg in enumerate(args):
+                    run.set_arg(
+                        3 + i,
+                        (
+                            arg.tensor.storage.binding_handle(
+                                arg.storage_offset, arg.nbytes
+                            )
+                            if isinstance(arg, TensorRegion)
+                            else arg.buffer_object()
+                        ),
+                    )
+
+    def start(
+        self, dispatch: int, kernel: int, values: Mapping[str, np.generic]
+    ) -> None:
+        """Start this command's run of ``kernel`` of ``dispatch``, its dispatch values ``values``, without waiting."""
+        npu = self._kernels[dispatch][kernel]
+        run = self.runs[dispatch][kernel]
+        if npu.dispatch_params:
+            words = npu.instructions(**values)
+            instructions = XRTTensor(
+                words,
+                flags=pyxrt.bo.cacheable,
+                group_id=self._made[dispatch][kernel].group_id(1),
+            )
+            self._instructions[(dispatch, kernel)] = instructions
+            run.set_arg(1, instructions.buffer_object())
+            run.set_arg(2, words.nbytes)
+        run.start()
+
+    def wait(self, dispatch: int, kernel: int) -> None:
+        """Wait on this command's run of ``kernel`` of ``dispatch``.
+
+        Raises:
+            RuntimeError: The run did not complete.
+        """
+        state = self.runs[dispatch][kernel].wait()
+        if state != pyxrt.ert_cmd_state.ERT_CMD_STATE_COMPLETED:
+            raise RuntimeError(f"a run of dispatch {dispatch} ended in {state}")
+
+
+def in_flight_starts(kernels: int, slots: int) -> list[tuple[int, int]]:
+    """Return the order ``slots`` commands start their runs of one dispatch of ``kernels`` kernels in, as ``(slot, kernel)``: each command's in turn.
+
+    Its kernels (a phased fusion's phases) share one hardware context, which
+    runs them in that order. A command's later phase drains what its earlier
+    one leaves in a pool the phases share (a fifo between their cores) before
+    the next command's earlier phase fills it: started phase by phase, every
+    command's first phase but the pool's depth worth would wait on a drain
+    none can run.
+    """
+    return [(s, k) for s in range(slots) for k in range(kernels)]
+
+
 class PerStepCallable(ImageCallable):
     """Run a ``PerStep`` a dispatch at a time.
 
@@ -591,63 +769,94 @@ class PerStepCallable(ImageCallable):
     transients share one bank-split pool.
     """
 
+    @property
+    def dispatches(self) -> int:
+        """Return the commands a call issues from the host: one a step, a fusion's steps one a phase."""
+        return sum(1 + len(link.phases) for link in self._links)
+
     def __init__(self, seq, check: bool = False, arena: ScratchArena | None = None):
         super().__init__(seq, arena)
         self.check = check
         self.dispatch_values: dict[str, np.generic] = {}
-        self._buffers: dict[BufferRef, XRTTensor] = {}
-        self._storage: dict[str, XRTTensor] = {}
-        own_scratch: dict[str, tuple[int, int]] = {}
+        self._storage, self._scratch_banks = self._lay_out(
+            set(seq.residents) if self.arena is not None else set()
+        )
+        self._buffers: dict[BufferRef, XRTTensor] = {
+            BufferRef(root): storage for root, storage in self._storage.items()
+        }
+        # Each step is its own dispatch, over its own buffers; a fusion's
+        # steps are one dispatch, over its host-visible buffers.
+        self._steps = []
+        # The step each dispatch starts at, and its link.
+        self.starts: list[int] = []
+        self._links = []
+        for i, fusion in Fusion.dispatches(seq.fusions, len(seq.steps)):
+            step = seq.steps[i]
+            link = seq.packaging.step_links[i]
+            refs = step.buffers if fusion is None else fusion.host_refs(seq.steps)
+            self._steps.append((step.op, link.kernel, refs, []))
+            self.starts.append(i)
+            self._links.append(link)
+        self._follow_arena()
+        self._bind_steps()
+
+    def _lay_out(
+        self, skip: Collection[str]
+    ) -> tuple[dict[str, XRTTensor], list[XRTTensor]]:
+        """Return storage for each of the image's buffers but ``skip``'s, and the banks its transients share.
+
+        Every transient, not a resident, is disjoint in time with some
+        others (Image._layout's Pool.place already proved it, as the full
+        ELF's arena): one bank-split pool, not one buffer object each, holds
+        them all.
+        """
+        seq = self.op
+        storage: dict[str, XRTTensor] = {}
         for root, (kind, offset, length) in seq.layout.items():
-            if self.arena is not None and root in seq.residents:
+            if kind == "scratch" or root in skip:
                 continue
-            if kind == "scratch":
-                own_scratch[root] = (offset, length)
-                continue
-            ref = BufferRef(root)
-            dtype = seq.buffer_dtype(ref)
-            self._storage[root] = XRTTensor((_n_elements(length, dtype),), dtype=dtype)
-            self._buffers[ref] = self._storage[root]
-        # Every transient this image keeps, not a resident, is disjoint in
-        # time with some others (Image._layout's Pool.place already proved
-        # it, same as the full ELF's arena); one bank-split pool, not one
-        # buffer object each, holds them all.
+            dtype = seq.buffer_dtype(BufferRef(root))
+            storage[root] = XRTTensor((_n_elements(length, dtype),), dtype=dtype)
+        own_scratch = {
+            root: placed
+            for root, placed in seq.own_scratch().items()
+            if root not in skip
+        }
         size = max((o + n for o, n in own_scratch.values()), default=0)
-        self._scratch_banks = [
+        banks = [
             XRTTensor((_n_elements(min(BANK, size - start)),), dtype=BF16)
             for start in range(0, size, BANK)
         ]
         for root, (offset, length) in own_scratch.items():
             bank, offset = divmod(offset, BANK)
             dtype = seq.buffer_dtype(BufferRef(root))
-            view = _line_view(self._scratch_banks[bank], offset, length, dtype)
-            self._storage[root] = view
-            self._buffers[BufferRef(root)] = view
-        # Each step is its own dispatch, over its own buffers.
-        self._steps = []
-        # The step each dispatch starts at.
-        self._starts: list[int] = []
-        for i, step in enumerate(seq.steps):
-            link = seq.packaging.links[id(step.op)]
-            self._steps.append((step.op, link.kernel, step.buffers, []))
-            self._starts.append(i)
-        self._follow_arena()
-        self._bind_steps()
+            storage[root] = _line_view(banks[bank], offset, length, dtype)
+        return storage, banks
 
     def _bind_steps(self) -> None:
-        """Each step's arguments: a whole buffer's storage, else its part."""
+        """Each step's arguments: a whole buffer's storage, else its part (``_bound``)."""
         self._steps = [
-            (
-                step_op,
-                kernel,
-                refs,
-                [
-                    self._storage[r.root] if r.nbytes is None else self.get_buffer(r)
-                    for r in refs
-                ],
-            )
+            (step_op, kernel, refs, [self._bound(r) for r in refs])
             for step_op, kernel, refs, _ in self._steps
         ]
+
+    def _bound(
+        self, ref: BufferRef, slot: PerStepSlot | None = None
+    ) -> XRTTensor | TensorRegion:
+        """Return what a step binds for ``ref``: its buffer's storage, or its part, ``slot``'s where given.
+
+        A part starting inside a coherence line, which no view of its own can
+        sync, is a region of its buffer, which the runtime reconciles whole
+        (``NpuTensor.region``).
+        """
+        if ref.nbytes is None:
+            return self.get_storage(ref.root, slot)
+        if ref.start % ALIGNMENT == 0:
+            return self.get_buffer(ref, slot)
+        dtype = self.op.buffer_dtype(ref)
+        return self.get_storage(ref.root, slot).region(
+            ref.start, (ref.nbytes // dtype.itemsize,), dtype
+        )
 
     def _follow_arena(self) -> None:
         """View the residents in the arena's banks, again once it has grown."""
@@ -668,57 +877,129 @@ class PerStepCallable(ImageCallable):
         }
         self._bind_steps()
 
-    def get_buffer(self, ref: BufferRef):
-        """Return the bytes ``ref`` names, and the rest of their last coherence line.
+    def get_buffer(self, ref: BufferRef, slot: PerStepSlot | None = None):
+        """Return the bytes ``ref`` names, and the rest of their last coherence line, ``slot``'s own where it holds them.
 
         See ``_line_view``.
         """
         self._follow_arena()
-        if ref not in self._buffers:
-            if ref.root not in self._storage:
-                raise ValueError(f"{ref} is no buffer of {self.op.name}")
+        buffers = self._buffers if slot is None else slot.buffers
+        if ref not in buffers:
+            storage = self.get_storage(ref.root, slot)
             _, _, length = ref.place(self.op.layout)
-            dtype = self.op.buffer_dtype(ref)
-            self._buffers[ref] = _line_view(
-                self._storage[ref.root], ref.start, length, dtype
+            buffers[ref] = _line_view(
+                storage, ref.start, length, self.op.buffer_dtype(ref)
             )
-        return self._buffers[ref]
+        return buffers[ref]
 
-    def get_storage(self, root: str):
-        """Return the buffer.
+    def get_storage(self, root: str, slot: PerStepSlot | None = None):
+        """Return the buffer, ``slot``'s own where it holds one.
 
         For a resident in the arena, returns the rest of its last
         coherence line too, which no other buffer holds.
         """
         self._follow_arena()
+        if slot is not None and root in slot.storage:
+            return slot.storage[root]
+        if root not in self._storage:
+            raise ValueError(f"{root} is no buffer of {self.op.name}")
         return self._storage[root]
 
     def write_values(self, values: Mapping[str, np.generic]) -> None:
         self.dispatch_values = dict(values)
 
-    def __call__(
-        self, between: Mapping[int, Callable[[], None]] | None = None
-    ) -> tuple[None, XRTKernelResult]:
-        """Dispatch each step.
+    @property
+    def shared_by_slots(self) -> set[str]:
+        """The buffers every command in flight shares: the residents, and pinned buffers no step writes and no call stages (weights).
 
-        ``between[i]()`` runs on the host before step ``i``, never inside
-        a pack's run; the handle is None, no one dispatch timed.
+        A pinned buffer a step writes (a slice's parent) or the host stages
+        (an input read in parts) is each command's own.
+        """
+        written = {root for step in self.op.steps for root in step.roots()[1]}
+        return {
+            *self.op.residents,
+            *(set(self.op.pinned) - written - set(self.op.inputs)),
+        }
+
+    def new_slot(self) -> PerStepSlot:
+        """Return a command's own buffers and runs, for commands in flight: a copy of each buffer but those slots share (``shared_by_slots``)."""
+        self._follow_arena()
+        storage, banks = self._lay_out(self.shared_by_slots)
+        return PerStepSlot(
+            storage,
+            banks,
+            [
+                [kernel, *link.phases]
+                for (_, kernel, _, _), link in zip(self._steps, self._links)
+            ],
+        )
+
+    def run_in_flight(self, slots: Sequence[PerStepSlot]) -> None:
+        """Run a command on each of ``slots``, each dispatch's runs for every slot started back to back (``in_flight_starts``).
+
+        A dispatch's kernels (a phased fusion's phases, the entries of one
+        xclbin) hold one hardware context, whose runs keep the order they
+        were started in: each slot's phases in turn, then the next slot's. A
+        command's next dispatch, another context, starts once every slot's
+        run of the one before is done. A slot's ``idle`` dispatches are not
+        started, as one at a time. Each slot holds its own buffers, so its
+        commands share only ``shared_by_slots``, which none writes.
+        """
+        self._follow_arena()
+        for slot in slots:
+            slot.bind(
+                [[self._bound(r, slot) for r in refs] for _, _, refs, _ in self._steps]
+            )
+            for root in self.op.inputs:
+                self.get_storage(root, slot).to("npu")
+        for d, link in enumerate(self._links):
+            symbols = link.symbols
+            running = [slot for slot in slots if d not in slot.idle]
+            kernels = (link.kernel, *link.phases)
+            started = in_flight_starts(len(kernels), len(running))
+            for s, k in started:
+                running[s].start(
+                    d,
+                    k,
+                    {
+                        name: running[s].values[symbols.get(name, name)]
+                        for name in kernels[k].dispatch_params
+                    },
+                )
+            for s, k in started:
+                running[s].wait(d, k)
+        for slot in slots:
+            for root in self.op.layout:
+                if root not in self.op.inputs:
+                    self.get_storage(root, slot).device = "npu"
+
+    def __call__(
+        self,
+        idle: Collection[int] = (),
+        between: Mapping[int, Callable[[], None]] | None = None,
+    ) -> tuple[None, XRTKernelResult]:
+        """Dispatch each step but its ``idle`` dispatches, ``between[i]()`` running on the host before step ``i``.
+
+        Never inside a pack's or a fusion's run; the handle is None, no one dispatch
+        timed.
         """
         between = dict(between or {})
-        inside = set(between) - {*self._starts, len(self.op.steps)}
+        inside = set(between) - {*self.starts, len(self.op.steps)}
         if inside:
             raise ValueError(
                 f"{self.op.name}: host steps at {sorted(inside)} fall inside a "
-                f"run of a pack, one dispatch"
+                f"run of a pack or a fusion, one dispatch"
             )
         self._follow_arena()
         for root in self.op.inputs:
             self._storage[root].to("npu")
         t0 = time.perf_counter()
         for index, (step_op, kernel, refs, args) in enumerate(self._steps):
-            if self._starts[index] in between:
+            if self.starts[index] in between:
                 self._device_resident()
-                between[self._starts[index]]()
+                between[self.starts[index]]()
+            if index in idle:
+                continue
             checked = self.check and not step_op.bound_extents
             if self.check and not checked:
                 logger.warning(
@@ -729,13 +1010,20 @@ class PerStepCallable(ImageCallable):
                 )
             if checked:
                 inputs, expected = self._reference(step_op, args)
-            kernel(
-                *args,
-                **{name: self.dispatch_values[name] for name in kernel.dispatch_params},
-            )
+            symbols = self._links[index].symbols
+            # A phased fusion's later phases, each once the one before is done,
+            # with the same arguments and per-call values.
+            for run in (kernel, *self._links[index].phases):
+                run(
+                    *args,
+                    **{
+                        name: self.dispatch_values[symbols.get(name, name)]
+                        for name in run.dispatch_params
+                    },
+                )
             if checked:
                 written = {
-                    spec.name: buf.numpy()[: spec.elements]
+                    spec.name: _on_host(buf)[: spec.elements]
                     for buf, spec in zip(args, step_op.buffers)
                     if spec.drains
                 }
@@ -759,13 +1047,13 @@ class PerStepCallable(ImageCallable):
     ) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
         """Return ``step_op``'s inputs and its reference on them, by buffer name.
 
-        Inputs are read as its buffers hold them.
+        Inputs are read as its buffers hold them, a coded one decoded.
         """
         held = {
-            spec.name: buf.numpy()[: spec.elements].reshape(spec.shape).copy()
+            spec.name: _on_host(buf)[: spec.elements].reshape(spec.shape).copy()
             for buf, spec in zip(args, step_op.buffers)
         }
-        inputs = {b.name: held[b.name] for b in step_op.inputs}
+        inputs = {b.name: b.logical_form(held[b.name]) for b in step_op.inputs}
         # A reference that takes its outputs writes them in place, keeping
         # what it does not touch (a cache a Copy scatters into).
         outputs = {b.name: held[b.name] for b in step_op.outputs if not b.fills}

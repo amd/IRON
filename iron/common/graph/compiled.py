@@ -14,6 +14,7 @@ import contextlib
 import dataclasses
 import functools
 import inspect
+import itertools
 import logging
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from fractions import Fraction
@@ -29,8 +30,9 @@ from aie.utils import bfp
 from ml_dtypes import bfloat16
 from numpy.typing import DTypeLike
 
+from ..declare.composition import Configuration, Region, RuntimePlan, Switch
 from ..declare.operator import device_fit, graph_recorder
-from ..declare.profile import Profile
+from ..declare.profile import Profile, Version
 from ..declare.value import ExtentWord
 from ..image.allocator import ALIGNMENT, ArenaPlan
 from ..image.artifacts import Parameter
@@ -38,20 +40,24 @@ from ..image.callable import (
     FullELFCallable,
     FullELFRun,
     PerStepCallable,
+    PerStepSlot,
     ScratchArena,
 )
+from ..image.compose import Packing
 from ..image.link import FullELF, PerStep
-from ..image.packaging import Kind, Plan, plan, require_device
+from ..image.packaging import Kind, Plan, attached_part, plan, require_device
 from ..image.sequence import Image
-from ..image.step import BufferRef
+from ..image.step import BufferRef, Fusion
 from .carried import CARRY, EmitSite, attach_emit, compose
-from .handle import Carry, Dense, Handle, State, Weight, is_operand
-from .record import HostStep, Recorder, Recording
+from .coded import CodedWeight, Source
+from .fold import apply_folds, composed_folds
+from .fusion import composed
+from .fusion_tunables import rebuild
+from .handle import Carry, Dense, Handle, Range, State, Weight, _Param, is_operand
+from .packing import configured, merges
+from .record import HostStep, Limit, Recorder, Recording, version_key
 
 logger = logging.getLogger(__name__)
-
-# One (parameter, shape, dtype name) per input: what picks a version.
-Signature = tuple[tuple[str, tuple[int, ...], str], ...]
 
 
 def _shape_and_dtype(spec):
@@ -105,10 +111,19 @@ class _Parameters:
     values: dict[str, tuple[Kind, Any]]
     optional: frozenset[str]
     defaults: dict[str, int]
+    ranges: dict[str, Range]
 
     @property
     def carried(self) -> list[str]:
         return [n for n, (kind, _) in self.values.items() if kind is Kind.CARRIED]
+
+    def limits(self, owner: str, values: Mapping[str, Any]) -> list[Limit]:
+        """Return the limit each declared ``Range`` puts on its value as a call gives it, a per-call expression (a constant is no call's)."""
+        return [
+            Limit(given + 0, declared.lo, declared.hi + 1, f"{owner}.{name}'s range")
+            for name, declared in self.ranges.items()
+            if isinstance(given := values.get(name), (PerCall, Affine))
+        ]
 
     @classmethod
     def of(cls, owner: str, signature: inspect.Signature) -> _Parameters:
@@ -137,6 +152,7 @@ class _Parameters:
         values = {}
         optional = set()
         defaults = {}
+        ranges = {}
         for p in params:
             if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD):
                 if p.default is None:
@@ -166,28 +182,28 @@ class _Parameters:
                 values[p.name] = (kinds[0], dtype)
                 if p.default is not p.empty:
                     defaults[p.name] = p.default
+                ranges |= {p.name: m for m in marks if isinstance(m, Range)}
             elif p.kind in (p.VAR_POSITIONAL, p.VAR_KEYWORD):
                 raise TypeError(f"{owner}.body: *args/**kwargs are not traceable")
-        return cls(inputs, values, frozenset(optional), defaults)
-
-
-class _Param(np.ndarray):
-    """A ``param``: an array a graph holds as a weight."""
+        return cls(inputs, values, frozenset(optional), defaults, ranges)
 
 
 class _Unbound(_Param):
     """A ``param`` not yet bound: no storage, only its shape and dtype."""
 
 
-def param(*shape, dtype=bfloat16) -> np.ndarray:
-    """Declare a weight a graph holds, as torch's ``nn.Parameter``.
+def param(*shape, dtype=bfloat16, source: Source | None = None) -> np.ndarray:
+    """Return a weight a graph holds, declared by shape for ``Graph.load_state_dict`` to bind, or ``param(array)`` holding ``array``.
 
-    Declared by shape for ``Graph.load_state_dict`` to bind, or
-    ``param(array)`` holding ``array``. A graph refuses to hold a bare array.
+    A graph refuses to hold a bare array. ``source`` says where in a file ``array``
+    was read from, keying a cache of what is derived from it.
     """
     if len(shape) == 1 and isinstance(shape[0], np.ndarray):
         a = shape[0]
-        return a if isinstance(a, _Param) else a.view(_Param)
+        held = a if isinstance(a, _Param) else a.view(_Param)
+        if source is not None:
+            held.source = source
+        return held
     return np.broadcast_to(np.zeros((), dtype), shape).view(_Unbound)
 
 
@@ -283,11 +299,16 @@ class Graph:
         return type(self).__name__
 
     @functools.cached_property
-    def _versions(self) -> dict[Signature, CompiledGraph]:
+    def _versions(self) -> dict[Version, CompiledGraph]:
         return {}
 
     @functools.cached_property
-    def _references(self) -> dict[Signature, Recording]:
+    def _references(self) -> dict[Version, Recording]:
+        return {}
+
+    @functools.cached_property
+    def _coded(self) -> dict:
+        """The coded rows derived from the weights, shared by every version."""
         return {}
 
     @functools.cached_property
@@ -301,19 +322,12 @@ class Graph:
         return State((2, len(self._parameters.carried)), np.int32, CARRY)
 
     @property
-    def versions(self) -> dict[Signature, CompiledGraph]:
+    def versions(self) -> dict[Version, CompiledGraph]:
         return dict(self._versions)
 
     @property
     def arena(self) -> ScratchArena:
         return self._arena
-
-    @staticmethod
-    def _signature(inputs: Mapping[str, tuple[tuple[int, ...], Any]]) -> Signature:
-        return tuple(
-            (name, shape, bfp.dtype_name(dtype))
-            for name, (shape, dtype) in inputs.items()
-        )
 
     def held(self) -> dict[int, tuple[str, Any]]:
         """Each ``param``, ``weight`` and state held, by ``id``, with its path.
@@ -426,10 +440,16 @@ class Graph:
                 setattr(parent, key, tensors[path + n])
         self._bound = True
 
-    def record(self, **shapes) -> Recording:
+    def record(self, version: Version | None = None, /, **shapes) -> Recording:
         """Run ``body`` on handles of the given shapes.
 
         An optional input given none is None.
+
+        Args:
+            version: The graph version whose profile entries its steps take
+                (``Profile.make``), for a part of that version recorded at
+                other shapes; None for the version ``shapes`` make.
+            **shapes: Each input's shape and dtype, by name.
         """
         shapes = {k: v for k, v in shapes.items() if v is not None}
         params = self._parameters
@@ -453,13 +473,29 @@ class Graph:
             args.append(inputs[-1])
         values = [PerCall(n, kind, dtype) for n, (kind, dtype) in params.values.items()]
         with Recorder(
-            self.name, self._profile(), self.held(), params.inputs
+            self.name,
+            self._profile(),
+            self.held(),
+            params.inputs,
+            self._coded,
+            (
+                version_key({h.name: (h.shape, h.dtype) for h in inputs})
+                if version is None
+                else version
+            ),
         ) as recorder:
-            result = self.body(*args, **{v.name: v for v in values})
+            given = {v.name: v for v in values}
+            # A value's declared range holds every call to it.
+            recorder.limits += params.limits(self.name, given)
+            result = self.body(*args, **given)
         items, carry = self._split_carry(result)
         outputs = self._outputs(items, recorder)
         return recorder.finish(
-            inputs, outputs, values, self._recorded_carry(carry, values, recorder)
+            inputs,
+            outputs,
+            values,
+            self._recorded_carry(carry, values, recorder),
+            graph=self,
         )
 
     def _split_carry(self, result) -> tuple[list, Carry | None]:
@@ -542,6 +578,8 @@ class Graph:
         dev: Device | None = None,
         full_elf: bool | None = None,
         check: bool = False,
+        teardown: bool = False,
+        switch: Switch | None = None,
         feeds: CompiledGraph | None = None,
         **shapes: Sequence[int] | tuple[Sequence[int], DTypeLike],
     ) -> CompiledGraph:
@@ -555,6 +593,12 @@ class Graph:
             full_elf: One full ELF, else an xclbin per step; ``None`` derives it.
             check: Run each step on its own dispatch, raising at the first
                 outside its ``tolerance()``.
+            teardown: Undo a full ELF's configurations once their steps are
+                done, rather than resetting the array before the next
+                (``plan``'s own, refused for an xclbin per step).
+            switch: How a call enters each configuration of a full ELF
+                (``plan``'s own), whatever its profile names; ``None`` takes
+                the profile's.
             feeds: The version a full ELF's Emit starts; by default itself
                 when it takes no tensor.
             **shapes: Each input's shape, or ``(shape, dtype)``.
@@ -564,36 +608,142 @@ class Graph:
             if dev is not None
             else contextlib.nullcontext()
         ):
-            recording = self.record(**shapes)
+            designs = self._planned(
+                full_elf, check, shapes, teardown=teardown, switch=switch
+            )
+            built: list[CompiledGraph] = []
+            for boxes, recording, chosen, fused, packing in designs:
+                logger.info("%s", recording.report(chosen, self.name))
+                emit, sized = self._emit(recording, chosen, feeds)
+                if emit is not None and len(designs) > 1:
+                    raise NotImplementedError(
+                        f"{self.name}: a looping version with a design per range of "
+                        f"its per-call values is not built yet"
+                    )
+                version = CompiledGraph(
+                    recording,
+                    chosen,
+                    check=check,
+                    arena=self._arena,
+                    emit=emit,
+                    fusions=fused,
+                    packing=packing,
+                )
+                if sized is not None and len(version.parameters) != len(sized):
+                    read = {p.name for p in version.parameters}
+                    raise NotImplementedError(
+                        f"{self.name}: the image reads {len(version.parameters)} of "
+                        f"the {len(sized)} words its Emit was sized for; a word it "
+                        f"reads only through a derivation cannot be fed yet (sized "
+                        f"for but not read: "
+                        f"{sorted(w.symbol for w in sized if w.symbol not in read)})"
+                    )
+                version.boxes = boxes
+                built.append(version)
+            version = built[0]
+            version.ranged = built[1:]
+            self._versions[version.recording.version] = version
+            return version
+
+    def _planned(
+        self,
+        full_elf: bool | None,
+        check: bool,
+        shapes: Mapping[str, Any],
+        teardown: bool = False,
+        switch: Switch | None = None,
+    ) -> list[
+        tuple[
+            tuple[tuple[str, tuple[int, int]], ...],
+            Recording,
+            Plan,
+            tuple[Fusion, ...],
+            Packing,
+        ]
+    ]:
+        """Record the version for ``shapes`` as ``compile`` builds it on the current device: weights coded, profile applied, planned.
+
+        A design per combination of the ranges of the profile's variants
+        over its per-call values, each value it binds at compile time fixed
+        (``Recording.selected``), with the ranges it serves; one design, of
+        none, where there are none.
+        """
+        recording = self.record(**shapes)
+        recording.code_weights()
+        profile = self._profile()
+        designs: list[tuple[tuple[tuple[str, tuple[int, int]], ...], Recording, Any]]
+        designs = [((), recording, profile)]
+        if not check and profile is not None:
+            profile = profile.for_part(attached_part()).for_version(recording.version)
+            names = {v.name for v in recording.values}
+            sets = [v for v in profile.variants() if set(v.values) <= names]
+            if sets or any(
+                b.how == "compile" and b.value in names for b in profile.bindings()
+            ):
+                designs = []
+                for combo in itertools.product(*(v.ranges for v in sets)):
+                    boxes = tuple(
+                        (name, span)
+                        for v, (box, _) in zip(sets, combo, strict=True)
+                        for name, span in zip(v.values, box, strict=True)
+                    )
+                    design, chosen = recording.selected(
+                        profile, {name: hi for name, (_, hi) in boxes}
+                    )
+                    designs.append((boxes, design, chosen))
+            else:
+                designs = [((), recording, profile)]
+        planned = []
+        for boxes, design, design_profile in designs:
+            fused: tuple[Fusion, ...] = ()
+            packing = Packing()
+            elf, torn, entered = full_elf, teardown, switch
+            if not check and design_profile is not None:
+                design, fused, packing = apply_profile(
+                    design, design_profile, require_device()
+                )
+                chosen_elf, chosen_teardown, profiled = packaged(design, design_profile)
+                elf = chosen_elf if elf is None else elf
+                torn = torn or chosen_teardown
+                entered = profiled if entered is None else entered
             chosen = plan(
                 require_device(),
-                recording,
-                full_elf,
+                design,
+                elf,
                 check,
-                step_words=_step_words(recording),
+                step_words=_step_words(design),
+                fusions=fused,
+                teardown=torn,
+                switch=entered,
             )
-            logger.info("%s", chosen.report(self.name))
-            signature = self._signature(
-                {h.name: (h.shape, h.dtype) for h in recording.inputs}
-            )
-            emit, sized = self._emit(recording, chosen, feeds)
-            version = CompiledGraph(
-                recording,
-                chosen,
-                check=check,
-                arena=self._arena,
-                emit=emit,
-            )
-            if sized is not None and len(version.parameters) != len(sized):
-                read = {p.name for p in version.parameters}
-                raise NotImplementedError(
-                    f"{self.name}: the image reads {len(version.parameters)} of the "
-                    f"{len(sized)} words its Emit was sized for; a word it reads only "
-                    f"through a derivation cannot be fed yet (sized for but not "
-                    f"read: {sorted(w.symbol for w in sized if w.symbol not in read)})"
-                )
-            self._versions[signature] = version
-            return version
+            planned.append((boxes, design, chosen, fused, packing))
+        return planned
+
+    def held_bytes(
+        self, versions: Sequence[Mapping[str, Any]], dev: Device | None = None
+    ) -> int:
+        """Return bytes the versions for ``versions`` (input shapes) hold on the device once loaded, laid out as ``compile`` builds them but not built.
+
+        Their shared arena and each one's own buffers outside it (``Image.held_bytes``).
+        """
+        arena = ArenaPlan(ALIGNMENT)
+        held = 0
+        # The arena keys a resident by id(array): a freed version's ids may recur.
+        recordings = []
+        with (
+            aie_utils.set_current_device(dev)
+            if dev is not None
+            else contextlib.nullcontext()
+        ):
+            for shapes in versions:
+                for _, recording, chosen, fused, packing in self._planned(
+                    None, False, shapes
+                ):
+                    recordings.append(recording)
+                    held += unbuilt_image(
+                        recording, chosen, arena=arena, fusions=fused, packing=packing
+                    ).held_bytes()
+        return held + arena.size
 
     def _emit(
         self, recording: Recording, chosen: Plan, feeds: CompiledGraph | None
@@ -653,6 +803,8 @@ class Graph:
                     f"{self.name}: a graph called in another's body carries "
                     f"no values of its own; its caller carries them"
                 )
+            # Its values' declared ranges hold the caller's expressions.
+            graph_recorder.get().limits += self._parameters.limits(self.name, values)
             return self.inline(
                 self.body, *(given.get(n) for n in self._parameters.inputs), **values
             )
@@ -660,7 +812,7 @@ class Graph:
             name: (tuple(int(n) for n in t.shape), np.dtype(t.dtype).type)
             for name, t in given.items()
         }
-        signature = self._signature(shapes)
+        signature = version_key(shapes)
         version = self._versions.get(signature)
         if version is None:
             if any(v.is_loaded for v in self._versions.values()):
@@ -680,7 +832,8 @@ class Graph:
     def inline(self, method: Callable, /, *args, **kwargs) -> Any:
         """Record ``method``, one of this graph's, into the graph being recorded.
 
-        Recorded under this graph's profile; that graph names its values.
+        Recorded under a profile set on this instance, else the recording graph's, else
+        this class's; the recording graph names its values.
 
         Raises:
             TypeError: No graph's body is being recorded.
@@ -688,6 +841,8 @@ class Graph:
         recorder = graph_recorder.get()
         if recorder is None:
             raise TypeError(f"{self.name}: inline() records into a graph's body")
+        if "profile" not in vars(self) and recorder.profile is not None:
+            return method(*args, **kwargs)
         own = self._profile()
         if own is None:
             return method(*args, **kwargs)
@@ -720,7 +875,7 @@ class Graph:
             else contextlib.nullcontext()
         ):
             require_device()
-            signature = self._signature(shapes)
+            signature = version_key(shapes)
             recording = self._references.get(signature)
             if recording is None:
                 token = device_fit.set(False)
@@ -742,6 +897,215 @@ class Graph:
         return profile
 
 
+def image_recording(
+    recording: Recording, profile: Profile, batched: bool = False
+) -> Recording:
+    """Return the recording ``profile``'s image of ``recording`` is composed from: what ``fit`` analyses and every build composes.
+
+    Its steps run as the graphs ``profile`` substitutes
+    (``Recording.substituted``), its version as its schedule builds it
+    (``Recording.scheduled``) where ``batched``, else a call at a time in
+    the order its regions take (``Recording.ordered``), and its folds
+    applied, each step as recorded: a build gives it its shape's entries'
+    tunables, then its region's over them (``Profile.as_built``), and fit
+    analyses it at its entries (``Profile.tuned``).
+
+    Raises:
+        NotImplementedError: Substituting, scheduling or ordering does not
+            build it yet.
+        ValueError: A substitution, its schedule, its order or a fold
+            refuses it.
+    """
+    profile = profile.for_part(attached_part()).for_version(recording.version)
+    recording = recording.substituted(profile)
+    recording = recording.scheduled(profile) if batched else recording.ordered(profile)
+    folds = composed_folds(recording, profile)
+    if folds:
+        recording = apply_folds(recording, folds)
+    return recording
+
+
+def apply_profile(
+    recording: Recording, profile: Profile, dev, batched: bool = False
+) -> tuple[Recording, tuple[Fusion, ...], Packing]:
+    """Return ``recording`` as ``profile`` compiles it on ``dev``.
+
+    The recording its image is composed from (``image_recording``, its calls
+    batched where ``batched``), its composition entries' tunables and
+    regions (``composed``), which win over a tunable entry's
+    (``Profile.as_built``), and the designs its configurations load
+    together (``configured``). A region of one step whose runtime plan
+    chooses a burst length, a transfer size, chunks or tasks in flight gives
+    them to its step's operator (``Operator.burst_length``,
+    ``Operator.transfer_bytes``, ``Operator.transfer_chunks``,
+    ``Operator.transfers_in_flight``). A buffer a
+    configuration keeps on chip is read from there by its steps
+    (``Recording.resided``). An entry scoped to a device part applies only
+    on that part (``attached_part``); where no runtime reads the part, none
+    applies, and the log says which.
+    """
+    part = attached_part()
+    if part is None:
+        scoped = [e for e in profile.entries() if e.scope.device_part is not None]
+        if scoped:
+            logger.warning(
+                "%s: no NPU runtime reads this host's part, so the profile's %d "
+                "entries scoped to parts %s do not apply",
+                recording.name,
+                len(scoped),
+                sorted({str(e.scope.device_part) for e in scoped}),
+            )
+    profile = profile.for_part(part).for_version(recording.version)
+    recording = image_recording(recording, profile, batched)
+    tunables, regions = composed(recording, profile, dev)
+    built = {
+        i: profile.as_built(step.op, tunables.get(i, {}), recording.version)
+        for i, step in enumerate(recording.steps)
+    }
+    recording = rebuild(recording, {i: t for i, t in built.items() if t}, dev)
+    # A region of one step whose runtime plan chooses a burst length, a
+    # transfer size, chunks or tasks in flight: its operator's sequence takes
+    # them, the first entry naming the step winning.
+    access: dict[int, dict[str, int]] = {}
+    for entry in profile.entries():
+        root = entry.root
+        if not isinstance(root, Region) or len(root.steps()) != 1:
+            continue
+        plan = root.runtime or RuntimePlan()
+        chosen = {
+            name: value
+            for name, value in (
+                ("burst_length", plan.burst),
+                ("transfer_bytes", plan.transfer_bytes),
+                ("transfer_chunks", None if plan.chunks == 1 else plan.chunks),
+                ("transfers_in_flight", plan.in_flight),
+            )
+            if value is not None
+        }
+        for (s,) in recording.occurrences(entry) if chosen else ():
+            for name, value in chosen.items():
+                access.setdefault(s, {}).setdefault(name, value)
+    if access:
+        steps = list(recording.steps)
+        rebuilt: dict[int, list] = {}
+        for s, given in access.items():
+            op = steps[s].op.replace(**given).resolved(dev)
+            rebuilt.setdefault(id(recording.steps[s].op), []).append(op)
+            steps[s] = dataclasses.replace(steps[s], op=op)
+        recording = dataclasses.replace(recording, steps=steps)
+        recording.rebind(rebuilt)
+    # Each state laid out other than as recorded: each step walking it walks
+    # it so, the host's reads and writes going through it. Each buffer a
+    # configuration keeps on chip: its steps read it from there.
+    with aie_utils.set_current_device(dev):
+        recording = recording.laid(profile.state_layouts()).resided(profile)
+    return recording, regions, configured(recording, profile, regions, dev)
+
+
+def packaged(
+    recording: Recording, profile: Profile
+) -> tuple[bool | None, bool, Switch | None]:
+    """Return the packaging ``profile`` chooses for ``recording``: a full ELF or not, teardown, and how each configuration is entered.
+
+    A full ELF where its version's schedule packages one, an xclbin per step
+    where it packages that, and None where it chooses neither; teardown
+    where a configuration entry it runs is torn down after use; the switch
+    its configuration entries name (``Plan.switch``), or None. aiecc enters
+    every configuration of an image alike, so an entry naming no switch, and
+    a configuration no entry names, take the one another names. A full reload
+    (``Switch.RELOAD``) leaves each configuration's PDI to the firmware, and
+    one entered as control packets (``Switch.CONTROL_PACKETS``) streams it.
+    One entered by its changed cores (``Switch.CHANGED_CORES``) is its
+    teardown's: each configuration a teardown precedes keeps the core
+    programs it shares with the one before (mlir-aie writes it ``after``
+    that one).
+
+    Raises:
+        ValueError: Its version's schedules choose both packagings, or a
+            configuration is entered by its changed cores and not torn down.
+        NotImplementedError: Its configurations differ on teardown, or on
+            how a call enters them: aiecc tears down, and loads, every
+            configuration of an image alike.
+    """
+    profile = profile.for_part(attached_part())
+    chosen = {
+        s.packaging
+        for s in profile.schedules()
+        if s.version == recording.version and s.packaging is not None
+    }
+    if len(chosen) > 1:
+        raise ValueError(f"{recording.name}: its schedules choose {sorted(chosen)}")
+    teardown = {
+        e.root.teardown
+        for e in profile.entries()
+        if isinstance(e.root, Configuration)
+        and e.root.teardown is not None
+        and recording.occurrences(e)
+    }
+    if len(teardown) > 1:
+        raise NotImplementedError(
+            f"{recording.name}: tearing down some of its configurations and not "
+            f"others is not built yet: aiecc tears down every one or none"
+        )
+    switches = {
+        e.root.switch
+        for e in profile.entries()
+        if isinstance(e.root, Configuration)
+        and e.root.switch is not None
+        and recording.occurrences(e)
+    }
+    if len(switches) > 1:
+        raise NotImplementedError(
+            f"{recording.name}: entering some of its configurations one way and "
+            f"others another is not built yet: aiecc loads every one alike"
+        )
+    if switches == {Switch.CHANGED_CORES} and teardown != {True}:
+        raise ValueError(
+            f"{recording.name}: a configuration entered by its changed cores "
+            f"keeps the programs the one before leaves, which only a teardown, "
+            f"in place of the reset between them, leaves in place"
+        )
+    return (
+        None if not chosen else chosen == {"full_elf"},
+        teardown == {True},
+        next(iter(switches), None),
+    )
+
+
+def unbuilt_image(
+    recording: Recording,
+    plan: Plan,
+    *,
+    check: bool = False,
+    arena: ArenaPlan | None = None,
+    fusions: Sequence[Fusion] = (),
+    packing: Packing = Packing(),
+) -> Image:
+    """Return ``recording``'s image under ``plan`` as ``CompiledGraph`` builds it, laid out (``Image.prepare``) and not built.
+
+    Its residents placed in ``arena`` where given, as a graph's versions share one.
+    """
+    _, shared = _words(recording, share=plan.full_elf, extents=not plan.full_elf)
+    if not plan.full_elf:
+        merged = merges(recording, fusions, packing, require_device())
+        fusions = sorted((*fusions, *merged), key=lambda f: f.steps[0])
+    packaging = (
+        FullELF(
+            commands=plan.commands,
+            shared_words=shared,
+            packing=packing,
+            teardown=plan.teardown,
+            switch=plan.switch,
+        )
+        if plan.full_elf
+        else PerStep(check)
+    )
+    placement: dict[str, Any] = (
+        {} if arena is None else dict(arena=arena, residents=recording.residents)
+    )
+    return Image(recording, packaging, fusions=fusions, **placement).prepare()
+
+
 class CompiledGraph:
     """A recorded graph built into an image, ready to call.
 
@@ -756,6 +1120,8 @@ class CompiledGraph:
         check: bool = False,
         arena: ScratchArena | None = None,
         emit: EmitSite | None = None,
+        fusions: Sequence[Fusion] = (),
+        packing: Packing = Packing(),
     ):
         self.recording = recording
         self.plan = plan
@@ -764,17 +1130,14 @@ class CompiledGraph:
         self.words, self.shared = _words(
             recording, share=plan.full_elf, extents=not plan.full_elf
         )
-        packaging = (
-            FullELF(commands=plan.commands, shared_words=self.shared)
-            if plan.full_elf
-            else PerStep(check)
-        )
-        placement: dict[str, Any] = (
-            {}
-            if arena is None
-            else dict(arena=arena.plan, residents=recording.residents)
-        )
-        self.sequence = Image(recording, packaging, **placement).compile()
+        self.sequence = unbuilt_image(
+            recording,
+            plan,
+            check=check,
+            arena=None if arena is None else arena.plan,
+            fusions=fusions,
+            packing=packing,
+        ).compile()
         self.image = self.sequence.image
         self.artifacts = self.sequence.artifacts
         if plan.full_elf:
@@ -786,6 +1149,10 @@ class CompiledGraph:
         self._addressed: dict[str, tuple[Any, int]] = {}
         # Shared with the arena when there is one: its weights are every image's.
         self._loaded: set = set() if arena is None else arena.loaded
+        # The ranges of per-call values this design serves, and the version's
+        # designs for the others (``Graph.compile``), which a call picks from.
+        self.boxes: tuple[tuple[str, tuple[int, int]], ...] = ()
+        self.ranged: list[CompiledGraph] = []
 
     @property
     def callable(self) -> FullELFCallable | PerStepCallable:
@@ -795,7 +1162,9 @@ class CompiledGraph:
         return self._callable
 
     def release(self) -> None:
-        """Free this version's runs, image and the buffers it holds outside the arena."""
+        """Free this version's runs, image and the buffers it holds outside the arena, its other designs' too."""
+        for design in self.ranged:
+            design.release()
         if isinstance(self._callable, FullELFCallable):
             self._callable.release(force=True)
         self._callable = None
@@ -816,7 +1185,7 @@ class CompiledGraph:
             f"{h.name}={h.shape} {bfp.dtype_name(h.dtype)}"
             for h in self.recording.inputs
         )
-        report = self.plan.report(f"{self.recording.name}({inputs})")
+        report = self.recording.report(self.plan, f"{self.recording.name}({inputs})")
         if self.artifacts.directory is None:
             return report
         return f"{report}\n  built in {self.artifacts.directory}"
@@ -839,16 +1208,37 @@ class CompiledGraph:
 
     def write(self, x, tensor) -> None:
         buf = self._storage(x)
+        laid = self.recording.laid_out.get(self._ref(x).root)
+        if laid is not None:
+            layout, shape = laid
+            tensor = np.asarray(tensor).reshape(-1)[layout.arrangement(shape)]
         _store(buf.numpy_view()[: int(np.prod(x.shape))], tensor)
         buf.to("npu")
 
     def read(self, x):
-        """``x``'s buffer as the device left it: a view of its host memory."""
+        """``x``'s buffer as the device left it: a view of its host memory, or, for a state laid out otherwise, a copy as recorded."""
         buf = self._storage(x)
-        return buf.numpy()[: int(np.prod(x.shape))].reshape(tuple(x.shape))
+        held = buf.numpy()[: int(np.prod(x.shape))]
+        laid = self.recording.laid_out.get(self._ref(x).root)
+        if laid is not None:
+            layout, shape = laid
+            logical = np.empty_like(held)
+            logical[layout.arrangement(shape)] = held
+            held = logical
+        return held.reshape(tuple(x.shape))
 
     def push(self, x) -> None:
-        """Send to the device what the host wrote into ``read(x)``'s view."""
+        """Send to the device what the host wrote into ``read(x)``'s view.
+
+        Raises:
+            NotImplementedError: ``x`` is a state laid out otherwise, whose
+                ``read`` is a copy: ``write`` it.
+        """
+        if self._ref(x).root in self.recording.laid_out:
+            raise NotImplementedError(
+                f"pushing a host edit of {x!r}, laid out otherwise, is not built: "
+                f"write it"
+            )
         buf = self._storage(x)
         buf.numpy_view()  # marks the host copy the newer, so to() sends it
         buf.to("npu")
@@ -859,9 +1249,18 @@ class CompiledGraph:
         tensor,
         release: Callable[[np.ndarray], None] | None = None,
         piece_bytes: int = UPLOAD_PIECE,
+        run: FullELFRun | PerStepSlot | None = None,
     ) -> None:
-        view = self.callable.get_storage(name).numpy_view()[: np.size(tensor)]
-        _store(view, tensor, release, piece_bytes)
+        call = self.callable
+        if run is None:
+            storage = call.get_storage(name)
+        elif isinstance(run, FullELFRun):
+            assert isinstance(call, FullELFCallable), "a run is a full ELF's"
+            storage = call.get_storage(name, run)
+        else:
+            assert isinstance(call, PerStepCallable), "a slot is an xclbin per step's"
+            storage = call.get_storage(name, run)
+        _store(storage.numpy_view()[: np.size(tensor)], tensor, release, piece_bytes)
 
     def upload(
         self,
@@ -871,6 +1270,8 @@ class CompiledGraph:
         """Copy every closed-over weight into its buffer, once per storage."""
         for key, (tensor, handle) in self.recording.weights.items():
             if key not in self._loaded:
+                if isinstance(tensor, CodedWeight):
+                    tensor = tensor.encode()
                 self._copy_in(handle.name, tensor, release, piece_bytes)
                 self._loaded.add(key)
 
@@ -879,12 +1280,37 @@ class CompiledGraph:
         release: Callable[[np.ndarray], None] | None = None,
         piece_bytes: int = UPLOAD_PIECE,
     ) -> CompiledGraph:
-        """Load the image and upload its weights now rather than on first call."""
-        self.callable
+        """Load the image, upload its weights and open its hw_context now rather than on first call, its other designs' too."""
+        for design in self.ranged:
+            design.load(release, piece_bytes)
+        call = self.callable
         self.upload(release, piece_bytes)
+        if isinstance(call, FullELFCallable):
+            # The first hw_context after the NPU autosuspends pays its resume (~130 ms).
+            call.handle
         return self
 
     def __call__(self, *tensors, **values) -> Any:
+        """Run the call on the design whose ranges hold ``values``.
+
+        Raises:
+            ValueError: No design's ranges hold ``values``.
+        """
+        if self.ranged:
+            design = next(
+                (
+                    d
+                    for d in (self, *self.ranged)
+                    if all(lo <= values[n] <= hi for n, (lo, hi) in d.boxes)
+                ),
+                None,
+            )
+            if design is None:
+                raise ValueError(
+                    f"{self.recording.name}: no design's ranges hold {values}"
+                )
+            if design is not self:
+                return design(*tensors, **values)
         self._stage(tensors, values)
         call = self.callable
         hosted: dict[int, list[HostStep]] = {}
@@ -904,10 +1330,11 @@ class CompiledGraph:
             call(idle=idle, between=between)
         else:
             call(
+                idle=self.plan.idle(self.recording.steps, values, call.starts),
                 between={
                     at: functools.partial(self._host, held, values)
                     for at, held in hosted.items()
-                }
+                },
             )
         outputs = [self.callable.get_buffer(h.ref()) for h in self.recording.returned]
         if not self.recording.carry:
@@ -915,25 +1342,76 @@ class CompiledGraph:
         return _results(outputs, self._next_values(values))
 
     def _host(self, steps: list[HostStep], values: Mapping[str, int]) -> None:
-        """Run ``steps`` on the device's buffers, then push what they wrote."""
+        """Run ``steps`` on the device's buffers, then push what they wrote.
+
+        A state laid out otherwise (``Recording.laid_out``) is read as
+        recorded and written back through its layout.
+        """
         for s in steps:
             reads = []
             for h in s.reads:
-                key = [slice(None)] * len(h.shape)
-                for axis, count in h.valid.items():
-                    key[axis] = slice(count.evaluate(values))
-                whole = self._storage(h).numpy()[: h.elements].reshape(h.shape)
-                reads.append(whole[tuple(key)])
+                laid = self.recording.laid_out.get(h.name)
+                if laid is None:
+                    whole = self._storage(h).numpy()[: h.elements].reshape(h.shape)
+                else:
+                    whole = self._as_recorded(h, laid)
+                reads.append(whole[h.valid_index(values)])
             with contextlib.ExitStack() as borrowed:
                 writes = [
-                    borrowed.enter_context(self._storage(h).overwrite())[
-                        : h.elements
-                    ].reshape(h.shape)
+                    (
+                        borrowed.enter_context(self._storage(h).overwrite())[
+                            : h.elements
+                        ].reshape(h.shape)
+                        if h.name not in self.recording.laid_out
+                        else self._as_recorded(h, self.recording.laid_out[h.name])
+                    )
                     for h in s.writes
                 ]
                 s.fn(*reads, *writes)
-            for h in s.writes:
+            for h, written in zip(s.writes, writes):
+                laid = self.recording.laid_out.get(h.name)
+                if laid is not None:
+                    layout, shape = laid
+                    storage = self.callable.get_storage(h.name)
+                    held = storage.numpy_view()[: int(np.prod(shape))]
+                    start = h.ref().start // bfp.itemsize(h.dtype)
+                    place = np.empty(held.size, dtype=np.int64)
+                    place[layout.arrangement(shape)] = np.arange(held.size)
+                    held[place[start : start + h.elements]] = written.reshape(-1)
+                    storage.to("npu")
+                    continue
                 self._storage(h).to("npu")
+
+    def _as_recorded(self, h: Handle, laid: tuple) -> np.ndarray:
+        """Return the part ``h`` of a state laid out otherwise, as recorded: a copy."""
+        layout, shape = laid
+        held = self.callable.get_storage(h.name).numpy()[: int(np.prod(shape))]
+        whole = np.empty_like(held)
+        whole[layout.arrangement(shape)] = held
+        start = h.ref().start // bfp.itemsize(h.dtype)
+        return whole[start : start + h.elements].reshape(h.shape)
+
+    def returned(
+        self, run: FullELFRun | PerStepSlot | None = None
+    ) -> dict[str, np.ndarray]:
+        """Return a copy of each output the last call returned, by name, from ``run``'s own buffers where it holds them."""
+        call = self.callable
+        out = {}
+        for h in self.recording.returned:
+            if run is None:
+                buf = call.get_buffer(h.ref())
+            elif isinstance(run, FullELFRun):
+                assert isinstance(call, FullELFCallable), "a run is a full ELF's"
+                buf = call.get_buffer(h.ref(), run)
+            else:
+                assert isinstance(
+                    call, PerStepCallable
+                ), "a slot is an xclbin per step's"
+                buf = call.get_buffer(h.ref(), run)
+            out[h.name] = np.array(buf.numpy()[: int(np.prod(h.shape))]).reshape(
+                h.shape
+            )
+        return out
 
     def start(self, run: FullELFRun, /, *tensors, **values) -> None:
         """Start a call of this full ELF on ``run`` without waiting for it.
@@ -950,6 +1428,25 @@ class CompiledGraph:
         call = self.callable
         assert isinstance(call, FullELFCallable), "a run is a full ELF's"
         call.start(run, idle=self.plan.idle(self.recording.steps, values))
+
+    def stage(self, slot: PerStepSlot, /, *tensors, **values) -> None:
+        """Write a call of this xclbin per step into ``slot``, to run with others in flight (``PerStepCallable.run_in_flight``).
+
+        Its buffers, and the dispatches the call leaves without work
+        (``Plan.idle``), which the slot does not start.
+
+        Raises:
+            ValueError: A host step runs between its dispatches.
+        """
+        if self.recording.host:
+            raise ValueError(
+                f"{self.recording.name}: a host step runs between its dispatches; "
+                f"call it, which waits on each"
+            )
+        self._stage(tensors, values, slot)
+        call = self.callable
+        assert isinstance(call, PerStepCallable), "a slot is an xclbin per step's"
+        slot.idle = self.plan.idle(self.recording.steps, values, call.starts)
 
     def emit_to(self, target: CompiledGraph) -> None:
         """Program this version's Emit to start a call of ``target``."""
@@ -969,7 +1466,9 @@ class CompiledGraph:
         )
         self.write(self.emit.program, program)
 
-    def _stage(self, tensors, values, run: FullELFRun | None = None) -> None:
+    def _stage(
+        self, tensors, values, run: FullELFRun | PerStepSlot | None = None
+    ) -> None:
         if len(tensors) != len(self.recording.inputs):
             raise TypeError(
                 f"{self.recording.name} takes {len(self.recording.inputs)} input(s), "
@@ -1006,7 +1505,7 @@ class CompiledGraph:
                 tensor = np.concatenate(
                     [e(tensor, self._address(e.buffer), values) for e in held]
                 )
-            self._copy_in(handle.name, tensor)
+            self._copy_in(handle.name, tensor, run=run)
         self._write_values(values, run)
 
     def _address(self, name: str) -> int:
@@ -1037,7 +1536,9 @@ class CompiledGraph:
                 nxt[name] = int(buf.numpy().reshape(-1)[0])
         return Carry(**nxt)
 
-    def _write_values(self, values, run: FullELFRun | None = None) -> None:
+    def _write_values(
+        self, values, run: FullELFRun | PerStepSlot | None = None
+    ) -> None:
         if self.emit is not None:
             n = len(self.emit.carried)
             head = self._storage(self.emit.carry).numpy_view()

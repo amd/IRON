@@ -21,9 +21,14 @@ from ml_dtypes import bfloat16
 import iron
 from iron import Scratchpad
 from iron.common import Precision, Unresolvable
+from iron.common.design import OperatorDesign
+from iron.common.elementwise import FinishStep
 from iron.operators.clamp import Clamp
 from iron.operators.copy import Copy, Gather
+from iron.operators.decode import Decode
 from iron.operators.depthwise_conv1d import DepthwiseConv1d
+from iron.operators.elementwise_add import ElementwiseAdd
+from iron.operators.elementwise_mul import ElementwiseMul
 from iron.operators.emit import Emit
 from iron.operators.flm.dequant.op import DequantBFP
 from iron.operators.flm.gemm.op import ProjectionGEMM
@@ -34,6 +39,7 @@ from iron.operators.flm.prefill_attn.op import (
     PrefillSlidingAttention,
 )
 from iron.operators.gemm import GEMM
+from iron.operators.gemv import GEMV
 from iron.operators.limbs import Limbs
 from iron.operators.magnitude import Magnitude
 from iron.operators.merge import Merge
@@ -43,6 +49,7 @@ from iron.operators.rms_norm import RMSNorm
 from iron.operators.rope import RoPE
 from iron.operators.sample import Sample
 from iron.operators.selective_scan import SelectiveScan
+from iron.operators.silu import SiLU
 from iron.operators.softmax import Softmax
 
 pytestmark = pytest.mark.usefixtures("npu2")
@@ -112,6 +119,30 @@ def test_transfer_size_not_dividing_a_bounded_row_is_rejected(npu2):
     with pytest.raises(ValueError, match="one row of the bounded axis"):
         copy(tile_size=1024)  # every tunable given
     assert copy().resolved(npu2).tile_size == G * D
+
+
+def test_a_bound_landing_on_the_descriptors_iteration_is_refused(npu2):
+    """A 4-D walk bounded on its outermost axis, the three below it not merging: refused by name.
+
+    The bound would land on the descriptor's iteration, whose passes a
+    per-call length does not count: the copy would move its iterations'
+    rows each per row its reference moves.
+    """
+    copy = Copy(
+        input_buffer_size=8 * 6 * 10 * 128,
+        src=TensorAccessPattern(
+            (8, 6, 10, 128), 0, [8, 3, 5, 64], [7680, 2560, 256, 1]
+        ),
+        dst=TensorAccessPattern((8, 960), 0, [8, 960], [960, 1]),
+        src_bound=0,
+        dst_bound=0,
+        dtype=bfloat16,
+    )
+    resolved = copy.resolved(npu2)
+    with pytest.raises(Unresolvable, match="lands on the descriptor's iteration"):
+        resolved.x.transfers(npu2)
+    with pytest.raises(Unresolvable, match="lands on the descriptor's iteration"):
+        OperatorDesign(resolved).module()
 
 
 def test_channels_not_dividing_the_shared_run_are_rejected():
@@ -185,6 +216,37 @@ def test_a_tile_past_what_one_core_holds_is_refused_not_split(npu2):
     with pytest.raises(Unresolvable, match="tile_size=16384 exceeds the 8192"):
         RMSNorm(rows=1, tile_size=16384).resolved(npu2)
     assert RMSNorm(rows=2, tile_size=8192).resolved(npu2).tile_size == 8192
+
+
+def test_a_decode_whose_tiles_overflow_a_core_is_refused(npu2):
+    """Four 8192-wide rows are 64 KiB of output alone; resolution takes rows that fit.
+
+    Resolve refuses them, a capacity of the device, as the catalog skips.
+    """
+    with pytest.raises(Unresolvable, match="bytes of a core's 65536"):
+        Decode(M=64, K=8192, rows=4).resolve(npu2)
+    with pytest.raises(Unresolvable, match="bytes of a core's 65536"):
+        Decode(M=64, K=8192, rows=4, num_aie_columns=8).resolved(npu2)
+    op = Decode(M=64, K=8192).resolved(npu2)
+    assert op.held(npu2, op.rows) <= npu2.core_memory_bytes
+    assert op.rows == 1
+
+
+def test_a_streamed_softmax_past_aie2s_program_memory_is_refused(npu1):
+    """48 streamed rows a core fit AIE2P's program memory and overflow AIE2's."""
+    with pytest.raises(ValueError, match="at most 40 rows on aie2, not 48"):
+        Softmax(
+            rows=192,
+            cols=8192,
+            num_aie_columns=4,
+            block=1024,
+            streamed=True,
+        ).resolved(npu1)
+    assert (
+        Softmax(rows=160, cols=8192, num_aie_columns=4, block=1024, streamed=True)
+        .resolved(npu1)
+        .streamed
+    )
 
 
 def test_softmax_with_no_column_count_that_tiles_is_refused(npu2):
@@ -327,6 +389,67 @@ def test_mha_of_one_query_that_does_not_pack_is_refused(kwargs, why, npu2):
         MHA(seq_len=1, kv_len=512, **kwargs).resolved(npu2)
 
 
+@pytest.mark.parametrize(
+    "kwargs,why",
+    [
+        (
+            dict(
+                num_heads=8,
+                d=128,
+                seq_len=256,
+                window=11,
+                scale=1.0,
+                num_pipelines=4,
+                soft_cap=50.0,
+            ),
+            "no soft cap or relative band",
+        ),
+    ],
+    ids=["soft_cap"],
+)
+def test_mha_one_core_a_block_past_aie2p_is_refused(kwargs, why, npu2):
+    """AIE2P's fused block caps no score and adds no band."""
+    with pytest.raises(Unresolvable, match=why):
+        MHA(
+            **{"num_pipelines": 8, **kwargs},
+            heads_interleaved=True,
+            kv_paired=True,
+            cores_per_block=1,
+        ).resolved(npu2)
+
+
+def test_mha_with_lanes_its_resolve_does_not_set_is_an_error_not_a_refusal(npu2):
+    """KV lanes are resolve's to set (one for three cores a block): another count is an error in the code, which no fallback hides."""
+    op = MHA(
+        num_heads=8,
+        d=64,
+        seq_len=256,
+        heads_interleaved=True,
+        kv_paired=True,
+        cores_per_block=3,
+    ).resolved(npu2)
+    assert op.kv_lanes == 1
+    with pytest.raises(RuntimeError, match="resolve\\(\\) sets it"):
+        op.replace(kv_lanes=2)
+
+
+def test_a_kernel_factory_s_size_refusals_reach_compatible_as_unresolvable(npu2):
+    """A GEMV finishing a 16-row tile with SiLU, and a Sample of odd chunks: each refused by its kernel's factory, as Unresolvable.
+
+    npu2's vectors are 32 wide.
+    """
+    with pytest.raises(Unresolvable, match="vector step"):
+        GEMV(
+            M=64,
+            K=64,
+            tile_size_input=4,
+            tile_size_output=16,
+            finish=(FinishStep.of(SiLU(size=64, tile_size=32), 0),),
+        ).resolved(npu2)
+    with pytest.raises(Unresolvable, match="chunk must"):
+        Sample(vocab=4096, cores=2, chunk=255).resolved(npu2)
+
+
 def test_sample_with_more_cores_than_a_memtile_joins_is_refused(npu2):
     """Each select core's summary is one input stream of the memtile they join in.
 
@@ -351,6 +474,19 @@ def test_a_streamed_softmax_core_with_more_rows_than_it_unrolls_is_refused(npu2)
     with pytest.raises(ValueError, match="at most 48 rows"):
         Softmax(rows=1024, cols=8192, num_aie_columns=1).resolved(npu2)
     assert Softmax(rows=256, cols=8192, num_aie_columns=8).resolved(npu2).streamed
+
+
+def test_a_capped_float32_softmax_row_past_a_core_is_refused(npu2):
+    """The float32 path streams only a plain row: a capped one, held whole, is refused at a deep cache's row; a plain one streams."""
+    with pytest.raises(ValueError, match="holds a row of 32704 cols whole"):
+        Softmax(rows=32, cols=32704, input_dtype=np.float32, soft_cap=50.0).resolved(
+            npu2
+        )
+    plain = Softmax(rows=32, cols=32704, input_dtype=np.float32).resolved(npu2)
+    assert plain.streamed and plain.cols % plain.block == 0
+    assert (
+        not Softmax(rows=32, cols=1024, input_dtype=np.float32).resolved(npu2).streamed
+    )
 
 
 def test_a_float32_softmax_under_a_per_call_bound_is_refused(npu2):
@@ -634,6 +770,34 @@ def test_flm_decode_layer_rejects_unknown_configurations(kwargs, match):
 
 
 @pytest.mark.parametrize(
+    "make",
+    [
+        lambda: GEMV(M=256, K=256, coded_a=True, a_capacity=7),
+        lambda: Decode(M=64, K=64, capacity=7),
+    ],
+    ids=["gemv", "decode"],
+)
+def test_coded_rows_take_no_capacity_but_the_kernels(make):
+    with pytest.raises(TypeError, match="takes no argument"):
+        make()
+
+
+def test_a_gemv_folds_one_binary_finish_step(npu2):
+    """A second two-input consumer is refused, not built past ``validate``."""
+    gemv = GEMV(
+        M=2048,
+        K=2048,
+        tile_size_input=4,
+        tile_size_output=512,
+        num_aie_columns=4,
+        num_channels=1,
+    )
+    added = gemv.fold(ElementwiseAdd(size=2048, tile_size=512), 1)
+    assert added is not None and not added.rides
+    assert added.fold(ElementwiseMul(size=2048, tile_size=512), 0) is None
+
+
+@pytest.mark.parametrize(
     "make, match",
     [
         (lambda: DepthwiseConv1d(rows=64, channels=48), "32-lane vectors"),
@@ -682,3 +846,43 @@ def test_flm_decode_layer_rejects_unknown_configurations(kwargs, match):
 def test_a_validate_or_compatible_branch_refuses(make, match, npu2):
     with pytest.raises(ValueError, match=match):
         make().resolved(npu2)
+
+
+@pytest.mark.parametrize(
+    "shape, match",
+    [
+        (dict(M=256, K=96), "multiple of 64"),
+        (dict(M=256, K=128, num_batches=8, repeat=4), "re-reads an activation A"),
+    ],
+)
+def test_a_coded_gemv_refuses_what_its_rows_cannot_carry(shape, match):
+    """Coded rows are whole 64-weight units, of a weight A read once."""
+    with pytest.raises(ValueError, match=match):
+        GEMV(**shape, coded_a=True).resolved()
+
+
+@pytest.mark.parametrize(
+    "extra, match",
+    [
+        (dict(output_dtype=np.float16), "bfloat16 or float32"),
+        (dict(output_dtype=np.float32, coded_a=True), "no coded A"),
+    ],
+    ids=["dtype", "coded"],
+)
+def test_a_gemv_refuses_a_c_its_kernel_does_not_write(extra, match):
+    with pytest.raises(ValueError, match=match):
+        GEMV(M=256, K=128, **extra).resolved()
+
+
+def test_a_float32_gemv_folds_no_finish_step(npu2):
+    """Finish steps run on bf16 tiles, so a float32 C takes none."""
+    gemv = GEMV(
+        M=2048,
+        K=2048,
+        tile_size_input=4,
+        tile_size_output=512,
+        num_aie_columns=4,
+        num_channels=1,
+        output_dtype=np.float32,
+    )
+    assert gemv.fold(ElementwiseAdd(size=2048, tile_size=512), 1) is None

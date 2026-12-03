@@ -17,6 +17,7 @@ from math import prod
 
 import numpy as np
 import pytest
+from aie import ir
 from aie.dialects.aie import DMAChannelDir
 from aie.helpers.taplib import PerCall, TensorAccessPattern
 from aie.helpers.util import v8bfp16ebs8
@@ -77,7 +78,7 @@ N = PerCall("n", Kind.SCRATCHPAD, np.int32).affine()
 
 def test_split_takes_every_batch_and_broadcasts():
     op = MV(M=256, K=128, num_batches=100)
-    a_transfers = op.A.transfers()
+    a_transfers = op.A.transfers(op.dev)
     assert [(lane, word) for lane, _, word, _ in a_transfers] == [
         (0, None),
         (1, None),
@@ -86,7 +87,7 @@ def test_split_takes_every_batch_and_broadcasts():
     assert a_transfers[1][1] == TensorAccessPattern(
         (100, 256, 128), 128 * 128, [100, 128, 128], [256 * 128, 128, 1]
     )
-    ((b_lane, b_tap, _, _),) = op.B.transfers()
+    ((b_lane, b_tap, _, _),) = op.B.transfers(op.dev)
     assert b_lane == 0
     assert b_tap == TensorAccessPattern((100 * 128,), 0, [100 * 128], [1])
 
@@ -101,7 +102,7 @@ def test_a_bounded_operand_goes_round_robin_over_the_lanes():
     op.use_value("valid", N)
     op = op.resolved(NPU2_4COL)
     word = op.value("valid_x")
-    assert op.x.transfers() == [
+    assert op.x.transfers(op.dev) == [
         (
             0,
             TensorAccessPattern((1, 32, 2, 8), 0, [1, 32, 1, 8], [0, 16, 8, 1]),
@@ -119,7 +120,7 @@ def test_a_bounded_operand_goes_round_robin_over_the_lanes():
     batched = MV(M=256, K=128, num_batches=3)
     batched.use_value("valid", N)
     batched = batched.resolved(NPU2_4COL)
-    (_, tap, word, unit), *_ = batched.A.transfers()
+    (_, tap, word, unit), *_ = batched.A.transfers(batched.dev)
     # The 64 x 128 tile is a run past one wrap, so it takes the two inner
     # slots as 8 x 1024; the tile count sits above them.
     assert tap == TensorAccessPattern(
@@ -146,8 +147,8 @@ def test_a_bounded_rope_lane_takes_whole_positions_and_their_angles():
     op.use_value("valid_angles", PerCall("m", Kind.SCRATCHPAD, np.int32).affine())
     op = op.resolved(from_name("npu2", n_cols=8))
     lanes = op.num_aie_columns
-    x = op.x.transfers()
-    angles = op.angles.transfers()
+    x = op.x.transfers(op.dev)
+    angles = op.angles.transfers(op.dev)
     for (xs, xa, _, _), (as_, aa, _, _) in zip(x, angles, strict=True):
         assert xs == as_
         rows = xa.gather(np.arange(prod(xa.tensor_dims)))[::cols] // cols
@@ -326,6 +327,26 @@ def test_on_an_xclbin_a_copy_bounded_on_its_innermost_axis_sizes_it(npu2):
     ]
 
 
+def test_in_a_full_elf_a_copy_bounded_below_its_rows_is_refused(npu2):
+    """The copy above in a full ELF: refused by name.
+
+    A per-call length patched into its descriptor cuts the descriptor's
+    length, not the innermost axis's wrap, so it would bound the first of
+    the 16 rows alone. An xclbin's stream, regenerated per call, sizes the
+    innermost axis itself (the test above).
+    """
+    cache = iron.state((16, 4, 256), name="cache")
+
+    class G(iron.Graph):
+        def body(self, x, *, n: Scratchpad[np.int32], pos: Scratchpad[np.int32]):
+            Copy.step(Softmax.step(x[:, :n]), cache[:, pos])
+
+    t = G().record(x=(16, 256))
+    (op,) = [o for o in t.operators if isinstance(o, Copy)]
+    with pytest.raises(ValueError, match="below the iteration, outermost"):
+        generated_sequence(op.resolved(), full_elf=True)
+
+
 @pytest.mark.parametrize(
     "length, error, match",
     [
@@ -395,21 +416,23 @@ def test_on_an_xclbin_a_per_call_length_sizes_the_coalesced_descriptor(
 def test_flm_gemm_keyword_construction_tunes_from_the_device():
     # Keyword construction leaves every tunable to resolution, which reads the
     # device alone; the operator's extent is checked against the resolved
-    # tunables by compatible(), not folded into its defaults.
+    # tunables by compatible(), not folded into its defaults. B's host shape
+    # follows bfp16_b, never a tunable: it is known untuned.
     untuned = flm_gemm.ProjectionGEMM(
         M=512, K=1024, N=1024, precision=Precision.MEDIUM, bfp16_b=True
     )
     assert untuned.tile_n is None
-    # B's layout is the caller's, so its host shape is known before a device.
-    assert untuned.buffers[1].shape == (1024 * 1024 // bfp.BLOCK,)
-    with pytest.raises(ValueError, match="pass bfp16_b=True"):
-        flm_gemm.ProjectionGEMM(
-            M=512, K=1024, N=1024, precision=Precision.MEDIUM
-        ).resolved(from_name("npu2", n_cols=8))
+    assert untuned.buffers[1].shape == (1024 * 1024 // 8,)
     op = flm_gemm.ProjectionGEMM(
         M=512, K=1024, N=1024, precision=Precision.MEDIUM, bfp16_b=True
     ).resolved(from_name("npu2", n_cols=8))
-    assert (op.tile_n, op.m_chunk, op.rows, op.cols, op.bfp16_b) == (64, 1, 4, 8, True)
+    assert (op.tile_n, op.m_chunk, op.rows, op.num_aie_columns, op.bfp16_b) == (
+        64,
+        1,
+        4,
+        8,
+        True,
+    )
     assert (op.tile_ma, op.l1_b_depth) == (32, 2)
     # tile_n is resolution, not a function of K: the same on every shape.
     assert (
@@ -444,7 +467,8 @@ def test_flm_gemm_keyword_construction_tunes_from_the_device():
         "a_half": 2 * 128 * 1024,
         "c_half": 2 * 128 * 1024,
         "b_passes_repeat": 1,
-        "b_resident": 1,
+        "b_peek_repeat": 0,
+        "b_drained": 0,
     }
     with pytest.raises(ValueError, match="multiple of 256"):
         flm_gemm.ProjectionGEMM(
@@ -533,6 +557,66 @@ def test_flm_gemm_selects_its_activation_by_a_word():
     assert silu.resolved().residents["mode"] == Epilogue.SILU.mode
 
 
+@pytest.mark.parametrize(
+    "operator,shape",
+    [
+        (
+            flm_gemm.ProjectionGEMM,
+            dict(M=512, K=512, N=1024, b_col_maj=True, precision=Precision.MEDIUM),
+        ),
+        (
+            flm_gemm.ProjectionGEMM,
+            dict(M=512, K=3072, N=1024, b_col_maj=True, precision=Precision.MEDIUM),
+        ),
+        (GEMV, dict(M=1024, K=512, num_aie_columns=4, tile_size_output=8)),
+    ],
+    ids=["resident_b", "streamed_b", "gemv"],
+)
+@pytest.mark.parametrize("bounded", [False, True])
+def test_projection_releases_each_task_after_output_completion(
+    operator, shape, bounded
+):
+    op = operator(**shape)
+    if bounded:
+        op.use_value("valid", N)
+    module = OperatorDesign(op).module()
+    operations = []
+
+    def collect(operation):
+        if operation.name.startswith("aiex.dma_"):
+            operations.append(operation)
+        return ir.WalkResult.ADVANCE
+
+    module.operation.walk(collect)
+    configured = {}
+    starts = {}
+    releases = {}
+    awaits = []
+    frees = []
+    for position, operation in enumerate(operations):
+        if operation.name in (
+            "aiex.dma_configure_task",
+            "aiex.dma_configure_task_for",
+        ):
+            configured[operation] = position
+        elif operation.name == "aiex.dma_start_task":
+            starts.setdefault(operation.operands[0].owner, []).append(position)
+        elif operation.name in ("aiex.dma_await_task", "aiex.dma_free_task"):
+            releases.setdefault(operation.operands[0].owner, []).append(position)
+            if operation.name == "aiex.dma_await_task":
+                awaits.append(position)
+            else:
+                frees.append(position)
+
+    assert configured.keys() == starts.keys() == releases.keys()
+    for handle, position in configured.items():
+        assert len(releases[handle]) == 1
+        assert position < min(starts[handle])
+        assert max(starts[handle]) < releases[handle][0]
+    assert awaits and frees
+    assert max(awaits) < min(frees)
+
+
 def _flm_gemm_moves(op, full_elf, rows):
     """Bytes each operand of ``op``'s sequence moves in a call with row bound ``rows``.
 
@@ -601,7 +685,7 @@ def test_a_bounded_flm_gemm_moves_a_and_c_for_the_units_its_bound_reaches(
     op.use_value("valid", N)
     op = op.resolved(dev)
     assert op._b_resident == (K != 8960)
-    blocks = -(-width // (op.tile_n * op.cols))
+    blocks = -(-width // (op.tile_n * op.num_aie_columns))
     full_elf = image == "elf"
     whole = _flm_gemm_moves(unbounded, full_elf, M)
     for rows, units in ((15, 1), (256, 1), (257, 2), (2048, 8)):

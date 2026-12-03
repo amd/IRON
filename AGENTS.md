@@ -96,8 +96,21 @@ pydocstyle rules, `D205` and `D401` included.
   `trace=`.
 - `iron/tune/`: autotuning, at the edge: nothing in the core imports it.
   `python -m iron.tune.cli GEMV M=2048 K=8192` times one operator;
-  `python -m iron.lm.tune <application>` rewrites a model's
-  `profiles/<device>.json`.
+  `python -m iron.tune <application>` tunes a model's profile with
+  `iron.tune.cli.tune`, given the model's calls and its battery: it codes
+  the weights where that gains (`iron.tune.plan.seeded`), searches the
+  calls from there (`iron.tune.search.search`), writes what it finds to
+  `<device>.found.json`, and rewrites `<device>.json` once the model's
+  battery (`iron.lm.validate`) holds it bit-identical, with
+  `<device>.report.txt` beside it (what it added and dropped, each
+  version's time against the seed). It starts from `<device>.json`, from no
+  profile (`--blank`) or from what an earlier tune found (`--resume`);
+  entries the calls never run (another model's, another version's) are
+  kept as they are. `--budget SECONDS` bounds it: the search prices edits
+  until the share kept to check and validate is left. `--npu-lock PATH`
+  takes a flock around each run on the NPU, `--record-failures` keeps what
+  does not build or builds wrong in the ledger, and `--hold OPERATOR`
+  leaves a class's tunables as the profile gives them.
 - `iron/lm/`: what every language model shares (see "Language models").
 - `iron/applications/<name>/`: one model each; `tests/applications/<name>/`
   its tests.
@@ -228,6 +241,63 @@ values, weights, state and profiles are named. The rules:
   reference and raises at the first step outside its tolerance.
 - `graph.reference(...)` runs the body through each operator's
   `reference()` on the host.
+- A profile's `"compositions"` entries (`iron.common.declare.composition`)
+  name steps that run together, matched on their classes and dims
+  (`Recording.occurrences`); a member gives the tunables its step takes
+  only there. `Graph.compile` (not with `check=True`) builds each match:
+  - A `Region` runs as one device configuration. Its edges feed a
+    consumer's input from a producer's output on-chip: `stream`, their
+    lanes meeting directly (`Operand.feed`), one output feeding several
+    consumers where several edges name it; `staged`, lanes that differ in
+    count, tile or order joined, split, or joined and split again through
+    memtiles (`Staging`). Parts with no edge between them are issued at
+    once. A region whose one worker holds its steps in order runs as a
+    fold, a consumer's kernel run in its producer's cores
+    (`Operator.fold`). `iron.common.graph.fusion.candidates` lists the
+    stream and staged runs a recording admits.
+  - A `Configuration` names designs loaded together, so its steps run
+    without reconfiguring between them: in a full ELF one configuration,
+    and per step its steps in a row one xclbin dispatched once (a merge,
+    `iron.common.graph.packing.merges`).
+  An entry's `Scope(versions=...)` (each a version's inputs by name,
+  `Recording.version`) limits it to those versions: a decode step and a
+  prompt chunk run the same arrays at other extents, so a grouping that
+  pays in one can cost in the other. A switch between configurations costs
+  about 40 us plus 7 us per column on npu2, and a dispatch per step about
+  120 us, the costs a configuration removes (`iron.common.graph.packing`).
+  The search (`iron.tune.search.search`) prices groupings as
+  configurations. Its estimate of what a grouping costs beyond its steps'
+  own times is a per-device model each priced change of configurations
+  refits, seeded from `iron/tune/costs/<device>.json`
+  and written back to `$NPU_CACHE_HOME/iron/costs/<device>.json`, so one
+  device's tunes start from the last. Each round orders its edits by the
+  most each can save (`iron.tune.search.Headroom`) and records the seconds
+  each kind took (`iron.tune.pace`, `$NPU_CACHE_HOME/iron/pace`);
+  `--dry-run` logs what a tune's first round would take from those
+  records, building and timing nothing. With a ledger
+  (`iron.tune.failures.Ledger`) a search keeps each compiler crash, build failure,
+  hang or mismatch it hits in this machine's ledger with a repro;
+  `python -m iron.tune.failures --recheck` tries them again with the
+  current toolchain.
+- Coded weights: a GEMV with `"coded_a": true` in its profile entry reads
+  its weight as mlir-aie's lossless coded rows (`aie.utils.coded`, about
+  0.76x the bytes, bit-identical output), so a decode step bound by weight
+  reads runs faster; a GEMM-bound prompt chunk or encoder does not gain.
+  The recorder binds the coded rows as a weight of their own, encoded at
+  compile and cached under `NPU_CACHE_HOME`; a weight with a row past
+  capacity (15 exceptions) is read plain, with a warning naming the row.
+  For a model's decoder:
+  1. Check its checkpoint fits: `aie.utils.coded.encode_rows` on each
+     decode GEMV weight raises, naming the row, where one does not
+     (every shipped decoder fits: Llama 3.2 1B and 3B, Granite 4.2 3B,
+     Granite 4.0-H 1B and Gemma 4 E2B).
+  2. Set `coded_a` on every GEMV shape whose steps share an array, or on
+     none of them: `coded_a` is part of the array, so coding some steps of
+     a shared array splits it, and a packing that fit runs out of cores.
+  3. Run one `python -m iron.tune <application>` from that profile,
+     then one `python -m iron.lm.validate` against the model's stock
+     profile.
+  aie2p and aie2 both build the kernel; npu2 is the one measured.
 
 `iron/applications/llama/model.py` is the worked example;
 `iron/tests/common/test_graph.py` records it device-free and
@@ -249,8 +319,10 @@ Check the code before relying on a line here; it is the authority.
   over a cache costs the context, not the cache.
 - **One compile, any context.** A decoder is two versions, a decode step
   and a prompt chunk; `max_seq_len` sizes only the caches and the RoPE
-  table. Caches are `(max_seq_len, num_key_value_heads, head_dim)` so a
-  call's write is contiguous and no descriptor strides by the context.
+  table. Caches are `(max_seq_len, num_key_value_heads, 2, head_dim)`, a
+  position's keys and values side by side, so a call writes a run of
+  positions, a KV head's block of keys and values is one DMA pattern, and
+  no descriptor strides by the context.
   `tests/applications/long_context/`'s
   `test_nothing_grows_with_the_context` holds every decoder to this.
 - **DMA descriptors.** A pattern past one buffer descriptor's limits is
@@ -266,15 +338,22 @@ Check the code before relying on a line here; it is the authority.
 
 ### Not built, or limited
 
-- An xclbin image is one dispatch per step; several steps in one xclbin
-  dispatch are refused.
+- An xclbin image is one dispatch per step, or per fusion; `check=True`,
+  which checks each step on its own dispatch, refuses fusions.
 - A full ELF call is one command however long it runs: a prompt chunk's
   attention grows with the context, and a tower's with its image. The
   driver's command timeout must cover the longest, as the
   [installation](docs/installation.md) sets it.
-- Tuning times each operator alone, not inside the image it runs in.
-  Kernel cycle counts skip only GEMM settings, only on npu2, and never with
-  a column-major B.
+- Tuning screens each operator's settings alone and prices the ones that
+  pass in place; a composition (a region, a configuration) is priced in
+  place against the profile it joins, and kept only where no version is
+  slower and every check holds it to its refinement. Kernel cycle counts
+  skip only GEMM settings, only on npu2, and never with a column-major B.
+- Fusion: a staged edge under a per-call bound needs both sides to move
+  the same whole rounds every call; a staged lane must visit each element
+  once, so `flm.ProjectionGEMM`'s A, re-read once per column block, is not
+  fed on-chip; fused members never share an array, so steps of one design
+  packed each take their own cores.
 
 ## Tests
 
@@ -307,8 +386,9 @@ Each hardware workflow runs one job per runner, Phoenix (NPU1) and Krackan
   `main` and `devel`.
 - `examples.yml`: `tests/applications/`, non-extensive, on every PR: each
   model loaded once for its shortest call (a 13-token prompt, one token
-  drawn; an embedding model's or a toy's own checks) and the device-free
-  reference tests.
+  drawn; an embedding model's or a toy's own checks), a decoder's 20 benched
+  decode steps checked against its golden, and the device-free reference
+  tests.
 - `nightly.yml`: every `tests/applications/`
   test, extensive ones too, each night: the depth a model's checks have
   (accuracy, determinism, sampling, chat turns, long generations, the
@@ -385,8 +465,15 @@ tunables and profiles already do that job.
 - `cli.py`: `main`, the command line every model shares (`--help` lists
   its options, `-v` logs iron's INFO lines), and `exports`, a model
   package's lazy `__getattr__`.
+- `validate.py`: `python -m iron.lm.validate <application> --checkpoint DIR
+  --candidate PROFILE_DIR`, a candidate profile against the model's own on
+  real weights: live fusions and packed groups, bit identity over a prompt
+  ending in a partial chunk, KL against golden, TTFT and decode tok/s
+  interleaved, and with `--bisect` the composition entries a mismatch
+  comes from.
 - `generation.py`, `testing.py`: sampling and the device tests' checks;
-  they need only `logits(tokens)`. `tune.py`: `python -m iron.lm.tune`.
+  they need only `logits(tokens)`. `calls.py`: the calls a decoder is
+  timed in when `python -m iron.tune` tunes it.
 
 A model's device test is `tests/applications/<name>/test.py` and imports
 its application as `iron.applications.<name>`: CI's example suite runs

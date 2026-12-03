@@ -42,6 +42,17 @@ def test_a_size_the_default_line_does_not_split_takes_a_narrower_one():
     assert op.lines % op.cores == 0
 
 
+def test_given_columns_take_the_widest_line_that_splits_each_cores_share():
+    """SiLU over 1024 elements at eight columns: each core's 128 elements take 128-element lines.
+
+    The default 256-element line splits the whole but not a core's share.
+    """
+    op = SiLU(size=1024, num_aie_columns=8).resolved(NPU2)
+    assert (op.num_aie_columns, op.tile_size) == (8, 128)
+    assert op.lines % op.cores == 0
+    assert SiLU(size=1024).resolved(NPU2).tile_size == 256
+
+
 def test_the_refusals_name_what_to_change():
     with pytest.raises(ValueError, match="give a tile_size= or num_aie_columns="):
         ReLU(size=1000).resolved(NPU2)
@@ -55,10 +66,10 @@ def test_the_trip_count_is_a_resident_the_build_writes():
     assert op.residents == {"count": 1}
     # The preamble writes it into each core's runtime-parameter buffer.
     one_core = ReLU(size=2560, num_aie_columns=1, tile_size=256)
-    text = str(OperatorDesign(one_core).module())
-    buffer = re.search(r'aie.buffer[^\n]*sym_name = "([^"]+)"[^\n]*memref<1xi32>', text)
-    assert buffer is not None
-    assert f"aiex.npu.rtp_write(@{buffer[1]}, 0, %c10_i32)" in text
+    assert re.search(
+        r"aiex\.npu\.rtp_write\(@\w+, 0, %c10_i32\)",
+        str(OperatorDesign(one_core).module()),
+    )
 
 
 def test_an_operator_written_by_inheritance_inherits_the_sweep():

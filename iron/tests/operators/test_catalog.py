@@ -22,6 +22,8 @@ import pytest
 
 import iron.operators as catalog
 from iron.common import Operator, Unresolvable
+from iron.common.declare.operand import DescriptorRefused
+from iron.common.declare.operator import device_fit
 from iron.common.testing import Case, Testing, run_test, vectors
 from iron.tests.support.declared import declared
 from iron.tests.support.tools import DEVICES
@@ -55,10 +57,20 @@ def test_operator(
     cls: type[Operator], declaration: Testing, case: Case, record_property
 ):
     dev = aie_utils.get_current_device()
+    op = cls(**case.kwargs)
+    # A case resolve() finds no legal values for on this device skips; one
+    # compatible() refuses once resolved is a declaration's error, and fails.
+    deferred = device_fit.set(False)
     try:
-        op = cls(**case.kwargs).resolved(dev)
+        with aie_utils.set_current_device(dev):
+            op.resolve(dev)
+    except DescriptorRefused:
+        raise
     except Unresolvable as e:
         pytest.skip(str(e))
+    finally:
+        device_fit.reset(deferred)
+    op = op.resolved(dev)
     extra = declaration.draw(op) if declaration.draw is not None else {}
     tolerance = op.tolerance()
     if tolerance is None:

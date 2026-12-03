@@ -17,7 +17,7 @@ from aie.dialects.aie import (
     get_target_model,
 )
 from aie.helpers.taplib import TensorAccessPattern
-from aie.iron import Buffer, In, InOut, ObjectFifo, Out, TaskGroup, Worker
+from aie.iron import Buffer, In, InOut, ObjectFifo, Out, Worker
 from aie.iron.controlflow import range_
 from aie.iron.kernels import sample
 from aie.utils.compile.jit.params import divisors, param, per_call, tunable, widths
@@ -44,6 +44,10 @@ def slices(vocab: int, cores: int, k_max: int) -> tuple[int, int]:
     """`(slice, last)`: the logits each select core but the last reads, and the last's.
 
     An even split where there is one, else the smallest slice of the fewest calls.
+
+    Raises:
+        Unresolvable: No split over ``cores`` gives even slices of at least
+            ``k_max``.
     """
     if vocab % cores == 0 and vocab // cores % 2 == 0 and vocab // cores >= k_max:
         return vocab // cores, vocab // cores
@@ -62,7 +66,7 @@ def slices(vocab: int, cores: int, k_max: int) -> tuple[int, int]:
             if best[0] == fewest:
                 break
     if best is None:
-        raise ValueError(
+        raise Unresolvable(
             f"Sample: vocab ({vocab}) does not split over {cores} cores into even "
             f"slices (4-byte DMA) of at least k_max ({k_max})"
         )
@@ -105,6 +109,8 @@ def _logits(op: "Sample") -> dict:
 
 class Sample(Operator):
     """Draw the next token from a row of logits (exact temperature/top-k)."""
+
+    selects = True
 
     # A token id; anything but exact is wrong.
     test = Testing(
@@ -189,7 +195,7 @@ class Sample(Operator):
         size, last = slices(self.vocab, self.cores, self.k_max)
         tail = self.chunk if last == size else _largest_chunk(last, last // 2)
         if tail is None:
-            raise ValueError(
+            raise Unresolvable(
                 f"Sample: the last slice of {last} logits does not split into even "
                 f"chunks (4-byte DMA)"
             )
@@ -213,13 +219,11 @@ class Sample(Operator):
         runs, combine = self.runs, self.combine()
         selects = {run: self.select(*run) for run in set(runs)}
         words = sample.summary_words(self.slice_size, self.k_max)
-        # Every core reads the draw row.
-        of_draw = ObjectFifo(self.draws.obj_type, depth=self.draws.depth)
-        self.draws.bind(of_draw.prod())
-        of_token = ObjectFifo(self.token.obj_type, depth=self.token.depth)
-        self.token.bind(of_token.cons())
-        of_record = ObjectFifo(self.tokens.obj_type, depth=self.tokens.depth)
-        self.tokens.bind(of_record.cons())
+        # Every select core and the combine core read the draw row, a fresh
+        # cons() each.
+        (draw_ends,) = self.draws.fifos(self.draws.depth, readers=self.cores + 1)
+        (token,) = self.token.fifos(self.token.depth)
+        (record,) = self.tokens.fifos(self.tokens.depth)
         # The summaries meet in a memtile, column 0 first. A join input fills
         # its object up to the next offset, so a shorter last summary ends it.
         of_summaries = ObjectFifo(
@@ -259,13 +263,15 @@ class Sample(Operator):
             of_tok.release(1)
             of_rec.release(1)
 
-        workers, logits = [], []
+        logits = self.logits.fifos(
+            self.logits.depth,
+            obj_type=[
+                np.ndarray[(chunk,), np.dtype[self.logits.dtype]]
+                for _, chunk, _ in runs
+            ],
+        )
+        workers = []
         for c, (run, chunk, drawable) in enumerate(runs):
-            of_x = ObjectFifo(
-                np.ndarray[(chunk,), np.dtype[self.logits.dtype]],
-                depth=self.logits.depth,
-            )
-            logits.append(of_x.prod())
             state = Buffer(
                 np.ndarray[(sample.SELECT_STATE_WORDS,), np.dtype[np.int32]],
                 initial_value=np.zeros(sample.SELECT_STATE_WORDS, dtype=np.int32),
@@ -274,8 +280,8 @@ class Sample(Operator):
                 Worker(
                     select_body,
                     [
-                        of_x.cons(),
-                        of_draw.cons(),
+                        logits[c],
+                        draw_ends[c],
                         of_summary[c].prod(),
                         selects[run, chunk, drawable],
                         state,
@@ -283,15 +289,14 @@ class Sample(Operator):
                     ],
                 )
             )
-        self.logits.bind(logits)
         workers.append(
             Worker(
                 combine_body,
                 [
                     of_summaries.cons(),
-                    of_draw.cons(),
-                    of_token.prod(),
-                    of_record.prod(),
+                    draw_ends[self.cores],
+                    token,
+                    record,
                     combine,
                 ],
             )
@@ -302,21 +307,23 @@ class Sample(Operator):
         """One group: the draw and the logits in, then the record and the token."""
         row = self.row if self.row.per_call else None
         at = self.at if self.at.per_call else None
-        tg = TaskGroup()
+        tg = rt.task_group()
         self.draws.fill(self.draws[0], group=tg, offset_parameter=row)
         for c, (run, chunk, _) in enumerate(self.layout().runs):
             # Core c's slice, once per select stream.
             streams = sample.select_streams(run, chunk)
             start = c * self.slice_size
             piece = TensorAccessPattern.full((self.vocab,))[start : start + run]
-            halves = self.logits.split(run)
+            halves = self.logits.split(run, self.dev)
             tap = halves and piece.split(0, halves[1]).repeat(streams)
-            taps = [tap] if tap and self.logits.fits(tap) else [piece] * streams
+            taps = (
+                [tap] if tap and self.logits.fits(tap, self.dev) else [piece] * streams
+            )
             for tap in taps:
                 self.logits.fill(tap, lane=c, group=tg)
         self.tokens.drain(self.tokens[:1], group=tg, wait=True, offset_parameter=at)
         self.token.drain(group=tg, wait=True)
-        tg.finish()
+        rt.finish(tg)
 
     def ops(self) -> int:
         return 0  # a draw, not arithmetic: its figure is latency

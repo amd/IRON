@@ -12,4 +12,22 @@ profile. Nothing in the graph core imports it.
 
 ::: iron.tune.autotune
 
-::: iron.lm.tune
+::: iron.tune.survey
+
+::: iron.tune.plan
+
+::: iron.tune.fusions
+
+::: iron.tune.costmodel
+
+::: iron.tune.pace
+
+::: iron.tune.failures
+
+::: iron.tune.cli
+
+::: iron.tune.__main__
+
+::: iron.lm.calls
+
+::: iron.lm.validate

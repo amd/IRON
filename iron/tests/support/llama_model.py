@@ -15,6 +15,7 @@ import tempfile
 from pathlib import Path
 
 import numpy as np
+import pytest
 from ml_dtypes import bfloat16
 
 from iron import Profile
@@ -145,11 +146,19 @@ def small(seed=0, **config) -> Llama:
     return model
 
 
-def llama_1b(num_hidden_layers=16) -> Llama:
-    """Llama 3.2 1B's real shape with unset weights: for builds, not numbers.
+def llama_1b(num_hidden_layers=16, **config) -> Llama:
+    """Llama 3.2 1B's real shape with unset weights, as changed by ``config``: for builds, not numbers.
 
     ``num_hidden_layers`` below 16 builds a shallower model of the same layer: the
     designs are the same at any depth.
     """
-    config = dataclasses.replace(REAL_1B, num_hidden_layers=num_hidden_layers)
+    config = dataclasses.replace(REAL_1B, num_hidden_layers=num_hidden_layers, **config)
     return Llama(config, checkpoint(config).tree("unread"))
+
+
+@pytest.fixture(scope="module")
+def llama_recordings():
+    """``small()``'s decode step and prompt chunk, recorded."""
+    model = small()
+    decode_shapes, prompt_shapes = model.shapes()
+    return model.record(**decode_shapes), model.record(**prompt_shapes)

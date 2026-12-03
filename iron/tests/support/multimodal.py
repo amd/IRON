@@ -87,7 +87,9 @@ def small_causal(golden):
     rng = np.random.default_rng(8)
     tokens = rng.integers(0, IMAGE, 300)
     tokens[250:266] = IMAGE
-    soft = (rng.standard_normal((16, config.hidden_size)) / 8).astype(bfloat16)
+    # Through float32: ml_dtypes 0.7 rounds float64 to bfloat16 directly, 0.6 through it.
+    soft = (rng.standard_normal((16, config.hidden_size)) / 8).astype(np.float32)
+    soft = soft.astype(bfloat16)
 
     hf = golden(
         "multimodal", lambda: Placed.build("llama", config, weights), config, weights

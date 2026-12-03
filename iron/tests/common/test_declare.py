@@ -13,6 +13,7 @@ identity) is mlir-aie's and tested there. The design-generating half is
 
 import numpy as np
 import pytest
+from aie.helpers.taplib import TensorAccessPattern
 from aie.iron import In, ObjectFifo, Out, ScratchpadParameter
 from aie.iron.device import from_name
 from aie.utils import bfp
@@ -22,7 +23,8 @@ from ml_dtypes import bfloat16
 import iron
 from iron import Profile, Scratchpad
 from iron.common import Built, Operator, Rtp, Unresolvable, Value, Xclbin
-from iron.common.declare.operand import active_runtime, axis_of
+from iron.common.declare.composition import Scope, StateLayout
+from iron.common.declare.operand import active_runtime, axis_of, viewed
 from iron.common.design import OperatorDesign, OperatorRuntime
 from iron.operators.mha import MHA
 from iron.tests.support.declare import Rows
@@ -341,6 +343,19 @@ def test_a_field_resolve_computes_is_kept_by_copies_and_checked_once_known():
         Derived(M=1024, K=128).resolved(NPU2)
 
 
+def test_a_copy_of_a_resolved_operator_keeps_its_access_layout_and_residency_resolved_again():
+    layout = StateLayout(buffer="A", order=("row", "element"), tile=(32,))
+    access = dict(
+        burst_length=256,
+        transfer_bytes=4096,
+        relaid=(("A", layout, (1024, 128)),),
+        resident=(("B", "kept_B", (128,), (0,)),),
+    )
+    again = MV(M=1024, K=128).resolved(NPU2).replace(**access).resolved(NPU2)
+    assert {n: vars(again)[n] for n in access} == access
+    assert again.replace(transfer_bytes=0).resolved(NPU2).transfer_bytes == 0
+
+
 def test_a_profile_fills_the_tunables_a_call_leaves_open():
     p = Profile()
     p.add(MV, columns=4, tile_out=32)  # any MV: a declared default (64) counts as open
@@ -361,6 +376,28 @@ def test_a_profile_fills_the_tunables_a_call_leaves_open():
     assert MV(M=1024, K=128).columns is None and MV(M=1024, K=128).tile_out == 64
     assert p.tunables_for(MV, dict(M=1024, K=256)) == {"columns": 4, "tile_out": 16}
     assert len(p) == 2
+
+
+def test_a_shape_entry_scoped_to_a_version_applies_there_alone_over_one_that_is_not():
+    """An entry scoped to a graph version gives its tunables in that version alone, over an unscoped one naming the same dims; outside any version only unscoped entries apply."""
+    here, there = ((("x", (8,), "bfloat16"),), (("x", (4,), "bfloat16"),))
+    only_here = Scope(versions=frozenset({here}))
+    p = Profile()
+    p.add(MV, columns=4, tile_out=32)
+    p.add(MV, only_here, tile_out=16)
+    assert p.make(MV, version=here, M=1024, K=128).tile_out == 16
+    assert p.make(MV, version=there, M=1024, K=128).tile_out == 32
+    assert p.make(MV, M=1024, K=128).tile_out == 32
+    p.put(MV, only_here, columns=2)
+    p.put(MV, tile_out=64)
+    assert len(p) == 2
+    dims = dict(M=1024, K=128)
+    assert p.tunables_for(MV, dims, here) == {"columns": 2, "tile_out": 16}
+    assert p.tunables_for(MV, dims, there) == {"columns": 4, "tile_out": 64}
+    p.remove(MV, {}, only_here)
+    assert p.tunables_for(MV, dims, here) == {"columns": 4, "tile_out": 64}
+    with pytest.raises(ValueError, match="graph versions alone"):
+        p.add(MV, Scope(occurrences=(0,)), columns=2)
 
 
 def test_a_tunable_given_as_none_is_left_to_the_profile():
@@ -588,3 +625,64 @@ def test_a_reference_only_operator_takes_no_image():
 
         class Shipped(Doubled, image=Xclbin(url="u", sha256="0" * 64, filename="f")):
             pass
+
+
+def test_an_equal_operator_resolves_from_the_first_unless_a_binding_differs(npu2):
+    """npu2's float32 d=128 core holds two key blocks, one once three of its words are bound per call.
+
+    An equal operator takes the first's resolution as a copy of its own; one with
+    bindings resolves afresh.
+    """
+    shape = dict(
+        num_heads=24,
+        num_KV_heads=8,
+        d=128,
+        seq_len=2048,
+        kv_len=4096,
+        num_pipelines=8,
+        heads_interleaved=True,
+        kv_paired=True,
+        cores_per_block=1,
+    )
+    first = MHA(**shape).resolved(npu2)
+    bound = MHA(**shape)
+    for name in ("s_q", "s_kv", "q_start"):
+        bound.use_value(name)
+    again = MHA(**shape)
+    assert first.kv_depth == 2
+    assert bound.resolved(npu2).kv_depth == 1
+    copied = again.resolved(npu2)
+    assert copied.kv_depth == 2 and copied is not first
+    again.use_value("s_q")
+    assert not copied.value("s_q").per_call and first.bound_values == {}
+
+
+def test_a_walk_of_a_window_is_a_walk_of_its_wider_rows():
+    """A block of a window's rows walks the same rows of the buffer, each its window's run; a walk across the window's rows has no walk there."""
+    window = TensorAccessPattern((8, 32), 8, [8, 16], [32, 1])
+    rows = TensorAccessPattern((8, 16), 32, [4, 16], [16, 1])
+    walked = viewed(window, rows)
+    buffer = np.arange(8 * 32)
+    want = buffer.reshape(8, 32)[2:6, 8:24].reshape(-1)
+    assert np.array_equal(buffer[walked.gather(np.arange(buffer.size))], want)
+    across = TensorAccessPattern((8, 16), 0, [1, 24], [0, 1])
+    with pytest.raises(ValueError, match="across the axes"):
+        viewed(window, across)
+
+
+def test_a_run_over_whole_rows_of_a_view_walks_each_row_of_the_buffer():
+    """A walk running on over whole rows of a view, as a row of a weight read in strided runs, walks each run where the view lays it."""
+    window = TensorAccessPattern((8, 32), 8, [8, 16], [32, 1])
+    two = viewed(window, TensorAccessPattern((8, 16), 16, [1, 32], [0, 1]))
+    buffer = np.arange(8 * 32)
+    want = buffer.reshape(8, 32)[1:3, 8:24].reshape(-1)
+    assert np.array_equal(buffer[two.gather(np.arange(buffer.size))], want)
+    runs = TensorAccessPattern((16, 128), 0, [16, 4, 16], [128, 32, 1])
+    rows = TensorAccessPattern((16, 64), 0, [4, 64], [64, 1])
+    walked = viewed(runs, rows)
+    weight = np.arange(16 * 128)
+    want = weight.reshape(16, 4, 32)[:4, :, :16].reshape(-1)
+    assert np.array_equal(weight[walked.gather(np.arange(weight.size))], want)
+    offset = TensorAccessPattern((16, 64), 8, [1, 64], [0, 1])
+    with pytest.raises(ValueError, match="across the axes"):
+        viewed(runs, offset)

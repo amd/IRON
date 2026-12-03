@@ -13,8 +13,14 @@ timed once per NPU and power mode.
 
 from __future__ import annotations
 
+import concurrent.futures
+import contextlib
+import contextvars
 import dataclasses
 import datetime
+import enum
+import fcntl
+import functools
 import hashlib
 import json
 import math
@@ -22,24 +28,32 @@ import os
 import re
 import statistics
 import subprocess
+import time
 import uuid
-from collections.abc import Callable, Hashable, Mapping, Sequence
+from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
 from pathlib import Path
+from typing import TextIO
 
 import numpy as np
 from aie.iron import Out
+from aie.iron.device import Device
+from aie.iron.kernel import ExternalFunction
 from aie.utils import bfp
-from aie.utils.benchmark import Stats, run_interleaved
+from aie.utils.benchmark import Stats, cpu_wait_us, run_interleaved
 from aie.utils.compile import NPU_CACHE_HOME
 
 from iron.common.declare import Operand, Operator
+from iron.common.declare.composition import Switch
 from iron.common.declare.value import Value
 from iron.common.design import OperatorDesign
+from iron.common.graph.clock import kernel_cycles
 from iron.common.graph.record import Recording
-from iron.common.image.callable import ImageCallable
+from iron.common.image.callable import FullELFCallable, ImageCallable
+from iron.common.image.compose import Packing
 from iron.common.image.link import FullELF, PerStep
 from iron.common.image.sequence import Image
-from iron.common.image.step import BufferRef, SequenceStep
+from iron.common.image.step import BufferRef, Fusion, SequenceStep
+from iron.operators.elementwise_add import ElementwiseAdd
 
 
 @dataclasses.dataclass(frozen=True)
@@ -48,13 +62,63 @@ class Timing:
 
     Where the runs are settings of one design, a setting whose runs take
     more than ``cutoff`` times the fastest setting's once ``settle`` rounds
-    are in is timed no further, its figure those rounds'.
+    are in is timed no further, its figure those rounds'. Before that, one
+    whose step takes more than ``first_cutoff`` times the fastest step in the
+    first round stops there, where that fastest step takes at least
+    ``first_floor_us``: a few-microsecond step's first round is too noisy.
     """
 
     rounds: int = 8
     calls: int = 50
     settle: int = 2
     cutoff: float = 1.5
+    first_cutoff: float = 2.0
+    first_floor_us: float = 100.0
+
+    def first_round_stops(self, steps_us: Sequence[float]) -> set[int]:
+        """Return the indices of ``steps_us`` (each setting's step in the first round, the default first) timed no further."""
+        fastest = min(steps_us)
+        if self.rounds < 2 or fastest < self.first_floor_us:
+            return set()
+        return {
+            i
+            for i, step in enumerate(steps_us)
+            if i and step > self.first_cutoff * fastest
+        }
+
+
+@dataclasses.dataclass
+class Spent:
+    """Seconds a tune spent fitting, waited on builds and spent timing on the device, while it is ``SPENT``.
+
+    Attributes:
+        build_s: Waiting on compiles: a probe's or a version's.
+        timing_s: Loading, checking and timing what was built.
+        plan_s: Fitting what a search prices or takes, and telling whether it
+            builds what its base builds (``search.fit``, ``search.built_alike``).
+    """
+
+    build_s: float = 0.0
+    timing_s: float = 0.0
+    plan_s: float = 0.0
+
+    @staticmethod
+    def charge(build_s: float = 0.0, timing_s: float = 0.0) -> None:
+        """Add to the current ``SPENT``, if any."""
+        if (spent := SPENT.get()) is not None:
+            spent.build_s += build_s
+            spent.timing_s += timing_s
+
+
+SPENT: contextvars.ContextVar[Spent | None] = contextvars.ContextVar(
+    "SPENT", default=None
+)
+
+#: The share of a tune's budget kept back to finish it: each search's end-to-end
+#: check, the final verify at every point and validate. Measured on npu2 packing
+#: tunes: Granite 4.0-H 1B 6 of its 66 minutes, Granite 4.2 3B about 70 of 170
+#: (its verify times a 2048-token prompt chunk at every context point).
+RESERVE_SHARE = 0.4
 
 
 def standard_error(samples: Sequence[float]) -> float | None:
@@ -107,7 +171,8 @@ class Standalone:
         full_elf: How the runlist is packaged: one full ELF, else an xclbin
             per design dispatched step by step.
         distinct: Every step runs on buffers of its own, as a graph's do, so
-            no step finds its inputs in a SoC cache.
+            no step finds its inputs in a SoC cache. A fused edge needs this
+            (see `fusions`); a pack or a merge, with no edge, does not.
         values: Per operator, each per-call value by name: the tuner cannot
             know what a value means. One derived from bound extents follows
             from theirs.
@@ -115,6 +180,20 @@ class Standalone:
             would not be representative (a draw row's temperature and top-k).
         load: Write the per-call values now; with `False` the image is built
             and seeded, and `load()` writes them.
+        build_only: Compile the image and stop: no buffers on the device, so
+            a thread may build ahead of the dispatches (``prebuild``).
+        fusions: Edges to feed a consumer step's input from a producer
+            step's output on-chip, each a `Fusion` whose `steps` are indices
+            into `runlist`: a fed consumer's named buffer shares its
+            producer's, rather than a name of its own.
+        fuse: `fusions` are passed to `Image`, so each streams on-chip. With
+            `False` the shared buffer stays a normal host round trip, the
+            baseline a fusion is priced against.
+        packing: The designs a full ELF configures as one device.
+        teardown: A full ELF undoes each configuration once done, in place of
+            the reset before the next (``FullELF``'s ``teardown``).
+        switch: How a full ELF enters each configuration (``FullELF``'s
+            ``switch``); None expands each load into writes.
     """
 
     def __init__(
@@ -127,7 +206,21 @@ class Standalone:
         inputs: Mapping[Operator, Mapping[str, np.ndarray]] | None = None,
         full_elf: bool = True,
         load: bool = True,
+        fusions: Sequence[Fusion] = (),
+        fuse: bool = True,
+        packing: Packing = Packing(),
+        build_only: bool = False,
+        teardown: bool = False,
+        switch: Switch | None = None,
     ):
+        if any(f.edges for f in fusions) and not distinct:
+            # An edge's buffer is named from its repeat-local producer and
+            # consumer indices (_shared below); not distinct, every repeat
+            # but the first resolves to another repeat's canonical slot, so
+            # the name never matches and the feed silently goes unwired. A
+            # pack or a merge takes no edges, so its repeats may still share
+            # buffers.
+            raise ValueError("a fused edge needs distinct=True: each its own buffers")
         self.steps = list(runlist)
         values, inputs = values or {}, inputs or {}
         self._values = {op: dict(values.get(op, {})) for op in self.steps}
@@ -138,10 +231,20 @@ class Standalone:
             k if distinct else firsts[id(op)] for k, op in enumerate(self.steps)
         ]
         self._filled = sorted(set(self._slot))
+        # A fed consumer's input is named for its producer's output: no
+        # buffer of its own, host-visible or not.
+        self._shared = {
+            (e.consumer, e.input): f"s{e.producer}_{e.output}"
+            for fusion in fusions
+            for e in fusion.edges
+        }
+        self._internal = set(self._shared.values())
         in_names, out_names = [], []
         for k in self._filled:
             op = self.steps[k]
             for buf, name_ in zip(op.buffers, self._names(k, op)):
+                if name_ in self._internal:
+                    continue
                 (out_names if buf.role is Out else in_names).append(name_)
         steps = [
             SequenceStep(op, tuple(map(BufferRef, self._names(self._slot[k], op))))
@@ -149,10 +252,18 @@ class Standalone:
         ]
         # Configure the array every call, as a design beside others in a
         # model's image is, so one timed alone pays that too.
-        packaging = FullELF(reconfigure=True) if full_elf else PerStep()
+        packaging = (
+            FullELF(reconfigure=True, packing=packing, teardown=teardown, switch=switch)
+            if full_elf
+            else PerStep()
+        )
         self.sequence = Image(
-            Recording.of_steps(name, steps, in_names, out_names), packaging
+            Recording.of_steps(name, steps, in_names, out_names),
+            packaging,
+            fusions=fusions if fuse else (),
         ).compile()
+        if build_only:
+            return
         self.callable = self.sequence.get_callable()
         rng = np.random.default_rng(seed)
         self._before: dict[str, np.ndarray] = {}
@@ -160,9 +271,13 @@ class Standalone:
             op = self.steps[k]
             names = self._names(k, op)
             addressed = op.addressed_inputs(
-                {buf.name: self.address(n) for buf, n in zip(op.buffers, names)}, rng
+                {buf.name: self.address(n) for buf, n in zip(op.buffers, names)},
+                rng,
+                self._values[op],
             )
             for buf, name_ in zip(op.buffers, names):
+                if name_ in self._internal:
+                    continue
                 if buf.name in addressed:
                     content = np.ascontiguousarray(addressed[buf.name], buf.dtype)
                     self._bytes(name_)[: buf.nbytes] = content.view(np.uint8)
@@ -174,7 +289,7 @@ class Standalone:
         ops = {id(op): op for op in self.steps}.values()
         artifacts = self.sequence.artifacts
         # An extent read only through its derivations has no word in a full
-        # ELF; an xclbin chain has no parameter table, its values dispatch-time.
+        # ELF; an xclbin fusion has no parameter table, its values dispatch-time.
         self._symbols = {
             v.symbol: np.int32(self._value(op, self._values[op], v))
             for op in ops
@@ -209,18 +324,24 @@ class Standalone:
         inputs: Mapping[str, np.ndarray],
         rng: np.random.Generator,
     ) -> np.ndarray:
+        if buf.name not in inputs and buf.coded:
+            # Random bytes are no coded row: an exception index past the row
+            # would write past the core's scratch.
+            drawn = rng.standard_normal(buf.logical_shape, dtype=np.float32)
+            return buf.device_form(drawn).reshape(-1).view(np.uint8)
         if buf.name not in inputs:
             return _sample(buf.dtype, buf.nbytes, rng)
-        content = np.ascontiguousarray(inputs[buf.name], dtype=buf.dtype)
+        content = np.ascontiguousarray(
+            buf.device_form(inputs[buf.name]), dtype=buf.dtype
+        )
         if content.nbytes != buf.nbytes:
             raise ValueError(
                 f"input {buf.name!r} is {content.nbytes} bytes, its buffer {buf.nbytes}"
             )
         return content.reshape(-1).view(np.uint8)
 
-    @staticmethod
-    def _names(k: int, op: Operator) -> list[str]:
-        return [f"s{k}_{b.name}" for b in op.buffers]
+    def _names(self, k: int, op: Operator) -> list[str]:
+        return [self._shared.get((k, b.name), f"s{k}_{b.name}") for b in op.buffers]
 
     def _bytes(self, name: str) -> np.ndarray:
         return self.callable.get_storage(name).numpy_view().view(np.uint8)
@@ -232,6 +353,11 @@ class Standalone:
         if root is None:
             raise ValueError(f"{name} has no device binding to address")
         return root.address() + view.storage_offset
+
+    def release(self) -> None:
+        """Free a full ELF's run and context now, however long this probe or a traceback holding it lives."""
+        if isinstance(self.callable, FullELFCallable):
+            self.callable.release(force=True)
 
     def digest(self) -> str:
         """Run once: the sha256 of what every step ``written``."""
@@ -250,20 +376,25 @@ class Standalone:
         op = self.steps[k]
         out = {}
         for buf, name in zip(op.buffers, self._names(self._slot[k], op)):
+            if name in self._internal:
+                continue
             if buf.fills:
                 data = self._before.get(name, self._bytes(name)[: buf.nbytes])
-                out[buf.name] = data.view(buf.host_dtype).reshape(buf.host_shape)
+                out[buf.name] = buf.logical_form(
+                    data.view(buf.host_dtype).reshape(buf.host_shape)
+                )
         return out
 
     def written(self, k: int = 0) -> dict[str, np.ndarray]:
         """Return what step ``k`` wrote in the last run, by buffer name.
 
-        Along a bounded axis only the rows under the call's bound.
+        Along a bounded axis only the rows under the call's bound; a fused step's elided
+        buffer (no host copy once fused) is left out.
         """
         op = self.steps[k]
         out = {}
         for buf, name in zip(op.buffers, self._names(self._slot[k], op)):
-            if not buf.drains:
+            if not buf.drains or name in self._internal:
                 continue
             under = [slice(None)] * len(buf.shape)
             for extent in op.bound_extents:
@@ -314,31 +445,219 @@ def judge(
     return None
 
 
+class NpuLock:
+    """An exclusive flock on ``path``, re-entrant in this process, held around one measurement.
+
+    A context lives from an image's first dispatch until it is released, and another
+    process creating one meanwhile fails (``DRM_IOCTL_AMDXDNA_CREATE_HWCTX``, err -22),
+    so a caller holds this until its images are released, not just around a dispatch.
+    """
+
+    def __init__(self, path: str | Path):
+        self.path = Path(path)
+        self.depth = 0
+        self.file: TextIO | None = None
+
+    def __enter__(self) -> NpuLock:
+        if self.depth == 0:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            self.file = open(self.path, "a+")
+            fcntl.flock(self.file.fileno(), fcntl.LOCK_EX)
+        self.depth += 1
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.depth -= 1
+        if self.depth == 0:
+            assert self.file is not None, "opened by the outermost __enter__"
+            fcntl.flock(self.file.fileno(), fcntl.LOCK_UN)
+            self.file.close()
+            self.file = None
+
+
+def _build_in_order(chain: Sequence[Callable[..., Standalone]]) -> None:
+    for build in chain:
+        build(build_only=True)
+
+
+def prebuild(
+    chains: Iterable[Sequence[Callable[..., Standalone]]],
+) -> dict[Callable[..., Standalone], concurrent.futures.Future]:
+    """Each of ``chains``' images compiled on a pool of ``BUILD_JOBS`` threads, a chain in order on one.
+
+    So the device times one batch while the next builds; building one again then reads
+    the compile cache. A chain's images share a design: built one after another, the
+    later ones read the cores the first compiled instead of compiling them beside it.
+    A build's error is its chain's future's, raised where the caller builds it for real.
+    """
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=BUILD_JOBS)
+    out: dict[Callable[..., Standalone], concurrent.futures.Future] = {}
+    for chain in chains:
+        future = pool.submit(contextvars.copy_context().run, _build_in_order, chain)
+        out |= dict.fromkeys(chain, future)
+    pool.shutdown(wait=False)
+    return out
+
+
+# Where amdxdna keeps its parameters, its command timeout among them.
+WATCHDOG = Path("/sys/module/amdxdna/parameters")
+
+# Where modprobe reads the options it loads a module with, in its own order of
+# precedence (modprobe.d(5)).
+MODPROBE = (
+    Path("/etc/modprobe.d"),
+    Path("/run/modprobe.d"),
+    Path("/usr/local/lib/modprobe.d"),
+    Path("/usr/lib/modprobe.d"),
+    Path("/lib/modprobe.d"),
+)
+
+# The watchdog must allow this many times the longest command a tune times at
+# the starting profile: a narrowed setting runs slower.
+WATCHDOG_HEADROOM = 2.0
+
+
+def watchdog_s(
+    directory: Path = WATCHDOG, options: Sequence[Path] = MODPROBE
+) -> float | None:
+    """Return the driver's command timeout, seconds; None where it is neither readable nor set, or 0 (no timeout).
+
+    amdxdna's ``tdr_timeout_ms`` on newer drivers, ``timeout_in_sec`` on older,
+    read from the module's parameters in ``directory``. Where those are
+    root's alone (``-r--------``, as amdxdna 2.25 makes them), the value an
+    ``options amdxdna`` line in a modprobe configuration under ``options``
+    loads the module with, the first directory's that sets it.
+
+    Args:
+        directory: The module's parameters.
+        options: Modprobe's configuration directories, by precedence.
+    """
+    timeouts = (("tdr_timeout_ms", 1e-3), ("timeout_in_sec", 1.0))
+    for name, seconds in timeouts:
+        try:
+            limit = int((directory / name).read_text())
+        except (OSError, ValueError):
+            continue
+        return limit * seconds or None
+    for folder in options:
+        try:
+            conf = sorted(folder.glob("*.conf"))
+        except OSError:
+            continue
+        for path in conf:
+            try:
+                lines = path.read_text().splitlines()
+            except OSError:
+                continue
+            for line in lines:
+                words = line.split("#", 1)[0].split()
+                if words[:2] != ["options", "amdxdna"]:
+                    continue
+                for word in words[2:]:
+                    name, _, value = word.partition("=")
+                    for timeout, seconds in timeouts:
+                        if name == timeout and value.isdigit():
+                            return int(value) * seconds or None
+    return None
+
+
+class CheckTooLong(RuntimeError):
+    """``sized``: one call a round would still take a timing past its cap.
+
+    The check's length, not either build's: a caller tells it apart by type.
+    """
+
+
+def sized(
+    timing: Timing, runs: Sequence[Callable[[], object]], cap_us: float = math.inf
+) -> Timing:
+    """Return ``timing`` with a round of ``runs`` about ``ROUND_US`` long, each at least ``MIN_CALLS`` calls.
+
+    A round of long steps (a prompt chunk's, hundreds of ms) runs fewer calls, its
+    median no noisier for it; fewer still, down to one, where the timing would take
+    past ``cap_us``. Each of ``runs`` is called once, to time it.
+
+    Raises:
+        CheckTooLong: One call a round would take past ``cap_us``.
+    """
+    begun = time.perf_counter()
+    for run in runs:
+        run()
+    round_us = (time.perf_counter() - begun) * 1e6
+    calls = max(MIN_CALLS, min(timing.calls, int(ROUND_US / round_us)))
+    # run_interleaved calls each run twice before it times them.
+    fits = int((cap_us / round_us - 2) / timing.rounds) if cap_us < math.inf else calls
+    if fits < 1:
+        raise CheckTooLong(
+            f"{timing.rounds} rounds of one call take about "
+            f"{(timing.rounds + 2) * round_us / 1e6:.0f} s, past {cap_us / 1e6:.0f} s"
+        )
+    return dataclasses.replace(timing, calls=min(calls, fits))
+
+
+# Tries a timing gets past run_interleaved's CPU-wait guard: a busy moment on
+# the host passes, a design never causes it.
+CPU_WAIT_TRIES = 3
+
+
+class CpuWaitRefused(RuntimeError):
+    """``time_interleaved``: the CPU-wait guard refused every try.
+
+    The host's state, not the design's: a caller tells it apart by type.
+    """
+
+
 def time_interleaved(
     runs: Sequence[ImageCallable],
     timing: Timing,
     groups: Sequence[Hashable | None] = (),
     fastest: float = math.inf,
     log: Callable[[str], None] = print,
+    lock: NpuLock | None = None,
 ) -> list[Stats]:
     """Each loaded image's per-round medians, microseconds (``samples_us``).
 
     Each call's figure the time the image itself took, which its
     ``KernelResult`` carries: mlir-aie's ``run_interleaved``, whose arguments
-    and errors these are.
+    and errors these are, its CPU-wait guard scaled to the most dispatches a call
+    of ``runs`` issues. The timing thread's CPU wait over it is logged. Dispatches
+    under ``lock`` where given.
+
+    Raises:
+        CpuWaitRefused: The guard refused it ``CPU_WAIT_TRIES`` times.
     """
-    return run_interleaved(
-        list(runs),
-        rounds=timing.rounds,
-        calls=timing.calls,
-        settle=timing.settle,
-        cutoff=timing.cutoff,
-        groups=list(groups) or None,
-        fastest_us=fastest,
-        completion_cores=True,
-        idle=True,
-        log=log,
-    )
+    cap = max(run.cpu_wait_cap_us() for run in runs)
+    refusals: list[str] = []
+    while len(refusals) < CPU_WAIT_TRIES:
+        began = cpu_wait_us()
+        try:
+            with lock or contextlib.nullcontext():
+                stats = run_interleaved(
+                    list(runs),
+                    rounds=timing.rounds,
+                    calls=timing.calls,
+                    settle=timing.settle,
+                    cutoff=timing.cutoff,
+                    groups=list(groups) or None,
+                    fastest_us=fastest,
+                    completion_cores=True,
+                    max_cpu_wait_us=cap,
+                    idle=True,
+                    log=log,
+                )
+        except RuntimeError as e:
+            if "for a CPU" not in str(e):
+                raise
+            refusals.append(str(e))
+            log(f"    {e} (cap {cap:.0f} us); try {len(refusals)} of {CPU_WAIT_TRIES}")
+            continue
+        ended = cpu_wait_us()
+        if began is not None and ended is not None:
+            log(
+                f"    CPU wait {ended - began:.0f} us in all; guard {cap:.0f} us a call"
+            )
+        return stats
+    raise CpuWaitRefused("; ".join(refusals))
 
 
 # The device contexts the driver holds at once; each run timed keeps one.
@@ -346,6 +665,19 @@ CONTEXTS = 16
 
 # Past this nothing stays in a cache, and the repeats' copies would not fit.
 DISTINCT_BYTES = 256 * 2**20
+
+# Images compiled at once ahead of the dispatches: each compile runs its
+# cores' kernels in parallel itself.
+BUILD_JOBS = 4
+
+# A batch's round of runs takes about this long, each run at least
+# MIN_CALLS times: a prompt chunk's step is hundreds of ms.
+ROUND_US = 2e6
+MIN_CALLS = 3
+
+# A step longer than this is timed as the excess of two runs over one, not
+# ``repeats``: a dispatch's ~160 us and its jitter are a small share of it.
+LONG_STEP_US = 20e3
 
 
 @dataclasses.dataclass(frozen=True)
@@ -378,15 +710,6 @@ class Measurement:
         default_factory=lambda: datetime.date.today().isoformat()
     )
 
-    def against_default(self) -> tuple[float, float | None]:
-        """``difference`` from the default timed beside it."""
-        default = self.default_round_us
-        return self.difference(
-            dataclasses.replace(
-                self, t_step_us=statistics.median(default), round_us=default
-            )
-        )
-
     def difference(self, other: Measurement) -> tuple[float, float | None]:
         """How much longer a step of this one takes than one of ``other``, and that difference's standard error.
 
@@ -402,6 +725,26 @@ class Measurement:
         if own_noise is None or other_noise is None:
             return delta, None
         return delta, math.hypot(own_noise, other_noise)
+
+    def against_default(self, default: Measurement) -> tuple[float, float | None]:
+        """``difference`` from the default timed beside it in its own run, else from ``default``.
+
+        A batch, or a cached figure, pairs with its own run's default, not another run's.
+        """
+        if not self.default_round_us:
+            return self.difference(default)
+        delta = self.t_step_us - statistics.median(self.default_round_us)
+        return delta, standard_error(
+            [a - b for a, b in zip(self.round_us, self.default_round_us)]
+        )
+
+
+def _hashed(arrays: Mapping[str, np.ndarray] | None) -> list[tuple[str, str]]:
+    """``arrays`` by name, each a sha256 of its contents, so a cache key follows what an input holds rather than its identity."""
+    return sorted(
+        (name, hashlib.sha256(np.ascontiguousarray(a).tobytes()).hexdigest())
+        for name, a in (arrays or {}).items()
+    )
 
 
 class Cache:
@@ -445,15 +788,11 @@ class Cache:
         as one full ELF or not.
         """
         design = OperatorDesign(op.resolved()).compilable()
-        given = sorted(
-            (name, hashlib.sha256(np.ascontiguousarray(a).tobytes()).hexdigest())
-            for name, a in (inputs or {}).items()
-        )
         key = (
             design.recipe_hash,
             design.artifact_hash,
             sorted((values or {}).items()),
-            given,
+            _hashed(inputs),
             full_elf,
         )
         return hashlib.sha256(repr(key).encode()).hexdigest()[:32]
@@ -467,6 +806,7 @@ class Cache:
         if not path.exists():
             return None
         fields = json.loads(path.read_text())
+        fields.pop("op", None)
         if fields.keys() != {f.name for f in dataclasses.fields(Measurement)}:
             return None
         return Measurement(
@@ -477,8 +817,73 @@ class Cache:
             }
         )
 
-    def put(self, key: str, m: Measurement) -> None:
-        write(self.directory / f"{key}.json", json.dumps(dataclasses.asdict(m)) + "\n")
+    def put(self, key: str, m: Measurement, op: Operator | None = None) -> None:
+        """Write ``m`` at ``key``, with the resolved ``op`` it times: its class and every parameter, the tunables named."""
+        fields: dict[str, object] = dict(dataclasses.asdict(m))
+        if op is not None:
+            params = type(op).declaration.params
+            fields["op"] = {
+                "class": type(op).__name__,
+                "params": {n: vars(op)[n] for n in params if n in vars(op)},
+                "tunables": sorted(n for n, p in params.items() if p.tunable),
+            }
+        text = json.dumps(
+            fields, default=lambda v: v.value if isinstance(v, enum.Enum) else str(v)
+        )
+        write(self.directory / f"{key}.json", text + "\n")
+
+    @staticmethod
+    def switch_cost_key(
+        dev, teardown: bool = False, switch: Switch | None = None
+    ) -> str:
+        """Return the entry a device-configuration switch's cost at ``dev`` is kept in.
+
+        The probe designs ``switch_cost`` alternates, so editing how they are generated
+        misses rather than reusing a stale cost; a switch that tears down is its own,
+        as is each way of entering a configuration (``Switch``) but the default.
+        Each command ends on a reset array (``Composition``), which the key names,
+        but one streamed as control packets.
+        """
+        designs = [
+            OperatorDesign(op.resolved(dev)).compilable()
+            for op in _switch_cost_probes(dev)
+        ]
+        key = (
+            *((d.recipe_hash, d.artifact_hash) for d in designs),
+            *(["teardown"] if teardown else []),
+            *([switch.value] if switch is not None else []),
+            *([] if switch is Switch.CONTROL_PACKETS else ["reset_after_command"]),
+        )
+        return hashlib.sha256(repr(key).encode()).hexdigest()[:32]
+
+    def get_cycles(self, recipe_key: str) -> int | None:
+        """Return the cycles per call kept for the kernel ``recipe_key``; None if none are."""
+        path = self.directory / "kernels" / f"{recipe_key}.json"
+        if not path.exists():
+            return None
+        return json.loads(path.read_text())["cycles"]
+
+    def put_cycles(self, recipe_key: str, cycles: int) -> None:
+        write(
+            self.directory / "kernels" / f"{recipe_key}.json",
+            json.dumps({"cycles": cycles}) + "\n",
+        )
+
+    def get_switch_cost(self, key: str) -> tuple[float, float] | None:
+        """Return the ``(fixed_us, per_core_us)`` at ``key``; None if there is none, or it was written with other fields than that pair has."""
+        path = self.directory / "switch_cost" / f"{key}.json"
+        if not path.exists():
+            return None
+        fields = json.loads(path.read_text())
+        if fields.keys() != {"fixed_us", "per_core_us"}:
+            return None
+        return fields["fixed_us"], fields["per_core_us"]
+
+    def put_switch_cost(self, key: str, cost: tuple[float, float]) -> None:
+        write(
+            self.directory / "switch_cost" / f"{key}.json",
+            json.dumps({"fixed_us": cost[0], "per_core_us": cost[1]}) + "\n",
+        )
 
 
 def write(path: Path, text: str) -> None:
@@ -500,6 +905,7 @@ def measure(
     cache: Cache | None = None,
     remeasure: bool = False,
     log: Callable[[str], None] = print,
+    lock: NpuLock | None = None,
 ) -> dict[int, Measurement]:
     """Time each of ``ops``, settings of one design with the default first.
 
@@ -511,7 +917,8 @@ def measure(
         full_elf: How each is packaged: one full ELF, else an xclbin per
             design dispatched step by step.
         timing: How long to measure each.
-        repeats: How many back-to-back runs a step's time is the excess over.
+        repeats: How many back-to-back runs a step's time is the excess over;
+            two where the default's step is longer than ``LONG_STEP_US``.
         values: The per-call values each is run at.
         inputs: What its input buffers hold, by name, where random bytes
             would not be representative.
@@ -519,6 +926,8 @@ def measure(
             `remeasure`; those run are written to it.
         remeasure: Run every setting even where ``cache`` already holds it.
         log: Where progress and a setting that fails to build are reported.
+        lock: Held for each batch from its first dispatch through its
+            contexts' release; none taken where None.
 
     Returns:
         Each one timed, by its index in ``ops``. One other than the default
@@ -547,77 +956,292 @@ def measure(
     if 0 not in todo:
         todo.insert(0, 0)  # the default, timed beside the others
     distinct = sum(b.nbytes for b in ops[0].resolved().buffers) <= DISTINCT_BYTES
+    first = Standalone(
+        "probe1_0",
+        [ops[0]],
+        values={ops[0]: values or {}},
+        distinct=distinct,
+        inputs={ops[0]: inputs or {}},
+        full_elf=full_elf,
+        load=False,
+    )
+    first.load()
+    with lock or contextlib.nullcontext(), contextlib.ExitStack() as releasing:
+        releasing.callback(first.release)
+        first.callable()
+        begun = time.perf_counter()
+        first.callable()
+        one_us = (time.perf_counter() - begun) * 1e6
+        del first
+    # The repeats cancel a dispatch's jitter, which a step this long dwarfs.
+    if one_us > LONG_STEP_US:
+        repeats = 2
+        log(f"    a step takes {one_us / 1e3:.0f} ms: probes of {repeats} runs")
     # Each setting is two runs, each holding a context; one pair is the default's.
     size = CONTEXTS // 2 - 1
     fastest = math.inf
     others = todo[1:]
+    probes = {
+        (i, n): functools.partial(
+            Standalone,
+            f"probe{n}_{i}",
+            [ops[i]] * n,
+            values={ops[i]: values or {}},
+            distinct=distinct,
+            inputs={ops[i]: inputs or {}},
+            full_elf=full_elf,
+            load=False,
+        )
+        for i in todo
+        for n in (1, repeats)
+    }
+    prebuilt = prebuild([probes[i, n] for n in (1, repeats)] for i in todo)
     for begin in range(0, max(len(others), 1), size):
         batch = [todo[0]] + others[begin : begin + size]
         log(f"    timing {len(batch)} settings, {len(others) - begin} to go")
         built, short, long = [], [], []
-        for i in batch:
-            try:
-                # Operator is hashable by identity at runtime (object.__hash__);
-                # pyright infers __hash__ = None from jit.Operator's
-                # dataclass_transform defaults.
-                one = Standalone(
-                    f"probe1_{i}",
-                    [ops[i]],
-                    values={ops[i]: values or {}},
-                    inputs={ops[i]: inputs or {}},
-                    full_elf=full_elf,
-                    load=False,
+        begun = time.perf_counter()
+        # Each probe released as it ends: inside the lock, where the stack is
+        # entered again, or here where a load fails. A refusal its caller
+        # keeps would keep the probes, and their contexts, alive.
+        with contextlib.ExitStack() as releasing:
+            for i in batch:
+                try:
+                    for n in (1, repeats):
+                        prebuilt[probes[i, n]].result()
+                    one, many = probes[i, 1](), probes[i, repeats]()
+                except RuntimeError as e:
+                    # The placer passed it, but the build did not.
+                    if i == 0:
+                        raise
+                    log(f"    {ops[i]} does not build, not measured: {e}")
+                    continue
+                # Not caught: a failed load is the device's state, not the design's.
+                for probe in (one, many):
+                    releasing.callback(probe.release)
+                    probe.load()
+                built.append(i)
+                short.append(one)
+                long.append(many)
+            building = time.perf_counter() - begun
+            with lock or contextlib.nullcontext(), releasing:
+                outputs = [run.digest() for run in short]
+                batch_timing = sized(timing, [r.callable for r in short + long])
+                # The default is timed in full; the others stop once far behind.
+                groups = [None if i == 0 else i for i in built]
+                n = len(built)
+                first = time_interleaved(
+                    [r.callable for r in short + long],
+                    dataclasses.replace(batch_timing, rounds=1),
+                    groups * 2,
+                    fastest,
+                    log,
+                    lock,
                 )
-                many = Standalone(
-                    f"probe{repeats}_{i}",
-                    [ops[i]] * repeats,
-                    values={ops[i]: values or {}},
-                    distinct=distinct,
-                    inputs={ops[i]: inputs or {}},
-                    full_elf=full_elf,
-                    load=False,
+                stops = batch_timing.first_round_stops(
+                    [
+                        (first[n + j].samples_us[0] - first[j].samples_us[0])
+                        / (repeats - 1)
+                        for j in range(n)
+                    ]
                 )
-            except RuntimeError as e:
-                # The placer passed it, but the build did not.
-                if i == 0:
-                    raise
-                log(f"    {ops[i]} does not build, not measured: {e}")
-                continue
-            # Not caught: a failed load is the device's state, not the design's.
-            one.load()
-            many.load()
-            built.append(i)
-            short.append(one)
-            long.append(many)
-        outputs = [run.digest() for run in short]
-        # The default is timed in full; the others stop once far behind.
-        groups = [None if i == 0 else i for i in built] * 2
-        times = time_interleaved(
-            [r.callable for r in short + long], timing, groups, fastest, log
+                if stops:
+                    log(f"    {len(stops)} setting(s) stopped after one round")
+                live = [j for j in range(n) if j not in stops]
+                times = [list(f.samples_us) for f in first]
+                if batch_timing.rounds > 1:
+                    rest = time_interleaved(
+                        [short[j].callable for j in live]
+                        + [long[j].callable for j in live],
+                        dataclasses.replace(
+                            batch_timing,
+                            rounds=batch_timing.rounds - 1,
+                            settle=max(1, batch_timing.settle - 1),
+                        ),
+                        [groups[j] for j in live] * 2,
+                        fastest,
+                        log,
+                        lock,
+                    )
+                    for k, j in enumerate(live):
+                        times[j] += rest[k].samples_us
+                        times[n + j] += rest[len(live) + k].samples_us
+                run = uuid.uuid4().hex
+                steps = [
+                    tuple(
+                        (many - one) / (repeats - 1)
+                        for one, many in zip(times[j], times[n + j])
+                    )
+                    for j in range(n)
+                ]
+                for j, i in enumerate(built):
+                    out[i] = Measurement(
+                        statistics.median(steps[j]),
+                        steps[j],
+                        outputs[j],
+                        run,
+                        mode,
+                        batch_timing.calls,
+                        () if i == 0 else steps[0],
+                    )
+                    if cache is not None:
+                        assert (
+                            keys is not None
+                        ), "built above whenever cache is not None"
+                        cache.put(keys[i], out[i], ops[i].resolved())
+                fastest = min(
+                    fastest, *(statistics.median(times[n + j]) for j in range(n))
+                )
+                # A probe holds its context while it lives; the next batch needs them.
+                del short, long
+        timed = time.perf_counter() - begun - building
+        Spent.charge(build_s=building, timing_s=timed)
+        log(f"    waited {building:.0f} s on builds, timed in {timed:.0f} s")
+    return out
+
+
+def _switch_cost_probes(dev) -> tuple[ElementwiseAdd, ElementwiseAdd, ElementwiseAdd]:
+    """``x``, a 1-core ``ElementwiseAdd``; ``narrow``, one of 1 column at ``dev``'s other size; ``wide``, one of every column ``dev`` has.
+
+    The three designs ``switch_cost`` alternates ``x`` against.
+    """
+    x = ElementwiseAdd(size=256, tile_size=128, num_aie_columns=1)
+    narrow = ElementwiseAdd(size=2048, tile_size=256, num_aie_columns=1)
+    wide = ElementwiseAdd(size=2048, tile_size=256, num_aie_columns=dev.cols)
+    return x, narrow, wide
+
+
+def switch_cost(
+    dev: Device,
+    timing: Timing = Timing(),
+    short: int = 4,
+    long: int = 20,
+    cache: Cache | None = None,
+    remeasure: bool = False,
+    log: Callable[[str], None] = print,
+    lock: NpuLock | None = None,
+    teardown: bool = False,
+    switch: Switch | None = None,
+) -> tuple[float, float]:
+    """Return the cost of a device-configuration switch at ``dev``.
+
+    ``fixed_us``, and ``per_core_us`` of the array switched into: a 1-core
+    ``ElementwiseAdd`` (``x``) alternated with one of 1 column and one of ``dev.cols``
+    columns (each its own ``y``), each pair against itself repeated ``short`` and
+    ``long`` times, so a repeat's own configure cancels (``per_step``) and only the
+    alternation's excess switch remains (``excess``); the two columns' excess then fit
+    to a line in the column count. Packaged as ``dev`` dispatches: on an xclbin per
+    step every probe step is a dispatch, so the dispatch cancels too.
+
+    Args:
+        dev: The device whose switch is timed.
+        timing: How the probes are timed.
+        short: Probe steps in the short run.
+        long: Probe steps in the long run.
+        remeasure: Time again what ``cache`` holds.
+        log: Where progress is logged.
+        cache: The cost is taken from it rather than measured, unless
+            `remeasure`; what is measured is written to it.
+        lock: Held from the first load through releasing every probe's
+            context; none taken where None.
+        teardown: Each configuration is undone once done, in place of the
+            reset before the next (``Standalone``'s ``teardown``).
+        switch: How each configuration is entered (``Standalone``'s
+            ``switch``); None expands each load into writes.
+
+    Returns:
+        ``(fixed_us, per_core_us)``.
+    """
+    if dev.cols <= 1:
+        raise ValueError(f"{dev} has {dev.cols} column(s): no per-core cost to fit")
+    mode = pmode()
+    if cache is not None and cache.mode != mode:
+        raise ValueError(f"the cost cache is for power mode {cache.mode}, not {mode}")
+    key = None
+    if cache is not None:
+        key = Cache.switch_cost_key(dev, teardown, switch)
+        if not remeasure:
+            cached = cache.get_switch_cost(key)
+            if cached is not None:
+                return cached
+    x, narrow, wide = (op.resolved(dev) for op in _switch_cost_probes(dev))
+    begun = time.perf_counter()
+    runs = {}
+    for y, cols in ((narrow, 1), (wide, dev.cols)):
+        for n in (short, long):
+            kinds = {
+                "x": [x] * n,
+                "y": [y] * n,
+                "alt": [x if k % 2 == 0 else y for k in range(n)],
+            }
+            for kind, steps in kinds.items():
+                runs[(cols, kind, n)] = Standalone(
+                    f"sw_{cols}_{kind}{n}{'_td' if teardown else ''}"
+                    f"{'_' + switch.value if switch is not None else ''}",
+                    steps,
+                    full_elf=dev.can_dispatch_full_elf,
+                    load=False,
+                    teardown=teardown and dev.can_dispatch_full_elf,
+                    switch=switch if dev.can_dispatch_full_elf else None,
+                )
+    keys = list(runs)
+    building = time.perf_counter() - begun
+    with lock or contextlib.nullcontext(), contextlib.ExitStack() as releasing:
+        for run in runs.values():
+            releasing.callback(run.release)
+            run.load()
+        stats = time_interleaved(
+            [runs[k].callable for k in keys], timing, log=log, lock=lock
         )
-        run = uuid.uuid4().hex
-        n = len(built)
-        steps = [
-            tuple(
-                (many - one) / (repeats - 1)
-                for one, many in zip(times[j].samples_us, times[n + j].samples_us)
-            )
-            for j in range(n)
-        ]
-        for j, i in enumerate(built):
-            out[i] = Measurement(
-                statistics.median(steps[j]),
-                steps[j],
-                outputs[j],
-                run,
-                mode,
-                timing.calls,
-                () if i == 0 else steps[0],
-            )
+        del runs
+    Spent.charge(build_s=building, timing_s=time.perf_counter() - begun - building)
+    med = {k: statistics.median(s.samples_us) for k, s in zip(keys, stats)}
+    excess = {}
+    for cols in (1, dev.cols):
+        per_step = {
+            kind: (med[(cols, kind, long)] - med[(cols, kind, short)]) / (long - short)
+            for kind in ("x", "y", "alt")
+        }
+        excess[cols] = per_step["alt"] - (per_step["x"] + per_step["y"]) / 2
+    per_core_us = (excess[dev.cols] - excess[1]) / (dev.cols - 1)
+    fixed_us = excess[1] - per_core_us
+    result = (fixed_us, per_core_us)
+    if cache is not None and key is not None:
+        cache.put_switch_cost(key, result)
+    return result
+
+
+def time_kernels(
+    fns: Iterable[ExternalFunction],
+    cache: Cache | None = None,
+    log: Callable[[str], None] = print,
+    lock: NpuLock | None = None,
+) -> dict[str, int]:
+    """Each of ``fns``' fewest cycles a call on one core, by recipe key (``clock.kernel_cycles``).
+
+    Kept in ``cache``. One that is not traced, or that does not run, is left
+    out and reported to ``log``.
+    """
+    out: dict[str, int] = {}
+    todo = []
+    for fn in fns:
+        held = None if cache is None else cache.get_cycles(fn.recipe_key)
+        if held is None:
+            todo.append(fn)
+        else:
+            out[fn.recipe_key] = held
+    if not todo:
+        return out
+    log(f"    tracing {len(todo)} kernels' cycles")
+    begun = time.perf_counter()
+    with lock or contextlib.nullcontext():
+        for fn in todo:
+            try:
+                out[fn.recipe_key] = kernel_cycles(fn)
+            except (RuntimeError, ValueError) as e:
+                log(f"    {fn.name} ({fn.recipe_key}) not traced: {e}")
+                continue
             if cache is not None:
-                assert keys is not None, "built above whenever cache is not None"
-                cache.put(keys[i], out[i])
-        fastest = min(fastest, *(times[n + j].median_us for j in range(n)))
-        # A probe holds its context while it lives; the next batch needs them.
-        del short, long
+                cache.put_cycles(fn.recipe_key, out[fn.recipe_key])
+    Spent.charge(timing_s=time.perf_counter() - begun)
     return out
