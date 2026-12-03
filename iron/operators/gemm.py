@@ -36,6 +36,14 @@ from iron.common import Built, Operator, Precision, Rtp, Unresolvable
 from iron.common.declare import Operand
 from iron.common.declare.operand import Join
 from iron.common.declare.operator import LaneTransfers
+from iron.common.elementwise import (
+    Elementwise,
+    Finish,
+    FinishStep,
+    Rowwise,
+    finish_bound,
+    finish_reference,
+)
 from iron.common.testing import Case, Testing
 
 # fmt: off
@@ -201,6 +209,9 @@ class GEMM(Operator):
     accumulate_f32: bool = param(default=False, array=True)
     input_dtype: Any = param(default=bfloat16, repr=False)
     output_dtype: Any = param(default=bfloat16, repr=False)
+    # Unary steps folded into these cores, run on each bf16 C tile before it
+    # leaves L1 (``fold``); None where there are none.
+    finish: tuple[FinishStep, ...] | None = param(default=None, array=True)
     # Filled by resolve.
     n_aie_rows: int = tunable(repr=False, init=False)
     n_shim_mem_a: int = tunable(repr=False, init=False)
@@ -338,6 +349,15 @@ class GEMM(Operator):
         dout = np.dtype(self.output_dtype).itemsize
         wider = self.replace(tile_m=m).layout().wider_accumulator
         c = m * n * (dout + 4 if wider else FIFO_DEPTH * dout)
+        # A finish chain's scratch, as ``Finish`` holds it: the tile each step
+        # reads, in scratch i % 2, one more where its type differs.
+        tiles = [self.output_dtype, *(f.written for f in self.finish or ())]
+        c += sum(
+            m * n * dtype.itemsize
+            for _, dtype in dict.fromkeys(
+                (i % 2, np.dtype(t)) for i, t in enumerate(tiles[:-1])
+            )
+        )
         return FIFO_DEPTH * (m * k + k * n) * din + c + STACK_BYTES
 
     def resolve(self, dev):
@@ -427,6 +447,34 @@ class GEMM(Operator):
                 f"GEMM: {cols} columns do not divide the {rows} rows of cores "
                 f"among them, each shim carrying A to as many"
             )
+        for step in self.finish or ():
+            # Its kernel runs on this GEMM's C tile; the factory refuses one it cannot.
+            step.consumer_at(self.tile_m * self.tile_n, self.dev).layout().kernel()
+
+    def design_key(self):
+        cls, own = super().design_key()
+        # Absent without a finish, so a GEMM that folds nothing keys as before.
+        return cls, (own if self.finish else tuple(f for f in own if f[0] != "finish"))
+
+    def fold(self, consumer: Operator, at: int) -> "GEMM | None":
+        """Return this GEMM with ``consumer``, a unary elementwise step over C, run on each C tile in its own cores (``Finish``).
+
+        The step's own kernel runs on the bf16 tile it would read apart. A
+        step taking another input is not folded: a core's two input channels
+        carry A and B.
+        """
+        if (
+            not isinstance(consumer, Elementwise)
+            or isinstance(consumer, Rowwise)
+            or len(consumer.inputs) != 1
+            or np.dtype(self.output_dtype) != np.dtype(bfloat16)
+            or np.dtype(consumer.inputs[at].dtype) != np.dtype(self.output_dtype)
+        ):
+            return None
+        step = FinishStep.of(consumer, at)
+        if np.dtype(step.written) != np.dtype(self.output_dtype):
+            return None
+        return self.replace(finish=(*(self.finish or ()), step))
 
     def array_device(self):
         dev = self.dev
@@ -518,6 +566,9 @@ class GEMM(Operator):
         B_l2l1_fifos: list[Any] = [None] * n_aie_cols
         C_l1l2_fifos: list[list[Any]] = [[None] * n_aie_cols for _ in range(n_aie_rows)]
 
+        # A folded finish chain, run on each C tile; None, as built before, without.
+        finish = Finish(self, m * n, n_aie_rows * n_aie_cols) if self.finish else None
+
         bounded = self.value("valid").in_scratchpad
         trimmed = bounded and self.drains_bounded
         k_bounded = self.value("valid_k").per_call
@@ -580,6 +631,7 @@ class GEMM(Operator):
             k_tail_zero,
             rtp,
             elem_out_internal,
+            *chain,
         ):
             words = rtp.read()
             rtp_K_div_k = words[self.k_div_k]
@@ -603,6 +655,9 @@ class GEMM(Operator):
                 makes_c = compute or not trimmed
                 if wider:
                     acc = elem_out_internal
+                elif finish is not None:
+                    # The finish's first scratch tile, which its chain reads.
+                    acc = finish.target(tuple(chain), None)
                 elif makes_c:
                     acc = c = out_c.acquire(1)
                 if compute:
@@ -623,7 +678,12 @@ class GEMM(Operator):
                 if wider:
                     c = out_c.acquire(1)
                     if compute:
-                        convert_copy(acc, c, m * n)
+                        target = c if finish is None else finish.target(tuple(chain), c)
+                        convert_copy(acc, target, m * n)
+                elif finish is not None:
+                    c = out_c.acquire(1)
+                if compute and finish is not None:
+                    finish.run(tuple(chain), c)
                 out_c.release(1)
 
             if bounded:
@@ -655,6 +715,11 @@ class GEMM(Operator):
                             matmul_kernel.k_tail if k_bounded else None,
                             rtps[row * n_aie_cols + col],
                             acc_buffer,
+                            *(
+                                []
+                                if finish is None
+                                else finish.args(row * n_aie_cols + col)
+                            ),
                         ],
                         tile=Tile(col, 2 + row) if pinned else AnyComputeTile,
                     )
@@ -860,7 +925,14 @@ class GEMM(Operator):
         return ceildiv(calls, self.n_aie_rows * self.num_aie_columns)
 
     def reference(self, A, B):
-        """Compute ``A @ B`` over the first ``valid_k`` of K, a bounded call's."""
+        """Compute ``A @ B`` over the first ``valid_k`` of K, a bounded call's, then its finish chain's."""
+        C = self._product(A, B)
+        if not self.finish:
+            return C
+        return finish_reference(self.finish, C, (), self.dev, self.tile_m * self.tile_n)
+
+    def _product(self, A, B):
+        """``A @ B`` over the first ``valid_k`` of K, in the output's type."""
         # float32, not mm_ref's float64, which doubles the weight's host copy.
         a = A.astype(np.float32)[:, : self.valid_k]
         b = (B.T if self.b_col_maj else B).astype(np.float32)[: self.valid_k]
@@ -894,8 +966,22 @@ class GEMM(Operator):
             err *= 2.0**-8
             return err.T if self.c_col_maj else err
 
-        return Tolerance.bounded(
+        own = Tolerance.bounded(
             bound,
             note=f"{units:g} units of |A| @ |B|"
             + (", 2 of each bf16 partial sum" if per_tile else ""),
+        )
+        if not self.finish:
+            return own
+        return Tolerance.bounded(
+            finish_bound(
+                self.finish,
+                own,
+                self._product,
+                2,
+                bfloat16,
+                self.dev,
+                self.tile_m * self.tile_n,
+            ),
+            note=f"{own.note}, then each finish step's contract",
         )

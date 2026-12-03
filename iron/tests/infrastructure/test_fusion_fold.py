@@ -6,6 +6,7 @@
 A consumer's kernel runs in its producer's own cores, before the tile leaves L1, taking no cores or DMA of its own. No device below "On the device".
 """
 
+import dataclasses
 import functools
 import re
 import statistics
@@ -16,6 +17,7 @@ from aie.utils.verify import compare
 from ml_dtypes import bfloat16
 
 import iron
+from iron.applications.llama import Llama
 from iron import Precision, Scratchpad
 from iron.common.declare.composition import Entry, Member, Region
 from iron.common.declare.profile import Profile
@@ -38,10 +40,11 @@ from iron.operators.elementwise_mul import ElementwiseMul
 from iron.operators.gelu import GELU
 import iron.operators.flm.gemm.op as flm_gemm
 from iron.operators.flm.gemm.design import Epilogue
+from iron.operators.gemm import GEMM
 from iron.operators.gemv import GEMV
 from iron.operators.rms_norm import RMSNorm
 from iron.operators.silu import SiLU
-from iron.tests.support import fusable, hang, sequences
+from iron.tests.support import fusable, hang, llama_model, sequences
 from iron.tests.support.llama_model import llama_1b, small
 from iron.tests.support.toys_edges import member
 from iron.tune.autotune import Timed
@@ -495,6 +498,54 @@ def test_a_projection_gemm_folds_no_silu_its_epilogue_rounds_otherwise():
     )
 
 
+def test_a_gemm_folds_a_unary_step_over_c_and_keys_as_before_without_one():
+    """A SiLU over GEMM's C folds into its cores (a finish chain, its scratch counted in what a core holds); a Mul does not; a GEMM folding nothing keys and names as it did."""
+    gemm = GEMM(M=2048, K=2048, N=8192, b_col_maj=True, precision=Precision.HIGHEST)
+    folded = gemm.fold(SiLU(size=2048 * 8192, tile_size=4096), 0)
+    assert folded is not None and len(folded.finish) == 1
+    assert gemm.fold(ElementwiseMul(size=2048 * 8192, tile_size=4096), 0) is None
+    dev = gemm.dev
+    plain, finished = gemm.resolved(dev), folded.resolved(dev)
+    assert finished.held(dev, finished.tile_m) <= dev.core_memory_bytes
+    assert "finish" not in dict(plain.design_key()[1])
+    assert "finish" not in plain.name and "finish" in finished.name
+    BuiltArray(OperatorDesign(finished))
+
+
+def test_the_prompt_s_gate_gemm_takes_its_silu_at_highest_and_fit_admits_it():
+    """1B's prompt chunk at HIGHEST, its projections plain GEMMs: the gate GEMM and its SiLU, apart in recorded order, fold under a profile naming them, and fit admits it."""
+    config = dataclasses.replace(
+        llama_model.REAL_1B, num_hidden_layers=1, precision=Precision.HIGHEST
+    )
+    model = Llama(config, llama_model.checkpoint(config).tree("unread"))
+    prompt = model.record(**model.shapes()[1])
+    (steps, edges), *_ = [
+        (steps, edges)
+        for steps, edges in fold_chains(prompt)
+        if [type(prompt.steps[s].op).__name__ for s in steps] == ["GEMM", "SiLU"]
+    ]
+    assert steps[1] > steps[0] + 1, steps
+    profile = Profile()
+    profile.add_entry(
+        Entry(
+            Region(
+                tuple(member(prompt.steps[s].op) for s in steps),
+                (Edge(0, edges[0].output, 1, edges[0].input),),
+                workers=((0, 1),),
+            )
+        )
+    )
+    folded = image_recording(prompt, profile)
+    assert len(folded.steps) == len(prompt.steps) - 1
+    assert [
+        type(s.op).__name__
+        for s in folded.steps
+        if isinstance(s.op, GEMM) and s.op.finish
+    ] == ["GEMM"]
+    verdict = fit(profile, [Timed(prompt)], prompt.steps[0].op.dev)
+    assert verdict.ok, verdict.why
+
+
 # ---------------------------------------------------------------------------
 # On the device: numpy, bit-equality to unfused, and timing vs unfused and
 # vs the same pair stream-fused.
@@ -583,6 +634,54 @@ def test_silu_folds_elementwise_mul_on_device(size, tile, record_property):
     for name, (lo, med) in times.items():
         record_property(f"{name} min us", lo)
         record_property(f"{name} median us", med)
+
+
+@pytest.mark.supported_devices("npu2")
+@pytest.mark.parametrize(
+    "M,K,N,silu_tile",
+    [(256, 512, 2048, 2048), (2048, 2048, 8192, 4096)],
+    ids=["small_prompt", "llama_1b_prompt"],
+)
+def test_a_gemm_s_folded_silu_is_bit_identical_to_the_two_apart(M, K, N, silu_tile):
+    """A HIGHEST GEMM with the SiLU over its C folded into its cores, against the GEMM and SiLU apart on npu2: bit-identical, both within the folded GEMM's tolerance of numpy.
+
+    The fold runs the SiLU step's own kernel on each bf16 C tile, its LUT
+    sigmoid the step's; its scratch narrows tile_m (32 against 64 at both
+    shapes), which at HIGHEST rounds C once all the same.
+    """
+    shape = dict(M=M, K=K, N=N, b_col_maj=True, precision=Precision.HIGHEST)
+    folded_op = GEMM(**shape).fold(SiLU(size=M * N, tile_size=silu_tile), 0)
+    assert folded_op is not None
+    apart = Recording.of_steps(
+        "gemm_silu_apart",
+        sequences.steps(
+            (GEMM(**shape), "A", "B", "mid"),
+            (SiLU(size=M * N, tile_size=silu_tile), "mid", "out"),
+        ),
+        ["A", "B"],
+        ["out"],
+    )
+    resolved = folded_op.resolved(folded_op.dev)
+    A = vectors(resolved).inputs["A"]
+    B = vectors(resolved).inputs["B"]
+    outputs = []
+    for recording, out in ((Recording.of_step(folded_op), "C"), (apart, "out")):
+        image = Image(recording, FullELF())
+        image.compile()
+        run = image.get_callable()
+        run.get_buffer(BufferRef("A")).numpy_view()[:] = A.reshape(-1)
+        run.get_buffer(BufferRef("B")).numpy_view()[:] = B.reshape(-1)
+        run()
+        outputs.append(run.get_buffer(BufferRef(out)).numpy()[: M * N].copy())
+    folded, baseline = outputs
+    reference = np.asarray(resolved.reference(A, B)).reshape(-1)
+    tol = resolved.tolerance()
+    for out in outputs:
+        verdict = compare(out, reference, tol, bound=tol.bound(A, B).reshape(-1))
+        assert verdict, verdict.detail
+    assert np.array_equal(
+        folded.view(np.uint16), baseline.view(np.uint16)
+    ), "the folded GEMM and the pair apart differ"
 
 
 @pytest.mark.supported_devices("npu2")
