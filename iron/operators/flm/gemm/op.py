@@ -196,7 +196,8 @@ class ProjectionGEMM(Operator):
     K: int = param()
     N: int = param()
     # The activation, selected at run time from the compiled-in modes; its
-    # gelu is x * sigmoid(1.702x), the port's own arithmetic.
+    # gelu is x * sigmoid(1.702x), the port's own arithmetic. A SiLU step over
+    # C folds into none: SILU's native sigmoid is not SiLU's LUT one on aie2p.
     epilogue: Epilogue | str = param(default=Epilogue.NONE)
     # B's packed block count on AIE2P: blocks, not bytes, since B's
     # declaration counts bfp16ebs8 blocks and bfp.itemsize turns that back

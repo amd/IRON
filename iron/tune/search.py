@@ -91,7 +91,7 @@ from ..common.graph.compiled import (
     image_recording,
     packaged,
 )
-from ..common.graph.fold import apply_folds, composed_folds, fold_candidates
+from ..common.graph.fold import apply_folds, composed_folds, fold_chains
 from ..common.graph.fusion import NoCoreHolds, composed, in_turn, keeps, narrowed
 from ..common.graph.record import (
     CALL_SUFFIX,
@@ -899,8 +899,8 @@ def candidates(
     tunables do). Then each buffer's readers, as many as the array
     has cores and independent of one another, as a region run at once where
     a legal order gathers them and they are not consecutive already. Then
-    each fold IRON admits (``fold_candidates``),
-    its steps on one worker. Then each shape's tunables: a shape entry per
+    each fold IRON admits (``fold_chains``), its steps apart in recorded order
+    where an order gathers them, on one worker. Then each shape's tunables: a shape entry per
     setting ``autotune.settings`` resolves (the recorded one first, its
     coding held as recorded), touching every step of that shape and naming
     the dims that tell it from the others (``SetTunables``), but for a shape
@@ -1523,24 +1523,26 @@ def candidates(
                 proposed.add(repr(entry))
                 yield AddEntry(entry, frozenset(together))
         with set_current_device(device):
-            folds = fold_candidates(recording)
-        for fold in folds:
-            if folded & set(fold.steps):
+            chains = fold_chains(recording)
+        for chain, edges in chains:
+            if folded & set(chain):
                 continue
-            lo = fold.steps[0]
+            # A chain's steps may stand apart in recorded order, which the
+            # schedule gathers; its region names them by place among its own.
+            place = {s: k for k, s in enumerate(chain)}
             entry = Entry(
                 Region(
-                    tuple(members[s] for s in fold.steps),
+                    tuple(members[s] for s in chain),
                     tuple(
-                        Edge(e.producer - lo, e.output, e.consumer - lo, e.input)
-                        for e in fold.edges
+                        Edge(place[e.producer], e.output, place[e.consumer], e.input)
+                        for e in edges
                     ),
-                    workers=(tuple(range(len(fold.steps))),),
+                    workers=(tuple(range(len(chain))),),
                 )
             )
             if repr(entry) not in proposed:
                 proposed.add(repr(entry))
-                yield AddEntry(entry, frozenset(fold.steps))
+                yield AddEntry(entry, frozenset(chain))
         if shares is None:
             yield from _shape_settings(
                 steps,

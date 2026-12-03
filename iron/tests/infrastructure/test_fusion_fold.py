@@ -6,6 +6,7 @@
 A consumer's kernel runs in its producer's own cores, before the tile leaves L1, taking no cores or DMA of its own. No device below "On the device".
 """
 
+import functools
 import re
 import statistics
 
@@ -15,11 +16,17 @@ from aie.utils.verify import compare
 from ml_dtypes import bfloat16
 
 import iron
-from iron import Scratchpad
+from iron import Precision, Scratchpad
 from iron.common.declare.composition import Entry, Member, Region
 from iron.common.declare.profile import Profile
 from iron.common.design import BuiltArray, OperatorDesign
-from iron.common.graph.fold import apply_folds, composed_folds, fold_candidates
+from iron.common.graph.compiled import image_recording
+from iron.common.graph.fold import (
+    apply_folds,
+    composed_folds,
+    fold_candidates,
+    fold_chains,
+)
 from iron.common.graph.record import Recording
 from iron.common.image.link import FullELF
 from iron.common.image.sequence import Image
@@ -29,12 +36,17 @@ from iron.operators.axpy import AXPY
 from iron.operators.elementwise_add import ElementwiseAdd
 from iron.operators.elementwise_mul import ElementwiseMul
 from iron.operators.gelu import GELU
+import iron.operators.flm.gemm.op as flm_gemm
+from iron.operators.flm.gemm.design import Epilogue
 from iron.operators.gemv import GEMV
 from iron.operators.rms_norm import RMSNorm
 from iron.operators.silu import SiLU
 from iron.tests.support import fusable, hang, sequences
 from iron.tests.support.llama_model import llama_1b, small
+from iron.tests.support.toys_edges import member
+from iron.tune.autotune import Timed
 from iron.tune.measure import Timing, time_interleaved
+from iron.tune.search import fit
 
 pytestmark = pytest.mark.usefixtures("npu2")
 
@@ -364,7 +376,9 @@ def test_a_folded_operator_s_name_is_a_symbol():
 def test_fold_candidates_on_small_llama():
     """Decode's residual adds after o_proj and down_proj, and SwiGLU's gate activation, fold.
 
-    The prompt chunk's ``ProjectionGEMM`` declares no ``fold()``, so its residual adds stay; its SwiGLU gate folds too.
+    The prompt chunk's residual adds stay apart (``ProjectionGEMM`` takes no
+    binary finish); its SwiGLU gate folds too. Its gate projection's SiLU,
+    recorded after the up projection, is a chain apart (``fold_chains``).
     """
     model = small()
     decode_shapes, prompt_shapes = model.shapes()
@@ -394,6 +408,91 @@ def test_fold_candidates_on_llama_1b_header():
     assert sorted(fusable.kinds(prompt, f) for f in prompt_folds) == [
         ("SiLU", "ElementwiseMul")
     ]
+
+
+@pytest.mark.parametrize(
+    "model",
+    [small, functools.partial(llama_1b, num_hidden_layers=1)],
+    ids=["small", "llama_1b"],
+)
+def test_decode_s_gate_projection_folds_its_silu_and_mul_with_the_up_projection_between(
+    model,
+):
+    """Decode records gate GEMV, up GEMV, SiLU, Mul: the gate's SiLU and Mul fold into it, the up projection between them gathered before.
+
+    Each layer's gate GEMV takes its SiLU, then the Mul; the up GEMV takes the
+    Mul alone. None of these is consecutive in recorded order, so no
+    ``fold_candidates`` names them: a profile naming one gathers its steps.
+    """
+    built = model()
+    decode = built.record(**built.shapes()[0])
+    chains = {
+        tuple(type(decode.steps[s].op).__name__ for s in steps): steps
+        for steps, _ in fold_chains(decode)
+        if steps != tuple(range(steps[0], steps[-1] + 1))
+    }
+    assert set(chains) == {
+        ("GEMV", "SiLU"),
+        ("GEMV", "SiLU", "ElementwiseMul"),
+        ("GEMV", "ElementwiseMul"),
+    }, chains
+    gate = chains[("GEMV", "SiLU", "ElementwiseMul")]
+    assert gate[0] + 2 == gate[1] and gate[1] + 1 == gate[2], gate
+    assert all(
+        steps == tuple(range(steps[0], steps[-1] + 1))
+        for steps in (f.steps for f in fold_candidates(decode))
+    )
+
+
+def test_a_profile_naming_the_gate_fold_gathers_and_folds_it_and_fit_admits_it():
+    """SMALL's decode under one entry naming its gate GEMV, SiLU and Mul on one worker: each layer's three steps fold into one, and fit admits it."""
+    model = small()
+    decode = model.record(**model.shapes()[0])
+    (steps, edges), *_ = [
+        (steps, edges)
+        for steps, edges in fold_chains(decode)
+        if [type(decode.steps[s].op).__name__ for s in steps]
+        == ["GEMV", "SiLU", "ElementwiseMul"]
+    ]
+    place = {s: k for k, s in enumerate(steps)}
+    profile = Profile()
+    profile.add_entry(
+        Entry(
+            Region(
+                tuple(member(decode.steps[s].op) for s in steps),
+                tuple(
+                    Edge(place[e.producer], e.output, place[e.consumer], e.input)
+                    for e in edges
+                ),
+                workers=(tuple(range(len(steps))),),
+            )
+        )
+    )
+    folded = image_recording(decode, profile)
+    layers = model.config.num_hidden_layers
+    assert len(folded.steps) == len(decode.steps) - 2 * layers
+    assert sum(type(s.op).__name__ == "SiLU" for s in folded.steps) == 0
+    verdict = fit(profile, [Timed(decode)], decode.steps[0].op.dev)
+    assert verdict.ok, verdict.why
+
+
+def test_a_projection_gemm_folds_no_silu_its_epilogue_rounds_otherwise():
+    """ProjectionGEMM folds no SiLU over C: its ``Epilogue.SILU`` is not bit-identical to the SiLU step (``test_a_projection_gemm_s_silu_epilogue_differs_from_the_two_apart``), so the prompt chunk proposes no such fold."""
+    gemm = flm_gemm.ProjectionGEMM(
+        M=256,
+        K=512,
+        N=2048,
+        b_col_maj=True,
+        precision=Precision.MEDIUM,
+        epilogue_modes=(Epilogue.NONE,),
+    )
+    assert gemm.fold(SiLU(size=256 * 2048, tile_size=2048), 0) is None
+    model = small()
+    prompt = model.record(**model.shapes()[1])
+    assert not any(
+        isinstance(prompt.steps[steps[0]].op, flm_gemm.ProjectionGEMM)
+        for steps, _ in fold_chains(prompt)
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -484,6 +583,66 @@ def test_silu_folds_elementwise_mul_on_device(size, tile, record_property):
     for name, (lo, med) in times.items():
         record_property(f"{name} min us", lo)
         record_property(f"{name} median us", med)
+
+
+@pytest.mark.supported_devices("npu2")
+def test_a_projection_gemm_s_silu_epilogue_differs_from_the_two_apart():
+    """1B prompt's gate ProjectionGEMM with its SiLU as ``Epilogue.SILU``, against the GEMM and SiLU apart on npu2: 221 of 16,777,216 elements differ, each by 1 ULP, both within SiLU's tolerance of numpy.
+
+    The epilogue's sigmoid is aie2p's native one, the SiLU step's a LUT; so
+    ProjectionGEMM folds no SiLU (``ProjectionGEMM.epilogue``).
+    """
+    M, K, N = 2048, 2048, 8192
+    shape = dict(
+        M=M,
+        K=K,
+        N=N,
+        b_col_maj=True,
+        precision=Precision.MEDIUM,
+        epilogue_modes=(Epilogue.NONE,),
+    )
+    gemm = flm_gemm.ProjectionGEMM(**shape)
+    silu = SiLU(size=M * N, tile_size=4096)
+    epilogued = flm_gemm.ProjectionGEMM(
+        **(
+            shape
+            | dict(
+                epilogue=Epilogue.SILU, epilogue_modes=(Epilogue.NONE, Epilogue.SILU)
+            )
+        )
+    )
+    apart = Recording.of_steps(
+        "gemm_silu_apart",
+        sequences.steps(
+            (flm_gemm.ProjectionGEMM(**shape), "A", "B", "mid"),
+            (SiLU(size=M * N, tile_size=4096), "mid", "out"),
+        ),
+        ["A", "B"],
+        ["out"],
+    )
+    A = vectors(gemm).inputs["A"]
+    B = vectors(gemm).inputs["B"]
+    outputs = []
+    for recording, out in ((Recording.of_step(epilogued), "C"), (apart, "out")):
+        image = Image(recording, FullELF())
+        image.compile()
+        run = image.get_callable()
+        run.get_buffer(BufferRef("A")).numpy_view()[:] = A.reshape(-1)
+        run.get_buffer(BufferRef("B")).numpy_view()[:] = B.reshape(-1)
+        run()
+        outputs.append(run.get_buffer(BufferRef(out)).numpy()[: M * N].copy())
+    reference = np.asarray(silu.reference(np.asarray(gemm.reference(A, B)))).reshape(-1)
+    for out in outputs:
+        verdict = compare(out, reference, silu.tolerance())
+        assert verdict, verdict.detail
+    bits = [o.view(np.uint16).astype(np.int64) for o in outputs]
+    # bf16 bit patterns in numeric order, so a difference counts ULPs.
+    ordered = [np.where(b < 0x8000, b + 0x8000, 0xFFFF - b) for b in bits]
+    ulps = np.abs(ordered[0] - ordered[1])
+    assert int((ulps > 0).sum()) == 221 and int(ulps.max()) == 1, (
+        int((ulps > 0).sum()),
+        int(ulps.max()),
+    )
 
 
 @pytest.mark.supported_devices("npu2")
