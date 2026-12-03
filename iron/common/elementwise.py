@@ -298,9 +298,11 @@ class Finish:
     Args:
         producer: The operator whose cores run it; built with none, it is empty.
         line: The elements of the tile each step's kernel runs on.
+        cores: The cores running it, each with scratch of its own; by default one
+            a lane of the producer's output.
     """
 
-    def __init__(self, producer: Finishing, line: int) -> None:
+    def __init__(self, producer: Operator, line: int, cores: int | None = None) -> None:
         self.line = line
         out = producer.outputs[0]
         finish0 = next(
@@ -330,7 +332,10 @@ class Finish:
         # core otherwise never holds at once), one more where its type differs.
         self.slots = list(dict.fromkeys((i % 2, t) for i, t in enumerate(self.tiles)))
         self.scratch = [
-            [Buffer(np.ndarray[out.obj_shape, np.dtype[t]]) for _ in range(out.lanes)]
+            [
+                Buffer(np.ndarray[(line,), np.dtype[t]])
+                for _ in range(out.lanes if cores is None else cores)
+            ]
             for _, t in self.slots
         ]
         self.width = len(self.args(0))
@@ -1108,7 +1113,7 @@ def finish_bound(
         if own is None:
             lo = hi = x
         else:
-            delta = _admitted(own, x)
+            delta = own.bound(*own_inputs) if own.kind == "bound" else _admitted(own, x)
             lo, hi = x - delta, x + delta
         pos = 0
         for step in finish:
