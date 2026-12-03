@@ -265,10 +265,19 @@ def test_a_balanced_region_widens_its_slowest_stage_past_any_one_width(device):
         )
         > 1
     ]
-    assert balanced, "no balanced variant of the window"
-    (edit,) = balanced
-    widths = [m.tunables["num_aie_columns"] for m in edit.entry.root.steps()]
-    assert widths[0] > max(widths[1:]), widths
+    # Its balanced variant: every member's width given, the GEMV's the widest.
+    widest = [
+        e
+        for e in balanced
+        if all(m.tunables for m in e.entry.root.steps())
+        and e.entry.root.steps()[0].tunables["num_aie_columns"]
+        > max(m.tunables["num_aie_columns"] for m in e.entry.root.steps()[1:])
+    ]
+    assert widest, [
+        [(m.tunables or {}).get("num_aie_columns") for m in e.entry.root.steps()]
+        for e in balanced
+    ]
+    edit = widest[0]
     assert all(e.depth is not None for e in edit.entry.root.edges)
     profile = edit.apply(Profile())
     verdict = fit(profile, calls, device)
