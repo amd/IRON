@@ -1118,15 +1118,15 @@ def candidates(
             # deepened as a root region's (``part``).
             if isinstance(root, Configuration):
                 targets = [
-                    (k, part, built.occurrences(Entry(part, entry.scope)))
-                    for k, part in enumerate(root.parts)
+                    (part_at, part, built.occurrences(Entry(part, entry.scope)))
+                    for part_at, part in enumerate(root.parts)
                     if isinstance(part, Region)
                 ]
             elif isinstance(root, Region) and made is root:
                 targets = [(None, root, found)]
             else:
                 continue
-            for k, root, found in targets:
+            for part_at, root, found in targets:
                 if not found:
                     continue
                 touches = frozenset(s for match in found for s in built.places(match))
@@ -1172,16 +1172,16 @@ def candidates(
                     for place in Hold:
                         if pinned and place not in (Hold.DDR, Hold.MEMORY):
                             continue
-                        if repr((entry, k, index, place)) in holds:
+                        if repr((entry, part_at, index, place)) in holds:
                             continue
                         if root.held(index, place) == root:
                             continue
-                        holds.add(repr((entry, k, index, place)))
-                        yield HoldEdge(entry, index, place, touches, part=k)
+                        holds.add(repr((entry, part_at, index, place)))
+                        yield HoldEdge(entry, index, place, touches, part=part_at)
                 plan = root.runtime or RuntimePlan()
                 for name, values in (
                     ()
-                    if k is not None
+                    if part_at is not None
                     else (
                         ("waits", ("barrier", "per_channel")),
                         ("overlap", ("none", "prefetch", "pipelined")),
@@ -1298,13 +1298,13 @@ def candidates(
                     for depth in sorted(set(depths)):
                         if (
                             depth == edge.depth
-                            or repr((entry, k, index, depth)) in deepened
+                            or repr((entry, part_at, index, depth)) in deepened
                         ):
                             continue
-                        deepened.add(repr((entry, k, index, depth)))
-                        yield DepthEdge(entry, index, depth, touches, part=k)
+                        deepened.add(repr((entry, part_at, index, depth)))
+                        yield DepthEdge(entry, index, depth, touches, part=part_at)
                 # Each inflow but its buffer's first, its reader's end as deep.
-                for index, (inflow, c) in enumerate(fed if k is None else ()):
+                for index, (inflow, c) in enumerate(fed if part_at is None else ()):
                     flats = [
                         (dataclasses.replace(inflow, consumer=rank[c]), a)
                         for rank, a in analyses
