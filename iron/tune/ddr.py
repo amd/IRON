@@ -25,8 +25,8 @@ are read back only on that part, in that mode, at the core clock they were
 measured at: another part (Strix, Krackan) waits until it is measured.
 Curves are stored only where they agree with what is kept
 (``Ceiling.moved``), or, where nothing kept vouches for them (a part's
-first, or ``--replace``), with themselves measured a second time
-(``Ceiling.confirmed``).
+first, or ``--replace``), where two of up to ``PASSES`` passes agree
+(``Ceiling.agreed``).
 
 The curves' best rates floor a call (``Ceiling.floor_us``): the bytes its
 steps move (``step_bytes``) take no less.
@@ -74,6 +74,13 @@ FIELDS = ("mixed", "objects", "read")
 TIMED_ITERS = 50
 # Separate timed runs, each TIMED_ITERS runs' median, a size is measured at each time.
 RUNS = 3
+# Runs a size whose fastest sits over the line the others make is measured again
+# with: a slow level, npu1's Copy at 2 MB a stream slow in 10 of 12 runs (run 10).
+LEVEL_RUNS = 3 * RUNS
+# Re-measures running whose fastest run fails to fall that settle a size over its line:
+# npu1's slow Copy level at 2 MB stalls through one (run 13), a ~20%-low rate stored in
+# ~3.6% of first stores at one, ~0.1% at two (rev-b 129b).
+STALLS = 2
 # A size this far off the line the others make, as a share of the line's rise across the sizes, is off it.
 OFF_LINE = 0.1
 # How many times sizes off the line are measured again before the curve is refused: once
@@ -85,9 +92,17 @@ AGAIN = 4
 # where its fast runs sit on the line (1222.2 us).
 AGREE = 0.02
 # A stored figure a new curve moves by more than this share is not replaced unless asked,
-# and a first store's two measurements apart by more are not stored:
+# and two passes apart by more do not agree:
 # npu2's re-measures moved its figures 5% at most, host 203's slow runs 34-191%.
 MOVED = 0.15
+# Passes a store with nothing kept to vouch for it (a first, or --replace) measures,
+# stored once two agree: npu1's run 13 disagreed in a second pass that sat on a
+# steady slow level (GEMV at 6 streams, 512 KB at 363-370 us against 284-301).
+PASSES = 3
+
+
+class OffLine(RuntimeError):
+    """A curve's size stayed off the line its others make, measured again and again."""
 
 
 def off_line(
@@ -150,43 +165,97 @@ class Curve:
         runs: Each size's timed runs' latencies (us), in the order measured.
         alike: Sizes under the line the others make that measured alike
             again (``add``): the curve's own bend, never named off it.
+        settled: Sizes over their line whose fastest run failed to fall
+            ``STALLS`` re-measures running (``add``): the curve's own shape,
+            never measured again for it.
+        stalls: Each size over its line, the re-measures running whose
+            fastest run failed to fall.
     """
 
     moved: Sequence[int]
     runs: list[list[float]]
     alike: set[int] = dataclasses.field(default_factory=set)
+    settled: set[int] = dataclasses.field(default_factory=set)
+    stalls: dict[int, int] = dataclasses.field(default_factory=dict)
 
     @property
     def latencies(self) -> list[float]:
         """Each size's fastest run (us)."""
         return [min(r) for r in self.runs]
 
+    def over(self, k: int) -> float:
+        """Return how far size ``k``'s fastest run sits over the line the other sizes make, those not kept alike, as a share of that line's rise across the sizes.
+
+        Negative under it; -inf where fewer than two sizes make the line or
+        it does not rise.
+        """
+        rest = [i for i in range(len(self.moved)) if i != k and i not in self.alike]
+        if len(rest) < 2:
+            return -math.inf
+        line = np.polyfit(
+            [self.moved[i] for i in rest], [self.latencies[i] for i in rest], 1
+        )
+        rise = line[0] * (max(self.moved) - min(self.moved))
+        if rise <= 0:
+            return -math.inf
+        return float((self.latencies[k] - np.polyval(line, self.moved[k])) / rise)
+
+    def above(self) -> int | None:
+        """Return the size furthest ``over`` its line of the others, by more than ``OFF_LINE``; None where none is.
+
+        Never a size kept alike or settled. ``off_line`` fits the line that leaves out the
+        size it fits worst without, so a slow 2 MB point (npu1's 1464 us where
+        the others put 1166) can pass as 1 MB's small dip; over its own line
+        of the others it is 28%.
+        """
+        over = {
+            k: self.over(k)
+            for k in range(len(self.moved))
+            if k not in self.alike and k not in self.settled
+        }
+        k = max(over, key=over.__getitem__, default=None)
+        return k if k is not None and over[k] > OFF_LINE else None
+
     def off(self) -> int | None:
         """Return the size off the line the others make (``off_line``), or None."""
         return off_line(self.moved, self.latencies, self.alike)
+
+    def suspect(self) -> int | None:
+        """Return the size to measure again: one ``off``, else one ``above`` its line of the others, or None.
+
+        Over its line alone, a size is measured again but never refuses the
+        curve: npu2's 8-stream read sits 15% over at 2 MB run after run
+        (375.0 us, its 256 KB raised by the dispatch floor), its own shape.
+        """
+        k = self.off()
+        return k if k is not None else self.above()
 
     def add(self, k: int, runs: Sequence[float]) -> bool:
         """Add ``runs``, size ``k`` measured again; return whether it is kept alike, the curve's own.
 
         Kept where its fastest was under the line the other sizes make and
         ``runs``' fastest is within ``AGREE`` of it: a bend. A size over the
-        line is never kept so, however alike: a slow level repeats.
+        line is never kept so, however alike: a slow level repeats. Over
+        it, a size whose fastest run failed to fall by more than ``AGREE``
+        ``STALLS`` re-measures running is settled (``settled``): npu2's
+        8-stream read at 2 MB sits 15% over its line run after run, its
+        256 KB raised by the dispatch floor; npu1's slow Copy level stalls
+        once (2025.5 us, then nothing faster in three) before its fast run.
 
         Args:
             k: The size measured again.
             runs: Its new timed runs' latencies (us).
         """
         was = min(self.runs[k])
-        rest = [i for i in range(len(self.moved)) if i != k]
-        line = np.polyval(
-            np.polyfit(
-                [self.moved[i] for i in rest], [self.latencies[i] for i in rest], 1
-            ),
-            self.moved[k],
-        )
+        over = self.over(k)
         self.runs[k].extend(runs)
-        if 0 < was < line and abs(min(runs) - was) <= AGREE * was:
+        if 0 < was and over < 0 and abs(min(runs) - was) <= AGREE * was:
             self.alike.add(k)
+        if 0 < was and over > 0:
+            stalled = min(runs) >= (1 - AGREE) * was
+            self.stalls[k] = self.stalls.get(k, 0) + 1 if stalled else 0
+            if self.stalls[k] >= STALLS:
+                self.settled.add(k)
         return k in self.alike
 
     def rate(self, hz: float) -> float:
@@ -207,8 +276,10 @@ class Curve:
         return 1 / slope / hz
 
 
-def _runs_us(op: Operator, log: Callable[[str], object]) -> list[float]:
-    """Return ``RUNS`` separate timed runs' dispatch latencies of ``op`` in microseconds, each checked against its reference first.
+def _runs_us(
+    op: Operator, log: Callable[[str], object], count: int = RUNS
+) -> list[float]:
+    """Return ``count`` separate timed runs' dispatch latencies of ``op`` in microseconds, each checked against its reference first.
 
     Each run's dispatch median (``time_call``'s "Dispatch latency", submit
     to completion): its fixed per-dispatch overhead falls in the slope's
@@ -225,7 +296,7 @@ def _runs_us(op: Operator, log: Callable[[str], object]) -> list[float]:
     """
     runs: list[float] = []
     refused: list[str] = []
-    while len(runs) < RUNS:
+    while len(runs) < count:
         timed: dict[str, float] = {}
         errors = run_test(
             op,
@@ -274,7 +345,7 @@ def _per_stream(
     """
     curve = Curve(moved, [_runs_us(op, log) for op in ops])
     for _ in range(AGAIN):
-        k = curve.off()
+        k = curve.suspect()
         if k is None:
             break
         log(
@@ -282,14 +353,15 @@ def _per_stream(
             f"{moved[k]} B off the line (runs {[round(t, 1) for t in curve.runs[k]]}), "
             f"measured again"
         )
-        if curve.add(k, _runs_us(ops[k], log)):
+        count = LEVEL_RUNS if curve.over(k) > 0 else RUNS
+        if curve.add(k, _runs_us(ops[k], log, count)):
             log(
                 f"  {moved[k]} B alike again ({curve.latencies[k]:.1f} us): the curve's own"
             )
     try:
         rate = curve.rate(hz)
     except ValueError as e:
-        raise RuntimeError(f"{ops[0]!r}: {e} after {AGAIN} more measurements") from e
+        raise OffLine(f"{ops[0]!r}: {e} after {AGAIN} more measurements") from e
     log(f"  latencies (us) {[round(t, 1) for t in curve.latencies]} at {list(moved)} B")
     return rate
 
@@ -538,28 +610,30 @@ class Ceiling:
                     )
         return out
 
-    def confirmed(self, again: Ceiling) -> Ceiling:
-        """Return ``again``, these curves measured a second time, to store where no kept curve vouches for them.
+    @classmethod
+    def agreed(cls, passes: Sequence[Ceiling | None]) -> Ceiling | None:
+        """Return the latest of ``passes`` an earlier one agrees with, to store where no kept curve vouches for them; None where no two agree.
 
-        A run slowed throughout (a loaded host) or at one size (straightening
-        a bend, so no size is off the line) reads alike within itself; the
-        later measurement takes it otherwise. Each figure ``again`` moves by
-        more than ``MOVED`` (``moved``), or no longer has, is named.
+        Two agree where neither moves a figure of the other by more than
+        ``MOVED`` (``moved``). A pass that refused (None: a size stayed off
+        its line) agrees with none. Passes are never merged: each guards the
+        other against a state the device shifted into partway (npu1's run 13:
+        a second pass on a steady slow level read GEMV's 6 streams 16% high).
 
         Args:
-            again: The same curves measured after these, on the same part,
-                mode and clock.
-
-        Raises:
-            ValueError: The two measurements disagree; names each figure.
+            passes: The same curves measured one pass after another, on the
+                same part, mode and clock.
         """
-        apart = again.moved(self)
-        if apart:
-            raise ValueError(
-                f"its two measurements disagree by more than {MOVED:.0%} (the "
-                f"first read as stored, the second as now):\n  " + "\n  ".join(apart)
-            )
-        return again
+        for k in range(len(passes) - 1, 0, -1):
+            later = passes[k]
+            if later is not None and any(
+                earlier is not None
+                and not later.moved(earlier)
+                and not earlier.moved(later)
+                for earlier in passes[:k]
+            ):
+                return later
+        return None
 
     def peaks(self) -> tuple[float, float]:
         """Return the most bytes a cycle the device was measured moving in all, reading and reading and writing together.
@@ -592,28 +666,51 @@ def main() -> None:
         "--replace",
         action="store_true",
         help=f"store the curves though they move a stored figure by more than "
-        f"{100 * MOVED:.0f}%% (Ceiling.moved), once a second measurement "
-        f"confirms them (Ceiling.confirmed)",
+        f"{100 * MOVED:.0f}%% (Ceiling.moved), once two of up to {PASSES} passes "
+        f"agree (Ceiling.agreed)",
     )
     args = parser.parse_args()
     device = require_device()
     name = device.name
-    ceiling = Ceiling.measure(device)
     report = platform()
     part, mode = report["Name"], report["Power Mode"]
     model = CostModel.load(name) or CostModel()
     kept = model.ddr.get(part, {}).get(mode)
-    if kept is None or args.replace:
+    first = kept is None or args.replace
+    passes: list[Ceiling | None] = []
+    for n in range(PASSES if first else 1):
+        state = platform()
         print(
-            f"{'nothing stored' if kept is None else '--replace'} for {part} "
-            f"({mode}): measuring the curves again"
+            f"pass {n + 1}: {state['Name']}, power mode {state['Power Mode']}, core "
+            f"clock {float(aie_utils.DefaultNPURuntime.core_mhz):.0f} MHz"
         )
         try:
-            ceiling = ceiling.confirmed(Ceiling.measure(device))
-        except ValueError as e:
-            raise SystemExit(
-                f"not stored: {part} ({mode}) {e}\nmeasure again with the host idle"
-            ) from e
+            passes.append(Ceiling.measure(device))
+        except OffLine as e:
+            if not first:
+                raise
+            print(f"pass {n + 1} refused: {e}")
+            passes.append(None)
+        if first and Ceiling.agreed(passes) is not None:
+            break
+    ceiling = Ceiling.agreed(passes) if first else passes[0]
+    if ceiling is None:
+        apart = [
+            f"passes {i + 1} and {j + 1}: "
+            + (
+                "one refused"
+                if passes[i] is None or passes[j] is None
+                else "; ".join(passes[j].moved(passes[i]))
+            )
+            for i in range(len(passes))
+            for j in range(i + 1, len(passes))
+        ]
+        raise SystemExit(
+            f"not stored: {part} ({mode}): no two of {len(passes)} passes agree "
+            f"within {MOVED:.0%} (the first of each pair read as stored):\n  "
+            + "\n  ".join(apart)
+            + "\nmeasure again with the host idle"
+        )
     for field in FIELDS:
         curve = ", ".join(f"{k}: {v:.2f}" for k, v in vars(ceiling)[field].items())
         print(

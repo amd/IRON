@@ -250,8 +250,8 @@ def test_a_new_curve_that_moves_a_stored_figure_far_is_named_and_one_within_nois
     ]
 
 
-def test_a_first_store_keeps_a_second_measurement_only_where_the_two_agree():
-    """npu2's measures at b86712b5 and 46cba831 agree; a first run slow throughout, or at its largest size alone, is refused."""
+def test_a_store_keeps_a_pass_only_where_an_earlier_one_agrees():
+    """npu2's measures at b86712b5 and 46cba831 agree; a pass slow throughout, or at its largest size alone, agrees with none."""
     measured = Ceiling(
         1800.0,
         {2: 3.992, 4: 3.975, 6: 4.000, 8: 3.955, 12: 3.601, 16: 2.945},
@@ -264,27 +264,121 @@ def test_a_first_store_keeps_a_second_measurement_only_where_the_two_agree():
         {4096: 3.980, 256: 4.362, 1024: 4.112, 16384: 3.886},
         {1: 6.689, 2: 6.801, 4: 5.845, 8: 4.041, 14: 2.249},
     )
-    assert measured.confirmed(final) is final
+    assert Ceiling.agreed([measured, final]) is final
+    assert Ceiling.agreed([measured]) is None
     moved = [2 * n for n in PER_STREAM]
     # The two-stream read, slow 1.5x throughout: its shape is the clean run's,
     # only the bend off the line, and measured slow again it is kept alike.
     bent = [88.2, 119.3, 164.5, 236.8]
     assert off_line(moved, [t * 1.5 for t in bent]) == off_line(moved, bent) == 3
     slow = dataclasses.replace(measured, read={**measured.read, 2: 7.350 / 1.5})
-    with pytest.raises(ValueError, match=r"disagree by more than 15%") as refused:
-        slow.confirmed(measured)
-    assert "read 2: 4.900 stored, 7.350 now (+50%)" in str(refused.value)
-    # The run 7.350 is fitted to, its largest size slow 1.25x: still no size
-    # off the line, and the rate 30% low.
+    assert Ceiling.agreed([slow, measured]) is None
+    assert "read 2: 4.900 stored, 7.350 now (+50%)" in measured.moved(slow)
+    # The run 7.350 is fitted to, its largest size slow 1.25x: no size off
+    # the line off_line fits, but over its own line of the others, and the
+    # rate 30% low.
     row = [92.2, 119.5, 159.5, 233.5]
     straightened = row[:3] + [row[3] * 1.25]
     assert off_line(moved, straightened) is None
+    assert Curve(moved, [[t] for t in straightened]).suspect() == 3
     rate = 7.350 * np.polyfit(moved, row, 1)[0] / np.polyfit(moved, straightened, 1)[0]
-    with pytest.raises(ValueError) as refused:
-        dataclasses.replace(measured, read={**measured.read, 2: rate}).confirmed(
-            measured
-        )
-    assert "read 2: 5.120 stored, 7.350 now (+44%)" in str(refused.value)
+    low = dataclasses.replace(measured, read={**measured.read, 2: rate})
+    assert Ceiling.agreed([low, measured]) is None
+    assert "read 2: 5.120 stored, 7.350 now (+44%)" in measured.moved(low)
+
+
+# Host 203's npu1 run 13, three first-store attempts (bytes a stream a cycle at 1600 MHz):
+# attempt 1's two passes and attempt 3's two.
+_RUN13 = {
+    "a1p1": (
+        (1.203, 1.205, 1.198, 1.259, 1.194, 1.109),
+        (1.297, 1.183, 1.214),
+        (2.431, 2.453, 2.351, 2.262),
+    ),
+    "a1p2": (
+        (1.197, 1.158, 0.951, 1.192, 1.249, 1.181),
+        (1.233, 1.175, 1.132),
+        (2.443, 2.421, 2.127, 2.468),
+    ),
+    "a3p1": (
+        (1.258, 1.210, 1.213, 1.261, 1.252, 1.099),
+        (1.305, 1.187, 1.203),
+        (2.411, 2.444, 2.424, 2.211),
+    ),
+    "a3p2": (
+        (1.134, 1.277, 1.280, 1.168, 1.138, 1.257),
+        (1.238, 1.150, 1.269),
+        (2.422, 2.412, 2.299, 2.564),
+    ),
+}
+
+
+def _run13(name: str) -> Ceiling:
+    """Return run 13's pass ``name`` as a ceiling: Copy's 1-8 channels, 3 channels' objects, GEMV's placed streams."""
+    mixed, objects, read = _RUN13[name]
+    return Ceiling(
+        1600.0,
+        dict(zip((2, 4, 6, 8, 12, 16), mixed)),
+        {**dict(zip((256, 1024, 16384), objects)), 4096: mixed[2]},
+        dict(zip((1, 2, 4, 6), read)),
+    )
+
+
+def test_npu1s_passes_store_once_two_agree_and_never_merge():
+    """Run 13's pairs disagree, one a slow 2 MB point (mixed 6 at 0.951) and one GEMV's 6 streams on a slow level (+16%); a third pass agreeing with the first stores that third."""
+    a1p1, a1p2, a3p1, a3p2 = (_run13(n) for n in _RUN13)
+    assert Ceiling.agreed([a1p1, a1p2]) is None
+    assert [line.split(":")[0] for line in a1p2.moved(a1p1)] == [
+        "mixed 6",
+        "objects 4096",
+    ]
+    assert Ceiling.agreed([a3p1, a3p2]) is None
+    assert a3p2.moved(a3p1) == ["read 6: 2.211 stored, 2.564 now (+16%)"]
+    # A third pass, here attempt 3's first: it agrees with attempt 1's first.
+    assert Ceiling.agreed([a1p1, a1p2, a3p1]) is a3p1
+    # A pass that refused agrees with none; the two after it still can.
+    assert Ceiling.agreed([None, a1p1, a3p1]) is a3p1
+    assert Ceiling.agreed([a1p1, None, a1p2]) is None
+
+
+def test_a_fastest_run_over_its_line_of_the_others_is_measured_again():
+    """npu1's run 13, Copy 3 channels at 2 MB a stream: its fastest run of 1464 us sat between the fast and slow levels; off_line's best line takes it as 1 MB's dip, over its own line of the others it is measured again."""
+    moved = [2 * n for n in PER_STREAM]
+    level = Curve(moved, [[259.0], [414.6], [665.3], [1464.0]])
+    assert level.off() is None
+    assert level.suspect() == 3
+    assert level.over(3) > 0.25
+    # Attempt 1's clean first pass, Copy at 1, 2, 3 and 4 channels: none over.
+    for row in (
+        [270.0, 407.0, 678.5, 1223.5],
+        [255.9, 400.1, 673.2, 1210.5],
+        [262.2, 396.4, 665.7, 1219.2],
+        [273.2, 389.7, 667.0, 1178.4],
+    ):
+        assert Curve(moved, [[t] for t in row]).suspect() is None
+    # npu2's 8-stream read over its line at 2 MB, its 256 KB raised by the
+    # dispatch floor (dev-lm_ddr_replace_scratch.log): measured again, never
+    # refused for it.
+    floor = Curve(moved, [[140.9], [159.8], [227.9], [375.0]])
+    assert floor.suspect() == 3 and floor.off() is None
+    # Measured again twice its fastest does not fall (375.9 and 380.5 us,
+    # local/gates/dev-lm_ddr*.log): settled after the second, measured no more.
+    assert not floor.add(3, [375.9])
+    assert not floor.settled and floor.suspect() == 3
+    assert not floor.add(3, [380.5])
+    assert floor.settled == {3} and floor.suspect() is None
+    # npu1's run 13, Copy 3 channels at objects of 1024: its slow 2 MB level
+    # stalls through one re-measure, then its fast run comes.
+    slow = Curve(moved, [[262.3], [392.6], [670.6], [3158.0, 2025.5, 3308.9]])
+    assert slow.suspect() == 3
+    slow.add(3, [2569.3, 3190.5, 3114.1])
+    assert not slow.settled and slow.suspect() == 3
+    slow.add(3, [1229.1])
+    assert slow.suspect() is None and not slow.settled
+    # Measured again (runs of the same Copy at 2 MB, run 10), a fast run among
+    # the level's puts it on the line.
+    assert not level.add(3, _NPU1_RUNS[3][3][3:6])
+    assert level.suspect() is None and not level.settled
 
 
 @pytest.mark.parametrize("rates", [None, {}], ids=["unmeasured", "empty"])
