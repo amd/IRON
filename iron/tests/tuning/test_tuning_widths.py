@@ -27,6 +27,7 @@ from iron.common.graph.fusion import composed
 from iron.common.graph.record import Recording
 from iron.common.image.compose import SHIM_SHORT, fits, fused_configuration
 from iron.common.image.step import Edge, EdgeKind, Fusion, FusionKind
+from iron.operators.elementwise_add import ElementwiseAdd
 from iron.operators.elementwise_mul import ElementwiseMul
 from iron.operators.gemv import GEMV
 from iron.operators.rms_norm import RMSNorm
@@ -217,6 +218,54 @@ def test_a_region_sharing_a_worker_past_the_array_is_refused_before_its_analysis
     assert not result.ok and result.stage == "counts", result
     assert f"take {5 * device.cols} cores at least" in result.why, result.why
     assert f"has {cores}" in result.why, result.why
+
+
+@pytest.mark.supported_devices("npu2")
+def test_a_balanced_region_widens_its_slowest_stage_past_any_one_width(device):
+    """GEMV -> SiLU -> multiply -> add -> add, each at the array's width, take more cores than the array has: one width fits only narrower, the GEMV too.
+
+    The balanced variant widens the GEMV, the slowest stage, and leaves the
+    elementwise steps narrow; its edges sit at their knee depths, fit takes
+    it, and it builds bit-identical to the steps apart.
+    """
+    gemv = GEMV(M=2048, K=2048)
+    silu = SiLU(size=2048)
+    mul = ElementwiseMul(size=2048)
+    first, second = (ElementwiseAdd(size=2048) for _ in range(2))
+    recording = Recording.of_steps(
+        "balanced_gemv_tail",
+        sequences.steps(
+            (gemv, "W", "x", "g"),
+            (silu, "g", "s"),
+            (mul, "s", "u", "m"),
+            (first, "m", "r", "a"),
+            (second, "a", "q", "out"),
+        ),
+        ["W", "x", "u", "r", "q"],
+        ["out"],
+    )
+    calls = [Timed(recording)]
+    balanced = [
+        e
+        for e in candidates(calls, Profile(), device)
+        if isinstance(e, AddEntry)
+        and isinstance(e.entry.root, Region)
+        and e.within(recording) == {0, 1, 2, 3, 4}
+        and len(
+            {(m.tunables or {}).get("num_aie_columns") for m in e.entry.root.steps()}
+        )
+        > 1
+    ]
+    assert balanced, "no balanced variant of the window"
+    (edit,) = balanced
+    widths = [m.tunables["num_aie_columns"] for m in edit.entry.root.steps()]
+    assert widths[0] > max(widths[1:]), widths
+    assert all(e.depth is not None for e in edit.entry.root.edges)
+    profile = edit.apply(Profile())
+    verdict = fit(profile, calls, device)
+    assert verdict.ok, verdict.why
+    result = check(profile, Profile(), calls, device, Refinement.EXACT)
+    assert result.ok, result.why
 
 
 def test_a_fission_s_parts_take_their_own_shape_s_entries(device):

@@ -24,7 +24,7 @@ import math
 import subprocess
 import time
 from collections import Counter
-from collections.abc import Hashable, Iterator, Mapping, Sequence
+from collections.abc import Collection, Hashable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 from fractions import Fraction
@@ -727,6 +727,10 @@ SCREEN_SHARE = 0.2
 # afresh on what that round kept.
 STALL_AFTER = 8
 
+# A balanced region is proposed over windows of at most this many steps
+# (``balanced``): each member's widths are analysed alone, once a call.
+BALANCED_STEPS = 6
+
 # The stages a search's edits reach, in order (``Tally``).
 TALLY_STAGES = ("proposed", "tried", "fit", "priced", "gained", "kept")
 
@@ -1288,6 +1292,11 @@ def candidates(
                 proposed,
                 shares,
             )
+        with set_current_device(device):
+            folds = fold_candidates(recording)
+        # Each step's period alone at each width, analysed once a call for
+        # every balanced window it falls in (``balanced``).
+        alone_at: dict[tuple[int, int], Fraction | None] = {}
         kinds: dict[tuple[int, str, int, str], EdgeKind | None] = {}
         # Each pair's kind by its region's repr: given no match, its analysis
         # reads its first, so each layer's pair of one shape is one analysis.
@@ -1464,6 +1473,36 @@ def candidates(
                     if repr(widened) not in proposed:
                         proposed.add(repr(widened))
                         yield AddEntry(widened, touches)
+                if (
+                    hi - lo < BALANCED_STEPS
+                    and entry.root.edges
+                    and not touches & folded
+                ):
+                    if not looked:
+                        ceiling, looked = Ceiling.stored(device.name), True
+                    best = balanced(
+                        entry.root,
+                        recording,
+                        tuple(range(lo, hi + 1)),
+                        [sorted(c) for c in columns[lo : hi + 1]],
+                        recorded[lo : hi + 1],
+                        frozenset(
+                            (f.steps[0] - lo, f.steps[1] - lo)
+                            for f in folds
+                            if len(f.steps) == 2
+                            and lo <= f.steps[0]
+                            and f.steps[1] <= hi
+                        ),
+                        cores,
+                        device,
+                        timed.values,
+                        designed,
+                        None if ceiling is None else ceiling.mixed,
+                        alone_at,
+                    )
+                    if best is not None and repr(Entry(best)) not in proposed:
+                        proposed.add(repr(Entry(best)))
+                        yield AddEntry(Entry(best), touches)
         # Every other convex set of steps hand-offs or memory dependences
         # join, grown a neighbour at a time: a step joined to each later one
         # reading a buffer it writes, whole or in part.
@@ -1522,8 +1561,6 @@ def candidates(
             if repr(entry) not in proposed:
                 proposed.add(repr(entry))
                 yield AddEntry(entry, frozenset(together))
-        with set_current_device(device):
-            folds = fold_candidates(recording)
         for fold in folds:
             if folded & set(fold.steps):
                 continue
@@ -2353,6 +2390,219 @@ def candidates(
     yield from _chosen(calls, profile, device, as_run, designed, shares)
 
 
+def balanced(
+    region: Region,
+    recording: Recording,
+    match: Sequence[int],
+    domains: Sequence[Sequence[int]],
+    recorded: Sequence[int | None],
+    pairs: frozenset[tuple[int, int]],
+    cores: int,
+    device: Device,
+    values: Mapping[str, int],
+    designed: Designs,
+    mixed: Mapping[int, float] | None,
+    alone_at: dict[tuple[int, int], Fraction | None],
+) -> Region | None:
+    """Return ``region`` with each member at the width that balances its stages, each consumer a fold admits sharing its producer's worker where that costs no period, and each edge at its knee; None where that is no faster than its steps apart and every one-width variant.
+
+    Each member's period alone at each width (``alone_at``, by step and
+    width, filled once a call) is its stage's. From every member at its
+    narrowest width, the slowest stage widens one width at a time while the
+    members' cores fit the array and its period falls (a stage past its DDR
+    plateau stays). A fold's consumer then shares its producer's worker,
+    taking no core of its own, where the two stages' periods summed stay
+    within the slowest. The region at those widths, its stream edges
+    staged where the lanes no longer meet (``rekinded``), is analysed whole:
+    its period must beat the slowest stage of each one-width variant whose
+    cores fit and the sum of the steps' own periods as recorded, and each
+    edge takes the analysis's knee depth.
+
+    Args:
+        region: The window's region, its members as recorded.
+        recording: The recording its steps are of.
+        match: Its steps, in recorded order.
+        domains: Each member's widths, ascending.
+        recorded: Each member's width as recorded.
+        pairs: The fold-admitted (producer, consumer) pairs, by member.
+        cores: The array's cores.
+        device: The device.
+        values: The call's per-call values.
+        designed: Each member design built alone once.
+        mixed: The device's DDR rates (``Ceiling.mixed``), None unmeasured.
+        alone_at: Each step's period alone at each width, by step and width,
+            filled as analysed; None where the analysis does not price it.
+    """
+    members = region.parts
+    if not all(isinstance(m, Member) for m in members) or not all(domains):
+        return None
+    ops = [recording.steps[s].op for s in match]
+    stage: dict[tuple[int, int], Fraction] = {}
+    taking: dict[tuple[int, int], int] = {}
+    for i, widths in enumerate(domains):
+        for width in widths:
+            key = (match[i], width)
+            if key not in alone_at:
+                alone = dataclasses.replace(
+                    members[i], tunables={"num_aie_columns": width}
+                )
+                try:
+                    with set_current_device(device):
+                        alone_at[key] = (
+                            Derivation(
+                                Region((alone,), ()),
+                                recording,
+                                device,
+                                values,
+                                mixed,
+                                (match[i],),
+                                designs=designed,
+                            )
+                            .analysis()
+                            .period
+                        )
+                except (NotImplementedError, Unresolvable, Unschedulable, ValueError):
+                    alone_at[key] = None
+            if alone_at[key] is None:
+                return None  # a stage the analysis does not price
+            stage[(i, width)] = alone_at[key]
+            with set_current_device(device):
+                taking[(i, width)] = designed.cores(
+                    ops[i]._with_tunables(num_aie_columns=width).resolved(device),
+                    device,
+                )
+    n = len(members)
+    widths = [domain[0] for domain in domains]
+    while True:
+        slowest = max(range(n), key=lambda i: stage[(i, widths[i])])
+        wider = [w for w in domains[slowest] if w > widths[slowest]]
+        if not wider:
+            break
+        trial = [*widths[:slowest], wider[0], *widths[slowest + 1 :]]
+        if (
+            sum(taking[(i, w)] for i, w in enumerate(trial)) > cores
+            or stage[(slowest, wider[0])] >= stage[(slowest, widths[slowest])]
+        ):
+            break
+        widths = trial
+    if sum(taking[(i, w)] for i, w in enumerate(widths)) > cores:
+        return None
+    period = max(stage[(i, w)] for i, w in enumerate(widths))
+    # A fold's consumer on its producer's worker, at its width, where both
+    # stages run in turn within the slowest.
+    workers = []
+    for p, c in sorted(pairs):
+        if (
+            widths[p] in domains[c]
+            and stage[(p, widths[p])] + stage[(c, widths[p])] <= period
+            and not any({p, c} & set(w) for w in workers)
+        ):
+            widths[c] = widths[p]
+            workers.append((p, c))
+    uniform = [
+        max(stage[(i, w)] for i in range(n))
+        for w in set.intersection(*(set(d) for d in domains))
+        if sum(taking[(i, w)] for i in range(n)) <= cores
+    ]
+    apart = sum(stage[(i, w)] for i, w in enumerate(recorded) if (i, w) in stage)
+    if len(set(widths)) == 1 and not workers:
+        return None  # a one-width variant, proposed as it is
+    parts = tuple(
+        dataclasses.replace(m, tunables={"num_aie_columns": w})
+        for m, w in zip(members, widths)
+    )
+    edges = rekinded(region.edges, parts, range(n), recording, device, values, designed)
+    if edges is None:
+        return None
+    shaped = Region(parts, edges, workers=tuple(workers))
+    try:
+        with set_current_device(device):
+            analysis = Derivation(
+                shaped, recording, device, values, mixed, match, designs=designed
+            ).analysis()
+            whole = analysis.period
+            knees = analysis.knee_depth
+    except (NotImplementedError, Unresolvable, Unschedulable, ValueError):
+        return None
+    if whole >= min(uniform, default=whole + 1) or (
+        None not in recorded and whole >= apart
+    ):
+        return None
+    return dataclasses.replace(
+        shaped,
+        edges=tuple(dataclasses.replace(e, depth=knees.get(e, e.depth)) for e in edges),
+    )
+
+
+def rekinded(
+    edges: Sequence[Edge],
+    parts: Sequence[Member],
+    moved: Collection[int],
+    recording: Recording,
+    device: Device,
+    values: Mapping[str, int],
+    designed: Designs,
+) -> tuple[Edge, ...] | None:
+    """Return ``edges`` with each stream edge touching a member of ``moved`` staged where its lanes no longer meet as they are at ``parts``' tunables; None where such a pair does not balance.
+
+    A pair the dataflow analysis does not model is staged, as ``candidates``
+    stages it.
+
+    Args:
+        edges: A region's edges, by member index.
+        parts: Its members, at the tunables the edges are kinded at.
+        moved: The members whose tunables changed.
+        recording: The recording the region's steps are of.
+        device: The device.
+        values: The call's per-call values.
+        designed: Each member design built alone once.
+    """
+    out: list[Edge] = []
+    for e in edges:
+        kind: EdgeKind | None = e.kind
+        if (
+            e.kind is EdgeKind.STREAM
+            and {e.producer, e.consumer} & set(moved)
+            and not e.across_calls
+        ):
+            loop = e.producer == e.consumer
+            pair = Edge(0, e.output, int(not loop), e.input)
+            try:
+                pair_of = Derivation(
+                    Region(
+                        (
+                            (parts[e.producer],)
+                            if loop
+                            else (parts[e.producer], parts[e.consumer])
+                        ),
+                        (pair,),
+                    ),
+                    recording,
+                    device,
+                    values,
+                    designs=designed,
+                )
+                shape = pair_of.analysis().hand_off[pair]
+            except NotImplementedError:
+                kind = EdgeKind.STAGED
+            except (Unresolvable, Unschedulable):
+                kind = None
+            else:
+                if shape not in (
+                    HandOff.EQUAL,
+                    HandOff.BROADCAST,
+                ) or pair_of.obj_elements[0].get(e.output) != pair_of.obj_elements[
+                    int(not loop)
+                ].get(
+                    e.input
+                ):
+                    kind = EdgeKind.STAGED
+        if kind is None:
+            return None
+        out.append(dataclasses.replace(e, kind=kind))
+    return tuple(out)
+
+
 def _member(
     op: Operator,
     device: Device,
@@ -2964,90 +3214,50 @@ def _chosen(
                             )
                             for j, p in enumerate(members)
                         )
-                        edges: list[Edge] = []
-                        for e in root.edges:
-                            kind: EdgeKind | None = e.kind
-                            if (
-                                e.kind is EdgeKind.STREAM
-                                and i in (e.producer, e.consumer)
-                                and not e.across_calls
-                            ):
-                                loop = e.producer == e.consumer
-                                pair = Edge(0, e.output, int(not loop), e.input)
-                                try:
-                                    pair_of = Derivation(
-                                        Region(
-                                            (
-                                                (parts[e.producer],)
-                                                if loop
-                                                else (
-                                                    parts[e.producer],
-                                                    parts[e.consumer],
-                                                )
-                                            ),
-                                            (pair,),
-                                        ),
-                                        recording,
-                                        device,
-                                        timed.values,
-                                        designs=designed,
-                                    )
-                                    shape = pair_of.analysis().hand_off[pair]
-                                except NotImplementedError:
-                                    kind = EdgeKind.STAGED
-                                except (Unresolvable, Unschedulable):
-                                    kind = None
-                                else:
-                                    if shape not in (
-                                        HandOff.EQUAL,
-                                        HandOff.BROADCAST,
-                                    ) or pair_of.obj_elements[0].get(
-                                        e.output
-                                    ) != pair_of.obj_elements[
-                                        int(not loop)
-                                    ].get(
-                                        e.input
-                                    ):
-                                        kind = EdgeKind.STAGED
-                            if kind is None:
-                                break  # the pair does not balance at this width
-                            edges.append(dataclasses.replace(e, kind=kind))
-                        else:
-                            revised = Entry(
-                                dataclasses.replace(
-                                    root, parts=parts, edges=tuple(edges)
-                                ),
-                                entry.scope,
-                            )
-                            if ("width", revised) in offered:
-                                continue
-                            if period is not None:
-                                try:
-                                    with set_current_device(device):
-                                        faster = (
-                                            Derivation(
-                                                revised.root,
-                                                recording,
-                                                device,
-                                                timed.values,
-                                                mixed,
-                                                match,
-                                                designs=designed,
-                                            )
-                                            .analysis()
-                                            .period
-                                            < period
+                        edges = rekinded(
+                            root.edges,
+                            parts,
+                            {i},
+                            recording,
+                            device,
+                            timed.values,
+                            designed,
+                        )
+                        if edges is None:
+                            continue  # the pair does not balance at this width
+                        revised = Entry(
+                            dataclasses.replace(root, parts=parts, edges=edges),
+                            entry.scope,
+                        )
+                        if ("width", revised) in offered:
+                            continue
+                        if period is not None:
+                            try:
+                                with set_current_device(device):
+                                    faster = (
+                                        Derivation(
+                                            revised.root,
+                                            recording,
+                                            device,
+                                            timed.values,
+                                            mixed,
+                                            match,
+                                            designs=designed,
                                         )
-                                except NotImplementedError:
-                                    faster = True  # not priced: the search times it
-                                except (Unresolvable, Unschedulable):
-                                    continue  # it cannot run at any depth
-                                # A tie runs no faster alone, which is how the
-                                # search times it: it would never keep one.
-                                if not faster:
-                                    continue
-                            offered.append(("width", revised))
-                            yield AddEntry(revised, touches, replaces=(entry,))
+                                        .analysis()
+                                        .period
+                                        < period
+                                    )
+                            except NotImplementedError:
+                                faster = True  # not priced: the search times it
+                            except (Unresolvable, Unschedulable):
+                                continue  # it cannot run at any depth
+                            # A tie runs no faster alone, which is how the
+                            # search times it: it would never keep one.
+                            if not faster:
+                                continue
+                        offered.append(("width", revised))
+                        yield AddEntry(revised, touches, replaces=(entry,))
             plan = root.runtime or RuntimePlan()
             # Transfer sizes from its largest object to below its largest lane,
             # where the lanes of at most one operand fill a channel's queue
