@@ -38,6 +38,7 @@ from aie import ir
 from aie.dialects import aie as aie_d
 from aie.dialects import memref, vector
 from aie.dialects.aie import AIETileType, WireBundle, get_target_model
+from aie.dialects.aiex import npu_load_pdi
 from aie.extras.dialects.arith import constant
 from aie.helpers.npdtypes import np_ndarray_type_get_dtype, np_ndarray_type_get_shape
 from aie.helpers.taplib import TensorAccessPattern
@@ -3724,6 +3725,7 @@ class Composition:
             *(["expands"] if self.expands else []),
             *(["streams"] if self.streams else []),
             *(["teardown"] if self.teardown else []),
+            *([] if self.streams else ["reset_after_command"]),
         )
         h.update(repr(state).encode())
         return h.hexdigest()[:24]
@@ -4106,6 +4108,17 @@ class Composition:
                             ]
                             for sequence in phased.get(name, [runtime]):
                                 sequence.call(*args)
+                # Unless its configurations stream, a command ends loading main's
+                # empty device: the next dispatch starts from a reset array, not
+                # DMA state the compiler cannot prove balanced, which teardown
+                # does not clear either (a resident sender's stream-switch words).
+                if not self.streams:
+                    npu_load_pdi(
+                        device_ref=self.device,
+                        expand_mode=ir.IntegerAttr.get(
+                            ir.IntegerType.get_signless(32), 0
+                        ),
+                    )
 
             return sequence
 
