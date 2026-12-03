@@ -476,8 +476,8 @@ def test_a_profile_naming_the_gate_fold_gathers_and_folds_it_and_fit_admits_it()
     assert verdict.ok, verdict.why
 
 
-def test_a_projection_gemm_takes_a_silu_as_its_epilogue_not_a_mul():
-    """A SiLU over ProjectionGEMM's C folds as its ``Epilogue.SILU``, compiled in beside its modes; a Mul, a second epilogue, or a SiLU of another dtype does not."""
+def test_a_projection_gemm_folds_no_silu_its_epilogue_rounds_otherwise():
+    """ProjectionGEMM folds no SiLU over C: its ``Epilogue.SILU`` is not bit-identical to the SiLU step (``test_a_projection_gemm_s_silu_epilogue_differs_from_the_two_apart``), so the prompt chunk proposes no such fold."""
     gemm = flm_gemm.ProjectionGEMM(
         M=256,
         K=512,
@@ -486,47 +486,13 @@ def test_a_projection_gemm_takes_a_silu_as_its_epilogue_not_a_mul():
         precision=Precision.MEDIUM,
         epilogue_modes=(Epilogue.NONE,),
     )
-    silu = SiLU(size=256 * 2048, tile_size=2048)
-    folded = gemm.fold(silu, 0)
-    assert folded is not None and folded.epilogue is Epilogue.SILU
-    assert set(folded.epilogue_modes) == {Epilogue.NONE, Epilogue.SILU}
-    assert folded.fold(silu, 0) is None
-    assert gemm.fold(ElementwiseMul(size=256 * 2048, tile_size=2048), 0) is None
-    BuiltArray(OperatorDesign(folded.resolved(folded.dev)))
-
-
-def test_a_profile_naming_the_prompt_s_gate_epilogue_folds_it_and_fit_admits_it():
-    """SMALL's prompt chunk under one entry naming its gate ProjectionGEMM and SiLU on one worker: each layer's pair runs as one GEMM with its SiLU epilogue, and fit admits it."""
+    assert gemm.fold(SiLU(size=256 * 2048, tile_size=2048), 0) is None
     model = small()
     prompt = model.record(**model.shapes()[1])
-    (steps, edges), *_ = [
-        (steps, edges)
-        for steps, edges in fold_chains(prompt)
-        if [type(prompt.steps[s].op).__name__ for s in steps]
-        == ["ProjectionGEMM", "SiLU"]
-    ]
-    profile = Profile()
-    profile.add_entry(
-        Entry(
-            Region(
-                tuple(member(prompt.steps[s].op) for s in steps),
-                (Edge(0, edges[0].output, 1, edges[0].input),),
-                workers=((0, 1),),
-            )
-        )
+    assert not any(
+        isinstance(prompt.steps[steps[0]].op, flm_gemm.ProjectionGEMM)
+        for steps, _ in fold_chains(prompt)
     )
-    folded = image_recording(prompt, profile)
-    layers = model.config.num_hidden_layers
-    assert len(folded.steps) == len(prompt.steps) - layers
-    epilogues = [
-        s.op.epilogue
-        for s in folded.steps
-        if isinstance(s.op, flm_gemm.ProjectionGEMM)
-        and s.op.epilogue is not Epilogue.NONE
-    ]
-    assert epilogues == [Epilogue.SILU] * layers
-    verdict = fit(profile, [Timed(prompt)], prompt.steps[0].op.dev)
-    assert verdict.ok, verdict.why
 
 
 # ---------------------------------------------------------------------------
@@ -620,25 +586,36 @@ def test_silu_folds_elementwise_mul_on_device(size, tile, record_property):
 
 
 @pytest.mark.supported_devices("npu2")
-def test_a_projection_gemm_s_silu_epilogue_is_bit_identical_to_the_two_apart():
-    """SMALL prompt's gate ProjectionGEMM and its SiLU: folded into the GEMM's epilogue (``Epilogue.SILU``) on npu2, bit-identical to the pair run apart, both within SiLU's tolerance of numpy."""
+def test_a_projection_gemm_s_silu_epilogue_differs_from_the_two_apart():
+    """1B prompt's gate ProjectionGEMM with its SiLU as ``Epilogue.SILU``, against the GEMM and SiLU apart on npu2: 221 of 16,777,216 elements differ, each by 1 ULP, both within SiLU's tolerance of numpy.
+
+    The epilogue's sigmoid is aie2p's native one, the SiLU step's a LUT; so
+    ProjectionGEMM folds no SiLU (``ProjectionGEMM.epilogue``).
+    """
+    M, K, N = 2048, 2048, 8192
     shape = dict(
-        M=256,
-        K=512,
-        N=2048,
+        M=M,
+        K=K,
+        N=N,
         b_col_maj=True,
         precision=Precision.MEDIUM,
         epilogue_modes=(Epilogue.NONE,),
     )
     gemm = flm_gemm.ProjectionGEMM(**shape)
-    silu = SiLU(size=256 * 2048, tile_size=2048)
-    folded_op = gemm.fold(silu, 0)
-    assert folded_op is not None
+    silu = SiLU(size=M * N, tile_size=4096)
+    epilogued = flm_gemm.ProjectionGEMM(
+        **(
+            shape
+            | dict(
+                epilogue=Epilogue.SILU, epilogue_modes=(Epilogue.NONE, Epilogue.SILU)
+            )
+        )
+    )
     apart = Recording.of_steps(
         "gemm_silu_apart",
         sequences.steps(
             (flm_gemm.ProjectionGEMM(**shape), "A", "B", "mid"),
-            (SiLU(size=256 * 2048, tile_size=2048), "mid", "out"),
+            (SiLU(size=M * N, tile_size=4096), "mid", "out"),
         ),
         ["A", "B"],
         ["out"],
@@ -646,22 +623,26 @@ def test_a_projection_gemm_s_silu_epilogue_is_bit_identical_to_the_two_apart():
     A = vectors(gemm).inputs["A"]
     B = vectors(gemm).inputs["B"]
     outputs = []
-    for recording, out in ((Recording.of_step(folded_op), "C"), (apart, "out")):
+    for recording, out in ((Recording.of_step(epilogued), "C"), (apart, "out")):
         image = Image(recording, FullELF())
         image.compile()
         run = image.get_callable()
         run.get_buffer(BufferRef("A")).numpy_view()[:] = A.reshape(-1)
         run.get_buffer(BufferRef("B")).numpy_view()[:] = B.reshape(-1)
         run()
-        outputs.append(run.get_buffer(BufferRef(out)).numpy()[: 256 * 2048].copy())
-    folded, baseline = outputs
+        outputs.append(run.get_buffer(BufferRef(out)).numpy()[: M * N].copy())
     reference = np.asarray(silu.reference(np.asarray(gemm.reference(A, B)))).reshape(-1)
     for out in outputs:
         verdict = compare(out, reference, silu.tolerance())
         assert verdict, verdict.detail
-    assert np.array_equal(
-        folded.view(np.uint16), baseline.view(np.uint16)
-    ), "the folded epilogue and the pair apart differ"
+    bits = [o.view(np.uint16).astype(np.int64) for o in outputs]
+    # bf16 bit patterns in numeric order, so a difference counts ULPs.
+    ordered = [np.where(b < 0x8000, b + 0x8000, 0xFFFF - b) for b in bits]
+    ulps = np.abs(ordered[0] - ordered[1])
+    assert int((ulps > 0).sum()) == 221 and int(ulps.max()) == 1, (
+        int((ulps > 0).sum()),
+        int(ulps.max()),
+    )
 
 
 @pytest.mark.supported_devices("npu2")
