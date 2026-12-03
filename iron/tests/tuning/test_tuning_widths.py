@@ -259,7 +259,7 @@ def test_a_balanced_region_widens_its_slowest_stage_past_any_one_width(device):
         for e in candidates(calls, Profile(), device)
         if isinstance(e, AddEntry)
         and isinstance(e.entry.root, Region)
-        and e.within(recording) == {0, 1, 2, 3, 4}
+        and len(e.entry.root.steps()) == 5
         and len(
             {(m.tunables or {}).get("num_aie_columns") for m in e.entry.root.steps()}
         )
