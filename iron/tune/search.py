@@ -4703,7 +4703,7 @@ def fit(
                             built = [designed.cores(op, device) for op in ops]
                         fewest = {
                             s: min(built[t] for t in worker)
-                            for worker in region.workers
+                            for worker in region.flattened().workers
                             for s in worker
                         }
                         least = region.cores(
@@ -9877,17 +9877,24 @@ class Headroom:
         return cls(tuple(recordings), tuple(runs_us), tuple(switches_us), shares)
 
     def saved_us(
-        self, edit: Edit, called: Mapping[Version, float] | None = None
+        self,
+        edit: Edit,
+        called: Mapping[Version, float] | None = None,
+        by_kind: bool = False,
     ) -> dict[Version, float] | None:
         """Return the most ``edit`` can save in each call, by version; None where it can change any step, or one of no known time.
 
-        An edit saves at most its steps' runs and switches, less what its
-        kind leaves standing: a configuration loads designs together and
-        changes no run, so it saves their switches alone; a region of two or
-        more steps as recorded (no member's tunables given) runs each match
-        at least as long as its slowest step; and a fold (a region one
-        worker runs) keeps its producer's run and switch, saving its
-        consumers'.
+        An edit saves at most its steps' runs and switches. That bound is
+        what a pass over (``out_of_reach``) reads: it never stops an edit
+        that could gain. Ranked (``by_kind``), it is less what the edit's
+        kind usually leaves standing, a heuristic and no bound: a
+        configuration loads designs together and changes no run, so it
+        saves their switches alone; a region of two or more steps as
+        recorded (no member's tunables given) runs each match about as long
+        as its slowest step; and a fold (a region one worker runs) keeps
+        its producer's run and switch, saving its consumers'. A fusion that
+        keeps its slowest step's DDR traffic on chip runs faster than that
+        step alone, so neither holds as a bound.
 
         Args:
             edit: The edit.
@@ -9898,10 +9905,12 @@ class Headroom:
                 dispatches), which fusing the steps can remove: the call's
                 time less every step's run; unbounded (``inf``) in a
                 version with no time measured.
+            by_kind: Less what the edit's kind usually leaves standing, to
+                rank edits by (``order``).
         """
         root = (
             edit.entry.root
-            if isinstance(edit, AddEntry) and not isinstance(edit, Retile)
+            if by_kind and isinstance(edit, AddEntry) and not isinstance(edit, Retile)
             else None
         )
         out: dict[Version, float] = {}
@@ -9916,7 +9925,7 @@ class Headroom:
                 return None
             # The runs and switches its kind leaves standing, each match's.
             standing_runs = standing_switches = 0.0
-            if isinstance(root, Configuration):
+            if isinstance(root, Configuration) and root.concurrent is None:
                 standing_runs = sum(runs[s] for s in steps)
             elif (
                 isinstance(root, Region)
@@ -9953,8 +9962,10 @@ class Headroom:
         """Return ``edits`` by the share of the calls' time each can save at most, the most first; one that can change any step after them, as given.
 
         A share is each call's most saved over its steps' runs and switches,
-        summed over calls, as ``Measured.change`` counts every version alike.
-        Equal shares keep their order, so one shape's settings stay together.
+        less what its kind usually leaves standing (``saved_us``'s
+        ``by_kind``), summed over calls, as ``Measured.change`` counts every
+        version alike. Equal shares keep their order, so one shape's
+        settings stay together.
         """
         totals = [
             sum(r for r in runs if not math.isnan(r)) + sum(switches)
@@ -9963,7 +9974,7 @@ class Headroom:
         ranked: list[tuple[float, int, Edit]] = []
         rest: list[Edit] = []
         for k, edit in enumerate(edits):
-            saved = self.saved_us(edit)
+            saved = self.saved_us(edit, by_kind=True)
             if saved is None:
                 rest.append(edit)
                 continue
