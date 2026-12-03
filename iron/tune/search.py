@@ -1379,7 +1379,10 @@ def candidates(
                 packed.append((kept, steps_at))
         # Each step's period alone at each width, analysed once a call for
         # every balanced window it falls in (``balanced``).
-        alone_at: dict[tuple[int, int], Fraction | None] = {}
+        alone_at: dict[tuple[str, int], Fraction | None] = {}
+        # Each window's balanced variant by its region as recorded: each
+        # layer's window of one shape is one analysis, as ``pair_kinds``.
+        balanced_of: dict[str, Region | None] = {}
         kinds: dict[tuple[int, str, int, str], EdgeKind | None] = {}
         # Each pair's kind by its region's repr: given no match, its analysis
         # reads its first, so each layer's pair of one shape is one analysis.
@@ -1563,26 +1566,29 @@ def candidates(
                 ):
                     if not looked:
                         ceiling, looked = Ceiling.stored(device.name), True
-                    best = balanced(
-                        entry.root,
-                        recording,
-                        tuple(range(lo, hi + 1)),
-                        [sorted(c) for c in columns[lo : hi + 1]],
-                        recorded[lo : hi + 1],
-                        frozenset(
-                            (f.steps[0] - lo, f.steps[1] - lo)
-                            for f in folds
-                            if len(f.steps) == 2
-                            and lo <= f.steps[0]
-                            and f.steps[1] <= hi
-                        ),
-                        cores,
-                        device,
-                        timed.values,
-                        designed,
-                        None if ceiling is None else ceiling.mixed,
-                        alone_at,
-                    )
+                    key = repr(entry.root)
+                    if key not in balanced_of:
+                        balanced_of[key] = balanced(
+                            entry.root,
+                            recording,
+                            tuple(range(lo, hi + 1)),
+                            [sorted(c) for c in columns[lo : hi + 1]],
+                            recorded[lo : hi + 1],
+                            frozenset(
+                                (f.steps[0] - lo, f.steps[1] - lo)
+                                for f in folds
+                                if len(f.steps) == 2
+                                and lo <= f.steps[0]
+                                and f.steps[1] <= hi
+                            ),
+                            cores,
+                            device,
+                            timed.values,
+                            designed,
+                            None if ceiling is None else ceiling.mixed,
+                            alone_at,
+                        )
+                    best = balanced_of[key]
                     if best is not None and repr(Entry(best)) not in proposed:
                         proposed.add(repr(Entry(best)))
                         yield AddEntry(Entry(best), touches)
@@ -2514,12 +2520,13 @@ def balanced(
     values: Mapping[str, int],
     designed: Designs,
     mixed: Mapping[int, float] | None,
-    alone_at: dict[tuple[int, int], Fraction | None],
+    alone_at: dict[tuple[str, int], Fraction | None],
 ) -> Region | None:
     """Return ``region`` with each member at the width that balances its stages, each consumer a fold admits sharing its producer's worker where that costs no period, and each edge at its knee; None where that is no faster than its steps apart and every one-width variant.
 
-    Each member's period alone at each width (``alone_at``, by step and
-    width, filled once a call) is its stage's. From every member at its
+    Each member's period alone at each width (``alone_at``, by member and
+    width, filled once a call: each layer's step of one shape is one
+    analysis) is its stage's. From every member at its
     narrowest width, the slowest stage widens one width at a time while the
     members' cores fit the array and its period falls (a stage past its DDR
     plateau stays). A fold's consumer then shares its producer's worker,
@@ -2542,7 +2549,7 @@ def balanced(
         values: The call's per-call values.
         designed: Each member design built alone once.
         mixed: The device's DDR rates (``Ceiling.mixed``), None unmeasured.
-        alone_at: Each step's period alone at each width, by step and width,
+        alone_at: Each member's period alone at each width, by its repr and width,
             filled as analysed; None where the analysis does not price it.
     """
     members = region.parts
@@ -2553,7 +2560,7 @@ def balanced(
     taking: dict[tuple[int, int], int] = {}
     for i, widths in enumerate(domains):
         for width in widths:
-            key = (match[i], width)
+            key = (repr(members[i]), width)
             if key not in alone_at:
                 alone = dataclasses.replace(
                     members[i], tunables={"num_aie_columns": width}
