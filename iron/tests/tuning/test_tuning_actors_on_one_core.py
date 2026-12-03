@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import dataclasses
 import logging
+import re
 from collections import Counter
 
 import numpy as np
@@ -45,6 +46,7 @@ from iron.common.image.compose import (
     placer_and_transport,
     places,
 )
+from iron.common.image.step import HandOff
 from iron.operators import (
     GEMV,
     Copy,
@@ -59,7 +61,7 @@ from iron.operators.relu import ReLU
 from iron.tests.support import sequences, toys_schedule
 from iron.tests.support import toys_composition as toys
 from iron.tests.support.tools import DEVICES
-from iron.tests.support.toys_edges import member
+from iron.tests.support.toys_edges import combination_toy, member
 from iron.tests.support.tuning import reached_by_candidates
 from iron.tune.autotune import Timed
 from iron.tune.search import (
@@ -881,11 +883,12 @@ def test_a_lane_read_beside_its_writer_still_shares_its_other_reader_s_end(devic
     assert verdict.ok, verdict.why
 
 
-def test_two_steps_reading_one_output_on_its_core_wait_naming_them(device):
-    """A SiLU read by a ReLU and a Tanh on its own core: the build waits naming them, at either transport, and fit waits on it.
+def test_two_steps_reading_one_output_on_its_core_read_it_through_a_pool(device):
+    """A SiLU read by a ReLU and a Tanh on its own core: its fifo is a pool there, a whole-object segment and a drains endpoint each, at either transport, and fit takes it.
 
-    An acquire names a fifo, not one of its ends, so a core reads a fifo
-    through one end; a second end there would never drain.
+    One fifo end serves one reader on a core, so the fifo lowers to a pool
+    on the core's tile (``ObjectFifo``): the SiLU fills both segments, and
+    each reader drains its own under its own lock pair.
     """
     recording, region = toys.fan_out_on_one_core("fan_out_on_one_core", 4096)
     profile = Profile()
@@ -893,16 +896,55 @@ def test_two_steps_reading_one_output_on_its_core_wait_naming_them(device):
     _, fused = composed(recording, profile)
     (fusion,) = [f for f in fused if len(f.steps) > 1]
     designs = [OperatorDesign(recording.steps[s].op.resolved()) for s in fusion.steps]
-    both = "steps 1 and 2 read lane 0 of step 0's y on one core"
     for packets in (False, True):
-        with pytest.raises(NotImplementedError, match=both):
+        configured, _ = fused_configuration(
+            "fan_out_on_one_core", dataclasses.replace(fusion, packets=packets), designs
+        )
+        text = str(
+            Program.compose(
+                [configured], entry=configured.runtimes[0]
+            ).resolve_program()
+        )
+        (pool,) = re.findall(r"aie\.objectfifo\.pool @(\w+)\(%(\w+)\)", text)
+        segments = re.findall(
+            rf"aie\.objectfifo\.segment @{pool[0]}_s\d+ {{offset = 0 : i32, "
+            rf"size = 1024 : i32}}",
+            text,
+        )
+        assert len(segments) == 2, text
+        ends = re.findall(
+            rf"aie\.objectfifo\.core_endpoint @\w+\(%{pool[1]}\) (fills|drains) "
+            rf"@{pool[0]} ",
+            text,
+        )
+        assert sorted(ends) == ["drains", "drains", "fills"], ends
+    verdict = fit(profile, [Timed(recording)], device)
+    assert verdict.ok, verdict.why
+
+
+def test_two_steps_reading_one_output_on_its_core_and_one_elsewhere_wait_naming_them(
+    device,
+):
+    """diamond equal later_phase: K and Q's first core read RMSNorm's lane on its core, Q's others apart: the build waits naming them, at either transport.
+
+    Read twice on its writer's core, a fifo is a pool there, which no other
+    core reaches.
+    """
+    _, recording, region, _ = combination_toy(
+        device, HandOff.EQUAL, "diamond", "later_phase", "min", "same", "recorded"
+    )
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    _, fused = composed(recording, profile)
+    (fusion,) = [f for f in fused if len(f.steps) > 1]
+    designs = [OperatorDesign(recording.steps[s].op.resolved()) for s in fusion.steps]
+    for packets in (False, True):
+        with pytest.raises(
+            NotImplementedError, match="on one core, and step 1 on another"
+        ):
             fused_configuration(
-                "fan_out_on_one_core",
-                dataclasses.replace(fusion, packets=packets),
-                designs,
+                "diamond", dataclasses.replace(fusion, packets=packets), designs
             )
-    with pytest.raises(NotImplementedError, match=both):
-        fit(profile, [Timed(recording)], device)
 
 
 def test_a_consumer_of_two_producers_on_one_worker_counts_all_three_on_its_core(
