@@ -77,6 +77,10 @@ RUNS = 3
 # Runs a size whose fastest sits over the line the others make is measured again
 # with: a slow level, npu1's Copy at 2 MB a stream slow in 10 of 12 runs (run 10).
 LEVEL_RUNS = 3 * RUNS
+# Re-measures running whose fastest run fails to fall that settle a size over its line:
+# npu1's slow Copy level at 2 MB stalls through one (run 13), a ~20%-low rate stored in
+# ~3.6% of first stores at one, ~0.1% at two (rev-b 129b).
+STALLS = 2
 # A size this far off the line the others make, as a share of the line's rise across the sizes, is off it.
 OFF_LINE = 0.1
 # How many times sizes off the line are measured again before the curve is refused: once
@@ -161,15 +165,18 @@ class Curve:
         runs: Each size's timed runs' latencies (us), in the order measured.
         alike: Sizes under the line the others make that measured alike
             again (``add``): the curve's own bend, never named off it.
-        settled: Sizes over their line whose fastest run stopped falling,
-            measured again (``add``): the curve's own shape, never measured
-            again for it.
+        settled: Sizes over their line whose fastest run failed to fall
+            ``STALLS`` re-measures running (``add``): the curve's own shape,
+            never measured again for it.
+        stalls: Each size over its line, the re-measures running whose
+            fastest run failed to fall.
     """
 
     moved: Sequence[int]
     runs: list[list[float]]
     alike: set[int] = dataclasses.field(default_factory=set)
     settled: set[int] = dataclasses.field(default_factory=set)
+    stalls: dict[int, int] = dataclasses.field(default_factory=dict)
 
     @property
     def latencies(self) -> list[float]:
@@ -229,9 +236,11 @@ class Curve:
         Kept where its fastest was under the line the other sizes make and
         ``runs``' fastest is within ``AGREE`` of it: a bend. A size over the
         line is never kept so, however alike: a slow level repeats. Over
-        it, a size whose fastest run did not fall by more than ``AGREE`` is
-        settled (``settled``): npu2's 8-stream read at 2 MB sits 15% over
-        its line run after run, its 256 KB raised by the dispatch floor.
+        it, a size whose fastest run failed to fall by more than ``AGREE``
+        ``STALLS`` re-measures running is settled (``settled``): npu2's
+        8-stream read at 2 MB sits 15% over its line run after run, its
+        256 KB raised by the dispatch floor; npu1's slow Copy level stalls
+        once (2025.5 us, then nothing faster in three) before its fast run.
 
         Args:
             k: The size measured again.
@@ -242,8 +251,11 @@ class Curve:
         self.runs[k].extend(runs)
         if 0 < was and over < 0 and abs(min(runs) - was) <= AGREE * was:
             self.alike.add(k)
-        if 0 < was and over > 0 and min(runs) >= (1 - AGREE) * was:
-            self.settled.add(k)
+        if 0 < was and over > 0:
+            stalled = min(runs) >= (1 - AGREE) * was
+            self.stalls[k] = self.stalls.get(k, 0) + 1 if stalled else 0
+            if self.stalls[k] >= STALLS:
+                self.settled.add(k)
         return k in self.alike
 
     def rate(self, hz: float) -> float:

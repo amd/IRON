@@ -361,10 +361,20 @@ def test_a_fastest_run_over_its_line_of_the_others_is_measured_again():
     # refused for it.
     floor = Curve(moved, [[140.9], [159.8], [227.9], [375.0]])
     assert floor.suspect() == 3 and floor.off() is None
-    # Measured again its fastest does not fall (375.9 us, dev-lm_ddr_first_store.log):
-    # settled, measured no more.
+    # Measured again twice its fastest does not fall (375.9 and 380.5 us,
+    # local/gates/dev-lm_ddr*.log): settled after the second, measured no more.
     assert not floor.add(3, [375.9])
+    assert not floor.settled and floor.suspect() == 3
+    assert not floor.add(3, [380.5])
     assert floor.settled == {3} and floor.suspect() is None
+    # npu1's run 13, Copy 3 channels at objects of 1024: its slow 2 MB level
+    # stalls through one re-measure, then its fast run comes.
+    slow = Curve(moved, [[262.3], [392.6], [670.6], [3158.0, 2025.5, 3308.9]])
+    assert slow.suspect() == 3
+    slow.add(3, [2569.3, 3190.5, 3114.1])
+    assert not slow.settled and slow.suspect() == 3
+    slow.add(3, [1229.1])
+    assert slow.suspect() is None and not slow.settled
     # Measured again (runs of the same Copy at 2 MB, run 10), a fast run among
     # the level's puts it on the line.
     assert not level.add(3, _NPU1_RUNS[3][3][3:6])
