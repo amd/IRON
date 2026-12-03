@@ -6,6 +6,7 @@
 A consumer's kernel runs in its producer's own cores, before the tile leaves L1, taking no cores or DMA of its own. No device below "On the device".
 """
 
+import functools
 import re
 import statistics
 
@@ -19,7 +20,13 @@ from iron import Scratchpad
 from iron.common.declare.composition import Entry, Member, Region
 from iron.common.declare.profile import Profile
 from iron.common.design import BuiltArray, OperatorDesign
-from iron.common.graph.fold import apply_folds, composed_folds, fold_candidates
+from iron.common.graph.compiled import image_recording
+from iron.common.graph.fold import (
+    apply_folds,
+    composed_folds,
+    fold_candidates,
+    fold_chains,
+)
 from iron.common.graph.record import Recording
 from iron.common.image.link import FullELF
 from iron.common.image.sequence import Image
@@ -34,7 +41,10 @@ from iron.operators.rms_norm import RMSNorm
 from iron.operators.silu import SiLU
 from iron.tests.support import fusable, hang, sequences
 from iron.tests.support.llama_model import llama_1b, small
+from iron.tests.support.toys_edges import member
+from iron.tune.autotune import Timed
 from iron.tune.measure import Timing, time_interleaved
+from iron.tune.search import fit
 
 pytestmark = pytest.mark.usefixtures("npu2")
 
@@ -394,6 +404,72 @@ def test_fold_candidates_on_llama_1b_header():
     assert sorted(fusable.kinds(prompt, f) for f in prompt_folds) == [
         ("SiLU", "ElementwiseMul")
     ]
+
+
+@pytest.mark.parametrize(
+    "model",
+    [small, functools.partial(llama_1b, num_hidden_layers=1)],
+    ids=["small", "llama_1b"],
+)
+def test_decode_s_gate_projection_folds_its_silu_and_mul_with_the_up_projection_between(
+    model,
+):
+    """Decode records gate GEMV, up GEMV, SiLU, Mul: the gate's SiLU and Mul fold into it, the up projection between them gathered before.
+
+    Each layer's gate GEMV takes its SiLU, then the Mul; the up GEMV takes the
+    Mul alone. None of these is consecutive in recorded order, so no
+    ``fold_candidates`` names them: a profile naming one gathers its steps.
+    """
+    built = model()
+    decode = built.record(**built.shapes()[0])
+    chains = {
+        tuple(type(decode.steps[s].op).__name__ for s in steps): steps
+        for steps, _ in fold_chains(decode)
+        if steps != tuple(range(steps[0], steps[-1] + 1))
+    }
+    assert set(chains) == {
+        ("GEMV", "SiLU"),
+        ("GEMV", "SiLU", "ElementwiseMul"),
+        ("GEMV", "ElementwiseMul"),
+    }, chains
+    gate = chains[("GEMV", "SiLU", "ElementwiseMul")]
+    assert gate[0] + 2 == gate[1] and gate[1] + 1 == gate[2], gate
+    assert all(
+        steps == tuple(range(steps[0], steps[-1] + 1))
+        for steps in (f.steps for f in fold_candidates(decode))
+    )
+
+
+def test_a_profile_naming_the_gate_fold_gathers_and_folds_it_and_fit_admits_it():
+    """SMALL's decode under one entry naming its gate GEMV, SiLU and Mul on one worker: each layer's three steps fold into one, and fit admits it."""
+    model = small()
+    decode = model.record(**model.shapes()[0])
+    (steps, edges), *_ = [
+        (steps, edges)
+        for steps, edges in fold_chains(decode)
+        if [type(decode.steps[s].op).__name__ for s in steps]
+        == ["GEMV", "SiLU", "ElementwiseMul"]
+    ]
+    place = {s: k for k, s in enumerate(steps)}
+    profile = Profile()
+    profile.add_entry(
+        Entry(
+            Region(
+                tuple(member(decode.steps[s].op) for s in steps),
+                tuple(
+                    Edge(place[e.producer], e.output, place[e.consumer], e.input)
+                    for e in edges
+                ),
+                workers=(tuple(range(len(steps))),),
+            )
+        )
+    )
+    folded = image_recording(decode, profile)
+    layers = model.config.num_hidden_layers
+    assert len(folded.steps) == len(decode.steps) - 2 * layers
+    assert sum(type(s.op).__name__ == "SiLU" for s in folded.steps) == 0
+    verdict = fit(profile, [Timed(decode)], decode.steps[0].op.dev)
+    assert verdict.ok, verdict.why
 
 
 # ---------------------------------------------------------------------------

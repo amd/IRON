@@ -37,24 +37,18 @@ def _admits(producer: Operator, consumer: Operator, at: int) -> Operator | None:
     return fused
 
 
-def _buffer_adjacent(recording: Recording) -> dict[int, tuple[str, str]]:
-    """Index ``i``'s (producer's output operand name, consumer's input operand name).
+def _fold_edges(recording: Recording) -> dict[int, Edge]:
+    """Each step's edge into the one step reading its one output, where that step may finish it.
 
-    Where step ``i``'s one output feeds only step ``i + 1``'s one matching input, same
-    tile shape and dtype, with no host step between.
+    Step ``i``'s one output feeds only step ``j``'s one matching input, same tile shape
+    and dtype, ``j`` after ``i`` in recorded order with no host step between: the next
+    step, or a later one the steps between need not separate from it
+    (``Recording.gatherable``).
     """
     excluded = recording.held
     readers, writers = recording.users()
-    found: dict[int, tuple[str, str]] = {}
-    for i in range(len(recording.steps) - 1):
-        step, nxt = recording.steps[i], recording.steps[i + 1]
-        if recording.crosses_host(i, i + 1) or set(
-            step.op.bound_extents.values()
-        ) != set(nxt.op.bound_extents.values()):
-            continue
-        # Handle-level shapes, not the (possibly unresolved) Operand's: a
-        # Select()-shaped operand (ProjectionGEMM's B) needs its dtype
-        # tunable resolved before its own elements/dtype read.
+    found: dict[int, Edge] = {}
+    for i, step in enumerate(recording.steps):
         outs = [
             (buf, ref, h)
             for buf, ref, h in zip(step.op.buffers, step.refs(), step.slots)
@@ -63,13 +57,25 @@ def _buffer_adjacent(recording: Recording) -> dict[int, tuple[str, str]]:
         if len(outs) != 1:
             continue
         buf, ref, tile = outs[0]
+        reading = readers.get(ref.root)
         if (
             ref.nbytes is not None
             or ref.root in excluded
-            or readers.get(ref.root) != [i + 1]
+            or reading is None
+            or len(reading) != 1
+            or reading[0] <= i
             or writers.get(ref.root) != [i]
         ):
             continue
+        (j,) = reading
+        nxt = recording.steps[j]
+        if recording.crosses_host(i, j) or set(step.op.bound_extents.values()) != set(
+            nxt.op.bound_extents.values()
+        ):
+            continue
+        # Handle-level shapes, not the (possibly unresolved) Operand's: a
+        # Select()-shaped operand (ProjectionGEMM's B) needs its dtype
+        # tunable resolved before its own elements/dtype read.
         matches = [
             (cbuf, cref, ch)
             for cbuf, cref, ch in zip(nxt.op.buffers, nxt.refs(), nxt.slots)
@@ -90,61 +96,73 @@ def _buffer_adjacent(recording: Recording) -> dict[int, tuple[str, str]]:
             for _, r, h in others
         ):
             continue
-        found[i] = (buf.name, cbuf.name)
+        found[i] = Edge(i, buf.name, j, cbuf.name)
     return found
 
 
 def _chain_from(
-    recording: Recording, lo: int, buffer_adjacent: dict[int, tuple[str, str]]
+    recording: Recording, lo: int, edges: dict[int, Edge]
 ) -> list[tuple[int, Operator, int]]:
     """Return the admissible chain folding into step ``lo``.
 
     Each entry the index folded in, the fused operator, and the input its tile entered
-    at, stopping at the first hop ``buffer_adjacent`` or ``_admits`` refuses.
+    at, stopping at the first hop ``edges`` lacks, ``_admits`` refuses, or that no
+    order keeping every dependence runs together with the chain before it
+    (``Recording.gatherable``).
     """
     chain: list[tuple[int, Operator, int]] = []
     current = recording.steps[lo].op
-    k = lo
+    taken = [lo]
     while True:
-        names = buffer_adjacent.get(k)
-        if names is None:
+        edge = edges.get(taken[-1])
+        if edge is None or not recording.gatherable([*taken, edge.consumer]):
             break
-        _, in_name = names
-        nxt = recording.steps[k + 1].op
-        at = next((i for i, b in enumerate(nxt.inputs) if b.name == in_name), None)
+        nxt = recording.steps[edge.consumer].op
+        at = next((i for i, b in enumerate(nxt.inputs) if b.name == edge.input), None)
         if at is None:
             break
         fused = _admits(current, nxt, at)
         if fused is None:
             break
         current = fused
-        k += 1
-        chain.append((k, current, at))
+        taken.append(edge.consumer)
+        chain.append((edge.consumer, current, at))
     return chain
 
 
-def fold_candidates(recording: Recording) -> tuple[Fusion, ...]:
-    """Return every admissible fold of a run of two or more consecutive steps (``_chain_from``), overlapping ones included.
+def fold_chains(
+    recording: Recording,
+) -> tuple[tuple[tuple[int, ...], tuple[Edge, ...]], ...]:
+    """Return every admissible fold chain of two or more steps (``_chain_from``), overlapping ones included: its steps and the edge into each but the first.
 
-    A maximal chain from ``lo`` of length ``n`` admits every depth from 1 to ``n``; a
-    step that folds both its predecessor's output and its successor's input starts a
-    chain of its own.
+    A chain's steps run together in some order keeping every dependence
+    (``Recording.gatherable``): consecutive in recorded order, or gathered so by
+    the schedule a profile naming the fold orders them in (``Recording.ordered``),
+    as Llama's gate projection and its SiLU with the up projection recorded
+    between. A maximal chain from ``lo`` of length ``n`` admits every depth from 1
+    to ``n``; a step that folds both its producer's output and its reader's input
+    starts a chain of its own.
     """
-    buffer_adjacent = _buffer_adjacent(recording)
+    edges = _fold_edges(recording)
     calls = Counter(id(s.op) for s in recording.steps)
     found = []
     for lo in range(len(recording.steps) - 1):
         if calls[id(recording.steps[lo].op)] != 1:
             continue
-        chain = _chain_from(recording, lo, buffer_adjacent)
-        for depth in range(1, len(chain) + 1):
-            hi = chain[depth - 1][0]
-            edges = tuple(
-                Edge(i, buffer_adjacent[i][0], i + 1, buffer_adjacent[i][1])
-                for i in range(lo, hi)
-            )
-            found.append(Fusion(FusionKind.FOLD, tuple(range(lo, hi + 1)), edges))
+        steps = [lo]
+        for k, _, _ in _chain_from(recording, lo, edges):
+            steps.append(k)
+            found.append((tuple(steps), tuple(edges[s] for s in steps[:-1])))
     return tuple(found)
+
+
+def fold_candidates(recording: Recording) -> tuple[Fusion, ...]:
+    """Return every admissible fold of a run of two or more consecutive steps (``fold_chains``' consecutive ones), overlapping ones included."""
+    return tuple(
+        Fusion(FusionKind.FOLD, steps, edges)
+        for steps, edges in fold_chains(recording)
+        if steps == tuple(range(steps[0], steps[-1] + 1))
+    )
 
 
 def composed_folds(recording: Recording, profile: Profile) -> tuple[Fusion, ...]:
