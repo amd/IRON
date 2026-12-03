@@ -161,11 +161,15 @@ class Curve:
         runs: Each size's timed runs' latencies (us), in the order measured.
         alike: Sizes under the line the others make that measured alike
             again (``add``): the curve's own bend, never named off it.
+        settled: Sizes over their line whose fastest run stopped falling,
+            measured again (``add``): the curve's own shape, never measured
+            again for it.
     """
 
     moved: Sequence[int]
     runs: list[list[float]]
     alike: set[int] = dataclasses.field(default_factory=set)
+    settled: set[int] = dataclasses.field(default_factory=set)
 
     @property
     def latencies(self) -> list[float]:
@@ -192,12 +196,16 @@ class Curve:
     def above(self) -> int | None:
         """Return the size furthest ``over`` its line of the others, by more than ``OFF_LINE``; None where none is.
 
-        Never a size kept alike. ``off_line`` fits the line that leaves out the
+        Never a size kept alike or settled. ``off_line`` fits the line that leaves out the
         size it fits worst without, so a slow 2 MB point (npu1's 1464 us where
         the others put 1166) can pass as 1 MB's small dip; over its own line
         of the others it is 28%.
         """
-        over = {k: self.over(k) for k in range(len(self.moved)) if k not in self.alike}
+        over = {
+            k: self.over(k)
+            for k in range(len(self.moved))
+            if k not in self.alike and k not in self.settled
+        }
         k = max(over, key=over.__getitem__, default=None)
         return k if k is not None and over[k] > OFF_LINE else None
 
@@ -220,17 +228,22 @@ class Curve:
 
         Kept where its fastest was under the line the other sizes make and
         ``runs``' fastest is within ``AGREE`` of it: a bend. A size over the
-        line is never kept so, however alike: a slow level repeats.
+        line is never kept so, however alike: a slow level repeats. Over
+        it, a size whose fastest run did not fall by more than ``AGREE`` is
+        settled (``settled``): npu2's 8-stream read at 2 MB sits 15% over
+        its line run after run, its 256 KB raised by the dispatch floor.
 
         Args:
             k: The size measured again.
             runs: Its new timed runs' latencies (us).
         """
         was = min(self.runs[k])
-        under = self.over(k) < 0
+        over = self.over(k)
         self.runs[k].extend(runs)
-        if 0 < was and under and abs(min(runs) - was) <= AGREE * was:
+        if 0 < was and over < 0 and abs(min(runs) - was) <= AGREE * was:
             self.alike.add(k)
+        if 0 < was and over > 0 and min(runs) >= (1 - AGREE) * was:
+            self.settled.add(k)
         return k in self.alike
 
     def rate(self, hz: float) -> float:

@@ -361,10 +361,14 @@ def test_a_fastest_run_over_its_line_of_the_others_is_measured_again():
     # refused for it.
     floor = Curve(moved, [[140.9], [159.8], [227.9], [375.0]])
     assert floor.suspect() == 3 and floor.off() is None
+    # Measured again its fastest does not fall (375.9 us, dev-lm_ddr_first_store.log):
+    # settled, measured no more.
+    assert not floor.add(3, [375.9])
+    assert floor.settled == {3} and floor.suspect() is None
     # Measured again (runs of the same Copy at 2 MB, run 10), a fast run among
     # the level's puts it on the line.
     assert not level.add(3, _NPU1_RUNS[3][3][3:6])
-    assert level.suspect() is None
+    assert level.suspect() is None and not level.settled
 
 
 @pytest.mark.parametrize("rates", [None, {}], ids=["unmeasured", "empty"])
