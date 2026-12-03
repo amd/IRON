@@ -4371,12 +4371,32 @@ def fit(
                         )
                 # A step no other is spliced or cascaded into builds as it does
                 # alone (``Derivation``), so its cores count before the analysis;
-                # with no worker shared, none dissolves.
+                # with no worker shared, none dissolves. Steps sharing a worker
+                # take its first's cores (``Derivation``), so at least the fewest
+                # any of them takes alone: refused on that before the analysis.
                 alone = None
                 try:
-                    if not region.workers and not links:
+                    if not links:
                         with set_current_device(device):
-                            alone = [designed.cores(op, device) for op in ops]
+                            built = [designed.cores(op, device) for op in ops]
+                        fewest = {
+                            s: min(built[t] for t in worker)
+                            for worker in region.workers
+                            for s in worker
+                        }
+                        least = region.cores(
+                            [fewest.get(s, k) for s, k in enumerate(built)]
+                        )
+                        if least > cores_on_array:
+                            return Fit(
+                                False,
+                                "counts",
+                                f"its steps take {least} cores"
+                                + (" at least" if region.workers else "")
+                                + f"; {device.resolve()} has {cores_on_array}",
+                            )
+                        if not region.workers:
+                            alone = built
                     if alone is None or region.cores(alone) <= cores_on_array:
                         if not looked:
                             ceiling, looked = Ceiling.stored(device.name), True
@@ -9502,16 +9522,29 @@ class Headroom:
     ) -> dict[Version, float] | None:
         """Return the most ``edit`` can save in each call, by version; None where it can change any step, or one of no known time.
 
+        An edit saves at most its steps' runs and switches, less what its
+        kind leaves standing: a configuration loads designs together and
+        changes no run, so it saves their switches alone; a region of two or
+        more steps as recorded (no member's tunables given) runs each match
+        at least as long as its slowest step; and a fold (a region one
+        worker runs) keeps its producer's run and switch, saving its
+        consumers'.
+
         Args:
             edit: The edit.
             called: Each version's call time as last measured. Given it, an
-                edit over more than one step of a call saves at most its
-                steps' runs and every microsecond of the call no step runs
-                (the switches, the host's gaps between dispatches), which
-                fusing the steps can remove: the call's time less every
-                step's run; unbounded (``inf``) in a version with no time
-                measured.
+                edit over more than one step of a call saves at most the
+                steps' runs it can remove and every microsecond of the call
+                no step runs (the switches, the host's gaps between
+                dispatches), which fusing the steps can remove: the call's
+                time less every step's run; unbounded (``inf``) in a
+                version with no time measured.
         """
+        root = (
+            edit.entry.root
+            if isinstance(edit, AddEntry) and not isinstance(edit, Retile)
+            else None
+        )
         out: dict[Version, float] = {}
         for recording, runs, switches in zip(
             self.recordings, self.runs_us, self.switches_us
@@ -9522,9 +9555,30 @@ class Headroom:
             saved = sum(runs[s] + switches[s] for s in steps)
             if math.isnan(saved):
                 return None
+            # The runs and switches its kind leaves standing, each match's.
+            standing_runs = standing_switches = 0.0
+            if isinstance(root, Configuration):
+                standing_runs = sum(runs[s] for s in steps)
+            elif (
+                isinstance(root, Region)
+                and len(steps) > 1
+                and all(m.tunables is None for m in root.steps())
+            ):
+                matches = recording.occurrences(edit.entry) or [sorted(steps)]
+                folded = len(root.workers) == 1 and len(root.workers[0]) == len(
+                    root.steps()
+                )
+                for match in matches:
+                    if folded:
+                        standing_runs += runs[min(match)]
+                        standing_switches += switches[min(match)]
+                    else:
+                        standing_runs += max(runs[t] for t in match)
+            saved -= standing_runs + standing_switches
             if called is not None and len(steps) > 1:
                 saved = (
                     sum(runs[s] for s in steps)
+                    - standing_runs
                     + max(
                         0.0,
                         called[recording.version]

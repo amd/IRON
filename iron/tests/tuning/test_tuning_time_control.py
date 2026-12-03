@@ -19,7 +19,7 @@ from aie.helpers.taplib import TensorAccessPattern
 from ml_dtypes import bfloat16
 
 from iron.common.declare import Profile
-from iron.common.declare.composition import Region
+from iron.common.declare.composition import Configuration, Region
 from iron.common.graph.record import Recording
 from iron.operators.copy import Copy
 from iron.operators.elementwise_mul import ElementwiseMul
@@ -95,15 +95,65 @@ def test_an_edit_saves_at_most_the_runs_and_switches_of_the_steps_it_can_change(
     schedule = next(e for e in edits if isinstance(e, ScheduleVersion))
     assert headroom.saved_us(gemv) == {recording.version: 105.0}
     assert headroom.saved_us(mul) == {recording.version: 15.0}
-    assert headroom.saved_us(pair) == {recording.version: 30.0}
-    # In a 150 us call, its runs' 20 us and the 30 us no step runs; the switch
-    # bounds (15 us) are not subtracted.
+    # Fused, the pair runs at least as long as its slower step: its runs and
+    # switches (30 us) less the 10 us that step keeps.
+    assert headroom.saved_us(pair) == {recording.version: 20.0}
+    # In a 150 us call, the 10 us of runs it can remove and the 30 us no step
+    # runs; the switch bounds (15 us) are not subtracted.
     assert headroom.saved_us(pair, {recording.version: 150.0}) == {
-        recording.version: 50.0
+        recording.version: 40.0
     }
     assert headroom.saved_us(halves) == {recording.version: 105.0}
     # A schedule can change any step of its version.
     assert headroom.saved_us(schedule) is None
+
+
+def test_a_configuration_saves_at_most_its_switches_and_a_fold_its_consumers(
+    device,
+):
+    """Loaded together, the toy's designs save their switches alone; GEMV, SiLU and the multiply fused save all but the GEMV's 100 us run; folded onto the SiLU, the multiply saves its own run and switch."""
+    recording, edits = _toy(device)
+    headroom = _headroom(recording)
+    version = recording.version
+    configuration = next(
+        e
+        for e in edits
+        if isinstance(e, AddEntry)
+        and isinstance(e.entry.root, Configuration)
+        and e.within(recording) == {0, 1, 2}
+    )
+    assert headroom.saved_us(configuration) == {version: 15.0}
+    # In a 150 us call, the 30 us no step runs, but no run.
+    assert headroom.saved_us(configuration, {version: 150.0}) == {version: 30.0}
+    region = next(
+        e
+        for e in edits
+        if isinstance(e, AddEntry)
+        and isinstance(e.entry.root, Region)
+        and not e.entry.root.workers
+        and all(m.tunables is None for m in e.entry.root.steps())
+        and e.within(recording) == {0, 1, 2}
+    )
+    assert headroom.saved_us(region) == {version: 35.0}
+    fold = next(
+        e
+        for e in edits
+        if isinstance(e, AddEntry)
+        and isinstance(e.entry.root, Region)
+        and len(e.entry.root.workers) == 1
+        and e.within(recording) == {1, 2}
+    )
+    assert headroom.saved_us(fold) == {version: 15.0}
+    # Its members at another width may run the slowest faster: not bounded.
+    widened = next(
+        e
+        for e in edits
+        if isinstance(e, AddEntry)
+        and isinstance(e.entry.root, Region)
+        and any(m.tunables for m in e.entry.root.steps())
+        and e.within(recording) == {0, 1, 2}
+    )
+    assert headroom.saved_us(widened) == {version: 135.0}
 
 
 def test_a_round_orders_its_edits_by_the_most_each_can_save(device):
@@ -114,7 +164,25 @@ def test_a_round_orders_its_edits_by_the_most_each_can_save(device):
     assert sorted(map(repr, ordered)) == sorted(map(repr, edits))
     saved = [headroom.saved_us(e) for e in ordered]
     known = [s[recording.version] for s in saved if s is not None]
+    # A region at another width first: it may run the GEMV faster too. As
+    # recorded, a fusion leaves the GEMV's 100 us run standing, after its setting.
     assert known == sorted(known, reverse=True) and known[0] == 135.0
+    first = ordered[0]
+    assert isinstance(first, AddEntry) and any(
+        m.tunables for m in first.entry.root.steps()
+    )
+    as_recorded = next(
+        k
+        for k, e in enumerate(ordered)
+        if isinstance(e, AddEntry)
+        and isinstance(e.entry.root, Region)
+        and all(m.tunables is None for m in e.entry.root.steps())
+        and e.within(recording) == {0, 1, 2}
+    )
+    setting = next(
+        k for k, e in enumerate(ordered) if isinstance(e, SetTunables) and e.cls is GEMV
+    )
+    assert setting < as_recorded
     unknown = [e for e, s in zip(ordered, saved) if s is None]
     assert ordered[len(known) :] == unknown
     assert unknown == [e for e in edits if headroom.saved_us(e) is None]
@@ -163,8 +231,8 @@ def test_a_fusion_saving_mostly_the_gap_between_its_steps_is_never_passed_over(
         and e.within(recording) == {0, 1}
     )
     setting = next(e for e in edits if isinstance(e, SetTunables))
-    assert headroom.saved_us(pair) == {version: 12.0}
-    assert headroom.saved_us(pair, {version: 212.0}) == {version: 212.0}
+    assert headroom.saved_us(pair) == {version: 7.0}
+    assert headroom.saved_us(pair, {version: 212.0}) == {version: 207.0}
     assert headroom.out_of_reach(pair, {version: 50.0}, {}) is False
     assert not headroom.out_of_reach(pair, {version: 50.0}, {version: 212.0})
     assert headroom.out_of_reach(setting, {version: 50.0}, {version: 212.0})

@@ -180,6 +180,45 @@ def test_a_region_width_resolves_its_steps_again_over_their_shape_entry(device):
     Applied.of(Timed(recording), profile, device)
 
 
+def test_a_region_sharing_a_worker_past_the_array_is_refused_before_its_analysis(
+    device,
+):
+    """Six SiLUs at the array's width, the first two on one worker: at least five widths' cores, past the array, refused at counts before the dataflow analysis.
+
+    Steps sharing a worker take its first's cores, so the fewest any of them
+    takes alone bounds theirs from below.
+    """
+    size = 384 * device.cols
+    ops = [SiLU(size=size) for _ in range(6)]
+    names = ["x", *(f"y{k}" for k in range(6))]
+    recording = Recording.of_steps(
+        f"six_silus_{size}",
+        sequences.steps(*((op, names[k], names[k + 1]) for k, op in enumerate(ops))),
+        ["x"],
+        ["y5"],
+    )
+    profile = Profile()
+    profile.add_entry(
+        Entry(
+            Region(
+                tuple(
+                    dataclasses.replace(
+                        member(op), tunables={"num_aie_columns": device.cols}
+                    )
+                    for op in ops
+                ),
+                tuple(CompositionEdge(k, "y", k + 1, "x") for k in range(5)),
+                workers=((0, 1),),
+            )
+        )
+    )
+    result = fit(profile, [Timed(recording)], device)
+    cores = device.cols * len(device.core_rows)
+    assert not result.ok and result.stage == "counts", result
+    assert f"take {5 * device.cols} cores at least" in result.why, result.why
+    assert f"has {cores}" in result.why, result.why
+
+
 def test_a_fission_s_parts_take_their_own_shape_s_entries(device):
     """A SiLU split in halves by fission, the whole shape's entry at the array's width: fit takes the parts as the build makes them.
 
