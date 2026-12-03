@@ -24,7 +24,7 @@ import math
 import subprocess
 import time
 from collections import Counter
-from collections.abc import Hashable, Iterator, Mapping, Sequence
+from collections.abc import Collection, Hashable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 from fractions import Fraction
@@ -304,6 +304,70 @@ class Retile(AddEntry):
 
 
 @dataclass(frozen=True)
+class Balance(AddEntry):
+    """An edit adding a region window balanced (``balanced``), its widths, folds and knees found when the search takes it up (``resolve``), not when ``candidates`` yields it.
+
+    Unresolved, its entry is the window as recorded, which it ranks and
+    applies as; the search resolves it before it applies it.
+
+    Attributes:
+        match: The window's steps, in recorded order.
+        domains: Each member's widths, ascending.
+        recorded: Each member's width as recorded.
+        pairs: The fold-admitted (producer, consumer) pairs, by member.
+        resolved: Its entry is the balanced region.
+        recording: The recording its steps are of (not in its repr).
+        values: The call's per-call values (not in its repr).
+        alone_at: Each member's period alone at each width, shared by a
+            call's windows (``balanced``; not in its repr).
+    """
+
+    match: tuple[int, ...] = ()
+    domains: tuple[tuple[int, ...], ...] = ()
+    recorded: tuple[int | None, ...] = ()
+    pairs: frozenset[tuple[int, int]] = frozenset()
+    resolved: bool = False
+    recording: Recording | None = field(default=None, repr=False, compare=False)
+    values: Mapping[str, int] | None = field(default=None, repr=False, compare=False)
+    alone_at: dict[tuple[str, int], Fraction | None] | None = field(
+        default=None, repr=False, compare=False
+    )
+
+    def resolve(
+        self, device: Device, designed: Designs, mixed: Mapping[int, float] | None
+    ) -> Balance | None:
+        """Return it with its entry the balanced region (``balanced``), or None where that is no faster than its steps apart and every one-width variant.
+
+        Args:
+            device: The device.
+            designed: Each member design built alone once.
+            mixed: The device's DDR rates (``Ceiling.mixed``), None unmeasured.
+        """
+        assert self.recording is not None and self.values is not None
+        region = self.entry.root
+        assert isinstance(region, Region), "a window is a region"
+        best = balanced(
+            region,
+            self.recording,
+            self.match,
+            self.domains,
+            self.recorded,
+            self.pairs,
+            device.cols * len(device.core_rows),
+            device,
+            self.values,
+            designed,
+            mixed,
+            {} if self.alone_at is None else self.alone_at,
+        )
+        if best is None:
+            return None
+        return dataclasses.replace(
+            self, entry=dataclasses.replace(self.entry, root=best), resolved=True
+        )
+
+
+@dataclass(frozen=True)
 class AddEntries:
     """An edit adding several composition entries, each after the rest: one that pays only with the others.
 
@@ -345,6 +409,8 @@ class HoldEdge:
             ``Recording.places``): under fission or several calls a command,
             not the recorded steps' indices.
         refinement: How the edited build relates to the untuned build.
+        part: Where the entry is a configuration, the region among its
+            parts the edge is of, by index; None for a root region.
     """
 
     entry: Entry
@@ -352,18 +418,31 @@ class HoldEdge:
     place: Hold
     touches: frozenset[int]
     refinement: Refinement = Refinement.EXACT
+    part: int | None = None
 
     def within(self, recording: Recording) -> frozenset[int] | None:
         """Return each step of ``recording`` a member of ``entry`` names, where it applies (``_named``)."""
         return _named((self.entry,), recording)
 
     def apply(self, profile: Profile) -> Profile:
-        """Return a copy of ``profile`` with ``entry`` replaced by itself, the edge held at ``place``."""
+        """Return a copy of ``profile`` with ``entry`` replaced by itself, the edge held at ``place`` (in its ``part``)."""
         edited = profile.copy()
         root = self.entry.root
-        assert isinstance(root, Region), "candidates yields it for regions alone"
-        held = dataclasses.replace(self.entry, root=root.held(self.index, self.place))
-        edited.replace_entry(self.entry, held)
+        if self.part is None:
+            assert isinstance(root, Region), "a root edge is a region's"
+            revised = root.held(self.index, self.place)
+        else:
+            assert isinstance(root, Configuration), "a part is a configuration's"
+            region = root.parts[self.part]
+            assert isinstance(region, Region), "a part's edge is a region's"
+            revised = dataclasses.replace(
+                root,
+                parts=tuple(
+                    region.held(self.index, self.place) if k == self.part else p
+                    for k, p in enumerate(root.parts)
+                ),
+            )
+        edited.replace_entry(self.entry, dataclasses.replace(self.entry, root=revised))
         return edited
 
 
@@ -380,6 +459,8 @@ class DepthEdge:
             ``Recording.places``): under fission or several calls a command,
             not the recorded steps' indices.
         refinement: How the edited build relates to the untuned build.
+        part: Where the entry is a configuration, the region among its
+            parts the edge is of, by index; None for a root region.
     """
 
     entry: Entry
@@ -387,20 +468,31 @@ class DepthEdge:
     depth: int
     touches: frozenset[int]
     refinement: Refinement = Refinement.EXACT
+    part: int | None = None
 
     def within(self, recording: Recording) -> frozenset[int] | None:
         """Return each step of ``recording`` a member of ``entry`` names, where it applies (``_named``)."""
         return _named((self.entry,), recording)
 
     def apply(self, profile: Profile) -> Profile:
-        """Return a copy of ``profile`` with ``entry`` replaced by itself, the edge ``depth`` deep."""
+        """Return a copy of ``profile`` with ``entry`` replaced by itself, the edge ``depth`` deep (in its ``part``)."""
         edited = profile.copy()
         root = self.entry.root
-        assert isinstance(root, Region), "candidates yields it for regions alone"
-        deepened = dataclasses.replace(
-            self.entry, root=root.deepened(self.index, self.depth)
-        )
-        edited.replace_entry(self.entry, deepened)
+        if self.part is None:
+            assert isinstance(root, Region), "a root edge is a region's"
+            revised = root.deepened(self.index, self.depth)
+        else:
+            assert isinstance(root, Configuration), "a part is a configuration's"
+            region = root.parts[self.part]
+            assert isinstance(region, Region), "a part's edge is a region's"
+            revised = dataclasses.replace(
+                root,
+                parts=tuple(
+                    region.deepened(self.index, self.depth) if k == self.part else p
+                    for k, p in enumerate(root.parts)
+                ),
+            )
+        edited.replace_entry(self.entry, dataclasses.replace(self.entry, root=revised))
         return edited
 
 
@@ -726,6 +818,10 @@ SCREEN_SHARE = 0.2
 # gained; its time goes to the other kinds, and the next round prices it
 # afresh on what that round kept.
 STALL_AFTER = 8
+
+# A balanced region is proposed over windows of at most this many steps
+# (``balanced``): each member's widths are analysed alone, once a call.
+BALANCED_STEPS = 6
 
 # The stages a search's edits reach, in order (``Tally``).
 TALLY_STAGES = ("proposed", "tried", "fit", "priced", "gained", "kept")
@@ -1082,179 +1178,216 @@ def candidates(
                 continue
             # A carry across calls is built as another region, which its
             # entry's edits do not name.
-            if not isinstance(root, Region) or made is not root or not found:
+            # A kept configuration's regions, each part's edges held and
+            # deepened as a root region's (``part``).
+            if isinstance(root, Configuration):
+                targets = [
+                    (part_at, part, built.occurrences(Entry(part, entry.scope)))
+                    for part_at, part in enumerate(root.parts)
+                    if isinstance(part, Region)
+                ]
+            elif isinstance(root, Region) and made is root:
+                targets = [(None, root, found)]
+            else:
                 continue
-            touches = frozenset(s for match in found for s in built.places(match))
-            # Every edge and inflow of the tree, nested regions' too, in
-            # ``wiring``'s order, each as the one region of its steps names it.
-            wired, fed = root.wiring()
-            for index, (e, producer, consumer) in enumerate(wired):
-                # A lane its build pins to shim channels reaches its reader
-                # through host memory alone: it is held on chip nowhere.
-                pinned = False
-                if e.kind is EdgeKind.DDR and not e.across_calls:
-                    ends = (found[0][producer], found[0][consumer])
-                    ops = [built.steps[s].op for s in ends]
-                    try:
-                        Derivation(
-                            Region(
-                                tuple(
-                                    Member(type(op), Profile.dims(type(op), vars(op)))
-                                    for op in ops
+            for part_at, root, found in targets:
+                if not found:
+                    continue
+                touches = frozenset(s for match in found for s in built.places(match))
+                # Every edge and inflow of the tree, nested regions' too, in
+                # ``wiring``'s order, each as the one region of its steps names it.
+                wired, fed = root.wiring()
+                for index, (e, producer, consumer) in enumerate(wired):
+                    # A lane its build pins to shim channels reaches its reader
+                    # through host memory alone: it is held on chip nowhere.
+                    pinned = False
+                    if e.kind is EdgeKind.DDR and not e.across_calls:
+                        ends = (found[0][producer], found[0][consumer])
+                        ops = [built.steps[s].op for s in ends]
+                        try:
+                            Derivation(
+                                Region(
+                                    tuple(
+                                        Member(
+                                            type(op), Profile.dims(type(op), vars(op))
+                                        )
+                                        for op in ops
+                                    ),
+                                    (
+                                        Edge(
+                                            0,
+                                            e.output,
+                                            1,
+                                            e.input,
+                                            kind=EdgeKind.STAGED,
+                                        ),
+                                    ),
                                 ),
-                                (Edge(0, e.output, 1, e.input, kind=EdgeKind.STAGED),),
-                            ),
+                                built,
+                                device,
+                                timed.values,
+                                match=ends,
+                                designs=designed,
+                            )
+                        except PinnedLane:
+                            pinned = True
+                        except (NotImplementedError, ValueError):
+                            pass
+                    for place in Hold:
+                        if pinned and place not in (Hold.DDR, Hold.MEMORY):
+                            continue
+                        if repr((entry, part_at, index, place)) in holds:
+                            continue
+                        if root.held(index, place) == root:
+                            continue
+                        holds.add(repr((entry, part_at, index, place)))
+                        yield HoldEdge(entry, index, place, touches, part=part_at)
+                plan = root.runtime or RuntimePlan()
+                for name, values in (
+                    ()
+                    if part_at is not None
+                    else (
+                        ("waits", ("barrier", "per_channel")),
+                        ("overlap", ("none", "prefetch", "pipelined")),
+                        ("chunks", [1 << k for k in range(SCHEDULE_DOUBLINGS + 1)]),
+                        ("in_flight", range(1, queue + 1)),
+                        ("chained", (False, True)),
+                    )
+                ):
+                    for value in values:
+                        if (
+                            value == vars(plan)[name]
+                            or repr((entry, name, value)) in planned
+                        ):
+                            continue
+                        planned.add(repr((entry, name, value)))
+                        if name == "overlap" and value == "prefetch":
+                            # Only where a fill would run a phase early: else it
+                            # builds what no overlap builds. Where none does as the
+                            # region is phased, each edge held a phase later with it,
+                            # one edit: the later phase alone does not pay.
+                            tried = [root] + [
+                                r
+                                for r in (
+                                    root.held(index, Hold.LATER_PHASE)
+                                    for index in range(len(wired))
+                                )
+                                if r != root
+                            ]
+                            for k, held_root in enumerate(tried):
+                                prefetched = dataclasses.replace(
+                                    entry,
+                                    root=dataclasses.replace(
+                                        held_root,
+                                        runtime=dataclasses.replace(
+                                            plan, overlap=value
+                                        ),
+                                    ),
+                                )
+                                trial = Profile()
+                                trial.add_entry(prefetched)
+                                # Hoisting reads no least depth, so the analyses
+                                # holding them run only where a trial hoists.
+                                try:
+                                    with set_current_device(device):
+                                        _, fused = composed(built, trial)
+                                        if any(f.hoisted for f in fused):
+                                            _, fused = composed(built, trial, device)
+                                except (
+                                    NotImplementedError,
+                                    ValueError,
+                                    Unresolvable,
+                                    Unschedulable,
+                                ):
+                                    fused = ()
+                                if not any(f.hoisted for f in fused):
+                                    continue
+                                if k == 0:
+                                    yield PlanRegion(entry, name, value, touches)
+                                    break
+                                yield AddEntry(prefetched, touches, replaces=(entry,))
+                            continue
+                        yield PlanRegion(entry, name, value, touches)
+                if not looked:
+                    ceiling, looked = Ceiling.stored(device.name), True
+                # Analysed as built: one region of its steps, in recorded order at
+                # each match, each step at its rank there. Each match analysed
+                # other than one before it (``_analysed_alike``) is analysed, and a
+                # depth is the deepest any asks.
+                analyses: list[tuple[list[int], Analysis]] = []
+                alike: list[tuple[list[int], tuple]] = []
+                analysed = True
+                for each in found:
+                    places = built.places(each)
+                    rank = [sorted(places).index(place) for place in places]
+                    signature = _analysed_alike(built, each)
+                    if signature in alike:
+                        continue
+                    alike.append(signature)
+                    try:
+                        analysis = Derivation(
+                            root.flattened(places),
                             built,
                             device,
                             timed.values,
-                            match=ends,
+                            None if ceiling is None else ceiling.mixed,
+                            tuple(s for _, s in sorted(zip(places, each))),
                             designs=designed,
+                        ).analysis()
+                    except (NotImplementedError, Unresolvable, Unschedulable):
+                        analysed = False  # depths wait on the analysis modelling it
+                        break
+                    analyses.append((rank, analysis))
+                if not analysed:
+                    continue
+                for index, (edge, p, c) in enumerate(wired):
+                    flats = [
+                        (
+                            dataclasses.replace(
+                                edge, producer=rank[p], consumer=rank[c]
+                            ),
+                            a,
                         )
-                    except PinnedLane:
-                        pinned = True
-                    except (NotImplementedError, ValueError):
-                        pass
-                for place in Hold:
-                    if pinned and place not in (Hold.DDR, Hold.MEMORY):
+                        for rank, a in analyses
+                    ]
+                    leasts = [a.min_depth.get(flat) for flat, a in flats]
+                    if None in leasts:
                         continue
-                    if repr((entry, index, place)) in holds:
+                    depths = [max(leasts) << k for k in range(1, DEPTH_DOUBLINGS + 1)]
+                    try:
+                        with set_current_device(device):
+                            depths.append(max(a.knee_depth[flat] for flat, a in flats))
+                    except (NotImplementedError, KeyError):
+                        pass  # no knee yet: the doublings alone
+                    for depth in sorted(set(depths)):
+                        if (
+                            depth == edge.depth
+                            or repr((entry, part_at, index, depth)) in deepened
+                        ):
+                            continue
+                        deepened.add(repr((entry, part_at, index, depth)))
+                        yield DepthEdge(entry, index, depth, touches, part=part_at)
+                # Each inflow but its buffer's first, its reader's end as deep.
+                for index, (inflow, c) in enumerate(fed if part_at is None else ()):
+                    flats = [
+                        (dataclasses.replace(inflow, consumer=rank[c]), a)
+                        for rank, a in analyses
+                    ]
+                    leasts = [a.min_depth.get(flat) for flat, a in flats]
+                    if None in leasts:
                         continue
-                    if root.held(index, place) == root:
-                        continue
-                    holds.add(repr((entry, index, place)))
-                    yield HoldEdge(entry, index, place, touches)
-            plan = root.runtime or RuntimePlan()
-            for name, values in (
-                ("waits", ("barrier", "per_channel")),
-                ("overlap", ("none", "prefetch", "pipelined")),
-                ("chunks", [1 << k for k in range(SCHEDULE_DOUBLINGS + 1)]),
-                ("in_flight", range(1, queue + 1)),
-                ("chained", (False, True)),
-            ):
-                for value in values:
-                    if (
-                        value == vars(plan)[name]
-                        or repr((entry, name, value)) in planned
-                    ):
-                        continue
-                    planned.add(repr((entry, name, value)))
-                    if name == "overlap" and value == "prefetch":
-                        # Only where a fill would run a phase early: else it
-                        # builds what no overlap builds. Where none does as the
-                        # region is phased, each edge held a phase later with it,
-                        # one edit: the later phase alone does not pay.
-                        tried = [root] + [
-                            r
-                            for r in (
-                                root.held(index, Hold.LATER_PHASE)
-                                for index in range(len(wired))
-                            )
-                            if r != root
-                        ]
-                        for k, held_root in enumerate(tried):
-                            prefetched = dataclasses.replace(
-                                entry,
-                                root=dataclasses.replace(
-                                    held_root,
-                                    runtime=dataclasses.replace(plan, overlap=value),
-                                ),
-                            )
-                            trial = Profile()
-                            trial.add_entry(prefetched)
-                            # Hoisting reads no least depth, so the analyses
-                            # holding them run only where a trial hoists.
-                            try:
-                                with set_current_device(device):
-                                    _, fused = composed(built, trial)
-                                    if any(f.hoisted for f in fused):
-                                        _, fused = composed(built, trial, device)
-                            except (
-                                NotImplementedError,
-                                ValueError,
-                                Unresolvable,
-                                Unschedulable,
-                            ):
-                                fused = ()
-                            if not any(f.hoisted for f in fused):
-                                continue
-                            if k == 0:
-                                yield PlanRegion(entry, name, value, touches)
-                                break
-                            yield AddEntry(prefetched, touches, replaces=(entry,))
-                        continue
-                    yield PlanRegion(entry, name, value, touches)
-            if not looked:
-                ceiling, looked = Ceiling.stored(device.name), True
-            # Analysed as built: one region of its steps, in recorded order at
-            # each match, each step at its rank there. Each match analysed
-            # other than one before it (``_analysed_alike``) is analysed, and a
-            # depth is the deepest any asks.
-            analyses: list[tuple[list[int], Analysis]] = []
-            alike: list[tuple[list[int], tuple]] = []
-            analysed = True
-            for each in found:
-                places = built.places(each)
-                rank = [sorted(places).index(place) for place in places]
-                signature = _analysed_alike(built, each)
-                if signature in alike:
-                    continue
-                alike.append(signature)
-                try:
-                    analysis = Derivation(
-                        root.flattened(places),
-                        built,
-                        device,
-                        timed.values,
-                        None if ceiling is None else ceiling.mixed,
-                        tuple(s for _, s in sorted(zip(places, each))),
-                        designs=designed,
-                    ).analysis()
-                except (NotImplementedError, Unresolvable, Unschedulable):
-                    analysed = False  # depths wait on the analysis modelling it
-                    break
-                analyses.append((rank, analysis))
-            if not analysed:
-                continue
-            for index, (edge, p, c) in enumerate(wired):
-                flats = [
-                    (dataclasses.replace(edge, producer=rank[p], consumer=rank[c]), a)
-                    for rank, a in analyses
-                ]
-                leasts = [a.min_depth.get(flat) for flat, a in flats]
-                if None in leasts:
-                    continue
-                depths = [max(leasts) << k for k in range(1, DEPTH_DOUBLINGS + 1)]
-                try:
-                    with set_current_device(device):
-                        depths.append(max(a.knee_depth[flat] for flat, a in flats))
-                except (NotImplementedError, KeyError):
-                    pass  # no knee yet: the doublings alone
-                for depth in sorted(set(depths)):
-                    if depth == edge.depth or repr((entry, index, depth)) in deepened:
-                        continue
-                    deepened.add(repr((entry, index, depth)))
-                    yield DepthEdge(entry, index, depth, touches)
-            # Each inflow but its buffer's first, its reader's end as deep.
-            for index, (inflow, c) in enumerate(fed):
-                flats = [
-                    (dataclasses.replace(inflow, consumer=rank[c]), a)
-                    for rank, a in analyses
-                ]
-                leasts = [a.min_depth.get(flat) for flat, a in flats]
-                if None in leasts:
-                    continue
-                depths = [max(leasts) << k for k in range(DEPTH_DOUBLINGS + 1)]
-                try:
-                    with set_current_device(device):
-                        depths.append(max(a.knee_depth[flat] for flat, a in flats))
-                except (NotImplementedError, KeyError):
-                    pass  # no knee yet: the doublings alone
-                for depth in sorted(set(depths)):
-                    key = (entry, -1 - index, depth)
-                    if depth == inflow.depth or repr(key) in deepened:
-                        continue
-                    deepened.add(repr(key))
-                    yield DepthInflow(entry, index, depth, touches)
+                    depths = [max(leasts) << k for k in range(DEPTH_DOUBLINGS + 1)]
+                    try:
+                        with set_current_device(device):
+                            depths.append(max(a.knee_depth[flat] for flat, a in flats))
+                    except (NotImplementedError, KeyError):
+                        pass  # no knee yet: the doublings alone
+                    for depth in sorted(set(depths)):
+                        key = (entry, -1 - index, depth)
+                        if depth == inflow.depth or repr(key) in deepened:
+                            continue
+                        deepened.add(repr(key))
+                        yield DepthInflow(entry, index, depth, touches)
         steps = recording.steps
         _, writers = recording.users()
         held = recording.held
@@ -1288,6 +1421,29 @@ def candidates(
                 proposed,
                 shares,
             )
+        with set_current_device(device):
+            folds = fold_candidates(recording)
+        # Each kept configuration of steps alone, each run once in a row of
+        # consecutive steps in its parts' order, with those steps: a window
+        # of them fused is one of its parts (``in_turn``).
+        packed: list[tuple[Entry, tuple[int, ...]]] = []
+        for kept in profile.entries():
+            packing = kept.root
+            if not isinstance(packing, Configuration) or not all(
+                isinstance(p, Member) for p in packing.parts
+            ):
+                continue
+            runs = recording.runs(kept)
+            steps_at = tuple(run[0] for run in runs if len(run) == 1)
+            if (
+                runs
+                and len(steps_at) == len(packing.parts) == len(runs)
+                and steps_at == tuple(range(steps_at[0], steps_at[0] + len(steps_at)))
+            ):
+                packed.append((kept, steps_at))
+        # Each step's period alone at each width, analysed once a call for
+        # every balanced window it falls in (``balanced``).
+        alone_at: dict[tuple[str, int], Fraction | None] = {}
         kinds: dict[tuple[int, str, int, str], EdgeKind | None] = {}
         # Each pair's kind by its region's repr: given no match, its analysis
         # reads its first, so each layer's pair of one shape is one analysis.
@@ -1464,6 +1620,61 @@ def candidates(
                     if repr(widened) not in proposed:
                         proposed.add(repr(widened))
                         yield AddEntry(widened, touches)
+                if (
+                    hi - lo < BALANCED_STEPS
+                    and entry.root.edges
+                    and not touches & folded
+                ):
+                    # Its widths and knees are found when the search takes it
+                    # up (``Balance.resolve``): an analysis a window.
+                    if f"balance {entry.root!r}" not in proposed:
+                        proposed.add(f"balance {entry.root!r}")
+                        yield Balance(
+                            entry,
+                            touches,
+                            match=tuple(range(lo, hi + 1)),
+                            domains=tuple(
+                                tuple(sorted(c)) for c in columns[lo : hi + 1]
+                            ),
+                            recorded=tuple(recorded[lo : hi + 1]),
+                            pairs=frozenset(
+                                (f.steps[0] - lo, f.steps[1] - lo)
+                                for f in folds
+                                if len(f.steps) == 2
+                                and lo <= f.steps[0]
+                                and f.steps[1] <= hi
+                            ),
+                            recording=recording,
+                            values=timed.values,
+                            alone_at=alone_at,
+                        )
+                    # Fused within each kept configuration loading its steps,
+                    # as recorded: the window one of its parts.
+                    for kept, steps_at in packed:
+                        if not steps_at[0] <= lo < hi <= steps_at[-1] or (lo, hi) == (
+                            steps_at[0],
+                            steps_at[-1],
+                        ):
+                            continue
+                        i, j = lo - steps_at[0], hi - steps_at[0] + 1
+                        for region in (entry.root,):
+                            within = Entry(
+                                dataclasses.replace(
+                                    kept.root,
+                                    parts=(
+                                        *kept.root.parts[:i],
+                                        region,
+                                        *kept.root.parts[j:],
+                                    ),
+                                ),
+                                kept.scope,
+                            )
+                            if repr((within, kept)) in proposed:
+                                continue
+                            proposed.add(repr((within, kept)))
+                            yield AddEntry(
+                                within, frozenset(steps_at), replaces=(kept,)
+                            )
         # Every other convex set of steps hand-offs or memory dependences
         # join, grown a neighbour at a time: a step joined to each later one
         # reading a buffer it writes, whole or in part.
@@ -2355,6 +2566,220 @@ def candidates(
     yield from _chosen(calls, profile, device, as_run, designed, shares)
 
 
+def balanced(
+    region: Region,
+    recording: Recording,
+    match: Sequence[int],
+    domains: Sequence[Sequence[int]],
+    recorded: Sequence[int | None],
+    pairs: frozenset[tuple[int, int]],
+    cores: int,
+    device: Device,
+    values: Mapping[str, int],
+    designed: Designs,
+    mixed: Mapping[int, float] | None,
+    alone_at: dict[tuple[str, int], Fraction | None],
+) -> Region | None:
+    """Return ``region`` with each member at the width that balances its stages, each consumer a fold admits sharing its producer's worker where that costs no period, and each edge at its knee; None where that is no faster than its steps apart and every one-width variant.
+
+    Each member's period alone at each width (``alone_at``, by member and
+    width, filled once a call: each layer's step of one shape is one
+    analysis) is its stage's. From every member at its
+    narrowest width, the slowest stage widens one width at a time while the
+    members' cores fit the array and its period falls (a stage past its DDR
+    plateau stays). A fold's consumer then shares its producer's worker,
+    taking no core of its own, where the two stages' periods summed stay
+    within the slowest. The region at those widths, its stream edges
+    staged where the lanes no longer meet (``rekinded``), is analysed whole:
+    its period must beat the slowest stage of each one-width variant whose
+    cores fit and the sum of the steps' own periods as recorded, and each
+    edge takes the analysis's knee depth.
+
+    Args:
+        region: The window's region, its members as recorded.
+        recording: The recording its steps are of.
+        match: Its steps, in recorded order.
+        domains: Each member's widths, ascending.
+        recorded: Each member's width as recorded.
+        pairs: The fold-admitted (producer, consumer) pairs, by member.
+        cores: The array's cores.
+        device: The device.
+        values: The call's per-call values.
+        designed: Each member design built alone once.
+        mixed: The device's DDR rates (``Ceiling.mixed``), None unmeasured.
+        alone_at: Each member's period alone at each width, by its repr and width,
+            filled as analysed; None where the analysis does not price it.
+    """
+    members = region.parts
+    if not all(isinstance(m, Member) for m in members) or not all(domains):
+        return None
+    ops = [recording.steps[s].op for s in match]
+    stage: dict[tuple[int, int], Fraction] = {}
+    taking: dict[tuple[int, int], int] = {}
+    for i, widths in enumerate(domains):
+        for width in widths:
+            key = (repr(members[i]), width)
+            if key not in alone_at:
+                alone = dataclasses.replace(
+                    members[i], tunables={"num_aie_columns": width}
+                )
+                try:
+                    with set_current_device(device):
+                        alone_at[key] = (
+                            Derivation(
+                                Region((alone,), ()),
+                                recording,
+                                device,
+                                values,
+                                mixed,
+                                (match[i],),
+                                designs=designed,
+                            )
+                            .analysis()
+                            .period
+                        )
+                except (NotImplementedError, Unresolvable, Unschedulable, ValueError):
+                    alone_at[key] = None
+            if alone_at[key] is None:
+                return None  # a stage the analysis does not price
+            stage[(i, width)] = alone_at[key]
+            with set_current_device(device):
+                taking[(i, width)] = designed.cores(
+                    ops[i]._with_tunables(num_aie_columns=width).resolved(device),
+                    device,
+                )
+    n = len(members)
+    widths = [domain[0] for domain in domains]
+    while True:
+        slowest = max(range(n), key=lambda i: stage[(i, widths[i])])
+        wider = [w for w in domains[slowest] if w > widths[slowest]]
+        if not wider:
+            break
+        trial = [*widths[:slowest], wider[0], *widths[slowest + 1 :]]
+        if (
+            sum(taking[(i, w)] for i, w in enumerate(trial)) > cores
+            or stage[(slowest, wider[0])] >= stage[(slowest, widths[slowest])]
+        ):
+            break
+        widths = trial
+    if sum(taking[(i, w)] for i, w in enumerate(widths)) > cores:
+        return None
+    period = max(stage[(i, w)] for i, w in enumerate(widths))
+    # A fold's consumer on its producer's worker, at its width, where both
+    # stages run in turn within the slowest.
+    workers = []
+    for p, c in sorted(pairs):
+        if (
+            widths[p] in domains[c]
+            and stage[(p, widths[p])] + stage[(c, widths[p])] <= period
+            and not any({p, c} & set(w) for w in workers)
+        ):
+            widths[c] = widths[p]
+            workers.append((p, c))
+    uniform = [
+        max(stage[(i, w)] for i in range(n))
+        for w in set.intersection(*(set(d) for d in domains))
+        if sum(taking[(i, w)] for i in range(n)) <= cores
+    ]
+    apart = sum(stage[(i, w)] for i, w in enumerate(recorded) if (i, w) in stage)
+    if len(set(widths)) == 1 and not workers:
+        return None  # a one-width variant, proposed as it is
+    parts = tuple(
+        dataclasses.replace(m, tunables={"num_aie_columns": w})
+        for m, w in zip(members, widths)
+    )
+    edges = rekinded(region.edges, parts, range(n), recording, device, values, designed)
+    if edges is None:
+        return None
+    shaped = Region(parts, edges, workers=tuple(workers))
+    try:
+        with set_current_device(device):
+            analysis = Derivation(
+                shaped, recording, device, values, mixed, match, designs=designed
+            ).analysis()
+            whole = analysis.period
+            knees = analysis.knee_depth
+    except (NotImplementedError, Unresolvable, Unschedulable, ValueError):
+        return None
+    if whole >= min(uniform, default=whole + 1) or (
+        None not in recorded and whole >= apart
+    ):
+        return None
+    return dataclasses.replace(
+        shaped,
+        edges=tuple(dataclasses.replace(e, depth=knees.get(e, e.depth)) for e in edges),
+    )
+
+
+def rekinded(
+    edges: Sequence[Edge],
+    parts: Sequence[Member],
+    moved: Collection[int],
+    recording: Recording,
+    device: Device,
+    values: Mapping[str, int],
+    designed: Designs,
+) -> tuple[Edge, ...] | None:
+    """Return ``edges`` with each stream edge touching a member of ``moved`` staged where its lanes no longer meet as they are at ``parts``' tunables; None where such a pair does not balance.
+
+    A pair the dataflow analysis does not model is staged, as ``candidates``
+    stages it.
+
+    Args:
+        edges: A region's edges, by member index.
+        parts: Its members, at the tunables the edges are kinded at.
+        moved: The members whose tunables changed.
+        recording: The recording the region's steps are of.
+        device: The device.
+        values: The call's per-call values.
+        designed: Each member design built alone once.
+    """
+    out: list[Edge] = []
+    for e in edges:
+        kind: EdgeKind | None = e.kind
+        if (
+            e.kind is EdgeKind.STREAM
+            and {e.producer, e.consumer} & set(moved)
+            and not e.across_calls
+        ):
+            loop = e.producer == e.consumer
+            pair = Edge(0, e.output, int(not loop), e.input)
+            try:
+                pair_of = Derivation(
+                    Region(
+                        (
+                            (parts[e.producer],)
+                            if loop
+                            else (parts[e.producer], parts[e.consumer])
+                        ),
+                        (pair,),
+                    ),
+                    recording,
+                    device,
+                    values,
+                    designs=designed,
+                )
+                shape = pair_of.analysis().hand_off[pair]
+            except NotImplementedError:
+                kind = EdgeKind.STAGED
+            except (Unresolvable, Unschedulable):
+                kind = None
+            else:
+                if shape not in (
+                    HandOff.EQUAL,
+                    HandOff.BROADCAST,
+                ) or pair_of.obj_elements[0].get(e.output) != pair_of.obj_elements[
+                    int(not loop)
+                ].get(
+                    e.input
+                ):
+                    kind = EdgeKind.STAGED
+        if kind is None:
+            return None
+        out.append(dataclasses.replace(e, kind=kind))
+    return tuple(out)
+
+
 def _member(
     op: Operator,
     device: Device,
@@ -2966,90 +3391,50 @@ def _chosen(
                             )
                             for j, p in enumerate(members)
                         )
-                        edges: list[Edge] = []
-                        for e in root.edges:
-                            kind: EdgeKind | None = e.kind
-                            if (
-                                e.kind is EdgeKind.STREAM
-                                and i in (e.producer, e.consumer)
-                                and not e.across_calls
-                            ):
-                                loop = e.producer == e.consumer
-                                pair = Edge(0, e.output, int(not loop), e.input)
-                                try:
-                                    pair_of = Derivation(
-                                        Region(
-                                            (
-                                                (parts[e.producer],)
-                                                if loop
-                                                else (
-                                                    parts[e.producer],
-                                                    parts[e.consumer],
-                                                )
-                                            ),
-                                            (pair,),
-                                        ),
-                                        recording,
-                                        device,
-                                        timed.values,
-                                        designs=designed,
-                                    )
-                                    shape = pair_of.analysis().hand_off[pair]
-                                except NotImplementedError:
-                                    kind = EdgeKind.STAGED
-                                except (Unresolvable, Unschedulable):
-                                    kind = None
-                                else:
-                                    if shape not in (
-                                        HandOff.EQUAL,
-                                        HandOff.BROADCAST,
-                                    ) or pair_of.obj_elements[0].get(
-                                        e.output
-                                    ) != pair_of.obj_elements[
-                                        int(not loop)
-                                    ].get(
-                                        e.input
-                                    ):
-                                        kind = EdgeKind.STAGED
-                            if kind is None:
-                                break  # the pair does not balance at this width
-                            edges.append(dataclasses.replace(e, kind=kind))
-                        else:
-                            revised = Entry(
-                                dataclasses.replace(
-                                    root, parts=parts, edges=tuple(edges)
-                                ),
-                                entry.scope,
-                            )
-                            if ("width", revised) in offered:
-                                continue
-                            if period is not None:
-                                try:
-                                    with set_current_device(device):
-                                        faster = (
-                                            Derivation(
-                                                revised.root,
-                                                recording,
-                                                device,
-                                                timed.values,
-                                                mixed,
-                                                match,
-                                                designs=designed,
-                                            )
-                                            .analysis()
-                                            .period
-                                            < period
+                        edges = rekinded(
+                            root.edges,
+                            parts,
+                            {i},
+                            recording,
+                            device,
+                            timed.values,
+                            designed,
+                        )
+                        if edges is None:
+                            continue  # the pair does not balance at this width
+                        revised = Entry(
+                            dataclasses.replace(root, parts=parts, edges=edges),
+                            entry.scope,
+                        )
+                        if ("width", revised) in offered:
+                            continue
+                        if period is not None:
+                            try:
+                                with set_current_device(device):
+                                    faster = (
+                                        Derivation(
+                                            revised.root,
+                                            recording,
+                                            device,
+                                            timed.values,
+                                            mixed,
+                                            match,
+                                            designs=designed,
                                         )
-                                except NotImplementedError:
-                                    faster = True  # not priced: the search times it
-                                except (Unresolvable, Unschedulable):
-                                    continue  # it cannot run at any depth
-                                # A tie runs no faster alone, which is how the
-                                # search times it: it would never keep one.
-                                if not faster:
-                                    continue
-                            offered.append(("width", revised))
-                            yield AddEntry(revised, touches, replaces=(entry,))
+                                        .analysis()
+                                        .period
+                                        < period
+                                    )
+                            except NotImplementedError:
+                                faster = True  # not priced: the search times it
+                            except (Unresolvable, Unschedulable):
+                                continue  # it cannot run at any depth
+                            # A tie runs no faster alone, which is how the
+                            # search times it: it would never keep one.
+                            if not faster:
+                                continue
+                        offered.append(("width", revised))
+                        yield AddEntry(revised, touches, replaces=(entry,))
             plan = root.runtime or RuntimePlan()
             # Transfer sizes from its largest object to below its largest lane,
             # where the lanes of at most one operand fill a channel's queue
@@ -4373,12 +4758,32 @@ def fit(
                         )
                 # A step no other is spliced or cascaded into builds as it does
                 # alone (``Derivation``), so its cores count before the analysis;
-                # with no worker shared, none dissolves.
+                # with no worker shared, none dissolves. Steps sharing a worker
+                # take its first's cores (``Derivation``), so at least the fewest
+                # any of them takes alone: refused on that before the analysis.
                 alone = None
                 try:
-                    if not region.workers and not links:
+                    if not links:
                         with set_current_device(device):
-                            alone = [designed.cores(op, device) for op in ops]
+                            built = [designed.cores(op, device) for op in ops]
+                        fewest = {
+                            s: min(built[t] for t in worker)
+                            for worker in region.flattened().workers
+                            for s in worker
+                        }
+                        least = region.cores(
+                            [fewest.get(s, k) for s, k in enumerate(built)]
+                        )
+                        if least > cores_on_array:
+                            return Fit(
+                                False,
+                                "counts",
+                                f"its steps take {least} cores"
+                                + (" at least" if region.workers else "")
+                                + f"; {device.resolve()} has {cores_on_array}",
+                            )
+                        if not region.workers:
+                            alone = built
                     if alone is None or region.cores(alone) <= cores_on_array:
                         if not looked:
                             ceiling, looked = Ceiling.stored(device.name), True
@@ -8493,6 +8898,36 @@ class _Held:
         )
         return held
 
+    def fitting_first(self, edits: Sequence[Edit], profile: Profile) -> list[Edit]:
+        """Return ``edits`` with each region whose steps take more cores than the array has however its analysis turns out (``least``) after all the others, each part in its order.
+
+        ``fit`` refuses such a region at its counts whatever else the round
+        prices, so the edits that can fit are fitted first.
+
+        Args:
+            edits: A round's edits, in the order they are to be fitted.
+            profile: The profile they are edits of.
+        """
+        cores = self.device.cols * len(self.device.core_rows)
+        past = []
+        for edit in edits:
+            # A balanced window's widths are found later, narrow ones too.
+            if (
+                not isinstance(edit, AddEntry)
+                or not isinstance(edit.entry.root, Region)
+                or isinstance(edit, Balance)
+            ):
+                continue
+            for call, timed in enumerate(self.calls):
+                found = timed.recording.occurrences(edit.entry)
+                if found:
+                    least = self.least(call, edit.entry.root, found[0], profile)
+                    if least is not None and least > cores:
+                        past.append(edit)
+                    break
+        out = {id(e) for e in past}
+        return [e for e in edits if id(e) not in out] + past
+
     def least(
         self, call: int, region: Region, at: Sequence[int], profile: Profile
     ) -> int | None:
@@ -8677,7 +9112,9 @@ def search(
     alone is priced again, next, with each of the first configurations
     loading what it folds into (``joined``), as one edit. One
     that does not build, or builds wrong, is refused and logged. The gainers are
-    then taken best first (``Measured.change``), each applied to the profile so far (a region and
+    then taken best first (``Measured.change``), but a configuration over
+    steps a gaining region or fold names after it (``taken_in_order``), each
+    applied to the profile so far (a region and
     a shape's tunables, a shape entry, compose whichever is taken first; a
     region over steps an earlier one holds gives way to it): one
     the profile so far does not fit with (``fit``), or that builds what it
@@ -8802,6 +9239,9 @@ def search(
     # Refitted by each priced change of configurations and saved, which the
     # next round's candidates order their configurations by, where by_share.
     model = (CostModel.load(device.name) or CostModel()) if by_share else None
+    # The device's DDR rates a balanced window is resolved at, read once.
+    rates: Ceiling | None = None
+    balancing = False
     rounds = 0
     while budget_s is None or time.perf_counter() - begun < budget_s:
         base = incumbent
@@ -8851,7 +9291,7 @@ def search(
                         tally.add("proposed", proposed)
             except NotImplementedError as e:
                 logger.info("search: %s", e)
-            ordered = headroom.order(found)
+            ordered = held.fitting_first(headroom.order(found), base)
             logger.info(
                 "search: ordered round %d's %d edits by the most each can save",
                 rounds,
@@ -8963,6 +9403,20 @@ def search(
                 surviving.append((rank, len(surviving), edit))
                 survived = alone
                 continue
+            if isinstance(edit, Balance) and not edit.resolved:
+                if not balancing:
+                    rates, balancing = Ceiling.stored(device.name), True
+                planning = time.perf_counter()
+                try:
+                    found_shape = edit.resolve(
+                        device, designed, None if rates is None else rates.mixed
+                    )
+                finally:
+                    spent.plan_s += time.perf_counter() - planning
+                if found_shape is None:
+                    logger.info("search: %s balances no faster: passed over", edit)
+                    continue
+                edit = found_shape
             edited = edit.apply(base)
             planning = time.perf_counter()
             try:
@@ -9099,7 +9553,7 @@ def search(
         if handling is not None and pace is not None:
             pace.add(handling.done(spent))
         handling = None
-        for _, edit in sorted(priced, key=lambda pair: pair[0]):
+        for edit in taken_in_order(priced, [c.recording for c in calls]):
             if handling is not None and pace is not None:
                 pace.add(handling.done(spent))
             handling = _Handling.of(
@@ -9111,6 +9565,8 @@ def search(
                 # An earlier take replaced the entry it edits; the next round
                 # proposes it again on what that take left.
                 logger.info("search: %s gives way: %s", edit, e)
+                # Priced again next round, against what the take left.
+                tried.edits.discard(repr(edit))
                 continue
             # Priced against the round's base, it joins what the takes before
             # it left, which may not fit with it.
@@ -9121,6 +9577,7 @@ def search(
                 )
             except NotImplementedError as e:
                 logger.info("search: %s waits on what it joins: %s", edit, e)
+                tried.edits.discard(repr(edit))
                 continue
             finally:
                 spent.plan_s += time.perf_counter() - planning
@@ -9131,6 +9588,9 @@ def search(
                     fitted.stage,
                     fitted.why,
                 )
+                # A gainer an earlier take displaced is priced again next
+                # round, against the base that take left.
+                tried.edits.discard(repr(edit))
                 continue
             planning = time.perf_counter()
             alike = built_alike(edited, incumbent, calls, device)
@@ -9334,6 +9794,46 @@ def _hung(path: Path | None, known: str) -> None:
         f.write(json.dumps(known) + "\n")
 
 
+def taken_in_order(
+    priced: Sequence[tuple[float, Edit]], recordings: Sequence[Recording]
+) -> list[Edit]:
+    """Return the gainers ``priced`` (each with its ``Measured.change``) in the order a round takes them: best first, but each configuration over steps a gaining region names, that region gaining at least as much, after every such region.
+
+    A configuration taken first holds the region's steps' designs loaded
+    beside its others, so the region no longer fits on what it joins; a
+    region taken first is a part the next round's configurations load
+    (``candidates``), so the packing's gain comes back on top of it. A
+    configuration gaining more than every region over its steps is taken
+    first, as measured: a region it displaces is priced again next round on
+    what it left (``search``).
+
+    Args:
+        priced: The round's gainers, each with its change.
+        recordings: Each call's recording, which the edits' steps are named in.
+    """
+    ranked = sorted(priced, key=lambda pair: pair[0])
+    regions = [
+        (change, edit)
+        for change, edit in ranked
+        if isinstance(edit, AddEntry) and isinstance(edit.entry.root, Region)
+    ]
+    deferred = [
+        edit
+        for change, edit in ranked
+        if isinstance(edit, AddEntry)
+        and isinstance(edit.entry.root, Configuration)
+        and any(
+            gained <= change
+            and (edit.within(recording) or frozenset())
+            & (region.within(recording) or frozenset())
+            for gained, region in regions
+            for recording in recordings
+        )
+    ]
+    out = {id(edit) for edit in deferred}
+    return [edit for _, edit in ranked if id(edit) not in out] + deferred
+
+
 def joined(
     fold: AddEntry,
     profile: Profile,
@@ -9500,20 +10000,42 @@ class Headroom:
         return cls(tuple(recordings), tuple(runs_us), tuple(switches_us), shares)
 
     def saved_us(
-        self, edit: Edit, called: Mapping[Version, float] | None = None
+        self,
+        edit: Edit,
+        called: Mapping[Version, float] | None = None,
+        by_kind: bool = False,
     ) -> dict[Version, float] | None:
         """Return the most ``edit`` can save in each call, by version; None where it can change any step, or one of no known time.
+
+        An edit saves at most its steps' runs and switches. That bound is
+        what a pass over (``out_of_reach``) reads: it never stops an edit
+        that could gain. Ranked (``by_kind``), it is less what the edit's
+        kind usually leaves standing, a heuristic and no bound: a
+        configuration loads designs together and changes no run, so it
+        saves their switches alone; a region of two or more steps as
+        recorded (no member's tunables given) runs each match about as long
+        as its slowest step; and a fold (a region one worker runs) keeps
+        its producer's run and switch, saving its consumers'. A fusion that
+        keeps its slowest step's DDR traffic on chip runs faster than that
+        step alone, so neither holds as a bound.
 
         Args:
             edit: The edit.
             called: Each version's call time as last measured. Given it, an
-                edit over more than one step of a call saves at most its
-                steps' runs and every microsecond of the call no step runs
-                (the switches, the host's gaps between dispatches), which
-                fusing the steps can remove: the call's time less every
-                step's run; unbounded (``inf``) in a version with no time
-                measured.
+                edit over more than one step of a call saves at most the
+                steps' runs it can remove and every microsecond of the call
+                no step runs (the switches, the host's gaps between
+                dispatches), which fusing the steps can remove: the call's
+                time less every step's run; unbounded (``inf``) in a
+                version with no time measured.
+            by_kind: Less what the edit's kind usually leaves standing, to
+                rank edits by (``order``).
         """
+        root = (
+            edit.entry.root
+            if by_kind and isinstance(edit, AddEntry) and not isinstance(edit, Retile)
+            else None
+        )
         out: dict[Version, float] = {}
         for recording, runs, switches in zip(
             self.recordings, self.runs_us, self.switches_us
@@ -9524,9 +10046,30 @@ class Headroom:
             saved = sum(runs[s] + switches[s] for s in steps)
             if math.isnan(saved):
                 return None
+            # The runs and switches its kind leaves standing, each match's.
+            standing_runs = standing_switches = 0.0
+            if isinstance(root, Configuration) and root.concurrent is None:
+                standing_runs = sum(runs[s] for s in steps)
+            elif (
+                isinstance(root, Region)
+                and len(steps) > 1
+                and all(m.tunables is None for m in root.steps())
+            ):
+                matches = recording.occurrences(edit.entry) or [sorted(steps)]
+                folded = len(root.workers) == 1 and len(root.workers[0]) == len(
+                    root.steps()
+                )
+                for match in matches:
+                    if folded:
+                        standing_runs += runs[min(match)]
+                        standing_switches += switches[min(match)]
+                    else:
+                        standing_runs += max(runs[t] for t in match)
+            saved -= standing_runs + standing_switches
             if called is not None and len(steps) > 1:
                 saved = (
                     sum(runs[s] for s in steps)
+                    - standing_runs
                     + max(
                         0.0,
                         called[recording.version]
@@ -9542,8 +10085,10 @@ class Headroom:
         """Return ``edits`` by the share of the calls' time each can save at most, the most first; one that can change any step after them, as given.
 
         A share is each call's most saved over its steps' runs and switches,
-        summed over calls, as ``Measured.change`` counts every version alike.
-        Equal shares keep their order, so one shape's settings stay together.
+        less what its kind usually leaves standing (``saved_us``'s
+        ``by_kind``), summed over calls, as ``Measured.change`` counts every
+        version alike. Equal shares keep their order, so one shape's
+        settings stay together.
         """
         totals = [
             sum(r for r in runs if not math.isnan(r)) + sum(switches)
@@ -9552,7 +10097,7 @@ class Headroom:
         ranked: list[tuple[float, int, Edit]] = []
         rest: list[Edit] = []
         for k, edit in enumerate(edits):
-            saved = self.saved_us(edit)
+            saved = self.saved_us(edit, by_kind=True)
             if saved is None:
                 rest.append(edit)
                 continue

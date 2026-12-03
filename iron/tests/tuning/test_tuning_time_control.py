@@ -19,7 +19,7 @@ from aie.helpers.taplib import TensorAccessPattern
 from ml_dtypes import bfloat16
 
 from iron.common.declare import Profile
-from iron.common.declare.composition import Region
+from iron.common.declare.composition import Configuration, Region
 from iron.common.graph.record import Recording
 from iron.operators.copy import Copy
 from iron.operators.elementwise_mul import ElementwiseMul
@@ -39,6 +39,7 @@ from iron.tune.pace import Expected, Pace, Paced
 from iron.tune.search import (
     STALL_AFTER,
     AddEntry,
+    Balance,
     CallTime,
     Headroom,
     Measured,
@@ -51,6 +52,7 @@ from iron.tune.search import (
     _Held,
     candidates,
     kind_of,
+    taken_in_order,
 )
 
 
@@ -95,15 +97,102 @@ def test_an_edit_saves_at_most_the_runs_and_switches_of_the_steps_it_can_change(
     schedule = next(e for e in edits if isinstance(e, ScheduleVersion))
     assert headroom.saved_us(gemv) == {recording.version: 105.0}
     assert headroom.saved_us(mul) == {recording.version: 15.0}
+    # Its runs and switches bound it: kept on chip, its hand-off may run the
+    # slower step faster than alone.
     assert headroom.saved_us(pair) == {recording.version: 30.0}
     # In a 150 us call, its runs' 20 us and the 30 us no step runs; the switch
     # bounds (15 us) are not subtracted.
     assert headroom.saved_us(pair, {recording.version: 150.0}) == {
         recording.version: 50.0
     }
+    # Ranked, about as long as its slower step stands: 10 us of its 30.
+    assert headroom.saved_us(pair, by_kind=True) == {recording.version: 20.0}
+    assert headroom.saved_us(pair, {recording.version: 150.0}, by_kind=True) == {
+        recording.version: 40.0
+    }
     assert headroom.saved_us(halves) == {recording.version: 105.0}
     # A schedule can change any step of its version.
     assert headroom.saved_us(schedule) is None
+
+
+def test_a_configuration_saves_at_most_its_switches_and_a_fold_its_consumers(
+    device,
+):
+    """Loaded together, the toy's designs save their switches alone; GEMV, SiLU and the multiply fused save all but the GEMV's 100 us run; folded onto the SiLU, the multiply saves its own run and switch."""
+    recording, edits = _toy(device)
+    headroom = _headroom(recording)
+    version = recording.version
+    configuration = next(
+        e
+        for e in edits
+        if isinstance(e, AddEntry)
+        and isinstance(e.entry.root, Configuration)
+        and e.within(recording) == {0, 1, 2}
+    )
+    assert headroom.saved_us(configuration, by_kind=True) == {version: 15.0}
+    # In a 150 us call, the 30 us no step runs, but no run.
+    assert headroom.saved_us(configuration, {version: 150.0}, by_kind=True) == {
+        version: 30.0
+    }
+    region = next(
+        e
+        for e in edits
+        if isinstance(e, AddEntry)
+        and isinstance(e.entry.root, Region)
+        and not e.entry.root.workers
+        and all(m.tunables is None for m in e.entry.root.steps())
+        and e.within(recording) == {0, 1, 2}
+    )
+    assert headroom.saved_us(region, by_kind=True) == {version: 35.0}
+    fold = next(
+        e
+        for e in edits
+        if isinstance(e, AddEntry)
+        and isinstance(e.entry.root, Region)
+        and len(e.entry.root.workers) == 1
+        and e.within(recording) == {1, 2}
+    )
+    assert headroom.saved_us(fold, by_kind=True) == {version: 15.0}
+    # Its members at another width may run the slowest faster: not bounded.
+    widened = next(
+        e
+        for e in edits
+        if isinstance(e, AddEntry)
+        and isinstance(e.entry.root, Region)
+        and any(m.tunables for m in e.entry.root.steps())
+        and e.within(recording) == {0, 1, 2}
+    )
+    assert headroom.saved_us(widened, by_kind=True) == {version: 135.0}
+
+
+def test_a_configuration_over_a_region_gaining_as_much_is_taken_after_it(device):
+    """The toy's configuration of all three steps and SiLU -> multiply: the region gaining at least as much is taken first, the configuration after every other gainer; the configuration gaining more is taken first, as measured; one over steps no gaining region names keeps its place."""
+    recording, edits = _toy(device)
+    every = next(
+        e
+        for e in edits
+        if isinstance(e, AddEntry)
+        and isinstance(e.entry.root, Configuration)
+        and e.within(recording) == {0, 1, 2}
+    )
+    pair = next(
+        e
+        for e in edits
+        if isinstance(e, AddEntry)
+        and isinstance(e.entry.root, Region)
+        and not e.entry.root.workers
+        and e.within(recording) == {1, 2}
+    )
+    gemv = next(e for e in edits if isinstance(e, SetTunables) and e.cls is GEMV)
+    # The region gaining at least as much as the configuration: it first.
+    priced = [(-0.1, gemv), (-0.3, every), (-0.4, pair)]
+    assert taken_in_order(priced, [recording]) == [pair, gemv, every]
+    # The configuration gaining more (SMALL: -1297 us against the region's
+    # -1048 us, which with it kept gained -88 us more): best first.
+    priced = [(-0.1, gemv), (-0.5, every), (-0.2, pair)]
+    assert taken_in_order(priced, [recording]) == [every, pair, gemv]
+    # With no region gaining over its steps, best first as measured.
+    assert taken_in_order([(-0.1, gemv), (-0.5, every)], [recording]) == [every, gemv]
 
 
 def test_a_round_orders_its_edits_by_the_most_each_can_save(device):
@@ -112,9 +201,27 @@ def test_a_round_orders_its_edits_by_the_most_each_can_save(device):
     headroom = _headroom(recording)
     ordered = headroom.order(edits)
     assert sorted(map(repr, ordered)) == sorted(map(repr, edits))
-    saved = [headroom.saved_us(e) for e in ordered]
+    saved = [headroom.saved_us(e, by_kind=True) for e in ordered]
     known = [s[recording.version] for s in saved if s is not None]
+    # A region at another width first: it may run the GEMV faster too. As
+    # recorded, a fusion leaves the GEMV's 100 us run standing, after its setting.
     assert known == sorted(known, reverse=True) and known[0] == 135.0
+    first = ordered[0]
+    assert isinstance(first, AddEntry) and any(
+        m.tunables for m in first.entry.root.steps()
+    )
+    as_recorded = next(
+        k
+        for k, e in enumerate(ordered)
+        if isinstance(e, AddEntry)
+        and isinstance(e.entry.root, Region)
+        and all(m.tunables is None for m in e.entry.root.steps())
+        and e.within(recording) == {0, 1, 2}
+    )
+    setting = next(
+        k for k, e in enumerate(ordered) if isinstance(e, SetTunables) and e.cls is GEMV
+    )
+    assert setting < as_recorded
     unknown = [e for e, s in zip(ordered, saved) if s is None]
     assert ordered[len(known) :] == unknown
     assert unknown == [e for e in edits if headroom.saved_us(e) is None]
@@ -168,6 +275,27 @@ def test_a_fusion_saving_mostly_the_gap_between_its_steps_is_never_passed_over(
     assert headroom.out_of_reach(pair, {version: 50.0}, {}) is False
     assert not headroom.out_of_reach(pair, {version: 50.0}, {version: 212.0})
     assert headroom.out_of_reach(setting, {version: 50.0}, {version: 212.0})
+
+
+def test_a_fusion_ranked_below_the_noise_floor_is_still_in_reach_by_its_full_bound(
+    device,
+):
+    """In a 135 us call, SiLU -> multiply ranks at 25 us (its slower step left standing), but kept on chip it may run that step faster: under a 30 us floor it is not passed over, its runs and the 15 us no step runs (35 us) being the bound a pass over reads."""
+    recording, edits = _toy(device)
+    headroom = _headroom(recording)
+    version = recording.version
+    pair = next(
+        e
+        for e in edits
+        if isinstance(e, AddEntry)
+        and isinstance(e.entry.root, Region)
+        and not e.entry.root.workers
+        and e.within(recording) == {1, 2}
+    )
+    called = {version: 135.0}
+    assert headroom.saved_us(pair, called, by_kind=True) == {version: 25.0}
+    assert not headroom.out_of_reach(pair, {version: 30.0}, called)
+    assert headroom.out_of_reach(pair, {version: 36.0}, called)
 
 
 def test_an_edit_passed_over_out_of_reach_is_priced_once_a_later_round_s_floor_falls(
@@ -396,8 +524,13 @@ def test_a_stone_is_never_stalled_since_no_later_round_proposes_it(device):
     """
     recording, edits = _toy(device)
     calls = [Timed(recording)]
+    # Plain regions: a balanced window (``Balance``) is a kind of its own.
     regions = [
-        e for e in edits if isinstance(e, AddEntry) and isinstance(e.entry.root, Region)
+        e
+        for e in edits
+        if isinstance(e, AddEntry)
+        and isinstance(e.entry.root, Region)
+        and not isinstance(e, Balance)
     ]
     stalls = Stalls(STALL_AFTER)
     for edit in regions[:STALL_AFTER]:

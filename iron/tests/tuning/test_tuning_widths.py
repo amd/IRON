@@ -27,6 +27,7 @@ from iron.common.graph.fusion import composed
 from iron.common.graph.record import Recording
 from iron.common.image.compose import SHIM_SHORT, fits, fused_configuration
 from iron.common.image.step import Edge, EdgeKind, Fusion, FusionKind
+from iron.operators.elementwise_add import ElementwiseAdd
 from iron.operators.elementwise_mul import ElementwiseMul
 from iron.operators.gemv import GEMV
 from iron.operators.rms_norm import RMSNorm
@@ -36,8 +37,20 @@ from iron.tests.support import toys_dataflow as toys
 from iron.tests.support.fusable import gemv_silu_mul_recording
 from iron.tests.support.toys_edges import member
 from iron.tune.autotune import Timed
+from iron.tune.ddr import Ceiling
 from iron.tune.fusions import Applied
-from iron.tune.search import PLACEMENTS, AddEntry, candidates, check, fit, search
+from iron.tune.search import (
+    PLACEMENTS,
+    AddEntry,
+    Balance,
+    Designs,
+    Headroom,
+    _Held,
+    candidates,
+    check,
+    fit,
+    search,
+)
 
 _SIZE = 2048  # divides evenly into 64-element tiles at 1, 2, 4 or 8 columns
 
@@ -178,6 +191,159 @@ def test_a_region_width_resolves_its_steps_again_over_their_shape_entry(device):
     result = fit(profile, [Timed(recording)], device)
     assert result.ok, result.why
     Applied.of(Timed(recording), profile, device)
+
+
+def test_a_region_sharing_a_worker_past_the_array_is_refused_before_its_analysis(
+    device,
+):
+    """Six SiLUs at the array's width, the first two on one worker: at least five widths' cores, past the array, refused at counts before the dataflow analysis.
+
+    Steps sharing a worker take its first's cores, so the fewest any of them
+    takes alone bounds theirs from below.
+    """
+    size = 384 * device.cols
+    ops = [SiLU(size=size) for _ in range(6)]
+    names = ["x", *(f"y{k}" for k in range(6))]
+    recording = Recording.of_steps(
+        f"six_silus_{size}",
+        sequences.steps(*((op, names[k], names[k + 1]) for k, op in enumerate(ops))),
+        ["x"],
+        ["y5"],
+    )
+    profile = Profile()
+    profile.add_entry(
+        Entry(
+            Region(
+                tuple(
+                    dataclasses.replace(
+                        member(op), tunables={"num_aie_columns": device.cols}
+                    )
+                    for op in ops
+                ),
+                tuple(CompositionEdge(k, "y", k + 1, "x") for k in range(5)),
+                workers=((0, 1),),
+            )
+        )
+    )
+    result = fit(profile, [Timed(recording)], device)
+    cores = device.cols * len(device.core_rows)
+    assert not result.ok and result.stage == "counts", result
+    assert f"take {5 * device.cols} cores at least" in result.why, result.why
+    assert f"has {cores}" in result.why, result.why
+
+
+@pytest.mark.supported_devices("npu2")
+def test_a_balanced_region_widens_its_slowest_stage_past_any_one_width(device):
+    """GEMV -> SiLU -> multiply -> add -> add, each at the array's width, take more cores than the array has: one width fits only narrower, the GEMV too.
+
+    Resolved when taken up, the window's balanced edit widens the GEMV, the slowest stage, and leaves the
+    elementwise steps narrow; its edges sit at their knee depths, fit takes
+    it, and it builds bit-identical to the steps apart.
+    """
+    gemv = GEMV(M=2048, K=2048)
+    silu = SiLU(size=2048)
+    mul = ElementwiseMul(size=2048)
+    first, second = (ElementwiseAdd(size=2048) for _ in range(2))
+    recording = Recording.of_steps(
+        "balanced_gemv_tail",
+        sequences.steps(
+            (gemv, "W", "x", "g"),
+            (silu, "g", "s"),
+            (mul, "s", "u", "m"),
+            (first, "m", "r", "a"),
+            (second, "a", "q", "out"),
+        ),
+        ["W", "x", "u", "r", "q"],
+        ["out"],
+    )
+    calls = [Timed(recording)]
+    # The five-step window's balanced edit, resolved when the search takes it up.
+    (window,) = [
+        e
+        for e in candidates(calls, Profile(), device)
+        if isinstance(e, Balance) and len(e.entry.root.steps()) == 5
+    ]
+    ceiling = Ceiling.stored(device.name)
+    edit = window.resolve(device, Designs(), None if ceiling is None else ceiling.mixed)
+    assert edit is not None and edit.resolved
+    widths = [m.tunables["num_aie_columns"] for m in edit.entry.root.steps()]
+    assert widths[0] > max(widths[1:]), widths
+    assert all(e.depth is not None for e in edit.entry.root.edges)
+    profile = edit.apply(Profile())
+    verdict = fit(profile, calls, device)
+    assert verdict.ok, verdict.why
+    result = check(profile, Profile(), calls, device, Refinement.EXACT)
+    assert result.ok, result.why
+
+
+def test_a_balanced_window_is_yielded_unresolved_as_its_window_as_recorded(
+    device,
+):
+    """Each window of the GEMV tail with a hand-off is yielded once as a balanced edit, its entry the window as recorded, which it ranks and applies as until the search resolves it (its kernels' cycles are traced on an NPU)."""
+    gemv = GEMV(M=2048, K=2048)
+    silu = SiLU(size=2048)
+    mul = ElementwiseMul(size=2048)
+    recording = Recording.of_steps(
+        "balanced_stub",
+        sequences.steps(
+            (gemv, "W", "x", "g"), (silu, "g", "s"), (mul, "s", "u", "out")
+        ),
+        ["W", "x", "u"],
+        ["out"],
+    )
+    edits = list(candidates([Timed(recording)], Profile(), device))
+    stubs = [e for e in edits if isinstance(e, Balance)]
+    assert {len(e.entry.root.steps()) for e in stubs} == {2, 3}, stubs
+    assert len({repr(e.entry.root) for e in stubs}) == len(stubs)
+    assert all(not e.resolved and e.entry.root.edges for e in stubs)
+    recorded = {
+        repr(e.entry.root)
+        for e in edits
+        if isinstance(e, AddEntry) and not isinstance(e, Balance)
+    }
+    assert all(repr(e.entry.root) in recorded for e in stubs)
+    # Unresolved, it applies as its window as recorded.
+    (applied,) = stubs[0].apply(Profile()).entries()
+    assert applied == stubs[0].entry
+
+
+def test_a_round_fits_each_region_past_the_array_after_every_edit_that_can_fit(
+    device,
+):
+    """Six SiLUs at the array's width: each window of five or six of them takes more cores than the array has at its least, so it is fitted after every edit that can fit, ranked as it was among those like it; one at a width that fits keeps its place."""
+    size = 384 * device.cols
+    ops = [SiLU(size=size) for _ in range(6)]
+    names = ["x", *(f"y{k}" for k in range(6))]
+    recording = Recording.of_steps(
+        f"six_silus_ranked_{size}",
+        sequences.steps(*((op, names[k], names[k + 1]) for k, op in enumerate(ops))),
+        ["x"],
+        ["y5"],
+    )
+    calls = [Timed(recording)]
+    edits = list(candidates(calls, Profile(), device))
+    headroom = Headroom((recording,), ((10.0,) * 6,), ((5.0,) * 6,), {})
+    ordered = headroom.order(edits)
+    cores = device.cols * len(device.core_rows)
+    ranked = _Held(calls, device).fitting_first(ordered, Profile())
+    assert sorted(map(repr, ranked)) == sorted(map(repr, ordered))
+    held = _Held(calls, device)
+    past = []
+    for edit in ordered:
+        if (
+            isinstance(edit, AddEntry)
+            and isinstance(edit.entry.root, Region)
+            and not isinstance(edit, Balance)
+        ):
+            found = recording.occurrences(edit.entry)
+            least = found and held.least(0, edit.entry.root, found[0], Profile())
+            if least and least > cores:
+                past.append(edit)
+    assert past, "no region past the array"
+    assert ranked[len(ranked) - len(past) :] == past
+    assert ranked[: len(ranked) - len(past)] == [e for e in ordered if e not in past]
+    # The widest window as recorded led the headroom order; it now follows.
+    assert ordered.index(past[0]) < len(ordered) - len(past)
 
 
 def test_a_fission_s_parts_take_their_own_shape_s_entries(device):
