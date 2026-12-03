@@ -165,8 +165,8 @@ def test_a_configuration_saves_at_most_its_switches_and_a_fold_its_consumers(
     assert headroom.saved_us(widened, by_kind=True) == {version: 135.0}
 
 
-def test_a_configuration_over_a_gaining_region_s_steps_is_taken_after_it(device):
-    """The toy's configuration of all three steps gains most, SiLU -> multiply less: the region is taken first, the configuration after every other gainer; one over steps no gaining region names keeps its place."""
+def test_a_configuration_over_a_region_gaining_as_much_is_taken_after_it(device):
+    """The toy's configuration of all three steps and SiLU -> multiply: the region gaining at least as much is taken first, the configuration after every other gainer; the configuration gaining more is taken first, as measured; one over steps no gaining region names keeps its place."""
     recording, edits = _toy(device)
     every = next(
         e
@@ -184,8 +184,13 @@ def test_a_configuration_over_a_gaining_region_s_steps_is_taken_after_it(device)
         and e.within(recording) == {1, 2}
     )
     gemv = next(e for e in edits if isinstance(e, SetTunables) and e.cls is GEMV)
-    priced = [(-0.1, gemv), (-0.5, every), (-0.2, pair)]
+    # The region gaining at least as much as the configuration: it first.
+    priced = [(-0.1, gemv), (-0.3, every), (-0.4, pair)]
     assert taken_in_order(priced, [recording]) == [pair, gemv, every]
+    # The configuration gaining more (SMALL: -1297 us against the region's
+    # -1048 us, which with it kept gained -88 us more): best first.
+    priced = [(-0.1, gemv), (-0.5, every), (-0.2, pair)]
+    assert taken_in_order(priced, [recording]) == [every, pair, gemv]
     # With no region gaining over its steps, best first as measured.
     assert taken_in_order([(-0.1, gemv), (-0.5, every)], [recording]) == [every, gemv]
 

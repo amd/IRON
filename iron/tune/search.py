@@ -9793,36 +9793,41 @@ def _hung(path: Path | None, known: str) -> None:
 def taken_in_order(
     priced: Sequence[tuple[float, Edit]], recordings: Sequence[Recording]
 ) -> list[Edit]:
-    """Return the gainers ``priced`` (each with its ``Measured.change``) in the order a round takes them: best first, but each configuration over steps a gaining region names after every such region.
+    """Return the gainers ``priced`` (each with its ``Measured.change``) in the order a round takes them: best first, but each configuration over steps a gaining region names, that region gaining at least as much, after every such region.
 
     A configuration taken first holds the region's steps' designs loaded
     beside its others, so the region no longer fits on what it joins; a
     region taken first is a part the next round's configurations load
-    (``candidates``), so the packing's gain comes back on top of it.
+    (``candidates``), so the packing's gain comes back on top of it. A
+    configuration gaining more than every region over its steps is taken
+    first, as measured: a region it displaces is priced again next round on
+    what it left (``search``).
 
     Args:
         priced: The round's gainers, each with its change.
         recordings: Each call's recording, which the edits' steps are named in.
     """
-    ranked = [edit for _, edit in sorted(priced, key=lambda pair: pair[0])]
+    ranked = sorted(priced, key=lambda pair: pair[0])
     regions = [
-        edit
-        for edit in ranked
+        (change, edit)
+        for change, edit in ranked
         if isinstance(edit, AddEntry) and isinstance(edit.entry.root, Region)
     ]
     deferred = [
         edit
-        for edit in ranked
+        for change, edit in ranked
         if isinstance(edit, AddEntry)
         and isinstance(edit.entry.root, Configuration)
         and any(
-            (edit.within(recording) or frozenset())
+            gained <= change
+            and (edit.within(recording) or frozenset())
             & (region.within(recording) or frozenset())
-            for region in regions
+            for gained, region in regions
             for recording in recordings
         )
     ]
-    return [edit for edit in ranked if edit not in deferred] + deferred
+    out = {id(edit) for edit in deferred}
+    return [edit for _, edit in ranked if id(edit) not in out] + deferred
 
 
 def joined(
