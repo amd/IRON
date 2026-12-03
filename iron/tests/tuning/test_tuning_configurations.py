@@ -77,6 +77,8 @@ from iron.tune.search import (
     JOINED_CONFIGURATIONS,
     AddEntry,
     ConfigureEntries,
+    DepthEdge,
+    HoldEdge,
     Retile,
     ScheduleVersion,
     _reconfigures,
@@ -203,6 +205,35 @@ def test_a_configuration_naming_a_shape_that_runs_nowhere_here_orders_only_its_r
         if isinstance(edit, ScheduleVersion) and edit.field == "order"
     ]
     assert [edit.value for edit in orders] == [((1, 0),)]
+
+
+def test_a_region_a_kept_configuration_holds_has_its_edges_held_and_deepened(device):
+    """GEMV, then SiLU -> multiply as one region, loaded as one configuration: the region's edge is held at each other place and deepened from its analysis minimum, each edit naming the part, and applied it revises that part alone."""
+    gemv, silu, mul = gemv_silu_mul(M=256, cols=4, tile=64)
+    recording = gemv_silu_mul_recording("part_edges", gemv, silu, mul)
+    region = Region((member(silu), member(mul)), (CompositionEdge(0, "y", 1, "a"),))
+    entry = Entry(Configuration((member(gemv), region)))
+    profile = Profile()
+    profile.add_entry(entry)
+    edits = list(candidates([Timed(recording)], profile, device))
+    holds = [e for e in edits if isinstance(e, HoldEdge) and e.entry == entry]
+    depths = [e for e in edits if isinstance(e, DepthEdge) and e.entry == entry]
+    assert holds and all(e.part == 1 and e.index == 0 for e in holds), holds
+    assert depths and all(e.part == 1 and e.index == 0 for e in depths), depths
+    for edit in (holds[0], depths[0]):
+        (revised,) = [
+            e
+            for e in edit.apply(profile).entries()
+            if isinstance(e.root, Configuration)
+        ]
+        assert revised.root.parts[0] == member(gemv)
+        assert revised.root.parts[1] != region
+    (deepened,) = [
+        e
+        for e in depths[0].apply(profile).entries()
+        if isinstance(e.root, Configuration)
+    ]
+    assert deepened.root.parts[1] == region.deepened(0, depths[0].depth)
 
 
 @pytest.mark.parametrize("named", ["whole", "partly"])
