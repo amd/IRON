@@ -38,7 +38,16 @@ from iron.tests.support.fusable import gemv_silu_mul_recording
 from iron.tests.support.toys_edges import member
 from iron.tune.autotune import Timed
 from iron.tune.fusions import Applied
-from iron.tune.search import PLACEMENTS, AddEntry, candidates, check, fit, search
+from iron.tune.search import (
+    PLACEMENTS,
+    AddEntry,
+    Headroom,
+    _Held,
+    candidates,
+    check,
+    fit,
+    search,
+)
 
 _SIZE = 2048  # divides evenly into 64-element tiles at 1, 2, 4 or 8 columns
 
@@ -266,6 +275,41 @@ def test_a_balanced_region_widens_its_slowest_stage_past_any_one_width(device):
     assert verdict.ok, verdict.why
     result = check(profile, Profile(), calls, device, Refinement.EXACT)
     assert result.ok, result.why
+
+
+def test_a_round_fits_each_region_past_the_array_after_every_edit_that_can_fit(
+    device,
+):
+    """Six SiLUs at the array's width: each window of five or six of them takes more cores than the array has at its least, so it is fitted after every edit that can fit, ranked as it was among those like it; one at a width that fits keeps its place."""
+    size = 384 * device.cols
+    ops = [SiLU(size=size) for _ in range(6)]
+    names = ["x", *(f"y{k}" for k in range(6))]
+    recording = Recording.of_steps(
+        f"six_silus_ranked_{size}",
+        sequences.steps(*((op, names[k], names[k + 1]) for k, op in enumerate(ops))),
+        ["x"],
+        ["y5"],
+    )
+    calls = [Timed(recording)]
+    edits = list(candidates(calls, Profile(), device))
+    headroom = Headroom((recording,), ((10.0,) * 6,), ((5.0,) * 6,), {})
+    ordered = headroom.order(edits)
+    cores = device.cols * len(device.core_rows)
+    ranked = _Held(calls, device).fitting_first(ordered, Profile())
+    assert sorted(map(repr, ranked)) == sorted(map(repr, ordered))
+    held = _Held(calls, device)
+    past = []
+    for edit in ordered:
+        if isinstance(edit, AddEntry) and isinstance(edit.entry.root, Region):
+            found = recording.occurrences(edit.entry)
+            least = found and held.least(0, edit.entry.root, found[0], Profile())
+            if least and least > cores:
+                past.append(edit)
+    assert past, "no region past the array"
+    assert ranked[len(ranked) - len(past) :] == past
+    assert ranked[: len(ranked) - len(past)] == [e for e in ordered if e not in past]
+    # The widest window as recorded led the headroom order; it now follows.
+    assert ordered.index(past[0]) < len(ordered) - len(past)
 
 
 def test_a_fission_s_parts_take_their_own_shape_s_entries(device):

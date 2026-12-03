@@ -8840,6 +8840,33 @@ class _Held:
         )
         return held
 
+    def fitting_first(self, edits: Sequence[Edit], profile: Profile) -> list[Edit]:
+        """Return ``edits`` with each region whose steps take more cores than the array has however its analysis turns out (``least``) after all the others, each part in its order.
+
+        ``fit`` refuses such a region at its counts whatever else the round
+        prices, so the edits that can fit are fitted first.
+
+        Args:
+            edits: A round's edits, in the order they are to be fitted.
+            profile: The profile they are edits of.
+        """
+        cores = self.device.cols * len(self.device.core_rows)
+        past = []
+        for edit in edits:
+            if not isinstance(edit, AddEntry) or not isinstance(
+                edit.entry.root, Region
+            ):
+                continue
+            for call, timed in enumerate(self.calls):
+                found = timed.recording.occurrences(edit.entry)
+                if found:
+                    least = self.least(call, edit.entry.root, found[0], profile)
+                    if least is not None and least > cores:
+                        past.append(edit)
+                    break
+        out = {id(e) for e in past}
+        return [e for e in edits if id(e) not in out] + past
+
     def least(
         self, call: int, region: Region, at: Sequence[int], profile: Profile
     ) -> int | None:
@@ -9200,7 +9227,7 @@ def search(
                         tally.add("proposed", proposed)
             except NotImplementedError as e:
                 logger.info("search: %s", e)
-            ordered = headroom.order(found)
+            ordered = held.fitting_first(headroom.order(found), base)
             logger.info(
                 "search: ordered round %d's %d edits by the most each can save",
                 rounds,
