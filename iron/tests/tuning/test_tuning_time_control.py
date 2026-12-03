@@ -51,6 +51,7 @@ from iron.tune.search import (
     _Held,
     candidates,
     kind_of,
+    taken_in_order,
 )
 
 
@@ -154,6 +155,31 @@ def test_a_configuration_saves_at_most_its_switches_and_a_fold_its_consumers(
         and e.within(recording) == {0, 1, 2}
     )
     assert headroom.saved_us(widened) == {version: 135.0}
+
+
+def test_a_configuration_over_a_gaining_region_s_steps_is_taken_after_it(device):
+    """The toy's configuration of all three steps gains most, SiLU -> multiply less: the region is taken first, the configuration after every other gainer; one over steps no gaining region names keeps its place."""
+    recording, edits = _toy(device)
+    every = next(
+        e
+        for e in edits
+        if isinstance(e, AddEntry)
+        and isinstance(e.entry.root, Configuration)
+        and e.within(recording) == {0, 1, 2}
+    )
+    pair = next(
+        e
+        for e in edits
+        if isinstance(e, AddEntry)
+        and isinstance(e.entry.root, Region)
+        and not e.entry.root.workers
+        and e.within(recording) == {1, 2}
+    )
+    gemv = next(e for e in edits if isinstance(e, SetTunables) and e.cls is GEMV)
+    priced = [(-0.1, gemv), (-0.5, every), (-0.2, pair)]
+    assert taken_in_order(priced, [recording]) == [pair, gemv, every]
+    # With no region gaining over its steps, best first as measured.
+    assert taken_in_order([(-0.1, gemv), (-0.5, every)], [recording]) == [every, gemv]
 
 
 def test_a_round_orders_its_edits_by_the_most_each_can_save(device):

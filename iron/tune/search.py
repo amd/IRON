@@ -8695,7 +8695,9 @@ def search(
     alone is priced again, next, with each of the first configurations
     loading what it folds into (``joined``), as one edit. One
     that does not build, or builds wrong, is refused and logged. The gainers are
-    then taken best first (``Measured.change``), each applied to the profile so far (a region and
+    then taken best first (``Measured.change``), but a configuration over
+    steps a gaining region or fold names after it (``taken_in_order``), each
+    applied to the profile so far (a region and
     a shape's tunables, a shape entry, compose whichever is taken first; a
     region over steps an earlier one holds gives way to it): one
     the profile so far does not fit with (``fit``), or that builds what it
@@ -9117,7 +9119,7 @@ def search(
         if handling is not None and pace is not None:
             pace.add(handling.done(spent))
         handling = None
-        for _, edit in sorted(priced, key=lambda pair: pair[0]):
+        for edit in taken_in_order(priced, [c.recording for c in calls]):
             if handling is not None and pace is not None:
                 pace.add(handling.done(spent))
             handling = _Handling.of(
@@ -9350,6 +9352,41 @@ def _hung(path: Path | None, known: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "a") as f:
         f.write(json.dumps(known) + "\n")
+
+
+def taken_in_order(
+    priced: Sequence[tuple[float, Edit]], recordings: Sequence[Recording]
+) -> list[Edit]:
+    """Return the gainers ``priced`` (each with its ``Measured.change``) in the order a round takes them: best first, but each configuration over steps a gaining region names after every such region.
+
+    A configuration taken first holds the region's steps' designs loaded
+    beside its others, so the region no longer fits on what it joins; a
+    region taken first is a part the next round's configurations load
+    (``candidates``), so the packing's gain comes back on top of it.
+
+    Args:
+        priced: The round's gainers, each with its change.
+        recordings: Each call's recording, which the edits' steps are named in.
+    """
+    ranked = [edit for _, edit in sorted(priced, key=lambda pair: pair[0])]
+    regions = [
+        edit
+        for edit in ranked
+        if isinstance(edit, AddEntry) and isinstance(edit.entry.root, Region)
+    ]
+    deferred = [
+        edit
+        for edit in ranked
+        if isinstance(edit, AddEntry)
+        and isinstance(edit.entry.root, Configuration)
+        and any(
+            (edit.within(recording) or frozenset())
+            & (region.within(recording) or frozenset())
+            for region in regions
+            for recording in recordings
+        )
+    ]
+    return [edit for edit in ranked if edit not in deferred] + deferred
 
 
 def joined(
