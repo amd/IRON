@@ -37,10 +37,13 @@ from iron.tests.support import toys_dataflow as toys
 from iron.tests.support.fusable import gemv_silu_mul_recording
 from iron.tests.support.toys_edges import member
 from iron.tune.autotune import Timed
+from iron.tune.ddr import Ceiling
 from iron.tune.fusions import Applied
 from iron.tune.search import (
     PLACEMENTS,
     AddEntry,
+    Balance,
+    Designs,
     Headroom,
     _Held,
     candidates,
@@ -233,7 +236,7 @@ def test_a_region_sharing_a_worker_past_the_array_is_refused_before_its_analysis
 def test_a_balanced_region_widens_its_slowest_stage_past_any_one_width(device):
     """GEMV -> SiLU -> multiply -> add -> add, each at the array's width, take more cores than the array has: one width fits only narrower, the GEMV too.
 
-    The balanced variant widens the GEMV, the slowest stage, and leaves the
+    Resolved when taken up, the window's balanced edit widens the GEMV, the slowest stage, and leaves the
     elementwise steps narrow; its edges sit at their knee depths, fit takes
     it, and it builds bit-identical to the steps apart.
     """
@@ -254,36 +257,54 @@ def test_a_balanced_region_widens_its_slowest_stage_past_any_one_width(device):
         ["out"],
     )
     calls = [Timed(recording)]
-    balanced = [
+    # The five-step window's balanced edit, resolved when the search takes it up.
+    (window,) = [
         e
         for e in candidates(calls, Profile(), device)
-        if isinstance(e, AddEntry)
-        and isinstance(e.entry.root, Region)
-        and len(e.entry.root.steps()) == 5
-        and len(
-            {(m.tunables or {}).get("num_aie_columns") for m in e.entry.root.steps()}
-        )
-        > 1
+        if isinstance(e, Balance) and len(e.entry.root.steps()) == 5
     ]
-    # Its balanced variant: every member's width given, the GEMV's the widest.
-    widest = [
-        e
-        for e in balanced
-        if all(m.tunables for m in e.entry.root.steps())
-        and e.entry.root.steps()[0].tunables["num_aie_columns"]
-        > max(m.tunables["num_aie_columns"] for m in e.entry.root.steps()[1:])
-    ]
-    assert widest, [
-        [(m.tunables or {}).get("num_aie_columns") for m in e.entry.root.steps()]
-        for e in balanced
-    ]
-    edit = widest[0]
+    ceiling = Ceiling.stored(device.name)
+    edit = window.resolve(device, Designs(), None if ceiling is None else ceiling.mixed)
+    assert edit is not None and edit.resolved
+    widths = [m.tunables["num_aie_columns"] for m in edit.entry.root.steps()]
+    assert widths[0] > max(widths[1:]), widths
     assert all(e.depth is not None for e in edit.entry.root.edges)
     profile = edit.apply(Profile())
     verdict = fit(profile, calls, device)
     assert verdict.ok, verdict.why
     result = check(profile, Profile(), calls, device, Refinement.EXACT)
     assert result.ok, result.why
+
+
+def test_a_balanced_window_is_yielded_unresolved_as_its_window_as_recorded(
+    device,
+):
+    """Each window of the GEMV tail with a hand-off is yielded once as a balanced edit, its entry the window as recorded, which it ranks and applies as until the search resolves it (its kernels' cycles are traced on an NPU)."""
+    gemv = GEMV(M=2048, K=2048)
+    silu = SiLU(size=2048)
+    mul = ElementwiseMul(size=2048)
+    recording = Recording.of_steps(
+        "balanced_stub",
+        sequences.steps(
+            (gemv, "W", "x", "g"), (silu, "g", "s"), (mul, "s", "u", "out")
+        ),
+        ["W", "x", "u"],
+        ["out"],
+    )
+    edits = list(candidates([Timed(recording)], Profile(), device))
+    stubs = [e for e in edits if isinstance(e, Balance)]
+    assert {len(e.entry.root.steps()) for e in stubs} == {2, 3}, stubs
+    assert len({repr(e.entry.root) for e in stubs}) == len(stubs)
+    assert all(not e.resolved and e.entry.root.edges for e in stubs)
+    recorded = {
+        repr(e.entry.root)
+        for e in edits
+        if isinstance(e, AddEntry) and not isinstance(e, Balance)
+    }
+    assert all(repr(e.entry.root) in recorded for e in stubs)
+    # Unresolved, it applies as its window as recorded.
+    (applied,) = stubs[0].apply(Profile()).entries()
+    assert applied == stubs[0].entry
 
 
 def test_a_round_fits_each_region_past_the_array_after_every_edit_that_can_fit(
@@ -309,7 +330,11 @@ def test_a_round_fits_each_region_past_the_array_after_every_edit_that_can_fit(
     held = _Held(calls, device)
     past = []
     for edit in ordered:
-        if isinstance(edit, AddEntry) and isinstance(edit.entry.root, Region):
+        if (
+            isinstance(edit, AddEntry)
+            and isinstance(edit.entry.root, Region)
+            and not isinstance(edit, Balance)
+        ):
             found = recording.occurrences(edit.entry)
             least = found and held.least(0, edit.entry.root, found[0], Profile())
             if least and least > cores:

@@ -39,6 +39,7 @@ from iron.tune.pace import Expected, Pace, Paced
 from iron.tune.search import (
     STALL_AFTER,
     AddEntry,
+    Balance,
     CallTime,
     Headroom,
     Measured,
@@ -518,8 +519,13 @@ def test_a_stone_is_never_stalled_since_no_later_round_proposes_it(device):
     """
     recording, edits = _toy(device)
     calls = [Timed(recording)]
+    # Plain regions: a balanced window (``Balance``) is a kind of its own.
     regions = [
-        e for e in edits if isinstance(e, AddEntry) and isinstance(e.entry.root, Region)
+        e
+        for e in edits
+        if isinstance(e, AddEntry)
+        and isinstance(e.entry.root, Region)
+        and not isinstance(e, Balance)
     ]
     stalls = Stalls(STALL_AFTER)
     for edit in regions[:STALL_AFTER]:

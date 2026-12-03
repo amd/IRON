@@ -304,6 +304,70 @@ class Retile(AddEntry):
 
 
 @dataclass(frozen=True)
+class Balance(AddEntry):
+    """An edit adding a region window balanced (``balanced``), its widths, folds and knees found when the search takes it up (``resolve``), not when ``candidates`` yields it.
+
+    Unresolved, its entry is the window as recorded, which it ranks and
+    applies as; the search resolves it before it applies it.
+
+    Attributes:
+        match: The window's steps, in recorded order.
+        domains: Each member's widths, ascending.
+        recorded: Each member's width as recorded.
+        pairs: The fold-admitted (producer, consumer) pairs, by member.
+        resolved: Its entry is the balanced region.
+        recording: The recording its steps are of (not in its repr).
+        values: The call's per-call values (not in its repr).
+        alone_at: Each member's period alone at each width, shared by a
+            call's windows (``balanced``; not in its repr).
+    """
+
+    match: tuple[int, ...] = ()
+    domains: tuple[tuple[int, ...], ...] = ()
+    recorded: tuple[int | None, ...] = ()
+    pairs: frozenset[tuple[int, int]] = frozenset()
+    resolved: bool = False
+    recording: Recording | None = field(default=None, repr=False, compare=False)
+    values: Mapping[str, int] | None = field(default=None, repr=False, compare=False)
+    alone_at: dict[tuple[str, int], Fraction | None] | None = field(
+        default=None, repr=False, compare=False
+    )
+
+    def resolve(
+        self, device: Device, designed: Designs, mixed: Mapping[int, float] | None
+    ) -> Balance | None:
+        """Return it with its entry the balanced region (``balanced``), or None where that is no faster than its steps apart and every one-width variant.
+
+        Args:
+            device: The device.
+            designed: Each member design built alone once.
+            mixed: The device's DDR rates (``Ceiling.mixed``), None unmeasured.
+        """
+        assert self.recording is not None and self.values is not None
+        region = self.entry.root
+        assert isinstance(region, Region), "a window is a region"
+        best = balanced(
+            region,
+            self.recording,
+            self.match,
+            self.domains,
+            self.recorded,
+            self.pairs,
+            device.cols * len(device.core_rows),
+            device,
+            self.values,
+            designed,
+            mixed,
+            {} if self.alone_at is None else self.alone_at,
+        )
+        if best is None:
+            return None
+        return dataclasses.replace(
+            self, entry=dataclasses.replace(self.entry, root=best), resolved=True
+        )
+
+
+@dataclass(frozen=True)
 class AddEntries:
     """An edit adding several composition entries, each after the rest: one that pays only with the others.
 
@@ -1380,9 +1444,6 @@ def candidates(
         # Each step's period alone at each width, analysed once a call for
         # every balanced window it falls in (``balanced``).
         alone_at: dict[tuple[str, int], Fraction | None] = {}
-        # Each window's balanced variant by its region as recorded: each
-        # layer's window of one shape is one analysis, as ``pair_kinds``.
-        balanced_of: dict[str, Region | None] = {}
         kinds: dict[tuple[int, str, int, str], EdgeKind | None] = {}
         # Each pair's kind by its region's repr: given no match, its analysis
         # reads its first, so each layer's pair of one shape is one analysis.
@@ -1564,36 +1625,31 @@ def candidates(
                     and entry.root.edges
                     and not touches & folded
                 ):
-                    if not looked:
-                        ceiling, looked = Ceiling.stored(device.name), True
-                    key = repr(entry.root)
-                    if key not in balanced_of:
-                        balanced_of[key] = balanced(
-                            entry.root,
-                            recording,
-                            tuple(range(lo, hi + 1)),
-                            [sorted(c) for c in columns[lo : hi + 1]],
-                            recorded[lo : hi + 1],
-                            frozenset(
+                    # Its widths and knees are found when the search takes it
+                    # up (``Balance.resolve``): an analysis a window.
+                    if f"balance {entry.root!r}" not in proposed:
+                        proposed.add(f"balance {entry.root!r}")
+                        yield Balance(
+                            entry,
+                            touches,
+                            match=tuple(range(lo, hi + 1)),
+                            domains=tuple(
+                                tuple(sorted(c)) for c in columns[lo : hi + 1]
+                            ),
+                            recorded=tuple(recorded[lo : hi + 1]),
+                            pairs=frozenset(
                                 (f.steps[0] - lo, f.steps[1] - lo)
                                 for f in folds
                                 if len(f.steps) == 2
                                 and lo <= f.steps[0]
                                 and f.steps[1] <= hi
                             ),
-                            cores,
-                            device,
-                            timed.values,
-                            designed,
-                            None if ceiling is None else ceiling.mixed,
-                            alone_at,
+                            recording=recording,
+                            values=timed.values,
+                            alone_at=alone_at,
                         )
-                    best = balanced_of[key]
-                    if best is not None and repr(Entry(best)) not in proposed:
-                        proposed.add(repr(Entry(best)))
-                        yield AddEntry(Entry(best), touches)
                     # Fused within each kept configuration loading its steps,
-                    # as recorded and balanced: the window one of its parts.
+                    # as recorded: the window one of its parts.
                     for kept, steps_at in packed:
                         if not steps_at[0] <= lo < hi <= steps_at[-1] or (lo, hi) == (
                             steps_at[0],
@@ -1601,9 +1657,7 @@ def candidates(
                         ):
                             continue
                         i, j = lo - steps_at[0], hi - steps_at[0] + 1
-                        for region in (entry.root, best):
-                            if region is None:
-                                continue
+                        for region in (entry.root,):
                             within = Entry(
                                 dataclasses.replace(
                                     kept.root,
@@ -8853,8 +8907,11 @@ class _Held:
         cores = self.device.cols * len(self.device.core_rows)
         past = []
         for edit in edits:
-            if not isinstance(edit, AddEntry) or not isinstance(
-                edit.entry.root, Region
+            # A balanced window's widths are found later, narrow ones too.
+            if (
+                not isinstance(edit, AddEntry)
+                or not isinstance(edit.entry.root, Region)
+                or isinstance(edit, Balance)
             ):
                 continue
             for call, timed in enumerate(self.calls):
@@ -9178,6 +9235,9 @@ def search(
     # Refitted by each priced change of configurations and saved, which the
     # next round's candidates order their configurations by, where by_share.
     model = (CostModel.load(device.name) or CostModel()) if by_share else None
+    # The device's DDR rates a balanced window is resolved at, read once.
+    rates: Ceiling | None = None
+    balancing = False
     rounds = 0
     while budget_s is None or time.perf_counter() - begun < budget_s:
         base = incumbent
@@ -9339,6 +9399,20 @@ def search(
                 surviving.append((rank, len(surviving), edit))
                 survived = alone
                 continue
+            if isinstance(edit, Balance) and not edit.resolved:
+                if not balancing:
+                    rates, balancing = Ceiling.stored(device.name), True
+                planning = time.perf_counter()
+                try:
+                    found_shape = edit.resolve(
+                        device, designed, None if rates is None else rates.mixed
+                    )
+                finally:
+                    spent.plan_s += time.perf_counter() - planning
+                if found_shape is None:
+                    logger.info("search: %s balances no faster: passed over", edit)
+                    continue
+                edit = found_shape
             edited = edit.apply(base)
             planning = time.perf_counter()
             try:
@@ -9487,6 +9561,8 @@ def search(
                 # An earlier take replaced the entry it edits; the next round
                 # proposes it again on what that take left.
                 logger.info("search: %s gives way: %s", edit, e)
+                # Priced again next round, against what the take left.
+                tried.edits.discard(repr(edit))
                 continue
             # Priced against the round's base, it joins what the takes before
             # it left, which may not fit with it.
@@ -9497,6 +9573,7 @@ def search(
                 )
             except NotImplementedError as e:
                 logger.info("search: %s waits on what it joins: %s", edit, e)
+                tried.edits.discard(repr(edit))
                 continue
             finally:
                 spent.plan_s += time.perf_counter() - planning
@@ -9507,6 +9584,9 @@ def search(
                     fitted.stage,
                     fitted.why,
                 )
+                # A gainer an earlier take displaced is priced again next
+                # round, against the base that take left.
+                tried.edits.discard(repr(edit))
                 continue
             planning = time.perf_counter()
             alike = built_alike(edited, incumbent, calls, device)
