@@ -70,6 +70,7 @@ from iron.tune.fusions import Applied
 from iron.tune.search import (
     AddEntry,
     AddVariants,
+    Balance,
     BindValue,
     CallTime,
     DepthEdge,
@@ -408,6 +409,7 @@ def test_a_shape_a_host_sizes_that_an_entry_names_is_proposed_no_substitute(devi
         e
         for e in candidates([Timed(recording)], Profile(), device)
         if isinstance(e, AddEntry)
+        and not isinstance(e, Balance)
         and isinstance(e.entry.root, Region)
         and [m.cls for m in e.entry.root.steps()] == [GEMV, Softmax, GEMV]
         and not any(m.tunables for m in e.entry.root.steps())

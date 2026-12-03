@@ -46,6 +46,7 @@ from iron.tune.fusions import compare_graphs
 from iron.tune.measure import Timing
 from iron.tune.search import (
     AddEntry,
+    Balance,
     Substitute,
     candidates,
     check,
@@ -292,6 +293,7 @@ def test_a_region_and_a_substitution_of_its_step_are_refused_together(device):
         edit
         for edit in blank
         if isinstance(edit, AddEntry)
+        and not isinstance(edit, Balance)
         and isinstance(edit.entry.root, Region)
         and [m.cls for m in edit.entry.root.steps()] == [GEMV, Softmax, GEMV]
         and not any(m.tunables for m in edit.entry.root.steps())
