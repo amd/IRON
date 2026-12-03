@@ -38,7 +38,8 @@ in its own directory.
 Every projection runs at `LlamaConfig.precision`, `Precision.HIGHEST` by
 default: bf16 multiplies summed in float32. `Precision.MEDIUM` rounds the
 prompt chunk's multiplies to bfp16, which is lossy, so it is an explicit opt-in
-(`LlamaConfig(..., precision=Precision.MEDIUM)`); the tuner never changes it.
+(`LlamaConfig(..., precision=Precision.MEDIUM)`); the tuner never changes it, and
+the shipped profiles hold no MEDIUM entries, so a MEDIUM user re-tunes its prompt.
 On NPU2, 1B's 2048-token prompt chunk takes 757 ms at MEDIUM against 2006 ms at
 HIGHEST, at a KL from the float32 reference of 0.00141 against 0.00063 (mean
 over four steps). A decode step's projections are GEMVs, which sum in float32
