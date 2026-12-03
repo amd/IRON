@@ -507,8 +507,9 @@ def test_llama_prompt_records_over_the_same_caches():
     assert t.residents[kv] == token.residents[kv]
     assert set(t.weights) == set(token.weights)
     # Every projection reads the (out, in) checkpoint layout through the
-    # column-major flag, which the recording carries into shape inference.
-    gemms = [s.op for s in t.steps if type(s.op) is ProjectionGEMM]
+    # column-major flag, which the recording carries into shape inference:
+    # GEMM at the config's HIGHEST.
+    gemms = [s.op for s in t.steps if type(s.op) is GEMM]
     assert all(op.b_col_maj for op in gemms)
     K = {op.K for op in gemms}
     assert K == {
@@ -521,7 +522,7 @@ def test_llama_prompt_records_over_the_same_caches():
 @pytest.mark.parametrize("device", ["npu1", "npu2"])
 def test_llama_prompt_projects_with_flm_gemm(device, request):
     dev = request.getfixturevalue(device)
-    g = llama_1b(num_hidden_layers=1)
+    g = llama_1b(num_hidden_layers=1, precision=Precision.MEDIUM)
     t = g.record(**g.shapes()[1])
     ops = [s.op for s in t.steps]
     assert not any(type(op) is GEMM for op in ops)

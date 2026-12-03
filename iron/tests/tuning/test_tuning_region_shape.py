@@ -1900,7 +1900,7 @@ def test_a_bound_no_word_counts_is_unstageable_on_an_own_sequence_side(device):
 
     Its own sequence moves A; a refusal, not an error.
     """
-    model = small()
+    model = small(precision=Precision.MEDIUM)
     model.profile = Profile()
     _, prompt_shapes = model.shapes()
     recording = model.record(**prompt_shapes)
@@ -2336,7 +2336,7 @@ def test_an_unworded_own_sequence_operand_s_lanes_are_not_built_yet(device):
 
     Its sequence is its own, which ``lane_transfers`` does not describe.
     """
-    model = small()
+    model = small(precision=Precision.MEDIUM)
     model.profile = Profile()
     _, prompt_shapes = model.shapes()
     recording = model.record(**prompt_shapes)
@@ -2382,7 +2382,7 @@ def test_readers_of_an_undescribed_operand_are_no_inflow_and_stop_no_search(devi
 
 def test_an_undescribed_operand_is_not_admitted(device):
     """The small prompt's projection GEMM's A, its lanes undescribed (``Undescribed``): fed by its producer neither streamed nor staged."""
-    model = small()
+    model = small(precision=Precision.MEDIUM)
     model.profile = Profile()
     _, prompt_shapes = model.shapes()
     recording = model.record(**prompt_shapes)

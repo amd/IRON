@@ -18,7 +18,7 @@ from aie.helpers.taplib import TensorAccessPattern
 from aie.utils.verify import Tolerance, compare
 from ml_dtypes import bfloat16
 
-from iron import Profile
+from iron import Precision, Profile
 from iron.applications.llama import Llama
 from iron.common.declare.composition import Entry, Member, Region
 from iron.common.graph.fusion import candidates, composed
@@ -268,7 +268,7 @@ def test_a_pack_of_projections_on_a_shared_xclbin_builds_per_step(npu2):
 
     The fused design builds each one's own array, as a full ELF does.
     """
-    model = llama_1b(num_hidden_layers=1)
+    model = llama_1b(num_hidden_layers=1, precision=Precision.MEDIUM)
     prompt = model.record(**model.shapes()[1])
     pack = next(
         f

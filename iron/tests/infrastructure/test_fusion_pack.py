@@ -406,12 +406,12 @@ def test_merge_of_a_short_decode_run_is_one_device_configuration():
 
 
 def test_pack_candidates_on_small_llama(llama_recordings):
-    """Decode's q/k/v GEMVs and the prompt chunk's same projections (under ``ProjectionGEMM``) pack, as 2- and 3-way runs, overlapping ones included.
+    """Decode's q/k/v GEMVs and the prompt chunk's same projections (``GEMM`` at the config's HIGHEST) pack, as 2- and 3-way runs, overlapping ones included.
 
     Plain data movers (``Copy``, ``RoPE``) that merely run side by side pack too, but not a layer's K and V cache writes, into one paired buffer.
     """
     decode, prompt = llama_recordings
-    for recording, projection in ((decode, "GEMV"), (prompt, "ProjectionGEMM")):
+    for recording, projection in ((decode, "GEMV"), (prompt, "GEMM")):
         packs = candidates(recording, (FusionKind.PACK,))
         assert len(packs) == 11
         triples = [f for f in packs if len(f.steps) == 3]
@@ -512,11 +512,11 @@ def test_an_exported_design_packed_beside_another_is_refused_by_name():
 
 
 def test_pack_candidates_on_llama_1b_header():
-    """The real 1B header: decode's q/k/v and gate/up GEMVs pack, as do the prompt chunk's same projections under ``ProjectionGEMM``."""
+    """The real 1B header: decode's q/k/v and gate/up GEMVs pack, as do the prompt chunk's same projections (``GEMM`` at the config's HIGHEST)."""
     model = llama_1b(num_hidden_layers=1)
     decode_shapes, prompt_shapes = model.shapes()
     decode, prompt = model.record(**decode_shapes), model.record(**prompt_shapes)
-    for recording, projection in ((decode, "GEMV"), (prompt, "ProjectionGEMM")):
+    for recording, projection in ((decode, "GEMV"), (prompt, "GEMM")):
         packs = candidates(recording, (FusionKind.PACK,))
         assert len(packs) == 6
         assert any(
