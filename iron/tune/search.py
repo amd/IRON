@@ -1359,6 +1359,24 @@ def candidates(
             )
         with set_current_device(device):
             folds = fold_candidates(recording)
+        # Each kept configuration of steps alone, each run once in a row of
+        # consecutive steps in its parts' order, with those steps: a window
+        # of them fused is one of its parts (``in_turn``).
+        packed: list[tuple[Entry, tuple[int, ...]]] = []
+        for kept in profile.entries():
+            packing = kept.root
+            if not isinstance(packing, Configuration) or not all(
+                isinstance(p, Member) for p in packing.parts
+            ):
+                continue
+            runs = recording.runs(kept)
+            steps_at = tuple(run[0] for run in runs if len(run) == 1)
+            if (
+                runs
+                and len(steps_at) == len(packing.parts) == len(runs)
+                and steps_at == tuple(range(steps_at[0], steps_at[0] + len(steps_at)))
+            ):
+                packed.append((kept, steps_at))
         # Each step's period alone at each width, analysed once a call for
         # every balanced window it falls in (``balanced``).
         alone_at: dict[tuple[int, int], Fraction | None] = {}
@@ -1568,6 +1586,35 @@ def candidates(
                     if best is not None and repr(Entry(best)) not in proposed:
                         proposed.add(repr(Entry(best)))
                         yield AddEntry(Entry(best), touches)
+                    # Fused within each kept configuration loading its steps,
+                    # as recorded and balanced: the window one of its parts.
+                    for kept, steps_at in packed:
+                        if not steps_at[0] <= lo < hi <= steps_at[-1] or (lo, hi) == (
+                            steps_at[0],
+                            steps_at[-1],
+                        ):
+                            continue
+                        i, j = lo - steps_at[0], hi - steps_at[0] + 1
+                        for region in (entry.root, best):
+                            if region is None:
+                                continue
+                            within = Entry(
+                                dataclasses.replace(
+                                    kept.root,
+                                    parts=(
+                                        *kept.root.parts[:i],
+                                        region,
+                                        *kept.root.parts[j:],
+                                    ),
+                                ),
+                                kept.scope,
+                            )
+                            if repr((within, kept)) in proposed:
+                                continue
+                            proposed.add(repr((within, kept)))
+                            yield AddEntry(
+                                within, frozenset(steps_at), replaces=(kept,)
+                            )
         # Every other convex set of steps hand-offs or memory dependences
         # join, grown a neighbour at a time: a step joined to each later one
         # reading a buffer it writes, whole or in part.

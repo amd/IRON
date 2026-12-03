@@ -207,6 +207,45 @@ def test_a_configuration_naming_a_shape_that_runs_nowhere_here_orders_only_its_r
     assert [edit.value for edit in orders] == [((1, 0),)]
 
 
+def test_a_window_of_a_kept_configuration_s_steps_is_offered_fused_within_it(device):
+    """GEMV, SiLU and the multiply loaded as one configuration, each run once in a row: SiLU -> multiply and GEMV -> SiLU are each offered as a region among its parts in place of their members, and fit takes them."""
+    gemv, silu, mul = gemv_silu_mul(M=256, cols=4, tile=64)
+    recording = gemv_silu_mul_recording("fused_within", gemv, silu, mul)
+    kept = Entry(Configuration((member(gemv), member(silu), member(mul))))
+    profile = Profile()
+    profile.add_entry(kept)
+    calls = [Timed(recording)]
+    within = [
+        e
+        for e in candidates(calls, profile, device)
+        if isinstance(e, AddEntry)
+        and e.replaces == (kept,)
+        and isinstance(e.entry.root, Configuration)
+        and any(isinstance(p, Region) for p in e.entry.root.parts)
+    ]
+    shapes = {
+        tuple(
+            (
+                (p.cls.__name__,)
+                if isinstance(p, Member)
+                else tuple(m.cls.__name__ for m in p.steps())
+            )
+            for p in e.entry.root.parts
+        )
+        for e in within
+    }
+    assert (("GEMV",), ("SiLU", "ElementwiseMul")) in shapes, shapes
+    assert (("GEMV", "SiLU"), ("ElementwiseMul",)) in shapes, shapes
+    assert all(e.touches == frozenset({0, 1, 2}) for e in within)
+    fused = next(
+        e
+        for e in within
+        if isinstance(e.entry.root.parts[1], Region) and len(e.entry.root.parts) == 2
+    )
+    verdict = fit(fused.apply(profile), calls, device)
+    assert verdict.ok, verdict.why
+
+
 def test_a_region_a_kept_configuration_holds_has_its_edges_held_and_deepened(device):
     """GEMV, then SiLU -> multiply as one region, loaded as one configuration: the region's edge is held at each other place and deepened from its analysis minimum, each edit naming the part, and applied it revises that part alone."""
     gemv, silu, mul = gemv_silu_mul(M=256, cols=4, tile=64)
