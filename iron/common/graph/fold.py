@@ -12,8 +12,11 @@ its kernel runs inside the producer's, on the tile before it leaves L1.
 from __future__ import annotations
 
 import dataclasses
+import math
 from collections import Counter
 from collections.abc import Sequence
+
+from aie.helpers.taplib import Affine
 
 from ..declare.composition import Member, Region
 from ..declare.operator import Operator, Unresolvable
@@ -35,6 +38,17 @@ def _admits(producer: Operator, consumer: Operator, at: int) -> Operator | None:
     except (Unresolvable, ValueError):
         return None
     return fused
+
+
+def _bounded_elements(op: Operator, name: str) -> Affine | None:
+    """Return the elements of ``op``'s operand ``name`` a call reaches under its bound extent, in the per-call value; None where no bound extent sizes it."""
+    operand = next(b for b in op.buffers if b.name == name)
+    bound = op.bound_extents
+    for member in op.declaration.per_calls:
+        axis = operand.extent_axis(member) if member.name in bound else None
+        if axis is not None and bound[member.name] is not None:
+            return bound[member.name] * math.prod(operand.shape[axis + 1 :])
+    return None
 
 
 def _fold_edges(recording: Recording) -> dict[int, Edge]:
@@ -69,9 +83,7 @@ def _fold_edges(recording: Recording) -> dict[int, Edge]:
             continue
         (j,) = reading
         nxt = recording.steps[j]
-        if recording.crosses_host(i, j) or set(step.op.bound_extents.values()) != set(
-            nxt.op.bound_extents.values()
-        ):
+        if recording.crosses_host(i, j):
             continue
         # Handle-level shapes, not the (possibly unresolved) Operand's: a
         # Select()-shaped operand (ProjectionGEMM's B) needs its dtype
@@ -94,6 +106,17 @@ def _fold_edges(recording: Recording) -> dict[int, Edge]:
         if any(
             r.nbytes is not None or h.elements != tile.elements or h.dtype != tile.dtype
             for _, r, h in others
+        ):
+            continue
+        # Bound alike, or, a unary reader bounding the tile in units of its
+        # own, by one count of the tile's elements a call.
+        if set(step.op.bound_extents.values()) != set(
+            nxt.op.bound_extents.values()
+        ) and (
+            others
+            or _bounded_elements(step.op, buf.name) is None
+            or _bounded_elements(step.op, buf.name)
+            != _bounded_elements(nxt.op, cbuf.name)
         ):
             continue
         found[i] = Edge(i, buf.name, j, cbuf.name)

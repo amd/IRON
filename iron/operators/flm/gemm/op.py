@@ -76,6 +76,7 @@ from iron.operators.flm.gemm.design import (
     l1_tiles,
 )
 from iron.operators.flm.packing import pack_b
+from iron.operators.silu import SiLU
 
 
 class _BPool(NamedTuple):
@@ -1552,6 +1553,28 @@ class ProjectionGEMM(Operator):
             ct_k=t.ct_k,
             bfp16=bool(t.bfp16_b),
             round_conv_even=t.rounding is Rounding.CONV_EVEN,
+        )
+
+    def fold(self, consumer: Operator, at: int) -> "ProjectionGEMM | None":
+        """Return this GEMM with ``consumer`` run as its epilogue, where it is one.
+
+        A SiLU over C is the epilogue's own ``Epilogue.SILU``, compiled in beside
+        the modes it has. A binary finish (a Mul by another C-shaped operand) is
+        not: the cores' two input channels carry A and B, and the epilogue
+        kernel takes no second tile.
+        """
+        if (
+            not isinstance(consumer, SiLU)
+            or at != 0
+            or self.epilogue is not Epilogue.NONE
+            or np.dtype(consumer.inputs[0].dtype) != np.dtype(self.C.dtype)
+        ):
+            return None
+        return self.replace(
+            epilogue=Epilogue.SILU,
+            epilogue_modes=tuple(
+                dict.fromkeys([*map(Epilogue, self.epilogue_modes), Epilogue.SILU])
+            ),
         )
 
     def ops(self) -> int:

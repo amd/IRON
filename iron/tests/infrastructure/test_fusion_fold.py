@@ -16,7 +16,7 @@ from aie.utils.verify import compare
 from ml_dtypes import bfloat16
 
 import iron
-from iron import Scratchpad
+from iron import Precision, Scratchpad
 from iron.common.declare.composition import Entry, Member, Region
 from iron.common.declare.profile import Profile
 from iron.common.design import BuiltArray, OperatorDesign
@@ -36,6 +36,8 @@ from iron.operators.axpy import AXPY
 from iron.operators.elementwise_add import ElementwiseAdd
 from iron.operators.elementwise_mul import ElementwiseMul
 from iron.operators.gelu import GELU
+import iron.operators.flm.gemm.op as flm_gemm
+from iron.operators.flm.gemm.design import Epilogue
 from iron.operators.gemv import GEMV
 from iron.operators.rms_norm import RMSNorm
 from iron.operators.silu import SiLU
@@ -374,7 +376,9 @@ def test_a_folded_operator_s_name_is_a_symbol():
 def test_fold_candidates_on_small_llama():
     """Decode's residual adds after o_proj and down_proj, and SwiGLU's gate activation, fold.
 
-    The prompt chunk's ``ProjectionGEMM`` declares no ``fold()``, so its residual adds stay; its SwiGLU gate folds too.
+    The prompt chunk's residual adds stay apart (``ProjectionGEMM`` takes no
+    binary finish); its SwiGLU gate folds too. Its gate projection's SiLU,
+    recorded after the up projection, is a chain apart (``fold_chains``).
     """
     model = small()
     decode_shapes, prompt_shapes = model.shapes()
@@ -472,6 +476,59 @@ def test_a_profile_naming_the_gate_fold_gathers_and_folds_it_and_fit_admits_it()
     assert verdict.ok, verdict.why
 
 
+def test_a_projection_gemm_takes_a_silu_as_its_epilogue_not_a_mul():
+    """A SiLU over ProjectionGEMM's C folds as its ``Epilogue.SILU``, compiled in beside its modes; a Mul, a second epilogue, or a SiLU of another dtype does not."""
+    gemm = flm_gemm.ProjectionGEMM(
+        M=256,
+        K=512,
+        N=2048,
+        b_col_maj=True,
+        precision=Precision.MEDIUM,
+        epilogue_modes=(Epilogue.NONE,),
+    )
+    silu = SiLU(size=256 * 2048, tile_size=2048)
+    folded = gemm.fold(silu, 0)
+    assert folded is not None and folded.epilogue is Epilogue.SILU
+    assert set(folded.epilogue_modes) == {Epilogue.NONE, Epilogue.SILU}
+    assert folded.fold(silu, 0) is None
+    assert gemm.fold(ElementwiseMul(size=256 * 2048, tile_size=2048), 0) is None
+    BuiltArray(OperatorDesign(folded.resolved(folded.dev)))
+
+
+def test_a_profile_naming_the_prompt_s_gate_epilogue_folds_it_and_fit_admits_it():
+    """SMALL's prompt chunk under one entry naming its gate ProjectionGEMM and SiLU on one worker: each layer's pair runs as one GEMM with its SiLU epilogue, and fit admits it."""
+    model = small()
+    prompt = model.record(**model.shapes()[1])
+    (steps, edges), *_ = [
+        (steps, edges)
+        for steps, edges in fold_chains(prompt)
+        if [type(prompt.steps[s].op).__name__ for s in steps]
+        == ["ProjectionGEMM", "SiLU"]
+    ]
+    profile = Profile()
+    profile.add_entry(
+        Entry(
+            Region(
+                tuple(member(prompt.steps[s].op) for s in steps),
+                (Edge(0, edges[0].output, 1, edges[0].input),),
+                workers=((0, 1),),
+            )
+        )
+    )
+    folded = image_recording(prompt, profile)
+    layers = model.config.num_hidden_layers
+    assert len(folded.steps) == len(prompt.steps) - layers
+    epilogues = [
+        s.op.epilogue
+        for s in folded.steps
+        if isinstance(s.op, flm_gemm.ProjectionGEMM)
+        and s.op.epilogue is not Epilogue.NONE
+    ]
+    assert epilogues == [Epilogue.SILU] * layers
+    verdict = fit(profile, [Timed(prompt)], prompt.steps[0].op.dev)
+    assert verdict.ok, verdict.why
+
+
 # ---------------------------------------------------------------------------
 # On the device: numpy, bit-equality to unfused, and timing vs unfused and
 # vs the same pair stream-fused.
@@ -560,6 +617,51 @@ def test_silu_folds_elementwise_mul_on_device(size, tile, record_property):
     for name, (lo, med) in times.items():
         record_property(f"{name} min us", lo)
         record_property(f"{name} median us", med)
+
+
+@pytest.mark.supported_devices("npu2")
+def test_a_projection_gemm_s_silu_epilogue_is_bit_identical_to_the_two_apart():
+    """SMALL prompt's gate ProjectionGEMM and its SiLU: folded into the GEMM's epilogue (``Epilogue.SILU``) on npu2, bit-identical to the pair run apart, both within SiLU's tolerance of numpy."""
+    shape = dict(
+        M=256,
+        K=512,
+        N=2048,
+        b_col_maj=True,
+        precision=Precision.MEDIUM,
+        epilogue_modes=(Epilogue.NONE,),
+    )
+    gemm = flm_gemm.ProjectionGEMM(**shape)
+    silu = SiLU(size=256 * 2048, tile_size=2048)
+    folded_op = gemm.fold(silu, 0)
+    assert folded_op is not None
+    apart = Recording.of_steps(
+        "gemm_silu_apart",
+        sequences.steps(
+            (flm_gemm.ProjectionGEMM(**shape), "A", "B", "mid"),
+            (SiLU(size=256 * 2048, tile_size=2048), "mid", "out"),
+        ),
+        ["A", "B"],
+        ["out"],
+    )
+    A = vectors(gemm).inputs["A"]
+    B = vectors(gemm).inputs["B"]
+    outputs = []
+    for recording, out in ((Recording.of_step(folded_op), "C"), (apart, "out")):
+        image = Image(recording, FullELF())
+        image.compile()
+        run = image.get_callable()
+        run.get_buffer(BufferRef("A")).numpy_view()[:] = A.reshape(-1)
+        run.get_buffer(BufferRef("B")).numpy_view()[:] = B.reshape(-1)
+        run()
+        outputs.append(run.get_buffer(BufferRef(out)).numpy()[: 256 * 2048].copy())
+    folded, baseline = outputs
+    reference = np.asarray(silu.reference(np.asarray(gemm.reference(A, B)))).reshape(-1)
+    for out in outputs:
+        verdict = compare(out, reference, silu.tolerance())
+        assert verdict, verdict.detail
+    assert np.array_equal(
+        folded.view(np.uint16), baseline.view(np.uint16)
+    ), "the folded epilogue and the pair apart differ"
 
 
 @pytest.mark.supported_devices("npu2")
