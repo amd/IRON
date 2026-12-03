@@ -361,6 +361,10 @@ def test_of_two_agreeing_passes_the_faster_whole_pass_is_stored():
     assert Ceiling.agreed([first, second]) is first
     assert Ceiling.agreed([second, first]) is first
     assert Ceiling.agreed([None, second, first]) is first
+    # A ceiling as stored keeps no latencies: it ranks after a measured pass.
+    stored = dataclasses.replace(second, latencies={})
+    assert Ceiling.agreed([stored, second]) is second
+    assert Ceiling.agreed([second, stored]) is second
 
 
 def test_a_fastest_run_over_its_line_of_the_others_is_measured_again():

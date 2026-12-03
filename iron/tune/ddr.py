@@ -633,7 +633,8 @@ class Ceiling:
         (``Curve``): each size weighs alike, so a slow level at the small
         sizes is not outweighed by the large ones' noise (npu1's run 16: a
         second pass slow at GEMV 6 streams' two small sizes read it 10% high).
-        Passes with no latencies (as stored) tie, and the latest is kept.
+        A pass with no latencies (as stored) ranks after every measured
+        one; of equals, the latest is kept.
 
         Args:
             passes: The same curves measured one pass after another, on the
@@ -651,16 +652,18 @@ class Ceiling:
                 if j != k
             )
         ]
-        return min(
-            reversed(agreeing),
-            key=lambda c: sum(
+        keys = []
+        for k, ceiling in enumerate(agreeing):
+            logs = [
                 math.log(t)
-                for curves in c.latencies.values()
+                for curves in ceiling.latencies.values()
                 for timed in curves.values()
                 for t in timed
-            ),
-            default=None,
-        )
+            ]
+            keys.append((not logs, sum(logs) / len(logs) if logs else 0.0, -k))
+        if not agreeing:
+            return None
+        return agreeing[min(range(len(agreeing)), key=keys.__getitem__)]
 
     def peaks(self) -> tuple[float, float]:
         """Return the most bytes a cycle the device was measured moving in all, reading and reading and writing together.
