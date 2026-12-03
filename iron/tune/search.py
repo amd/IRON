@@ -91,7 +91,7 @@ from ..common.graph.compiled import (
     image_recording,
     packaged,
 )
-from ..common.graph.fold import apply_folds, composed_folds, fold_chains
+from ..common.graph.fold import apply_folds, composed_folds, fold_candidates, fold_chains
 from ..common.graph.fusion import NoCoreHolds, composed, in_turn, keeps, narrowed
 from ..common.graph.record import (
     CALL_SUFFIX,
