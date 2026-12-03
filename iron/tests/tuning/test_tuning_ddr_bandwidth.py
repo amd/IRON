@@ -18,6 +18,8 @@ from iron.tests.support import toys_dataflow as toys
 from iron.tune.costmodel import CostModel
 from iron.tune.ddr import (
     PER_STREAM,
+    READ_K,
+    READ_ROWS,
     Ceiling,
     Curve,
     off_line,
@@ -339,6 +341,26 @@ def test_npu1s_passes_store_once_two_agree_and_never_merge():
     # A pass that refused agrees with none; the two after it still can.
     assert Ceiling.agreed([None, a1p1, a3p1]) is a3p1
     assert Ceiling.agreed([a1p1, None, a1p2]) is None
+
+
+def test_of_two_agreeing_passes_the_faster_whole_pass_is_stored():
+    """npu1's run 16: GEMV's 6 streams sat on the slow level at their two small sizes in the second pass, reading 2.459 against the first's 2.233, within ``MOVED`` of it; the first pass is stored, first or second."""
+    moved = [r * READ_K * 2 for r in READ_ROWS]
+    fast_us, slow_us = [209.8, 288.4, 450.6, 724.4], [251.8, 320.0, 436.6, 719.8]
+    base = _run13("a3p1")
+    first, second = (
+        dataclasses.replace(
+            base,
+            read={**base.read, 6: Curve(moved, [[t] for t in us]).rate(1.6e9)},
+            latencies={"read": {6: us}},
+        )
+        for us in (fast_us, slow_us)
+    )
+    assert (round(first.read[6], 3), round(second.read[6], 3)) == (2.233, 2.459)
+    assert first.moved(second) == second.moved(first) == []
+    assert Ceiling.agreed([first, second]) is first
+    assert Ceiling.agreed([second, first]) is first
+    assert Ceiling.agreed([None, second, first]) is first
 
 
 def test_a_fastest_run_over_its_line_of_the_others_is_measured_again():

@@ -326,8 +326,8 @@ def _runs_us(
 
 def _per_stream(
     ops: Sequence[Operator], moved: Sequence[int], hz: float, log: Callable
-) -> float:
-    """Return the bytes a stream moves a cycle: the inverse slope of ``ops``' latencies over the bytes ``moved`` a stream, each.
+) -> tuple[float, list[float]]:
+    """Return the bytes a stream moves a cycle, the inverse slope of ``ops``' latencies over the bytes ``moved`` a stream, each, and the latencies (us) it is fitted to.
 
     Each size's latency the fastest of its runs (``Curve``); a size off the
     line the others make (``off_line``) is measured again, its runs added,
@@ -363,7 +363,7 @@ def _per_stream(
     except ValueError as e:
         raise OffLine(f"{ops[0]!r}: {e} after {AGAIN} more measurements") from e
     log(f"  latencies (us) {[round(t, 1) for t in curve.latencies]} at {list(moved)} B")
-    return rate
+    return rate, curve.latencies
 
 
 def read_gemv(rows: int, columns: int, channels: int, device) -> GEMV:
@@ -497,12 +497,17 @@ class Ceiling:
             pass-throughs.
         read: Against the streams running at once, all reading (a GEMV lane
             each), by the count each width placed (``read_gemvs``).
+        latencies: Each rate's latencies (us) at its sizes, by field and key,
+            as measured; a stored ceiling keeps none.
     """
 
     core_mhz: float
     mixed: dict[int, float]
     objects: dict[int, float]
     read: dict[int, float]
+    latencies: dict[str, dict[int, list[float]]] = dataclasses.field(
+        default_factory=dict, compare=False
+    )
 
     @classmethod
     def measure(cls, device, log: Callable[[str], object] = print) -> Ceiling:
@@ -516,6 +521,7 @@ class Ceiling:
         hz = core_mhz * 1e6
         item = np.dtype(bfloat16).itemsize
         mixed, objects, read = {}, {}, {}
+        latencies: dict[str, dict[int, list[float]]] = {f: {} for f in FIELDS}
         for channels, tile in dict.fromkeys(
             [(c, 4096) for c in CHANNELS] + [(OBJECT_CHANNELS, t) for t in OBJECTS]
         ):
@@ -527,18 +533,20 @@ class Ceiling:
                 ).resolved(device)
                 for n in PER_STREAM
             ]
-            rate = _per_stream(ops, [n * item for n in PER_STREAM], hz, log)
+            rate, timed = _per_stream(ops, [n * item for n in PER_STREAM], hz, log)
             log(f"Copy, {channels} channels, objects of {tile}: {rate:.3f}")
             if tile == 4096:
                 mixed[2 * channels] = rate
+                latencies["mixed"][2 * channels] = timed
             if channels == OBJECT_CHANNELS:
                 objects[tile] = rate
+                latencies["objects"][tile] = timed
         for streams, ops in read_gemvs(device, log).items():
-            read[streams] = _per_stream(
+            read[streams], latencies["read"][streams] = _per_stream(
                 ops, [r * READ_K * item for r in READ_ROWS], hz, log
             )
             log(f"GEMV, {streams} streams reading: {read[streams]:.3f}")
-        return cls(core_mhz, mixed, objects, read)
+        return cls(core_mhz, mixed, objects, read, latencies)
 
     @classmethod
     def stored(cls, device: str, directory: Path = REFITS) -> Ceiling | None:
@@ -612,28 +620,47 @@ class Ceiling:
 
     @classmethod
     def agreed(cls, passes: Sequence[Ceiling | None]) -> Ceiling | None:
-        """Return the latest of ``passes`` an earlier one agrees with, to store where no kept curve vouches for them; None where no two agree.
+        """Return the fastest of ``passes`` another one agrees with, to store where no kept curve vouches for them; None where no two agree.
 
         Two agree where neither moves a figure of the other by more than
         ``MOVED`` (``moved``). A pass that refused (None: a size stayed off
         its line) agrees with none. Passes are never merged: each guards the
         other against a state the device shifted into partway (npu1's run 13:
         a second pass on a steady slow level read GEMV's 6 streams 16% high).
+        Agreeing passes can still differ by a slow level within ``MOVED``, so
+        the whole pass with the lowest geometric mean latency over every
+        size of every curve is kept, as a size keeps its fastest run
+        (``Curve``): each size weighs alike, so a slow level at the small
+        sizes is not outweighed by the large ones' noise (npu1's run 16: a
+        second pass slow at GEMV 6 streams' two small sizes read it 10% high).
+        Passes with no latencies (as stored) tie, and the latest is kept.
 
         Args:
             passes: The same curves measured one pass after another, on the
                 same part, mode and clock.
         """
-        for k in range(len(passes) - 1, 0, -1):
-            later = passes[k]
-            if later is not None and any(
-                earlier is not None
-                and not later.moved(earlier)
-                and not earlier.moved(later)
-                for earlier in passes[:k]
-            ):
-                return later
-        return None
+        agreeing = [
+            ceiling
+            for k, ceiling in enumerate(passes)
+            if ceiling is not None
+            and any(
+                other is not None
+                and not ceiling.moved(other)
+                and not other.moved(ceiling)
+                for j, other in enumerate(passes)
+                if j != k
+            )
+        ]
+        return min(
+            reversed(agreeing),
+            key=lambda c: sum(
+                math.log(t)
+                for curves in c.latencies.values()
+                for timed in curves.values()
+                for t in timed
+            ),
+            default=None,
+        )
 
     def peaks(self) -> tuple[float, float]:
         """Return the most bytes a cycle the device was measured moving in all, reading and reading and writing together.
@@ -711,6 +738,9 @@ def main() -> None:
             + "\n  ".join(apart)
             + "\nmeasure again with the host idle"
         )
+    if first:
+        stored = next(i for i, p in enumerate(passes) if p is ceiling)
+        print(f"pass {stored + 1} of {len(passes)}: the fastest agreeing pass")
     for field in FIELDS:
         curve = ", ".join(f"{k}: {v:.2f}" for k, v in vars(ceiling)[field].items())
         print(
