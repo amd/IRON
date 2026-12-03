@@ -841,6 +841,8 @@ class Cache:
         The probe designs ``switch_cost`` alternates, so editing how they are generated
         misses rather than reusing a stale cost; a switch that tears down is its own,
         as is each way of entering a configuration (``Switch``) but the default.
+        Each command ends on a reset array (``Composition``), which the key names,
+        but one streamed as control packets.
         """
         designs = [
             OperatorDesign(op.resolved(dev)).compilable()
@@ -850,6 +852,7 @@ class Cache:
             *((d.recipe_hash, d.artifact_hash) for d in designs),
             *(["teardown"] if teardown else []),
             *([switch.value] if switch is not None else []),
+            *([] if switch is Switch.CONTROL_PACKETS else ["reset_after_command"]),
         )
         return hashlib.sha256(repr(key).encode()).hexdigest()[:32]
 

@@ -1342,6 +1342,8 @@ class ProjectionGEMM(Operator):
             # and its last one finishing means its cores' slab is done -- fills,
             # memtile chains and cores -- so only that one carries a token.
             last_c = []
+            # The earlier C drains of a column half, done once its last is.
+            earlier_c = []
 
             # A's transfers, one per lane. Bounded, each repeats over the
             # units the bound reaches, a per-call repeat count, and the second
@@ -1404,16 +1406,21 @@ class ProjectionGEMM(Operator):
                             managed=False,
                         )
                         # Fed on-chip, C is no drain of its own to await.
-                        if last and task is not None:
-                            last_c.append(task)
+                        if task is not None:
+                            (last_c if last else earlier_c).append(task)
             for task in last_c:
                 task.await_()
             # Each column's last C drained means its cores took every A and B
             # the fills and memtile chains moved, which the compiler cannot see
-            # through the cores. A C fed on-chip proves nothing here.
+            # through the cores, and its earlier C, in order on its channel,
+            # drained too. A C fed on-chip proves nothing here.
             if not last_c:
                 return []
-            return [t for t in fills if t is not None] + list(b_mt_tasks.values())
+            return (
+                [t for t in fills if t is not None]
+                + list(b_mt_tasks.values())
+                + earlier_c
+            )
 
         # Back to back: a slab returns only once its C has all drained. Its
         # tasks are freed after the last slab, so a run chained after this one

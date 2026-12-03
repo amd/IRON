@@ -20,7 +20,7 @@ from aie.iron.dataflow.objectfifo import ObjectFifoHandle
 
 from iron.common.declare import Profile
 from iron.common.declare.composition import Entry, Refinement, Schedule
-from iron.common.declare.operand import JOIN_PIECES
+from iron.common.declare.operand import JOIN_PIECES, OutOfOrderSlots
 from iron.common.design import OperatorDesign
 from iron.common.graph.fusion import composed
 from iron.common.graph.sdf import Derivation, analyze, least_depths
@@ -1107,6 +1107,38 @@ def test_a_lane_filled_in_pieces_and_read_elsewhere_too_waits_at_compose(device)
             )
     with pytest.raises(NotImplementedError, match="in place for one reader only"):
         fit(profile, [Timed(recording)], device)
+
+
+@pytest.mark.skipif(
+    not JOIN_PIECES,
+    reason="needs mlir-aie landing an out-of-order join source's slot of several "
+    "objects, one segment each (aie.objectfifo.segment locksOf, batch-8)",
+)
+@pytest.mark.parametrize("shape", [HandOff.SPLIT, HandOff.EQUAL])
+def test_a_lane_out_of_order_in_pieces_read_alone_elsewhere_refuses_packets(
+    device, shape
+):
+    """skip later_phase different over packets: the add's lanes go out of order to RMSNorm's held join in pieces, and the later add takes each lane alone, so packets are refused and circuits build.
+
+    Only a join lands a lane's slot a segment each; a restage of one lane
+    (split) or the lane read as it is on the add's own core (equal) would
+    receive the pieces as slots: the build's link offsets or kernel call
+    failed the verifier at resolve.
+    """
+    _, recording, region, _ = combination_toy(
+        device, shape, "skip", "later_phase", "min", "different", "recorded"
+    )
+    profile = Profile()
+    profile.add_entry(Entry(region))
+    _, fused = composed(recording, profile)
+    (fusion,) = [f for f in fused if len(f.steps) > 1]
+    designs = [OperatorDesign(recording.steps[s].op.resolved()) for s in fusion.steps]
+    with pytest.raises(OutOfOrderSlots, match="only a join lands"):
+        fused_configuration("skip", dataclasses.replace(fusion, packets=True), designs)
+    configured, _ = fused_configuration(
+        "skip", dataclasses.replace(fusion, packets=False), designs
+    )
+    Program.compose([configured], entry=configured.runtimes[0]).resolve_program()
 
 
 @pytest.mark.parametrize(

@@ -18,6 +18,7 @@ import aie.utils as aie_utils
 import pytest
 
 from iron.applications.llama import Llama
+from iron.common.declare.composition import Switch
 from iron.lm.testing import (
     check_accuracy,
     check_chat_turn,
@@ -49,11 +50,11 @@ def load(request):
 
 @pytest.fixture(scope="module")
 def model(load):
-    """Build the model, compiled and loaded once.
+    """Build the model, compiled and loaded once, each configuration entered as control packets.
 
     The runtime is released after its checkpoint's last test.
     """
-    model = load()
+    model = load(switch=Switch.CONTROL_PACKETS)
     yield model
     model.release()
     if aie_utils.DefaultNPURuntime is not None:

@@ -579,6 +579,7 @@ class Graph:
         full_elf: bool | None = None,
         check: bool = False,
         teardown: bool = False,
+        switch: Switch | None = None,
         feeds: CompiledGraph | None = None,
         **shapes: Sequence[int] | tuple[Sequence[int], DTypeLike],
     ) -> CompiledGraph:
@@ -595,6 +596,9 @@ class Graph:
             teardown: Undo a full ELF's configurations once their steps are
                 done, rather than resetting the array before the next
                 (``plan``'s own, refused for an xclbin per step).
+            switch: How a call enters each configuration of a full ELF
+                (``plan``'s own), whatever its profile names; ``None`` takes
+                the profile's.
             feeds: The version a full ELF's Emit starts; by default itself
                 when it takes no tensor.
             **shapes: Each input's shape, or ``(shape, dtype)``.
@@ -604,7 +608,9 @@ class Graph:
             if dev is not None
             else contextlib.nullcontext()
         ):
-            designs = self._planned(full_elf, check, shapes, teardown=teardown)
+            designs = self._planned(
+                full_elf, check, shapes, teardown=teardown, switch=switch
+            )
             built: list[CompiledGraph] = []
             for boxes, recording, chosen, fused, packing in designs:
                 logger.info("%s", recording.report(chosen, self.name))
@@ -645,6 +651,7 @@ class Graph:
         check: bool,
         shapes: Mapping[str, Any],
         teardown: bool = False,
+        switch: Switch | None = None,
     ) -> list[
         tuple[
             tuple[tuple[str, tuple[int, int]], ...],
@@ -690,14 +697,15 @@ class Graph:
         for boxes, design, design_profile in designs:
             fused: tuple[Fusion, ...] = ()
             packing = Packing()
-            elf, torn, switch = full_elf, teardown, None
+            elf, torn, entered = full_elf, teardown, switch
             if not check and design_profile is not None:
                 design, fused, packing = apply_profile(
                     design, design_profile, require_device()
                 )
-                chosen_elf, chosen_teardown, switch = packaged(design, design_profile)
+                chosen_elf, chosen_teardown, profiled = packaged(design, design_profile)
                 elf = chosen_elf if elf is None else elf
                 torn = torn or chosen_teardown
+                entered = profiled if entered is None else entered
             chosen = plan(
                 require_device(),
                 design,
@@ -706,7 +714,7 @@ class Graph:
                 step_words=_step_words(design),
                 fusions=fused,
                 teardown=torn,
-                switch=switch,
+                switch=entered,
             )
             planned.append((boxes, design, chosen, fused, packing))
         return planned
