@@ -627,11 +627,19 @@ class GEMM(Operator):
         b_unrolled = not all(self.B.fits(tap) for tap in B_tiles)
 
         def fill(col, c_row, tg):
+            # A split-B, column-major group has one row block. Retire
+            # its inputs before the next group can reuse their descriptors.
+            wait_inputs = (
+                b_unrolled
+                and b_col_maj
+                and c_col_maj
+                and c_row + 1 < n_c_row_tiles_per_core
+            )
             tile_offset = (c_row * self.n_shim_mem_a + col) % (M // mem_tile_m_A)
             if col < n_aie_rows:
                 A_tile = A_rows[tile_offset].repeat(n_c_col_tiles_per_core)
-                self.A.fill(A_tile, lane=col, group=tg)
-            self.B.fill(B_tiles[col], lane=col, group=tg)
+                self.A.fill(A_tile, lane=col, group=tg, wait=wait_inputs)
+            self.B.fill(B_tiles[col], lane=col, group=tg, wait=wait_inputs)
 
         C_grid = (
             TensorAccessPattern.full((N, M)).tile((n, m))
