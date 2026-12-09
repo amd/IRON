@@ -444,12 +444,17 @@ class FullELFCallable(ImageCallable):
         if self.trace_buffer is not None:
             assert self._trace_arg is not None
             arguments[self._trace_arg] = self.trace_buffer
+        commands = []
+        for kernel in (self.kernel, *self.later):
+            name = kernel.kernel_name
+            assert name is not None, "a full-ELF command requires a kernel name"
+            commands.append(name)
         made = FullELFRun(
             self.op.name,
             self.kernel,
             kernels,
             runs,
-            [k.kernel_name for k in (self.kernel, *self.later)],
+            commands,
             arguments,
             self._argument_index.get("feedback"),
             self.op.artifacts.params,
