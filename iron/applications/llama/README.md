@@ -94,6 +94,27 @@ four columns as on NPU2's eight (`MHA.PACKED_PIPELINES`), so a prompt runs a chu
 at a time there too. `--no-full-elf` builds the same form on NPU2, which is
 how `test_llama_3_2_each_step_accuracy` checks it there.
 
+## Control-packet reconfiguration
+
+The NPU2 test fixture uses control packets for prefill and decode. Both use full
+teardown, BD chaining, parallel shim delivery, and unicast packets. Their
+external kernels declare their lock effects so teardown can drain the worker
+locks.
+
+Select the same configuration when loading a model:
+
+```python
+from aie.utils.compile.jit.context import compile_context
+from iron.applications.llama import Llama
+
+with compile_context(iron_control_packets=True):
+    model = Llama.load("meta-llama/Llama-3.2-1B")
+```
+
+Set `iron_prefill_control_packets=False` in the same context to use register
+writes for prefill while retaining control-packet teardown for decode.
+The prefill option defaults to the value of `iron_control_packets`.
+
 ## Testing
 
 `tests/applications/llama/` runs 1B's checkpoint and then 3B's, each also

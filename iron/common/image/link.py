@@ -76,7 +76,12 @@ class FullELF:
                 *self.FLAGS,
                 *([self.TRACE_FLAG] if seq.traced else []),
                 *(
-                    ["--load-pdi-to-ctrl-pkt", "--reconfig-teardown=false"]
+                    [
+                        "--load-pdi-to-ctrl-pkt",
+                        "--reconfig-teardown=true",
+                        "--ctrlpkt-optimize=true",
+                        "--ctrlpkt-multicast-span=0",
+                    ]
                     if composition.control_packets
                     else []
                 ),

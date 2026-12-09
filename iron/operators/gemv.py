@@ -276,7 +276,9 @@ class GEMV(Operator):
         vector = np.ndarray[(K,), np.dtype[bfloat16]]
         # A lossless copy of the head tile's first row, B, as 16-bit words.
         copy = eltwise.passthrough(K, np.int16).object_file.bind(
-            "passThroughLine", [self.A.obj_type, vector, np.int32]
+            "passThroughLine",
+            [self.A.obj_type, vector, np.int32],
+            no_lock_acquires=True,
         )
 
         A_fifos = [

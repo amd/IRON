@@ -236,6 +236,9 @@ def test_mha_binds_p_times_v_at_its_own_shape():
     acc, o = "memref<32x128xf32>", "memref<32x128xbf16>"
     assert re.search(rf'_matmul_PV"?\({p}, {v}, {acc},', text)
     assert re.search(rf'_rescale_O"?\({acc}, {o},', text)
+    declarations = [line for line in text.splitlines() if "func.func private" in line]
+    assert declarations
+    assert all("aie.no_lock_acquires" in line for line in declarations)
 
 
 # --------------------------------------------------------------------------
@@ -560,6 +563,8 @@ def test_projection_releases_each_task_after_output_completion(
     operations = []
 
     def collect(operation):
+        if operation.name == "func.func" and "link_with" in operation.attributes:
+            assert "aie.no_lock_acquires" in operation.attributes
         if operation.name.startswith("aiex.dma_"):
             operations.append(operation)
         return ir.WalkResult.ADVANCE

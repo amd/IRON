@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Self, cast
 
 import numpy as np
 from aie.iron.device import Device
+from aie.utils.compile.jit.context import compile_context, get_compile_arg
 
 import iron
 from iron.common.image.packaging import require_device
@@ -616,6 +617,10 @@ class Model(iron.Graph):
         Every version is placed before the arena's buffers are made, so none
         grows them, which would copy them.
 
+        The ``iron_prefill_control_packets`` compile option selects control
+        packets for prompt versions. It defaults to ``iron_control_packets``,
+        which selects control packets for the other versions.
+
         Args:
             release: Given each piece of each weight once it is on the device.
             full_elf: Each version's packaging (``Graph.compile``).
@@ -623,19 +628,29 @@ class Model(iron.Graph):
         """
         if dev is None:
             dev = require_device()
+        control_packets = get_compile_arg("iron_control_packets", False)
+        prefill_control_packets = get_compile_arg(
+            "iron_prefill_control_packets", control_packets
+        )
         compiled, decode = [], None
         for shapes in self.shapes():
             prompt = "ids" in shapes or "placed" in shapes
-            version = self.compile(
-                dev=dev, feeds=decode if prompt else None, full_elf=full_elf, **shapes
-            )
+            packets = prefill_control_packets if prompt else control_packets
+            with compile_context(iron_control_packets=packets):
+                version = self.compile(
+                    dev=dev,
+                    feeds=decode if prompt else None,
+                    full_elf=full_elf,
+                    **shapes,
+                )
             if not shapes and version.emit is not None:
                 decode = version
-            compiled.append(version)
+            compiled.append((version, packets))
         try:
-            for version in compiled:
-                version.load(release=release)
-            self.loaded(compiled)
+            for version, packets in compiled:
+                with compile_context(iron_control_packets=packets):
+                    version.load(release=release)
+            self.loaded([version for version, _ in compiled])
         except BaseException:
             self.release()
             raise

@@ -197,8 +197,7 @@ class Composition:
 
     So aiecc's device cache hits in any graph; ``seq`` is laid out, on a
     ``FullELF``.
-    PDI and block-write commands reset the array at return so later entries
-    start from a reset state.
+    Each runtime sequence must complete its transfers before it returns.
     """
 
     def __init__(self, seq):
@@ -245,7 +244,6 @@ class Composition:
             *([self.commands] if self.commands else []),
             *(["expands"] if self.expands else []),
             *(["control_packets"] if self.control_packets else []),
-            *(["reset_after_command"] if not self.control_packets else []),
         )
         h.update(repr(state).encode())
         return h.hexdigest()[:24]
@@ -335,16 +333,6 @@ class Composition:
                                     for kind, offset, view_type in views
                                 )
                             )
-                if not self.control_packets:
-                    ir.Operation.create(
-                        "aiex.npu.load_pdi",
-                        attributes={
-                            "device_ref": ir.FlatSymbolRefAttr.get(self.device),
-                            "expand_mode": ir.IntegerAttr.get(
-                                ir.IntegerType.get_signless(32), 0
-                            ),
-                        },
-                    )
 
             return sequence
 

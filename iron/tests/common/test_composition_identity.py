@@ -10,6 +10,7 @@ import re
 import subprocess
 import sys
 from pathlib import Path
+from unittest.mock import Mock
 
 import aie.utils as aie_utils
 import pytest
@@ -117,14 +118,32 @@ def test_control_packets_select_a_separate_composition():
 
 
 @pytest.mark.parametrize("control_packets", [False, True])
+def test_control_packet_compiler_flags(monkeypatch, tmp_path, control_packets):
+    sequence = _sequence(SHAPES[:1])
+    design = Mock()
+    design.get_cache_entry.return_value.elf = tmp_path / "design.elf"
+    factory = Mock(return_value=design)
+    monkeypatch.setattr("iron.common.image.link.CompilableDesign", factory)
+    with compile_context(iron_control_packets=control_packets):
+        FullELF().link(sequence)
+    flags = factory.call_args.kwargs["aiecc_flags"]
+    for flag in (
+        "--load-pdi-to-ctrl-pkt",
+        "--reconfig-teardown=true",
+        "--ctrlpkt-optimize=true",
+        "--ctrlpkt-multicast-span=0",
+    ):
+        assert (flag in flags) == control_packets
+    assert "--reconfig-teardown=false" not in flags
+
+
+@pytest.mark.parametrize("control_packets", [False, True])
 @pytest.mark.parametrize(
     "shapes,commands",
     [(SHAPES[:1], ()), (SHAPES, ()), (SHAPES, (1,))],
     ids=["one_design", "one_command", "two_commands"],
 )
-def test_each_pdi_command_ends_with_an_unexpanded_controller_reset(
-    shapes, commands, control_packets
-):
+def test_commands_retain_the_last_configuration(shapes, commands, control_packets):
     with compile_context(iron_control_packets=control_packets):
         composition = Composition(_sequence(shapes, commands=commands))
         with ir.Context():
@@ -149,17 +168,8 @@ def test_each_pdi_command_ends_with_an_unexpanded_controller_reset(
                     for operation in operations
                     if operation.operation.name == "aiex.npu.load_pdi"
                 ]
-                if control_packets:
-                    assert not resets
-                    continue
-                assert len(resets) == 1
-                reset = resets[0]
-                assert reset.operation == operations[-1].operation
-                assert (
-                    ir.FlatSymbolRefAttr(reset.attributes["device_ref"]).value
-                    == composition.device
-                )
-                assert ir.IntegerAttr(reset.attributes["expand_mode"]).value == 0
+                assert not resets
+                assert operations[-1].operation.name == "aiex.configure"
 
 
 def test_two_designs_whose_device_names_collide_are_refused():

@@ -433,6 +433,7 @@ class GatherWords(Operator):
                 "gather_lengths",
                 source_string=LENGTHS,
                 arg_types=[lengths_ty, np.int32],
+                no_lock_acquires=True,
                 compile_flags=[
                     f"-DROWS={self.rows}",
                     f"-DROW_WORDS={self.row_bytes // 4}",
