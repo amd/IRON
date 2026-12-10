@@ -32,18 +32,8 @@ def test_default_is_a_full_elf_on_npu2():
     assert p.reasons == ["one sequence, one configuration set: a full ELF"]
 
 
-@pytest.mark.parametrize(
-    "control_packets,prefill_control_packets,expected",
-    [
-        (False, None, [False, False]),
-        (True, None, [True, True]),
-        (True, False, [True, False]),
-        (False, True, [False, True]),
-    ],
-)
-def test_model_delivery_selection_applies_during_compile_and_load(
-    npu2, monkeypatch, control_packets, prefill_control_packets, expected
-):
+@pytest.mark.parametrize("control_packets", [False, True])
+def test_model_inherits_control_packet_setting(npu2, monkeypatch, control_packets):
     model = small()
     versions = [Mock(), Mock()]
     compiled_modes, loaded_modes = [], []
@@ -59,12 +49,9 @@ def test_model_delivery_selection_applies_during_compile_and_load(
     monkeypatch.setattr(model, "compile", compile_version)
     loaded = Mock()
     monkeypatch.setattr(model, "loaded", loaded)
-    options = {"iron_control_packets": control_packets}
-    if prefill_control_packets is not None:
-        options["iron_prefill_control_packets"] = prefill_control_packets
-    with compile_context(**options):
+    with compile_context(iron_control_packets=control_packets):
         model.load_versions(dev=npu2)
-    assert compiled_modes == loaded_modes == expected
+    assert compiled_modes == loaded_modes == [control_packets, control_packets]
     loaded.assert_called_once_with(versions)
 
 

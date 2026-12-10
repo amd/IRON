@@ -111,10 +111,6 @@ with compile_context(iron_control_packets=True):
     model = Llama.load("meta-llama/Llama-3.2-1B")
 ```
 
-Set `iron_prefill_control_packets=False` in the same context to use register
-writes for prefill while retaining control-packet teardown for decode.
-The prefill option defaults to the value of `iron_control_packets`.
-
 ## Testing
 
 `tests/applications/llama/` runs 1B's checkpoint and then 3B's, each also
