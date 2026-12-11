@@ -1,7 +1,7 @@
 
 # IRON
 
-Tested on `2026_11_25_09_37_32` at commit `de1a549`.
+Tested on `2026_12_11_22_04_16` at commit `08f23dd`.
 
 <details>
 <summary>tests/applications/embedding_gemma2</summary>
