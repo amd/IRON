@@ -3,10 +3,13 @@
 
 """The packaging rules: one full ELF or an xclbin per step, from the device and the values."""
 
+from unittest.mock import Mock
+
 import numpy as np
 import pytest
 from aie.helpers.taplib import PerCall
 from aie.iron.device import NPU1, NPU2, NPU1Col1, from_name
+from aie.utils.compile.jit.context import compile_context, get_compile_arg
 
 import iron
 from iron import Carried, Scratchpad
@@ -27,6 +30,29 @@ def test_default_is_a_full_elf_on_npu2():
     p = plan(NPU2(), _recorded())
     assert p.full_elf
     assert p.reasons == ["one sequence, one configuration set: a full ELF"]
+
+
+@pytest.mark.parametrize("control_packets", [False, True])
+def test_model_inherits_control_packet_setting(npu2, monkeypatch, control_packets):
+    model = small()
+    versions = [Mock(), Mock()]
+    compiled_modes, loaded_modes = [], []
+
+    def compile_version(**kwargs):
+        version = versions[len(compiled_modes)]
+        compiled_modes.append(get_compile_arg("iron_control_packets"))
+        version.load.side_effect = lambda **options: loaded_modes.append(
+            get_compile_arg("iron_control_packets")
+        )
+        return version
+
+    monkeypatch.setattr(model, "compile", compile_version)
+    loaded = Mock()
+    monkeypatch.setattr(model, "loaded", loaded)
+    with compile_context(iron_control_packets=control_packets):
+        model.load_versions(dev=npu2)
+    assert compiled_modes == loaded_modes == [control_packets, control_packets]
+    loaded.assert_called_once_with(versions)
 
 
 def test_npu1_forces_xclbin_and_reports_the_scratchpad_lowering():

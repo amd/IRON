@@ -418,6 +418,18 @@ def test_a_layer_reading_another_s_cache_projects_and_writes_no_keys(golden):
     assert_close(host.logits(tokens), reference.logits(tokens))
 
 
+@pytest.mark.parametrize("dtype", ["BF16", "F16", "F32"])
+def test_a_random_matrix_rounds_through_float32_for_bfloat16(dtype):
+    shape = (512, 512)
+    tree = checkpoint(SMALL, {"linear.weight": shape}, dtype).tree("random")
+    weight = tree.linear.weight
+    samples = np.random.default_rng(0).standard_normal(shape, dtype=np.float32)
+    expected = samples / np.sqrt(shape[-1])
+    if weight.dtype == bfloat16:
+        expected = expected.astype(np.float32)
+    np.testing.assert_array_equal(weight, expected.astype(weight.dtype))
+
+
 def test_a_random_tree_draws_a_scalar_as_an_array():
     """A 0-d tensor drawn at random is a 0-d array, as ``iron.param`` takes it (a clipped linear's clamp bound).
 

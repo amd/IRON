@@ -39,7 +39,11 @@ def draw(case):
     in_channels = kwargs.get("groups", channels)
     rng = np.random.default_rng(0)
     weight = rng.standard_normal((out, channels, 3, 3)).astype(np.float32)
-    x = rng.standard_normal((rows, width * in_channels)).astype(bfloat16)
+    x = (
+        rng.standard_normal((rows, width * in_channels))
+        .astype(np.float32)
+        .astype(bfloat16)
+    )
     return Conv2d(weight, width, **kwargs), weight, x
 
 

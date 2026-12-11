@@ -624,9 +624,11 @@ class MHA(Operator):
         # The 32-bit passThroughLine, bound to the float32 scale buffers.
         memcopy_kernel_scale = kernels.eltwise.passthrough(
             4 * B_q, np.int32
-        ).object_file.bind("passThroughLine", [s_ty, s_ty, np.int32])
+        ).object_file.bind(
+            "passThroughLine", [s_ty, s_ty, np.int32], no_lock_acquires=True
+        )
         scale_buffer_init_kernel = mha_object.bind(
-            "init_scale_buffer", [s_ty, np.int32]
+            "init_scale_buffer", [s_ty, np.int32], no_lock_acquires=True
         )
         partial_softmax_kernel = mha_object.bind(
             "partial_softmax",
@@ -641,6 +643,7 @@ class MHA(Operator):
                 np.int32,
                 np.int32,
             ],
+            no_lock_acquires=True,
         )
         # Split, a P*V core's product is mha.cc compiled at its share's width.
         pv_object = (
@@ -660,10 +663,12 @@ class MHA(Operator):
                 np.ndarray[(3,), np.dtype[np.int32]],
                 np.int32,
             ],
+            no_lock_acquires=True,
         )
         rescale_O = pv_object.bind(
             "rescale_O",
             [acc_ty, o_ty, s_ty, np.int32, np.ndarray[(3,), np.dtype[np.int32]]],
+            no_lock_acquires=True,
         )
 
         # Each stream is blocked as the product that reads or writes it takes it.
