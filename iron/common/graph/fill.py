@@ -8,6 +8,7 @@ from collections.abc import Mapping
 from typing import Any
 
 import numpy as np
+from ml_dtypes import bfloat16
 
 
 def filled(
@@ -17,7 +18,8 @@ def filled(
 
     ``"random"`` draws matrices normal at deviation ``1/sqrt(in)`` and the
     rest about one (a bias zero) at 0.1, so swapping two changes the
-    output; ``"unread"`` is lazy zeros.
+    output; ``"unread"`` is lazy zeros. The generator rounds bfloat16
+    matrices through float32.
     """
     if fill == "unread":
         return {n: np.zeros(shape, dtype) for n, (shape, dtype) in named.items()}
@@ -26,7 +28,10 @@ def filled(
     for n, (shape, dtype) in named.items():
         x = rng.standard_normal(shape, dtype=np.float32)
         if len(shape) >= 2:
-            out[n] = (x / np.sqrt(math.prod(shape[1:]))).astype(dtype)
+            scaled = x / np.sqrt(math.prod(shape[1:]))
+            if dtype == bfloat16:
+                scaled = scaled.astype(np.float32)
+            out[n] = scaled.astype(dtype)
         else:
             # An array even of no axes, where numpy's arithmetic gives a scalar.
             out[n] = np.asarray(x / 10 + (not n.endswith("bias")), dtype)
