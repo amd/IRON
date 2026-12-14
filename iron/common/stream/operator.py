@@ -126,7 +126,8 @@ class StreamOperator(Operator):
         from .runner import solve
 
         digest = self._solve_digest()
-        if digest not in _solutions:
+        held = _solutions.get(digest)
+        if held is None or not held.saved():
             name, key = self.solve_key()
             dev = self.dev
             # stream-dse's factories bind the device they build for.
@@ -156,8 +157,8 @@ class StreamOperator(Operator):
 
         It covers everything the generated design is a function of: the
         workload's graph, the candidates, the solve options, the kernel
-        library, stream-dse's version and the sources mlir-aie compiles the
-        kernels from.
+        library, stream-dse's version, the installs of its AIE dialects and
+        the sources mlir-aie compiles the kernels from.
         """
         cls, own = super().design_key()
         return cls, (*own, ("stream", self._solve_digest()))

@@ -57,6 +57,13 @@ def test_the_structure_leaves_out_where_the_module_was_traced(workload):
     assert any(node.metadata_props for node in workload.graph.node)
 
 
+def test_the_structure_leaves_out_the_exporters_version(workload):
+    structure = workload.structure()
+    assert workload.model.producer_version
+    workload.model.producer_version = "another"
+    assert workload.structure() == structure
+
+
 def test_the_nodes_are_the_operators_layers(workload):
     assert [name for name, _ in workload.nodes] == list(LAYERS)
     assert workload.buffers == ("input", "w_gate", "w_up", "w_down", "output")

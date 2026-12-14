@@ -93,11 +93,14 @@ class StreamWorkload:
     def structure(self) -> bytes:
         """Return the model's nodes, edges, attributes and tensor types, serialized.
 
-        It is the model without what the exporter records of where it traced
-        each node, so it is the same wherever the module is defined.
+        It is the model without the exporter's name and version and without
+        what it records of where it traced each node, so it is the same
+        wherever the module is defined and whichever torch exports it.
         """
         model = type(self.model)()
         model.CopyFrom(self.model)
+        model.ClearField("producer_name")
+        model.ClearField("producer_version")
         del model.graph.metadata_props[:]
         for node in model.graph.node:
             del node.metadata_props[:]

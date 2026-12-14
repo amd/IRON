@@ -6,9 +6,9 @@
 Every solve runs here, under the same options, and is cached under
 ``$NPU_CACHE_HOME/stream/``, keyed by what the operator names it by, the
 workload's graph, the candidate mappings, the options (the kernel library
-among them), the installed stream-dse's version and mlir-aie's with the
-kernel sources it compiles: nothing is solved twice, and nothing is written
-to the working directory. ``STREAM_BACKEND`` names the solver
+among them), the installed stream-dse's version, the installs of its AIE
+dialects and mlir-aie's version with the kernel sources it compiles: nothing
+is solved twice, and nothing is written to the working directory. ``STREAM_BACKEND`` names the solver
 (OR-Tools GSCIP by default). stream-dse bounds each allocation solve in
 time (``SolveOptions.time_limit_s``) and takes the best design found by
 then, so a solve that reaches the bound can differ between hosts.
@@ -68,6 +68,19 @@ def kernel_sources() -> tuple[str, str, str]:
         metadata.version("mlir_aie"),
         str(Path(aie_kernels_dir()).resolve()),
         str(Path(aie_runtime_lib_dir()).resolve()),
+    )
+
+
+def dialect_sources() -> tuple[str, ...]:
+    """Return the installs of the dialects stream-dse writes a design through.
+
+    ``stream-setup-aie`` installs each from git under one version, so an
+    install is its version and the commit pip records for it.
+    """
+    return tuple(
+        f"{name} {metadata.version(name)} "
+        f"{metadata.distribution(name).read_text('direct_url.json')}"
+        for name in ("xdsl-aie", "snax-mlir")
     )
 
 
@@ -131,6 +144,10 @@ class Solution:
             record["dispatch_cycles"],
         )
 
+    def saved(self) -> bool:
+        """Return whether the solution is still in the cache."""
+        return (self.directory / SOLUTION).exists()
+
     def save(self) -> None:
         record = dataclasses.asdict(self)
         del record["directory"]
@@ -151,7 +168,8 @@ def solve_digest(
     graph = hashlib.sha256(workload.structure()).hexdigest()
     mappings = [candidate.to_dict(workload) for candidate in candidates]
     options = solve_options(dev, library)
-    token = repr((key, graph, mappings, options, kernel_sources(), stream_version()))
+    sources = (kernel_sources(), dialect_sources(), stream_version())
+    token = repr((key, graph, mappings, options, sources))
     return hashlib.sha256(token.encode()).hexdigest()[:16]
 
 

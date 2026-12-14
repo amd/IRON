@@ -138,6 +138,37 @@ def test_a_solve_leaves_the_bound_device_bound(monkeypatch, tmp_path):
     assert op.dev is dev
 
 
+def test_the_identity_follows_the_dialects_installs(monkeypatch):
+    """stream-setup-aie installs another commit of a dialect under the same version."""
+    from iron.common.stream import runner
+
+    op = SwiGLUFusedStream(**DIMS).resolved()
+    _, own = op.design_key()
+    monkeypatch.setattr(runner, "dialect_sources", lambda: ("xdsl-aie 0.0.1 another",))
+    assert op.design_key()[1][-1] != own[-1]
+
+
+def test_a_solution_cleared_from_the_cache_is_solved_again(monkeypatch, tmp_path):
+    from iron.common.stream import operator, runner
+
+    solution, solves = _solved(tmp_path, PARTITIONS[1]), []
+
+    def solve(*args):
+        solves.append(args)
+        solution.save()
+        return solution
+
+    monkeypatch.setattr(runner, "solve", solve)
+    monkeypatch.setattr(operator, "_solutions", {})
+    op = SwiGLUFusedStream(**DIMS).resolved()
+    op.solution()
+    op.solution()
+    assert len(solves) == 1
+    (tmp_path / runner.SOLUTION).unlink()
+    op.solution()
+    assert len(solves) == 2
+
+
 def test_groups_of_one_design_share_its_solve():
     ops = [
         SwiGLUFusedStream(**DIMS).resolved(),
