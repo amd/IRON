@@ -96,9 +96,27 @@ class _SwiGLUStream(StreamOperator):
                 f"{type(self).__name__}: partition ({self.partition}) must be one "
                 f"of {sorted(PARTITIONS)}"
             )
+        block = self.gemm_block
+        if block is not None and not (
+            len(block) == 3 and all(isinstance(b, int) and b > 0 for b in block)
+        ):
+            raise ValueError(
+                f"{type(self).__name__}: gemm_block ({block}) must be a positive "
+                "(sequence, embedding, hidden)"
+            )
 
     def compatible(self) -> None:
         self.candidates()
+        if self.partition is None or type(self) is _SwiGLUStream:
+            return
+        if tuple(self.layers()) not in PARTITIONS[self.partition]:
+            raise ValueError(
+                f"{type(self).__name__}: partition {self.partition} has no group "
+                f"of {list(self.layers())}"
+            )
+
+    def _block(self) -> tuple[int, ...] | None:
+        return None if self.gemm_block is None else tuple(self.gemm_block)
 
     def workload(self):
         from .design import workload
@@ -114,7 +132,7 @@ class _SwiGLUStream(StreamOperator):
             self.hidden_dim,
             self.dev,
             self.partition,
-            self.gemm_block,
+            self._block(),
         )
 
     def solve_key(self):
@@ -123,7 +141,7 @@ class _SwiGLUStream(StreamOperator):
             self.embedding_dim,
             self.hidden_dim,
             self.partition,
-            self.gemm_block,
+            self._block(),
         )
 
 

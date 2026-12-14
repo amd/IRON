@@ -180,6 +180,25 @@ def test_its_cases_are_declared_where_the_optional_stack_is_installed(
     assert not SwiGLUFusedStream.test.resolve(SwiGLUFusedStream, npu2)
 
 
+def test_a_pinned_partition_without_the_operators_group_is_incompatible():
+    SwiGLUProjectionStream(**DIMS, layer=GATE, partition=5).resolved()
+    with pytest.raises(ValueError, match="partition 5 has no group"):
+        SwiGLUFusedStream(**DIMS, partition=5).resolved()
+
+
+@pytest.mark.parametrize("block", [(0, 64, 64), (64, 64), (32.0, 32, 64)])
+def test_a_gemm_block_is_three_positive_sizes(block):
+    with pytest.raises(ValueError, match="gemm_block"):
+        SwiGLUFusedStream(**DIMS, gemm_block=block)
+
+
+def test_a_gemm_block_is_one_solve_as_a_list_or_a_tuple():
+    blocks = ([32, 32, 64], (32, 32, 64))
+    ops = [SwiGLUFusedStream(**DIMS, gemm_block=b).resolved() for b in blocks]
+    assert ops[0].solve_key() == ops[1].solve_key()
+    assert ops[0].design_key()[1][-1] == ops[1].design_key()[1][-1]
+
+
 def test_a_size_no_candidate_fits_is_incompatible():
     with pytest.raises(ValueError, match="hidden_dim"):
         SwiGLUFusedStream(seq_len=256, embedding_dim=512, hidden_dim=2000).resolved()
