@@ -113,3 +113,20 @@ def test_a_design_follows_the_workloads_graph(npu2):
     again = design.workload(256, 512, 2048)
     assert runner.solve_digest((), again, candidates, npu2, None) == digest
     assert runner.solve_digest((), other, candidates, npu2, None) != digest
+
+
+def test_a_solve_stopped_while_it_saves_leaves_no_solution(monkeypatch, tmp_path):
+    from pathlib import Path
+
+    solution = runner.Solution(tmp_path, 0, (("gate",),), 3.0, (3.0,), 0.0)
+
+    def stop(self, target):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(Path, "replace", stop)
+    with pytest.raises(KeyboardInterrupt):
+        solution.save()
+    assert not (tmp_path / runner.SOLUTION).exists()
+    monkeypatch.undo()
+    solution.save()
+    assert runner.Solution.load(tmp_path) == solution

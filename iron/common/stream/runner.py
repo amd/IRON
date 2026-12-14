@@ -134,7 +134,10 @@ class Solution:
     def save(self) -> None:
         record = dataclasses.asdict(self)
         del record["directory"]
-        (self.directory / SOLUTION).write_text(json.dumps(record, indent=1) + "\n")
+        path = self.directory / SOLUTION
+        partial = path.with_suffix(".partial")
+        partial.write_text(json.dumps(record, indent=1) + "\n")
+        partial.replace(path)
 
 
 def solve_digest(
