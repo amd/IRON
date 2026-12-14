@@ -16,6 +16,8 @@ from iron.common.testing import Case, Testing
 # The workload's layers, in the order they run.
 SCORES, SOFTMAX, CONTEXT = "scores", "softmax", "context"
 LAYERS = (SCORES, SOFTMAX, CONTEXT)
+# The query rows the reference scores at a time, which bounds its memory.
+REFERENCE_ROWS = 1024
 
 
 class MHAPrefillStream(StreamOperator):
@@ -110,12 +112,17 @@ class MHAPrefillStream(StreamOperator):
     def reference(self, q, k_t, v):
         """Return each head's attention in float32, causal if the operator is."""
         q, k_t, v = (np.asarray(t, dtype=np.float32) for t in (q, k_t, v))
-        scores = q @ k_t
-        if self.causal:
-            future = np.triu(np.ones(scores.shape[-2:], dtype=bool), k=1)
-            scores = np.where(future, -np.inf, scores)
-        p = np.exp(scores - scores.max(axis=-1, keepdims=True))
-        return (p / p.sum(axis=-1, keepdims=True)) @ v
+        output = np.empty_like(v)
+        keys = np.arange(self.seq_len)
+        for head in range(self.heads):
+            for start in range(0, self.seq_len, REFERENCE_ROWS):
+                rows = slice(start, start + REFERENCE_ROWS)
+                scores = q[head, rows] @ k_t[head]
+                if self.causal:
+                    scores[keys > keys[rows, None]] = -np.inf
+                p = np.exp(scores - scores.max(axis=-1, keepdims=True))
+                output[head, rows] = (p / p.sum(axis=-1, keepdims=True)) @ v[head]
+        return output
 
     def tolerance(self) -> Tolerance:
         return Tolerance(

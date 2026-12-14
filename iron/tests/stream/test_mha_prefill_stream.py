@@ -58,3 +58,25 @@ def test_a_head_matmul_pv_does_not_compile_is_refused():
     MHAPrefillStream(heads=2, seq_len=256, d_head=128).compatible()
     with pytest.raises(ValueError, match="d_head"):
         MHAPrefillStream(heads=2, seq_len=256, d_head=72).compatible()
+
+
+@pytest.mark.parametrize("causal", [True, False])
+def test_the_reference_is_each_heads_attention(monkeypatch, causal):
+    """Scored a few query rows at a time, as in one product."""
+    import numpy as np
+
+    from iron.operators.mha_prefill_stream import op as module
+
+    monkeypatch.setattr(module, "REFERENCE_ROWS", 96)
+    op = MHAPrefillStream(heads=2, seq_len=256, d_head=64, causal=causal)
+    rng = np.random.default_rng(0)
+    q, v = (rng.standard_normal((2, 256, 64), dtype=np.float32) for _ in range(2))
+    k_t = rng.standard_normal((2, 64, 256), dtype=np.float32)
+    scores = q @ k_t
+    if causal:
+        scores = np.where(
+            np.triu(np.ones((256, 256), dtype=bool), k=1), -np.inf, scores
+        )
+    p = np.exp(scores - scores.max(axis=-1, keepdims=True))
+    expected = (p / p.sum(axis=-1, keepdims=True)) @ v
+    np.testing.assert_allclose(op.reference(q, k_t, v), expected, rtol=1e-5, atol=1e-6)
