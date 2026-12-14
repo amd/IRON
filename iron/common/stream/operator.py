@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 from importlib.util import find_spec
-from typing import TYPE_CHECKING, Any, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Sequence
 
 import aie.utils as aie_utils
 from aie import ir
@@ -16,6 +16,9 @@ from aie.utils.compile.utils import resolve_target_arch
 from ..declare import Operator
 
 if TYPE_CHECKING:
+    from aie.iron.device import Device
+
+    from ..testing import Case
     from .mapping import StreamMapping
     from .runner import Solution
     from .workload import StreamWorkload
@@ -31,6 +34,20 @@ REQUIREMENTS = {
 }
 # Solutions this process has read, by their solve's digest.
 _solutions: dict[str, Solution] = {}
+
+
+def missing() -> list[str]:
+    """Return the modules of the optional stack that are not installed."""
+    return [name for name in REQUIREMENTS if find_spec(name) is None]
+
+
+def installed(*cases: Case) -> Callable[[type, Device], tuple[Case, ...]]:
+    """Return ``cases`` as a test's where the optional stack is installed, else none.
+
+    The suite of a host without the stack then has no case of the operator,
+    as it has no kernel of it to build.
+    """
+    return lambda cls, dev: () if missing() else cases
 
 
 class StreamOperator(Operator):
@@ -82,11 +99,11 @@ class StreamOperator(Operator):
         """Refuse a host without the optional stack, or a device stream-dse does not describe."""
         from .hardware import accelerator
 
-        missing = [name for name in REQUIREMENTS if find_spec(name) is None]
-        if missing:
-            installers = dict.fromkeys(REQUIREMENTS[name] for name in missing)
+        absent = missing()
+        if absent:
+            installers = dict.fromkeys(REQUIREMENTS[name] for name in absent)
             raise Unresolvable(
-                f"{type(self).__name__}: {', '.join(missing)} not installed "
+                f"{type(self).__name__}: {', '.join(absent)} not installed "
                 f"({', '.join(installers)})"
             )
         accelerator(dev)

@@ -10,7 +10,7 @@ from aie.utils.compile.utils import resolve_target_arch
 from aie.utils.verify import Tolerance
 from ml_dtypes import bfloat16
 
-from iron.common.stream.operator import StreamOperator
+from iron.common.stream.operator import StreamOperator, installed
 from iron.common.testing import Case, Testing
 
 # The workload's layers, in the order they run.
@@ -31,12 +31,12 @@ class MHAPrefillStream(StreamOperator):
     """
 
     test = Testing(
-        [
+        installed(
             Case(dict(heads=32, seq_len=256), bench=True),
             Case(dict(heads=32, seq_len=2048), extensive=True),
             Case(dict(heads=32, seq_len=1024, d_head=128), extensive=True),
             Case(dict(heads=32, seq_len=1024, causal=False), extensive=True),
-        ],
+        ),
         draw=lambda op: dict(normal=(op.q, op.k_t, op.v), scale=op.d_head**-0.25),
     )
 

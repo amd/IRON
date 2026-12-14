@@ -169,6 +169,17 @@ def test_without_the_optional_stack_it_is_unresolvable(monkeypatch, missing, ins
         SwiGLUFusedStream(**DIMS).resolved()
 
 
+def test_its_cases_are_declared_where_the_optional_stack_is_installed(
+    monkeypatch, npu2
+):
+    """A host without the stack has no kernel of the operator to build, so no case of it."""
+    from iron.common.stream import operator
+
+    assert SwiGLUFusedStream.test.resolve(SwiGLUFusedStream, npu2)
+    monkeypatch.setattr(operator, "find_spec", lambda name: None)
+    assert not SwiGLUFusedStream.test.resolve(SwiGLUFusedStream, npu2)
+
+
 def test_a_size_no_candidate_fits_is_incompatible():
     with pytest.raises(ValueError, match="hidden_dim"):
         SwiGLUFusedStream(seq_len=256, embedding_dim=512, hidden_dim=2000).resolved()

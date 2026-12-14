@@ -12,7 +12,7 @@ from aie.utils.compile.utils import resolve_target_arch
 from aie.utils.verify import Tolerance
 from ml_dtypes import bfloat16
 
-from iron.common.stream.operator import StreamOperator
+from iron.common.stream.operator import StreamOperator, installed
 from iron.common.testing import Case, Testing
 
 # The workload's layers, in the order they run.
@@ -150,7 +150,7 @@ class SwiGLUFusedStream(_SwiGLUStream):
     """
 
     test = Testing(
-        [
+        installed(
             Case(
                 dict(seq_len=256, embedding_dim=512, hidden_dim=2048, partition=1),
                 bench=True,
@@ -159,7 +159,7 @@ class SwiGLUFusedStream(_SwiGLUStream):
                 dict(seq_len=2048, embedding_dim=512, hidden_dim=2048, partition=1),
                 extensive=True,
             ),
-        ],
+        ),
         draw=lambda op: dict(
             normal=(op.input, op.w_gate, op.w_up, op.w_down),
             scale=op.embedding_dim**-0.25,
