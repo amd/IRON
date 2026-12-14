@@ -197,7 +197,8 @@ def solve(
         library: The ``KernelLibrary`` the solve prices and binds kernels by.
 
     Raises:
-        RuntimeError: No candidate can be allocated.
+        RuntimeError: No candidate can be allocated, or stream-dse fails to
+            generate the chosen one's design.
     """
     from stream.api import (  # pyright: ignore[reportMissingImports]
         generate_code,
@@ -226,14 +227,20 @@ def solve(
             )
             chosen = next(i for i, path in enumerate(paths) if path == priced.mapping)
         logger.info("%s: building candidate %d of %d", name, chosen, len(paths))
-        estimate = generate_code(
-            hardware,
-            workload_path,
-            str(directory),
-            paths[chosen],
-            options,
-            estimate=priced,
-        )
+        try:
+            estimate = generate_code(
+                hardware,
+                workload_path,
+                str(directory),
+                paths[chosen],
+                options,
+                estimate=priced,
+            )
+        except Exception as error:
+            raise RuntimeError(
+                f"stream-dse generates no design of {name} {key!r} "
+                f"({type(error).__name__})"
+            ) from error
         solution = Solution(
             directory,
             chosen,

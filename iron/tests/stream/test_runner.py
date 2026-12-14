@@ -118,6 +118,23 @@ def test_a_design_follows_the_workloads_graph(npu2):
     assert runner.solve_digest((), other, candidates, npu2, None) != digest
 
 
+def test_a_design_stream_dse_fails_to_generate_names_its_solve(
+    solver, npu2, monkeypatch
+):
+    import stream.api
+
+    def generate_code(*args, **kwargs):
+        raise AssertionError("a pattern does not apply")
+
+    monkeypatch.setattr(stream.api, "generate_code", generate_code)
+    workload = design.workload(256, 512, 2048)
+    candidates = design.candidates(256, 512, 2048, npu2, partition=1)
+    with pytest.raises(RuntimeError, match=r"no design of swiglu \('key',\)") as raised:
+        runner.solve("swiglu", ("key",), workload, candidates, npu2, None)
+    assert isinstance(raised.value.__cause__, AssertionError)
+    assert not list(runner.ROOT.glob("*/" + runner.SOLUTION))
+
+
 def test_a_solve_stopped_while_it_saves_leaves_no_solution(monkeypatch, tmp_path):
     from pathlib import Path
 

@@ -46,6 +46,9 @@ without its mask.
 
 `d_head` must be a width `matmul_PV` compiles and `seq_len` a multiple of the
 largest key block; `compatible()` checks both against the kernel library.
+stream-dse 2.5 does not generate a design at every such size: at 32 heads it
+does at each multiple of 64 from 192 to 1152 but 704, 832 and 1088, and not at
+64 or 128, where the solve raises a `RuntimeError` that names it.
 
 ## Installing
 
