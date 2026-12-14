@@ -190,4 +190,5 @@ class StreamOperator(Operator):
         # this build; stream-dse's factories bind the device they build for.
         with aie_utils.set_current_device(self.dev):
             load_bindings(codegen / "kernels.json")
-        return ir.Module.parse((codegen / "final.mlir").read_text())
+        with ir.Context(), ir.Location.unknown():
+            return ir.Module.parse((codegen / "final.mlir").read_text())

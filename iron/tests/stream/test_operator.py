@@ -18,7 +18,6 @@ pytest.importorskip("xdsl_aie", reason="stream-setup-aie has not been run")
 pytest.importorskip("snaxc", reason="stream-setup-aie has not been run")
 
 import aie.utils as aie_utils  # noqa: E402
-from aie import ir  # noqa: E402
 from aie.iron import In, Out  # noqa: E402
 from aie.utils.compile.jit.operator import Unresolvable  # noqa: E402
 from ml_dtypes import bfloat16  # noqa: E402
@@ -61,8 +60,7 @@ def solved(monkeypatch, tmp_path):
 
 
 def _design_text(op):
-    with ir.Context(), ir.Location.unknown():
-        return str(OperatorDesign(op).build())
+    return str(OperatorDesign(op).build())
 
 
 def test_a_group_builds_stream_dses_design(solved):
