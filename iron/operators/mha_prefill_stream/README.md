@@ -54,4 +54,4 @@ pip install -r requirements_stream.txt   # Python 3.12 or later
 stream-setup-aie
 ```
 
-Without these the operator is unresolvable and its catalog cases skip.
+Without these the operator is unresolvable and declares no catalog case.

@@ -12,6 +12,7 @@ import pytest
 
 pytest.importorskip("stream", reason="stream-dse is not installed")
 pytest.importorskip("onnxscript", reason="onnxscript is not installed")
+pytest.importorskip("torch", reason="torch is not installed")
 
 import numpy as np  # noqa: E402
 import torch  # noqa: E402
