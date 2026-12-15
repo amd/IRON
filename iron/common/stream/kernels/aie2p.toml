@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # Each kernel's cycles per call on npu2 (Strix, turbo mode, mlir-aie
-# 1.4.6.dev15): one core calling it on operands in its own memory, as
+# 1.4.6.dev15; the 8 and 16 row shapes of the attention kernels on
+# 1.5.1.dev17): one core calling it on operands in its own memory, as
 # `python -m iron.common.stream.kernel_cycles` measures them.
 
 # A family's ops_per_cycle is the rate stream-dse prices a call at where its
@@ -54,6 +55,14 @@ dims = [
     { name = "m", divisor = 8 },
 ]
 cycles = [
+    { m = 8, k = 64, n = 32, cycles = 631.0 },
+    { m = 8, k = 64, n = 64, cycles = 1219.0 },
+    { m = 8, k = 128, n = 32, cycles = 1194.0 },
+    { m = 8, k = 128, n = 64, cycles = 2361.0 },
+    { m = 16, k = 64, n = 32, cycles = 1256.0 },
+    { m = 16, k = 64, n = 64, cycles = 2459.0 },
+    { m = 16, k = 128, n = 32, cycles = 2364.0 },
+    { m = 16, k = 128, n = 64, cycles = 4754.0 },
     { m = 32, k = 64, n = 32, cycles = 2491.0 },
     { m = 32, k = 64, n = 64, cycles = 4909.0 },
     { m = 32, k = 128, n = 32, cycles = 4721.0 },
@@ -67,8 +76,12 @@ cycles = [
 [kernel.partial_softmax]
 family = "vector"
 binding = "stream.compiler.kernels.mlir_aie:partial_softmax"
-dims = [{ name = "n", blocks = [32, 64] }, { name = "m", blocks = [32, 64] }]
+dims = [{ name = "n", blocks = [32, 64] }, { name = "m", blocks = [8, 16, 32, 64] }]
 cycles = [
+    { m = 8, n = 32, cycles = 1213.0 },
+    { m = 8, n = 64, cycles = 1529.0 },
+    { m = 16, n = 32, cycles = 2105.0 },
+    { m = 16, n = 64, cycles = 2798.0 },
     { m = 32, n = 32, cycles = 3949.0 },
     { m = 32, n = 64, cycles = 5076.0 },
     { m = 64, n = 32, cycles = 7612.0 },
@@ -78,8 +91,20 @@ cycles = [
 [kernel.matmul_PV]
 family = "matmul"
 binding = "stream.compiler.kernels.mlir_aie:matmul_pv"
-dims = [{ name = "k", blocks = [32, 64] }, { name = "n", divisor = 16 }, { name = "m", blocks = [32, 64] }]
+dims = [{ name = "k", blocks = [32, 64] }, { name = "n", divisor = 16 }, { name = "m", blocks = [8, 16, 32, 64] }]
 cycles = [
+    { m = 8, k = 32, n = 32, cycles = 776.0 },
+    { m = 8, k = 32, n = 64, cycles = 1285.0 },
+    { m = 8, k = 32, n = 128, cycles = 2326.0 },
+    { m = 8, k = 64, n = 32, cycles = 1061.0 },
+    { m = 8, k = 64, n = 64, cycles = 1851.0 },
+    { m = 8, k = 64, n = 128, cycles = 3449.0 },
+    { m = 16, k = 32, n = 32, cycles = 1431.0 },
+    { m = 16, k = 32, n = 64, cycles = 2473.0 },
+    { m = 16, k = 32, n = 128, cycles = 4581.0 },
+    { m = 16, k = 64, n = 32, cycles = 1995.0 },
+    { m = 16, k = 64, n = 64, cycles = 3580.0 },
+    { m = 16, k = 64, n = 128, cycles = 6821.0 },
     { m = 32, k = 32, n = 32, cycles = 2802.0 },
     { m = 32, k = 32, n = 64, cycles = 4870.0 },
     { m = 32, k = 32, n = 128, cycles = 9013.0 },
