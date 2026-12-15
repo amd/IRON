@@ -18,5 +18,5 @@
 --extra-index-url https://download.pytorch.org/whl/cpu
 
 onnxscript>=0.7
-stream-dse>=2.5,<2.6
+stream-dse>=2.5.2,<2.6
 torch

@@ -48,8 +48,7 @@ without its mask.
 largest key block; `compatible()` checks both against the kernel library.
 The query blocks go down to 8 rows, so at any such `seq_len` the queries
 split evenly over every column. A pinned `query_block` whose blocks do not
-divide over the columns leaves some of them idle, and stream-dse 2.5 can fail
-to generate that design: the solve raises a `RuntimeError` that names it.
+divide over the columns leaves some of them idle.
 
 ## Installing
 
