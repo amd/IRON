@@ -11,12 +11,18 @@ from .gemm.op import ProjectionGEMM
 from .layer.op import DecodeLayer
 from .lm_head.op import LMHead
 from .prefill_attn.op import PrefillAttention, PrefillSlidingAttention
+from .prefill_attn.per_call import (
+    PrefillAttentionPerCall,
+    PrefillSlidingAttentionPerCall,
+)
 
 __all__ = [
     "DecodeLayer",
     "DequantBFP",
     "LMHead",
     "PrefillAttention",
+    "PrefillAttentionPerCall",
     "PrefillSlidingAttention",
+    "PrefillSlidingAttentionPerCall",
     "ProjectionGEMM",
 ]
