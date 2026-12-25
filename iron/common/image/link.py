@@ -23,6 +23,7 @@ from ..design import OperatorDesign
 from .artifacts import Design
 from .callable import FullELFCallable, PerStepCallable
 from .compose import Composition
+from .order import array_key
 from .packaging import require_device
 
 
@@ -181,7 +182,21 @@ class PerStep:
         configs = [
             op.xclbin_operator() if op.external is None else None for op in designs
         ]
-        chained = [op for op, config in zip(designs, configs) if config is op]
+        # Designs over one array differ in their streams only: the first links
+        # its xclbin, the rest run their own stream on that kernel.
+        arrays: dict[object, Operator] = {}
+        shares: dict[int, Operator] = {}
+        for op, config in zip(designs, configs):
+            key = array_key(op) if config is op else None
+            if key is not None:
+                owner = arrays.setdefault(key, op)
+                if owner is not op:
+                    shares[id(op)] = owner
+        chained = [
+            op
+            for op, config in zip(designs, configs)
+            if config is op and id(op) not in shares
+        ]
         # The key reads the current device: bound first, keys before and after agree.
         aie_utils.ensure_current_device()
         built = CompilableDesign.chain(
@@ -216,6 +231,14 @@ class PerStep:
                 assert own_entry is not None, "compile() built it"
                 shipped = op.external.with_instructions(own_entry.insts)
                 links[i] = Link(own, None, op.name, shipped)
+            elif id(op) in shares:
+                shared, image, label = ops[id(shares[id(op)])]
+                # A full build: a stream generated per call needs its library.
+                own = OperatorDesign(op, full_elf=False).compile(
+                    insts_only=not op.values
+                )
+                name = label if named else "MLIR_AIE"
+                links[i] = Link(own, shared, name, kernel(image, own, name))
             elif config is op:
                 links[i] = linked(*ops[id(op)], op.name)
             else:

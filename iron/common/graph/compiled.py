@@ -41,6 +41,7 @@ from ..image.callable import (
     ScratchArena,
 )
 from ..image.link import FullELF, PerStep
+from ..image.order import fewest_loads
 from ..image.packaging import Kind, Plan, plan, require_device
 from ..image.sequence import Image
 from ..image.step import BufferRef
@@ -573,6 +574,8 @@ class Graph:
                 step_words=_step_words(recording),
             )
             logger.info("%s", chosen.report(self.name))
+            if not chosen.full_elf and not check and not recording.host:
+                recording.steps = fewest_loads(recording.steps)
             signature = self._signature(
                 {h.name: (h.shape, h.dtype) for h in recording.inputs}
             )
