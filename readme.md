@@ -4023,33 +4023,33 @@
 | TestAudio::test_audio_features[name_medium] | ✅ | - | ✅ | - |
 | TestAudio::test_audio_features[name_passage] | ✅ | - | ✅ | - |
 | TestAudio::test_audio_features[name_short] | ✅ | - | ✅ | - |
-| TestAudio::test_audio_latency[name_extended] | ✅ | 355456.98 | ✅ | 4937560.10 |
-| TestAudio::test_audio_latency[name_long] | ✅ | 420852.88 | ✅ | 4856352.62 |
-| TestAudio::test_audio_latency[name_medium] | ✅ | 297960.32 | ✅ | 4722584.92 |
-| TestAudio::test_audio_latency[name_passage] | ✅ | 345827.47 | ✅ | 4913687.15 |
-| TestAudio::test_audio_latency[name_short] | ✅ | 288675.36 | ✅ | 4761179.08 |
+| TestAudio::test_audio_latency[name_extended] | ✅ | 355371.06 | ✅ | 4934829.01 |
+| TestAudio::test_audio_latency[name_long] | ✅ | 420981.84 | ✅ | 4996091.29 |
+| TestAudio::test_audio_latency[name_medium] | ✅ | 297581.62 | ✅ | 4703536.71 |
+| TestAudio::test_audio_latency[name_passage] | ✅ | 345449.33 | ✅ | 4933759.99 |
+| TestAudio::test_audio_latency[name_short] | ✅ | 288177.67 | ✅ | 4714793.90 |
 | TestEachStep::test_embeddinggemma_2_each_step_accuracy[past_the_window] | ❌ | - | - | - |
 | TestEachStep::test_embeddinggemma_2_each_step_accuracy[query] | ❌ | - | - | - |
 | TestEachStep::test_embeddinggemma_2_each_step_multimodal[test_embeddinggemma_2_each_step_multimodal] | ❌ | - | - | - |
-| TestVision::test_image_processor[name_cats-shape_(1080, 1920)-tokens_140] | ✅ | 13654.40 | ✅ | 41550.42 |
-| TestVision::test_image_processor[name_cats-shape_(17, 23)-tokens_140] | ✅ | 8214.31 | ✅ | 14211.96 |
-| TestVision::test_image_processor[name_cats-shape_(2003, 97)-tokens_140] | ✅ | 11844.14 | ✅ | 35874.14 |
-| TestVision::test_image_processor[name_cats-shape_(3024, 4032)-tokens_280] | ✅ | 27833.34 | ✅ | 95087.22 |
-| TestVision::test_image_processor[name_cats-shape_(333, 517)-tokens_140] | ✅ | 9046.36 | ✅ | 27231.79 |
-| TestVision::test_image_processor[name_cats-shape_(4032, 3024)-tokens_280] | ✅ | 29258.92 | ✅ | 97156.85 |
-| TestVision::test_image_processor[name_cats-shape_(4096, 3072)-tokens_280] | ✅ | 29586.54 | ✅ | 100754.16 |
-| TestVision::test_image_processor[name_cats-shape_(480, 640)-tokens_280] | ✅ | 11023.91 | ✅ | 32853.70 |
-| TestVision::test_image_processor[name_cats-shape_(672, 517)-tokens_280] | ✅ | 10705.40 | ✅ | 32973.96 |
-| TestVision::test_image_processor[name_cats-shape_(672, 960)-tokens_280] | ✅ | 10979.56 | ✅ | 26296.65 |
-| TestVision::test_image_processor[name_cats-shape_None-tokens_280] | ✅ | 10998.70 | ✅ | 31851.27 |
-| TestVision::test_image_processor[name_living_room-shape_None-tokens_140] | ✅ | 9344.04 | ✅ | 23959.86 |
-| TestVision::test_image_processor[name_stop_sign-shape_None-tokens_280] | ✅ | 10723.45 | ✅ | 34305.65 |
-| TestVision::test_image_processor_npu2_only[test_image_processor_npu2_only] | ✅ | 10811.28 | - | - |
+| TestVision::test_image_processor[name_cats-shape_(1080, 1920)-tokens_140] | ✅ | 13656.93 | ✅ | 40261.87 |
+| TestVision::test_image_processor[name_cats-shape_(17, 23)-tokens_140] | ✅ | 8625.56 | ✅ | 15740.50 |
+| TestVision::test_image_processor[name_cats-shape_(2003, 97)-tokens_140] | ✅ | 11844.05 | ✅ | 29910.77 |
+| TestVision::test_image_processor[name_cats-shape_(3024, 4032)-tokens_280] | ✅ | 27962.02 | ✅ | 94132.30 |
+| TestVision::test_image_processor[name_cats-shape_(333, 517)-tokens_140] | ✅ | 9448.34 | ✅ | 26986.11 |
+| TestVision::test_image_processor[name_cats-shape_(4032, 3024)-tokens_280] | ✅ | 29405.64 | ✅ | 98026.39 |
+| TestVision::test_image_processor[name_cats-shape_(4096, 3072)-tokens_280] | ✅ | 29416.52 | ✅ | 100123.71 |
+| TestVision::test_image_processor[name_cats-shape_(480, 640)-tokens_280] | ✅ | 10644.13 | ✅ | 32596.22 |
+| TestVision::test_image_processor[name_cats-shape_(672, 517)-tokens_280] | ✅ | 11075.47 | ✅ | 33532.69 |
+| TestVision::test_image_processor[name_cats-shape_(672, 960)-tokens_280] | ✅ | 10970.94 | ✅ | 34384.99 |
+| TestVision::test_image_processor[name_cats-shape_None-tokens_280] | ✅ | 11054.17 | ✅ | 33372.15 |
+| TestVision::test_image_processor[name_living_room-shape_None-tokens_140] | ✅ | 9529.98 | ✅ | 22060.00 |
+| TestVision::test_image_processor[name_stop_sign-shape_None-tokens_280] | ✅ | 10673.79 | ✅ | 33149.01 |
+| TestVision::test_image_processor_npu2_only[test_image_processor_npu2_only] | ✅ | 10988.83 | - | - |
 | TestVision::test_vision_accuracy[name_cats] | ✅ | - | ✅ | - |
 | TestVision::test_vision_accuracy[name_living_room] | ✅ | - | ✅ | - |
 | TestVision::test_vision_accuracy[name_stop_sign] | ✅ | - | ✅ | - |
-| TestVision::test_vision_latency[name_cats] | ✅ | 719985.80 | ✅ | 2085264.51 |
-| TestVision::test_vision_latency[name_living_room] | ✅ | 411843.43 | ✅ | 1540655.67 |
+| TestVision::test_vision_latency[name_cats] | ✅ | 720443.19 | ✅ | 2050523.85 |
+| TestVision::test_vision_latency[name_living_room] | ✅ | 411670.42 | ✅ | 1545427.11 |
 | test_embedding_request[test_embedding_request] | ✅ | - | ✅ | - |
 | test_embeddinggemma_2_accuracy[document] | ❌ | - | ❌ | - |
 | test_embeddinggemma_2_accuracy[long_document] | ❌ | - | ❌ | - |
@@ -4288,16 +4288,6 @@
 
 | Test | Krackan Status | Krackan Latency (mean) | Phoenix Status | Phoenix Latency (mean) |
 |---|---|---|---|---|
-| test_decode_deep_in_the_cache[gemma4_e2b_each_step-16384] | - | - | ❌ | n/a |
-| test_decode_deep_in_the_cache[gemma4_e2b_each_step-32768] | - | - | ❌ | n/a |
-| test_decode_deep_in_the_cache[gemma4_e2b_each_step-4096] | - | - | ❌ | n/a |
-| test_decode_deep_in_the_cache[gemma4_e2b_each_step-65536] | - | - | ❌ | n/a |
-| test_decode_deep_in_the_cache[gemma4_e2b_each_step-whole] | - | - | ❌ | n/a |
-| test_decode_deep_in_the_cache[granite_4.0_h_1b_each_step-16384] | - | - | ❌ | n/a |
-| test_decode_deep_in_the_cache[granite_4.0_h_1b_each_step-32768] | - | - | ❌ | n/a |
-| test_decode_deep_in_the_cache[granite_4.0_h_1b_each_step-4096] | - | - | ❌ | n/a |
-| test_decode_deep_in_the_cache[granite_4.0_h_1b_each_step-65536] | - | - | ❌ | n/a |
-| test_decode_deep_in_the_cache[granite_4.0_h_1b_each_step-whole] | - | - | ❌ | n/a |
 | test_decode_deep_in_the_cache[granite_4.2_3b-16384] | ❌ | n/a | - | - |
 | test_decode_deep_in_the_cache[granite_4.2_3b-32768] | ❌ | n/a | - | - |
 | test_decode_deep_in_the_cache[granite_4.2_3b-4096] | ❌ | n/a | - | - |
@@ -4337,23 +4327,12 @@
 | test_nothing_grows_with_the_context[application_llama_3.2_1b-version_prompt] | ✅ | n/a | ✅ | n/a |
 | test_nothing_grows_with_the_context[application_llama_3.2_3b-version_decode] | ✅ | n/a | ✅ | n/a |
 | test_nothing_grows_with_the_context[application_llama_3.2_3b-version_prompt] | ✅ | n/a | ✅ | n/a |
-| test_prompt_deep_in_the_cache[gemma4_e2b_each_step-16384] | - | - | ❌ | n/a |
-| test_prompt_deep_in_the_cache[gemma4_e2b_each_step-32768] | - | - | ❌ | n/a |
-| test_prompt_deep_in_the_cache[gemma4_e2b_each_step-4096] | - | - | ❌ | n/a |
-| test_prompt_deep_in_the_cache[gemma4_e2b_each_step-65536] | - | - | ❌ | n/a |
-| test_prompt_deep_in_the_cache[gemma4_e2b_each_step-whole] | - | - | ❌ | n/a |
-| test_prompt_deep_in_the_cache[granite_4.0_h_1b_each_step-16384] | - | - | ❌ | n/a |
-| test_prompt_deep_in_the_cache[granite_4.0_h_1b_each_step-32768] | - | - | ❌ | n/a |
-| test_prompt_deep_in_the_cache[granite_4.0_h_1b_each_step-4096] | - | - | ❌ | n/a |
-| test_prompt_deep_in_the_cache[granite_4.0_h_1b_each_step-65536] | - | - | ❌ | n/a |
-| test_prompt_deep_in_the_cache[granite_4.0_h_1b_each_step-whole] | - | - | ❌ | n/a |
 | test_prompt_deep_in_the_cache[granite_4.2_3b-16384] | ❌ | n/a | - | - |
 | test_prompt_deep_in_the_cache[granite_4.2_3b-4096] | ❌ | n/a | - | - |
 | test_prompt_deep_in_the_cache[granite_4.2_3b_each_step-16384] | - | - | ❌ | n/a |
 | test_prompt_deep_in_the_cache[granite_4.2_3b_each_step-32768] | - | - | ❌ | n/a |
 | test_prompt_deep_in_the_cache[granite_4.2_3b_each_step-4096] | - | - | ❌ | n/a |
 | test_prompt_deep_in_the_cache[granite_4.2_3b_each_step-65536] | - | - | ❌ | n/a |
-| test_prompt_deep_in_the_cache[granite_4.2_3b_each_step-whole] | - | - | ❌ | n/a |
 | test_prompt_deep_in_the_cache[llama_3.2_1b-16384] | ❌ | n/a | - | - |
 | test_prompt_deep_in_the_cache[llama_3.2_1b-32768] | ❌ | n/a | - | - |
 | test_prompt_deep_in_the_cache[llama_3.2_1b-4096] | ❌ | n/a | - | - |
@@ -4374,19 +4353,10 @@
 | test_prompt_deep_in_the_cache[llama_3.2_3b_each_step-4096] | - | - | ❌ | n/a |
 | test_prompt_deep_in_the_cache[llama_3.2_3b_each_step-65536] | - | - | ❌ | n/a |
 | test_prompt_deep_in_the_cache[llama_3.2_3b_each_step-whole] | - | - | ❌ | n/a |
-| test_prompt_time_at_8k[gemma4_e2b_each_step-16384] | - | - | ✅ | n/a |
-| test_prompt_time_at_8k[gemma4_e2b_each_step-32768] | - | - | ✅ | n/a |
-| test_prompt_time_at_8k[gemma4_e2b_each_step-65536] | - | - | ✅ | n/a |
-| test_prompt_time_at_8k[gemma4_e2b_each_step-whole] | - | - | ✅ | n/a |
-| test_prompt_time_at_8k[granite_4.0_h_1b_each_step-16384] | - | - | ✅ | n/a |
-| test_prompt_time_at_8k[granite_4.0_h_1b_each_step-32768] | - | - | ✅ | n/a |
-| test_prompt_time_at_8k[granite_4.0_h_1b_each_step-65536] | - | - | ✅ | n/a |
-| test_prompt_time_at_8k[granite_4.0_h_1b_each_step-whole] | - | - | ✅ | n/a |
 | test_prompt_time_at_8k[granite_4.2_3b-16384] | ❌ | n/a | - | - |
 | test_prompt_time_at_8k[granite_4.2_3b_each_step-16384] | - | - | ✅ | n/a |
 | test_prompt_time_at_8k[granite_4.2_3b_each_step-32768] | - | - | ✅ | n/a |
 | test_prompt_time_at_8k[granite_4.2_3b_each_step-65536] | - | - | ✅ | n/a |
-| test_prompt_time_at_8k[granite_4.2_3b_each_step-whole] | - | - | ❌ | n/a |
 | test_prompt_time_at_8k[llama_3.2_1b-16384] | ✅ | n/a | - | - |
 | test_prompt_time_at_8k[llama_3.2_1b-32768] | ✅ | n/a | - | - |
 | test_prompt_time_at_8k[llama_3.2_1b-65536] | ✅ | n/a | - | - |
@@ -4403,23 +4373,12 @@
 | test_prompt_time_at_8k[llama_3.2_3b_each_step-32768] | - | - | ✅ | n/a |
 | test_prompt_time_at_8k[llama_3.2_3b_each_step-65536] | - | - | ✅ | n/a |
 | test_prompt_time_at_8k[llama_3.2_3b_each_step-whole] | - | - | ✅ | n/a |
-| test_prompt_time_at_the_whole_context[gemma4_e2b_each_step-16384] | - | - | ✅ | n/a |
-| test_prompt_time_at_the_whole_context[gemma4_e2b_each_step-32768] | - | - | ❌ | n/a |
-| test_prompt_time_at_the_whole_context[gemma4_e2b_each_step-4096] | - | - | ✅ | n/a |
-| test_prompt_time_at_the_whole_context[gemma4_e2b_each_step-65536] | - | - | ❌ | n/a |
-| test_prompt_time_at_the_whole_context[gemma4_e2b_each_step-whole] | - | - | ❌ | n/a |
-| test_prompt_time_at_the_whole_context[granite_4.0_h_1b_each_step-16384] | - | - | ✅ | n/a |
-| test_prompt_time_at_the_whole_context[granite_4.0_h_1b_each_step-32768] | - | - | ✅ | n/a |
-| test_prompt_time_at_the_whole_context[granite_4.0_h_1b_each_step-4096] | - | - | ✅ | n/a |
-| test_prompt_time_at_the_whole_context[granite_4.0_h_1b_each_step-65536] | - | - | ✅ | n/a |
-| test_prompt_time_at_the_whole_context[granite_4.0_h_1b_each_step-whole] | - | - | ❌ | n/a |
 | test_prompt_time_at_the_whole_context[granite_4.2_3b-16384] | ❌ | n/a | - | - |
 | test_prompt_time_at_the_whole_context[granite_4.2_3b-4096] | ❌ | n/a | - | - |
 | test_prompt_time_at_the_whole_context[granite_4.2_3b_each_step-16384] | - | - | ✅ | n/a |
 | test_prompt_time_at_the_whole_context[granite_4.2_3b_each_step-32768] | - | - | ✅ | n/a |
 | test_prompt_time_at_the_whole_context[granite_4.2_3b_each_step-4096] | - | - | ✅ | n/a |
 | test_prompt_time_at_the_whole_context[granite_4.2_3b_each_step-65536] | - | - | ❌ | n/a |
-| test_prompt_time_at_the_whole_context[granite_4.2_3b_each_step-whole] | - | - | ❌ | n/a |
 | test_prompt_time_at_the_whole_context[llama_3.2_1b-16384] | ✅ | n/a | - | - |
 | test_prompt_time_at_the_whole_context[llama_3.2_1b-32768] | ❌ | n/a | - | - |
 | test_prompt_time_at_the_whole_context[llama_3.2_1b-4096] | ✅ | n/a | - | - |
