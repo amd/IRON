@@ -4,65 +4,63 @@ Benchmarks that moved by at least 5% and by more than 2x the spread the runs mea
 
 | Operator | Parametrization | Metric | Previous | Current | Change |
 |---|---|---|---|---|---|
-| `AXPY` | `npu1-AXPY-size_8388608-num_aie_columns_4-tile_size_4096-scalar_factor_3.0` | `Latency MAD` | 402.04 µs | 344.41 µs | ⚪ -14.33% |
-| `Clamp` | `npu1-Clamp-size_8388608-num_aie_columns_4-num_channels_2-tile_size_4096-low_-0.75-high_1.25` | `Latency` | 1627.63 µs | 3134.13 µs | 🔴 +92.56% |
-| `Clamp` | `npu1-Clamp-size_8388608-num_aie_columns_4-num_channels_2-tile_size_4096-low_-0.75-high_1.25` | `Latency MAD` | 571.24 µs | 425.18 µs | ⚪ -25.57% |
-| `Copy` | `npu1-Copy-bench_flat_4mi` | `Latency` | 3012.88 µs | 1498.43 µs | 🟢 -50.27% |
-| `Copy` | `npu1-Copy-bench_flat_4mi` | `Latency MAD` | 162.38 µs | 535.66 µs | ⚪ +229.88% |
-| `DepthwiseConv1d` | `npu1-DepthwiseConv1d-rows_768-channels_1024-num_aie_columns_4` | `Latency MAD` | 20.50 µs | 45.24 µs | ⚪ +120.64% |
-| `ElementwiseAdd` | `npu1-ElementwiseAdd-size_8388608-num_aie_columns_4-tile_size_4096` | `Bandwidth` | 32.33 GB/s | 14.95 GB/s | 🔴 -53.77% |
-| `ElementwiseAdd` | `npu1-ElementwiseAdd-size_8388608-num_aie_columns_4-tile_size_4096` | `Latency` | 1556.94 µs | 3367.48 µs | 🔴 +116.29% |
-| `ElementwiseAdd` | `npu1-ElementwiseAdd-size_8388608-num_aie_columns_4-tile_size_4096` | `Latency MAD` | 64.64 µs | 443.30 µs | ⚪ +585.77% |
-| `ElementwiseAdd` | `npu1-ElementwiseAdd-size_8388608-num_aie_columns_4-tile_size_4096` | `Throughput` | 5.39 GOP/s | 2.49 GOP/s | 🔴 -53.77% |
-| `ElementwiseMul` | `npu1-ElementwiseMul-size_8388608-num_aie_columns_4-tile_size_4096` | `Bandwidth` | 32.22 GB/s | 14.87 GB/s | 🔴 -53.84% |
-| `ElementwiseMul` | `npu1-ElementwiseMul-size_8388608-num_aie_columns_4-tile_size_4096` | `Latency` | 1562.16 µs | 3384.09 µs | 🔴 +116.63% |
-| `ElementwiseMul` | `npu1-ElementwiseMul-size_8388608-num_aie_columns_4-tile_size_4096` | `Latency MAD` | 81.35 µs | 532.32 µs | ⚪ +554.34% |
-| `ElementwiseMul` | `npu1-ElementwiseMul-size_8388608-num_aie_columns_4-tile_size_4096` | `Throughput` | 5.37 GOP/s | 2.48 GOP/s | 🔴 -53.84% |
-| `Emit` | `npu1-Emit-eight_carried` | `Latency MAD` | 3.20 µs | 4.36 µs | ⚪ +36.51% |
-| `GELU` | `npu1-GELU-size_8388608-num_aie_columns_4-num_channels_2-tile_size_4096` | `Latency MAD` | 475.03 µs | 195.29 µs | ⚪ -58.89% |
-| `GEMM` | `npu1-GEMM-M_2048-K_2048-N_2048-b_col_maj_True` | `Latency MAD` | 389.90 µs | 683.52 µs | ⚪ +75.31% |
-| `GEMV` | `npu1-GEMV-M_1536-K_12288-num_aie_columns_4-tile_size_input_1-tile_size_output_64` | `Latency MAD` | 130.33 µs | 161.84 µs | ⚪ +24.18% |
-| `GEMV` | `npu1-GEMV-M_2048-K_8192-num_aie_columns_4-tile_size_input_1-tile_size_output_256` | `Latency MAD` | 344.45 µs | 287.84 µs | ⚪ -16.43% |
-| `GEMV` | `npu1-GEMV-M_8192-K_2048-num_aie_columns_4-tile_size_input_4-tile_size_output_1024` | `Bandwidth` | 15.75 GB/s | 11.44 GB/s | 🔴 -27.36% |
-| `GEMV` | `npu1-GEMV-M_8192-K_2048-num_aie_columns_4-tile_size_input_4-tile_size_output_1024` | `Latency` | 2131.48 µs | 2934.48 µs | 🔴 +37.67% |
-| `GEMV` | `npu1-GEMV-M_8192-K_2048-num_aie_columns_4-tile_size_input_4-tile_size_output_1024` | `Latency MAD` | 3.92 µs | 134.15 µs | ⚪ +3324.88% |
-| `GEMV` | `npu1-GEMV-M_8192-K_2048-num_aie_columns_4-tile_size_input_4-tile_size_output_1024` | `Throughput` | 15.74 GOP/s | 11.43 GOP/s | 🔴 -27.36% |
-| `GEMV` | `npu1-GEMV-M_8192-K_2048-num_aie_columns_4-tile_size_input_4-tile_size_output_512-num_channels_2` | `Latency MAD` | 711.03 µs | 417.39 µs | ⚪ -41.30% |
-| `LayerNorm` | `npu1-LayerNorm-rows_2048-num_aie_columns_2-num_channels_2-tile_size_4096-weighted_True` | `Latency MAD` | 720.58 µs | 417.26 µs | ⚪ -42.09% |
-| `LayerNorm` | `npu1-LayerNorm-rows_2048-num_aie_columns_4-num_channels_2-tile_size_4096` | `Latency MAD` | 253.73 µs | 568.14 µs | ⚪ +123.91% |
-| `Limbs` | `npu1-Limbs-rows_4096-line_320-num_aie_columns_4` | `Latency MAD` | 162.73 µs | 193.02 µs | ⚪ +18.62% |
-| `Log` | `npu1-Log-size_8388608-num_aie_columns_4-num_channels_2-tile_size_4096` | `Latency MAD` | 62.54 µs | 156.28 µs | ⚪ +149.88% |
-| `MHA` | `npu1-MHA-num_heads_8-num_KV_heads_2-seq_len_16384-num_pipelines_4` | `Latency MAD` | 155.85 µs | 95.17 µs | ⚪ -38.94% |
-| `Magnitude` | `npu1-Magnitude-rows_4096-width_640-num_aie_columns_4` | `Latency MAD` | 181.74 µs | 330.04 µs | ⚪ +81.60% |
-| `Merge` | `npu1-Merge-rows_2048-placeholders_((258881, 2048), (258880, 2560))` | `Latency MAD` | 2.87 µs | 36.75 µs | ⚪ +1182.71% |
-| `PatchPositions` | `npu1-PatchPositions-rows_2560-out_height_672-out_width_912` | `Latency MAD` | 19.49 µs | 9.46 µs | ⚪ -51.46% |
-| `RMSNorm` | `npu1-RMSNorm-rows_2048-num_aie_columns_2-num_channels_2-tile_size_4096-weighted_True` | `Bandwidth` | 10.11 GB/s | 28.39 GB/s | 🟢 +180.75% |
-| `RMSNorm` | `npu1-RMSNorm-rows_2048-num_aie_columns_2-num_channels_2-tile_size_4096-weighted_True` | `Latency` | 3318.73 µs | 1182.11 µs | 🟢 -64.38% |
-| `RMSNorm` | `npu1-RMSNorm-rows_2048-num_aie_columns_2-num_channels_2-tile_size_4096-weighted_True` | `Latency MAD` | 369.25 µs | 19.62 µs | ⚪ -94.69% |
-| `RMSNorm` | `npu1-RMSNorm-rows_2048-num_aie_columns_2-num_channels_2-tile_size_4096-weighted_True` | `Throughput` | 10.11 GOP/s | 28.39 GOP/s | 🟢 +180.75% |
-| `RMSNorm` | `npu1-RMSNorm-rows_2048-num_aie_columns_4-num_channels_2-tile_size_4096` | `Bandwidth` | 10.50 GB/s | 29.68 GB/s | 🟢 +182.53% |
-| `RMSNorm` | `npu1-RMSNorm-rows_2048-num_aie_columns_4-num_channels_2-tile_size_4096` | `Latency` | 3194.19 µs | 1130.55 µs | 🟢 -64.61% |
-| `RMSNorm` | `npu1-RMSNorm-rows_2048-num_aie_columns_4-num_channels_2-tile_size_4096` | `Latency MAD` | 597.34 µs | 8.39 µs | ⚪ -98.60% |
-| `RMSNorm` | `npu1-RMSNorm-rows_2048-num_aie_columns_4-num_channels_2-tile_size_4096` | `Throughput` | 10.50 GOP/s | 29.68 GOP/s | 🟢 +182.53% |
-| `ReLU` | `npu1-ReLU-size_8388608-num_aie_columns_4-num_channels_2-tile_size_4096` | `Latency MAD` | 378.25 µs | 492.66 µs | ⚪ +30.25% |
-| `ResampleTaps` | `npu1-ResampleTaps-in_size_4032-out_size_912` | `Latency MAD` | 71.45 µs | 95.40 µs | ⚪ +33.51% |
-| `RoPE` | `npu1-RoPE-rows_4096-cols_512-angle_rows_8` | `Latency MAD` | 9.24 µs | 8.59 µs | ⚪ -7.00% |
-| `RowwiseAdd` | `npu1-RowwiseAdd-rows_2048-num_aie_columns_2-num_channels_2-tile_size_4096` | `Bandwidth` | 26.28 GB/s | 11.03 GB/s | 🔴 -58.02% |
-| `RowwiseAdd` | `npu1-RowwiseAdd-rows_2048-num_aie_columns_2-num_channels_2-tile_size_4096` | `Latency` | 1277.11 µs | 3042.40 µs | 🔴 +138.23% |
-| `RowwiseAdd` | `npu1-RowwiseAdd-rows_2048-num_aie_columns_2-num_channels_2-tile_size_4096` | `Latency MAD` | 195.83 µs | 539.18 µs | ⚪ +175.33% |
-| `RowwiseAdd` | `npu1-RowwiseAdd-rows_2048-num_aie_columns_2-num_channels_2-tile_size_4096` | `Throughput` | 6.57 GOP/s | 2.76 GOP/s | 🔴 -58.02% |
-| `RowwiseMul` | `npu1-RowwiseMul-rows_2048-num_aie_columns_2-num_channels_2-tile_size_4096` | `Bandwidth` | 27.38 GB/s | 10.73 GB/s | 🔴 -60.83% |
-| `RowwiseMul` | `npu1-RowwiseMul-rows_2048-num_aie_columns_2-num_channels_2-tile_size_4096` | `Latency` | 1225.80 µs | 3129.22 µs | 🔴 +155.28% |
-| `RowwiseMul` | `npu1-RowwiseMul-rows_2048-num_aie_columns_2-num_channels_2-tile_size_4096` | `Latency MAD` | 85.31 µs | 550.86 µs | ⚪ +545.75% |
-| `RowwiseMul` | `npu1-RowwiseMul-rows_2048-num_aie_columns_2-num_channels_2-tile_size_4096` | `Throughput` | 6.84 GOP/s | 2.68 GOP/s | 🔴 -60.83% |
-| `Sample` | `npu1-Sample-llama` | `Latency MAD` | 6.66 µs | 12.32 µs | ⚪ +85.03% |
-| `SelectiveScan` | `npu1-SelectiveScan-rows_64-heads_16-head_dim_64-state_size_64-groups_2` | `Latency MAD` | 159.30 µs | 249.87 µs | ⚪ +56.85% |
-| `Sigmoid` | `npu1-Sigmoid-size_8388608-num_aie_columns_4-num_channels_2-tile_size_4096` | `Latency MAD` | 1200.09 µs | 714.55 µs | ⚪ -40.46% |
-| `Softmax` | `npu1-Softmax-rows_4096-cols_512-num_aie_columns_2-num_channels_2` | `Latency MAD` | 85.73 µs | 56.69 µs | ⚪ -33.87% |
-| `Tanh` | `npu1-Tanh-size_8388608-num_aie_columns_4-num_channels_2-tile_size_4096` | `Latency MAD` | 596.90 µs | 202.98 µs | ⚪ -65.99% |
-| `flm/gemm` | `npu1-M_1024-K_2560-N_2560-epilogue_none-rounding_conv_even` | `Latency MAD` | 222.47 µs | 91.00 µs | ⚪ -59.10% |
-| `flm/gemm` | `npu1-M_2048-K_2048-N_1024-epilogue_none-rounding_conv_even` | `Latency MAD` | 559.66 µs | 263.34 µs | ⚪ -52.95% |
-| `mha_prefill_lxl` | `separate-core-unmasked-profile` | `Latency MAD` | 521.43 µs | 757.86 µs | ⚪ +45.34% |
-| `mha_prefill_lxl` | `separate-projected-causal-profile` | `Latency MAD` | 407.29 µs | 627.24 µs | ⚪ +54.00% |
-| `mha_prefill_lxl` | `separate-projected-unmasked-profile` | `Latency MAD` | 1314.11 µs | 444.41 µs | ⚪ -66.18% |
+| `AXPY` | `npu1-AXPY-size_8388608-num_aie_columns_4-tile_size_4096-scalar_factor_3.0` | `Latency MAD` | 344.41 µs | 607.15 µs | ⚪ +76.29% |
+| `Clamp` | `npu1-Clamp-size_8388608-num_aie_columns_4-num_channels_2-tile_size_4096-low_-0.75-high_1.25` | `Latency MAD` | 425.18 µs | 564.06 µs | ⚪ +32.66% |
+| `Copy` | `npu1-Copy-bench_flat_4mi` | `Latency MAD` | 535.66 µs | 8.10 µs | ⚪ -98.49% |
+| `DepthwiseConv1d` | `npu1-DepthwiseConv1d-rows_768-channels_1024-num_aie_columns_4` | `Latency MAD` | 45.24 µs | 26.56 µs | ⚪ -41.28% |
+| `ElementwiseAdd` | `npu1-ElementwiseAdd-size_8388608-num_aie_columns_4-tile_size_4096` | `Latency MAD` | 443.30 µs | 548.22 µs | ⚪ +23.67% |
+| `Emit` | `npu1-Emit-eight_carried` | `Latency MAD` | 4.36 µs | 1.49 µs | ⚪ -65.91% |
+| `GELU` | `npu1-GELU-size_8388608-num_aie_columns_4-num_channels_2-tile_size_4096` | `Latency MAD` | 195.29 µs | 352.67 µs | ⚪ +80.59% |
+| `GEMM` | `npu1-GEMM-M_2048-K_2048-N_2048-b_col_maj_True` | `Latency MAD` | 683.52 µs | 573.71 µs | ⚪ -16.07% |
+| `GEMV` | `npu1-GEMV-M_1536-K_12288-num_aie_columns_4-tile_size_input_1-tile_size_output_64` | `Latency MAD` | 161.84 µs | 601.84 µs | ⚪ +271.87% |
+| `GEMV` | `npu1-GEMV-M_2048-K_8192-num_aie_columns_4-tile_size_input_1-tile_size_output_256` | `Bandwidth` | 11.29 GB/s | 15.91 GB/s | 🟢 +40.93% |
+| `GEMV` | `npu1-GEMV-M_2048-K_8192-num_aie_columns_4-tile_size_input_1-tile_size_output_256` | `Latency` | 2974.35 µs | 2110.45 µs | 🟢 -29.05% |
+| `GEMV` | `npu1-GEMV-M_2048-K_8192-num_aie_columns_4-tile_size_input_1-tile_size_output_256` | `Latency MAD` | 287.84 µs | 37.54 µs | ⚪ -86.96% |
+| `GEMV` | `npu1-GEMV-M_2048-K_8192-num_aie_columns_4-tile_size_input_1-tile_size_output_256` | `Throughput` | 11.28 GOP/s | 15.90 GOP/s | 🟢 +40.93% |
+| `GEMV` | `npu1-GEMV-M_8192-K_2048-num_aie_columns_4-tile_size_input_4-tile_size_output_1024` | `Latency MAD` | 134.15 µs | 365.91 µs | ⚪ +172.76% |
+| `GEMV` | `npu1-GEMV-M_8192-K_2048-num_aie_columns_4-tile_size_input_4-tile_size_output_512-num_channels_2` | `Latency MAD` | 417.39 µs | 584.24 µs | ⚪ +39.97% |
+| `LayerNorm` | `npu1-LayerNorm-rows_2048-num_aie_columns_2-num_channels_2-tile_size_4096-weighted_True` | `Latency MAD` | 417.26 µs | 8.78 µs | ⚪ -97.90% |
+| `LayerNorm` | `npu1-LayerNorm-rows_2048-num_aie_columns_4-num_channels_2-tile_size_4096` | `Bandwidth` | 11.31 GB/s | 29.41 GB/s | 🟢 +160.02% |
+| `LayerNorm` | `npu1-LayerNorm-rows_2048-num_aie_columns_4-num_channels_2-tile_size_4096` | `Latency` | 2966.55 µs | 1140.89 µs | 🟢 -61.54% |
+| `LayerNorm` | `npu1-LayerNorm-rows_2048-num_aie_columns_4-num_channels_2-tile_size_4096` | `Latency MAD` | 568.14 µs | 7.24 µs | ⚪ -98.73% |
+| `LayerNorm` | `npu1-LayerNorm-rows_2048-num_aie_columns_4-num_channels_2-tile_size_4096` | `Throughput` | 16.97 GOP/s | 44.12 GOP/s | 🟢 +160.02% |
+| `Limbs` | `npu1-Limbs-rows_4096-line_320-num_aie_columns_4` | `Latency MAD` | 193.02 µs | 154.27 µs | ⚪ -20.08% |
+| `Log` | `npu1-Log-size_8388608-num_aie_columns_4-num_channels_2-tile_size_4096` | `Latency MAD` | 156.28 µs | 221.27 µs | ⚪ +41.59% |
+| `MHA` | `npu1-MHA-num_heads_1-seq_len_16384-num_pipelines_4` | `Latency MAD` | 44.55 µs | 39.21 µs | ⚪ -11.98% |
+| `MHA` | `npu1-MHA-num_heads_8-num_KV_heads_2-seq_len_16384-num_pipelines_4` | `Latency MAD` | 95.17 µs | 105.90 µs | ⚪ +11.28% |
+| `Magnitude` | `npu1-Magnitude-rows_4096-width_640-num_aie_columns_4` | `Latency MAD` | 330.04 µs | 129.76 µs | ⚪ -60.68% |
+| `Merge` | `npu1-Merge-rows_2048-placeholders_((258881, 2048), (258880, 2560))` | `Latency MAD` | 36.75 µs | 3.43 µs | ⚪ -90.66% |
+| `PatchPositions` | `npu1-PatchPositions-rows_2560-out_height_672-out_width_912` | `Latency MAD` | 9.46 µs | 13.50 µs | ⚪ +42.78% |
+| `RMSNorm` | `npu1-RMSNorm-rows_2048-num_aie_columns_2-num_channels_2-tile_size_4096-weighted_True` | `Bandwidth` | 28.39 GB/s | 10.33 GB/s | 🔴 -63.61% |
+| `RMSNorm` | `npu1-RMSNorm-rows_2048-num_aie_columns_2-num_channels_2-tile_size_4096-weighted_True` | `Latency` | 1182.11 µs | 3248.36 µs | 🔴 +174.79% |
+| `RMSNorm` | `npu1-RMSNorm-rows_2048-num_aie_columns_2-num_channels_2-tile_size_4096-weighted_True` | `Latency MAD` | 19.62 µs | 315.61 µs | ⚪ +1508.43% |
+| `RMSNorm` | `npu1-RMSNorm-rows_2048-num_aie_columns_2-num_channels_2-tile_size_4096-weighted_True` | `Throughput` | 28.39 GOP/s | 10.33 GOP/s | 🔴 -63.61% |
+| `RMSNorm` | `npu1-RMSNorm-rows_2048-num_aie_columns_4-num_channels_2-tile_size_4096` | `Bandwidth` | 29.68 GB/s | 11.60 GB/s | 🔴 -60.92% |
+| `RMSNorm` | `npu1-RMSNorm-rows_2048-num_aie_columns_4-num_channels_2-tile_size_4096` | `Latency MAD` | 8.39 µs | 995.02 µs | ⚪ +11764.51% |
+| `RMSNorm` | `npu1-RMSNorm-rows_2048-num_aie_columns_4-num_channels_2-tile_size_4096` | `Throughput` | 29.68 GOP/s | 11.60 GOP/s | 🔴 -60.92% |
+| `ReLU` | `npu1-ReLU-size_8388608-num_aie_columns_4-num_channels_2-tile_size_4096` | `Latency MAD` | 492.66 µs | 717.63 µs | ⚪ +45.66% |
+| `Resample` | `npu1-Resample-height_3024-width_4032-out_height_672-out_width_912` | `Latency MAD` | 210.72 µs | 195.94 µs | ⚪ -7.01% |
+| `ResampleTaps` | `npu1-ResampleTaps-in_size_4032-out_size_912` | `Latency MAD` | 95.40 µs | 43.06 µs | ⚪ -54.86% |
+| `RoPE` | `npu1-RoPE-rows_4096-cols_512-angle_rows_8` | `Latency MAD` | 8.59 µs | 24.17 µs | ⚪ +181.27% |
+| `RowwiseAdd` | `npu1-RowwiseAdd-rows_2048-num_aie_columns_2-num_channels_2-tile_size_4096` | `Bandwidth` | 11.03 GB/s | 23.11 GB/s | 🟢 +109.52% |
+| `RowwiseAdd` | `npu1-RowwiseAdd-rows_2048-num_aie_columns_2-num_channels_2-tile_size_4096` | `Latency` | 3042.40 µs | 1452.10 µs | 🟢 -52.27% |
+| `RowwiseAdd` | `npu1-RowwiseAdd-rows_2048-num_aie_columns_2-num_channels_2-tile_size_4096` | `Latency MAD` | 539.18 µs | 357.62 µs | ⚪ -33.67% |
+| `RowwiseAdd` | `npu1-RowwiseAdd-rows_2048-num_aie_columns_2-num_channels_2-tile_size_4096` | `Throughput` | 2.76 GOP/s | 5.78 GOP/s | 🟢 +109.52% |
+| `RowwiseMul` | `npu1-RowwiseMul-rows_2048-num_aie_columns_2-num_channels_2-tile_size_4096` | `Bandwidth` | 10.73 GB/s | 28.65 GB/s | 🟢 +167.14% |
+| `RowwiseMul` | `npu1-RowwiseMul-rows_2048-num_aie_columns_2-num_channels_2-tile_size_4096` | `Latency` | 3129.22 µs | 1171.36 µs | 🟢 -62.57% |
+| `RowwiseMul` | `npu1-RowwiseMul-rows_2048-num_aie_columns_2-num_channels_2-tile_size_4096` | `Latency MAD` | 550.86 µs | 8.83 µs | ⚪ -98.40% |
+| `RowwiseMul` | `npu1-RowwiseMul-rows_2048-num_aie_columns_2-num_channels_2-tile_size_4096` | `Throughput` | 2.68 GOP/s | 7.16 GOP/s | 🟢 +167.14% |
+| `Sample` | `npu1-Sample-llama` | `Latency MAD` | 12.32 µs | 8.87 µs | ⚪ -28.02% |
+| `SiLU` | `npu1-SiLU-size_8388608-num_aie_columns_4-tile_size_4096` | `Latency MAD` | 354.39 µs | 756.24 µs | ⚪ +113.39% |
+| `Sigmoid` | `npu1-Sigmoid-size_8388608-num_aie_columns_4-num_channels_2-tile_size_4096` | `Latency MAD` | 714.55 µs | 387.62 µs | ⚪ -45.75% |
+| `Softmax` | `npu1-Softmax-rows_4096-cols_512-num_aie_columns_2-num_channels_2` | `Latency MAD` | 56.69 µs | 11.49 µs | ⚪ -79.74% |
+| `Tanh` | `npu1-Tanh-size_8388608-num_aie_columns_4-num_channels_2-tile_size_4096` | `Bandwidth` | 10.00 GB/s | 28.73 GB/s | 🟢 +187.37% |
+| `Tanh` | `npu1-Tanh-size_8388608-num_aie_columns_4-num_channels_2-tile_size_4096` | `Latency` | 3355.92 µs | 1167.81 µs | 🟢 -65.20% |
+| `Tanh` | `npu1-Tanh-size_8388608-num_aie_columns_4-num_channels_2-tile_size_4096` | `Latency MAD` | 202.98 µs | 75.73 µs | ⚪ -62.69% |
+| `Tanh` | `npu1-Tanh-size_8388608-num_aie_columns_4-num_channels_2-tile_size_4096` | `Throughput` | 2.50 GOP/s | 7.18 GOP/s | 🟢 +187.37% |
+| `flm/gemm` | `npu1-M_1024-K_2560-N_2560-epilogue_none-rounding_conv_even` | `Latency MAD` | 91.00 µs | 150.57 µs | ⚪ +65.47% |
+| `flm/gemm` | `npu1-M_2048-K_2048-N_1024-epilogue_none-rounding_conv_even` | `Latency MAD` | 263.34 µs | 545.07 µs | ⚪ +106.98% |
+| `mha_prefill_lxl` | `separate-core-causal-profile` | `Latency MAD` | 514.05 µs | 624.27 µs | ⚪ +21.44% |
+| `mha_prefill_lxl` | `separate-core-unmasked-profile` | `Latency MAD` | 757.86 µs | 368.72 µs | ⚪ -51.35% |
+| `mha_prefill_lxl` | `separate-projected-causal-profile` | `Latency MAD` | 627.24 µs | 357.46 µs | ⚪ -43.01% |
 
